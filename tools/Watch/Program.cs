@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using TypeScriptCS.Compilation;
@@ -10,6 +11,8 @@ namespace TypeScriptCS.Watch;
 
 internal static class Program
 {
+    private const int RetryDelayMs = 150;
+
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
@@ -22,13 +25,13 @@ internal static class Program
         {
             switch (args[i])
             {
-                case "--events" when i + 1 < args.Length && int.TryParse(args[++i], out var events) && events >= 0:
-                    maxEvents = events;
+                case "--events" when i + 1 < args.Length && int.TryParse(args[++i], out var eventCount) && eventCount >= 0:
+                    maxEvents = eventCount;
                     break;
                 case "--debounce-ms" when i + 1 < args.Length && int.TryParse(args[++i], out var debounce) && debounce >= 0:
                     debounceMs = debounce;
                     break;
-                case "--idle-exit-ms" when i + 1 < args.Length && int.TryParse(args[++i], out var idle) && idle > 0:
+                case "--idle-exit-ms" when i + 1 < args.Length && int.TryParse(args[++i], out var idle) && idle >= 0:
                     idleExitMs = idle;
                     break;
                 case "--help" or "-h":
@@ -58,121 +61,127 @@ internal static class Program
         };
         Console.CancelKeyPress += handler;
 
-        ProjectSnapshot snapshot;
+        long publishedSnapshots = 0;
+        var steadyExitCode = 0;
+        ProjectSnapshot? currentSnapshot = null;
+        WatchEventQueue? changeEvents = null;
+        ProjectWatchers? watchers = null;
         try
         {
-            snapshot = await ProjectSnapshot.CreateAsync(projectArgument, cancellationToken: cancellation.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FileNotFoundException or JsonException or ArgumentException)
-        {
-            Console.Error.WriteLine($"tscs-watch: {exception.Message}");
-            Console.CancelKeyPress -= handler;
-            return 1;
-        }
+            changeEvents = new WatchEventQueue();
+            watchers = new ProjectWatchers(changeEvents);
+            var startupDirectory = TryGetStartupWatchDirectory(projectArgument);
+            if (startupDirectory is not null)
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.SetRoot(startupDirectory);
+            }
 
-        var currentSnapshot = snapshot;
-        try
-        {
-            var generation = 1L;
-            var result = await CompileAndPrintAsync(currentSnapshot, generation, "initial", cancellation.Token).ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
+            currentSnapshot = await ProjectSnapshot.CreateAsync(
+                projectArgument,
+                cancellationToken: cancellation.Token).ConfigureAwait(false);
+            watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
+
+            var initialResult = await CompileAndPrintAsync(
+                currentSnapshot,
+                generation: 1,
+                reason: "initial",
+                cancellation.Token).ConfigureAwait(false);
+            publishedSnapshots = 1;
+
             if (maxEvents == 0)
             {
-                PrintStopped(generation);
-                Console.CancelKeyPress -= handler;
-                return CompilerExitCodes.FromResult(result, currentSnapshot.Project.Options, emitRequested: false);
+                PrintStopped(publishedSnapshots);
+                return CompilerExitCodes.FromResult(initialResult, currentSnapshot.Project.Options, emitRequested: false);
             }
 
-            var changes = new ConcurrentQueue<string>();
-            using var signal = new SemaphoreSlim(0);
-            using var watcher = new FileSystemWatcher(currentSnapshot.ProjectDirectory)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime,
-                InternalBufferSize = 64 * 1024,
-            };
-            void Enqueue(string reason)
-            {
-                changes.Enqueue(reason);
-                try
-                {
-                    signal.Release();
-                }
-                catch (SemaphoreFullException)
-                {
-                }
-            }
-
-            watcher.Changed += (_, e) => Enqueue($"changed:{e.FullPath}");
-            watcher.Created += (_, e) => Enqueue($"created:{e.FullPath}");
-            watcher.Deleted += (_, e) => Enqueue($"deleted:{e.FullPath}");
-            watcher.Renamed += (_, e) => Enqueue($"renamed:{e.OldFullPath}->{e.FullPath}");
-            watcher.Error += (_, _) => Enqueue("overflow");
-            watcher.EnableRaisingEvents = true;
-
+            var handledVersion = 0L;
             var processed = 0;
-            var exitCode = 0;
-            try
+            var startupPending = changeEvents.Version != handledVersion;
+            while (!cancellation.IsCancellationRequested)
             {
-                while (!cancellation.IsCancellationRequested)
+                if (startupPending)
                 {
-                    if (idleExitMs > 0)
+                    startupPending = false;
+                }
+                else
+                {
+                    if (!await changeEvents.WaitForChangeAsync(handledVersion, idleExitMs, cancellation.Token).ConfigureAwait(false))
                     {
-                        if (!await signal.WaitAsync(idleExitMs, cancellation.Token).ConfigureAwait(false))
-                        {
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        await signal.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                        break;
                     }
 
                     if (debounceMs > 0)
                     {
                         await Task.Delay(debounceMs, cancellation.Token).ConfigureAwait(false);
                     }
+                }
 
-                    while (signal.CurrentCount > 0 && signal.Wait(0))
+                var attemptVersion = changeEvents.MarkHandled();
+                ProjectSnapshot? nextSnapshot = null;
+                CompilationResult? nextResult = null;
+                while (true)
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    try
                     {
-                    }
-
-                    while (changes.TryDequeue(out _))
-                    {
-                    }
-
-                    generation++;
-                    var nextSnapshot = await currentSnapshot.RefreshAsync(cancellationToken: cancellation.Token).ConfigureAwait(false);
-                    result = await CompileAndPrintAsync(nextSnapshot, generation, "change", cancellation.Token).ConfigureAwait(false);
-                    currentSnapshot.Dispose();
-                    currentSnapshot = nextSnapshot;
-                    exitCode = CompilerExitCodes.FromResult(result, currentSnapshot.Project.Options, emitRequested: false);
-                    processed++;
-                    if (maxEvents >= 0 && processed >= maxEvents)
-                    {
+                        nextSnapshot = await currentSnapshot.RefreshAsync(
+                            cancellationToken: cancellation.Token).ConfigureAwait(false);
+                        nextResult = await CompileAndPrintAsync(
+                            nextSnapshot,
+                            publishedSnapshots + 1,
+                            "change",
+                            cancellation.Token).ConfigureAwait(false);
                         break;
                     }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        nextSnapshot?.Dispose();
+                        nextSnapshot = null;
+                        nextResult = null;
+                        await Task.Delay(RetryDelayMs, cancellation.Token).ConfigureAwait(false);
+                    }
+                }
+
+                var previousSnapshot = currentSnapshot;
+                currentSnapshot = nextSnapshot!;
+                publishedSnapshots++;
+                watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
+                previousSnapshot.Dispose();
+                handledVersion = attemptVersion;
+                steadyExitCode = CompilerExitCodes.FromResult(
+                    nextResult!,
+                    currentSnapshot.Project.Options,
+                    emitRequested: false);
+                processed++;
+                if (maxEvents >= 0 && processed >= maxEvents)
+                {
+                    break;
                 }
             }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                Console.Error.WriteLine($"tscs-watch: {exception.Message}");
-                exitCode = 1;
-            }
-            finally
-            {
-                watcher.EnableRaisingEvents = false;
-                PrintStopped(generation);
-            }
 
-            Console.CancelKeyPress -= handler;
-            return exitCode;
+            PrintStopped(publishedSnapshots);
+            return steadyExitCode;
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            PrintStopped(publishedSnapshots);
+            return steadyExitCode;
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or FileNotFoundException or
+                JsonException or ArgumentException)
+        {
+            Console.Error.WriteLine($"tscs-watch: {exception.Message}");
+            return 1;
         }
         finally
         {
-            currentSnapshot.Dispose();
+            watchers?.Dispose();
+            changeEvents?.Dispose();
+            Console.CancelKeyPress -= handler;
+            currentSnapshot?.Dispose();
         }
     }
 
@@ -188,18 +197,26 @@ internal static class Program
             .ThenBy(static diagnostic => diagnostic.Span.Start)
             .ToArray();
         var exitCode = CompilerExitCodes.FromResult(result, snapshot.Project.Options, emitRequested: false);
-        Console.WriteLine($"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnostics.Length} ===");
         var sources = result.Files.ToDictionary(static file => file.Source.FilePath, static file => file.Source, PathComparer);
+        var lines = new List<string>(diagnostics.Length + 1)
+        {
+            $"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnostics.Length} ===",
+        };
         foreach (var diagnostic in diagnostics)
         {
-            WriteDiagnostic(diagnostic, snapshot.ProjectDirectory, sources);
+            lines.Add(FormatDiagnostic(diagnostic, snapshot.ProjectDirectory, sources));
+        }
+
+        foreach (var line in lines)
+        {
+            Console.WriteLine(line);
         }
 
         Console.Out.Flush();
         return result;
     }
 
-    private static void WriteDiagnostic(
+    private static string FormatDiagnostic(
         Diagnostic diagnostic,
         string projectDirectory,
         IReadOnlyDictionary<string, SourceText> sources)
@@ -212,8 +229,7 @@ internal static class Program
         };
         if (string.IsNullOrEmpty(diagnostic.FilePath))
         {
-            Console.WriteLine($"{severity} TS{diagnostic.Code}: {diagnostic.Message}");
-            return;
+            return $"{severity} TS{diagnostic.Code}: {diagnostic.Message}";
         }
 
         var source = sources.TryGetValue(diagnostic.FilePath, out var compiledSource)
@@ -221,10 +237,37 @@ internal static class Program
             : SourceText.FromFile(diagnostic.FilePath);
         var position = source.GetLinePosition(diagnostic.Span.Start);
         var displayPath = Path.GetRelativePath(projectDirectory, diagnostic.FilePath).Replace('\\', '/');
-        Console.WriteLine($"{displayPath}({position.Line + 1},{position.Character + 1}): {severity} TS{diagnostic.Code}: {diagnostic.Message}");
+        return $"{displayPath}({position.Line + 1},{position.Character + 1}): {severity} TS{diagnostic.Code}: {diagnostic.Message}";
     }
 
-    private static void PrintStopped(long generation) => Console.WriteLine($"=== watch stopped snapshots={generation} ===");
+    private static string? TryGetStartupWatchDirectory(string projectArgument)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(projectArgument);
+            if (Directory.Exists(fullPath))
+            {
+                return Path.TrimEndingDirectorySeparator(fullPath);
+            }
+
+            if (File.Exists(fullPath))
+            {
+                return Path.GetDirectoryName(fullPath);
+            }
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+        }
+
+        return null;
+    }
+
+    private static void PrintStopped(long generation)
+    {
+        Console.WriteLine($"=== watch stopped snapshots={generation} ===");
+        Console.Out.Flush();
+    }
 
     private static void PrintHelp()
     {
@@ -237,4 +280,317 @@ internal static class Program
 
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private sealed class WatchEventQueue : IDisposable
+    {
+        private readonly ConcurrentQueue<string> _changes = new();
+        private readonly SemaphoreSlim _signal = new(0);
+        private long _version;
+        private int _disposed;
+
+        public long Version => Interlocked.Read(ref _version);
+
+        public void Enqueue(string reason)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            _changes.Enqueue(reason);
+            Interlocked.Increment(ref _version);
+            try
+            {
+                _signal.Release();
+            }
+            catch (Exception exception) when (exception is SemaphoreFullException or ObjectDisposedException)
+            {
+            }
+        }
+
+        public long MarkHandled()
+        {
+            var version = Version;
+            while (_changes.TryDequeue(out _))
+            {
+            }
+
+            while (true)
+            {
+                try
+                {
+                    if (!_signal.Wait(0))
+                    {
+                        break;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+            }
+
+            return version;
+        }
+
+        public async Task<bool> WaitForChangeAsync(
+            long handledVersion,
+            int timeoutMs,
+            CancellationToken cancellationToken)
+        {
+            if (Version != handledVersion)
+            {
+                return true;
+            }
+
+            if (timeoutMs <= 0)
+            {
+                while (Version == handledVersion)
+                {
+                    await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return true;
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            while (true)
+            {
+                if (Version != handledVersion)
+                {
+                    return true;
+                }
+
+                var remaining = timeoutMs - stopwatch.ElapsedMilliseconds;
+                if (remaining <= 0)
+                {
+                    return Version != handledVersion;
+                }
+
+                var waitMs = (int)Math.Min(remaining, int.MaxValue);
+                if (!await _signal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false))
+                {
+                    return Version != handledVersion;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            while (_changes.TryDequeue(out _))
+            {
+            }
+
+            _signal.Dispose();
+        }
+    }
+
+    private sealed class ProjectWatchers : IDisposable
+    {
+        private readonly WatchEventQueue _events;
+        private readonly Dictionary<string, FileSystemWatcher> _externalWatchers = new(PathComparer);
+        private FileSystemWatcher? _rootWatcher;
+        private string? _rootDirectory;
+        private bool _disposed;
+
+        public ProjectWatchers(WatchEventQueue events)
+        {
+            _events = events;
+        }
+
+        public void SetRoot(string directory)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var normalized = NormalizeDirectory(directory);
+            if (_rootWatcher is not null && PathComparer.Equals(_rootDirectory, normalized))
+            {
+                return;
+            }
+
+            var watcher = CreateWatcher(normalized, includeSubdirectories: true, internalBufferSize: 64 * 1024);
+            DisposeRootWatcher();
+            _rootWatcher = watcher;
+            _rootDirectory = normalized;
+        }
+
+        public void Reconcile(string projectDirectory, IEnumerable<string> capturedFiles)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var root = NormalizeDirectory(projectDirectory);
+            SetRoot(root);
+
+            // Files contains positively captured inputs (sources, configs, package metadata,
+            // declarations). Negative existence probes and unresolved directory candidates are
+            // not enumerable here, so external watch coverage is bounded by these captured files.
+            var desiredDirectories = new HashSet<string>(PathComparer);
+            foreach (var filePath in capturedFiles)
+            {
+                string? directory;
+                try
+                {
+                    directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+                }
+                catch (Exception exception) when (
+                    exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(directory))
+                {
+                    continue;
+                }
+
+                directory = NormalizeDirectory(directory);
+                if (IsSameOrDescendant(directory, root))
+                {
+                    continue;
+                }
+
+                if (Directory.Exists(directory))
+                {
+                    desiredDirectories.Add(directory);
+                }
+            }
+
+            foreach (var directory in _externalWatchers.Keys.ToArray())
+            {
+                if (desiredDirectories.Contains(directory))
+                {
+                    continue;
+                }
+
+                DisposeWatcher(_externalWatchers[directory]);
+                _externalWatchers.Remove(directory);
+            }
+
+            foreach (var directory in desiredDirectories)
+            {
+                if (_externalWatchers.ContainsKey(directory))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var watcher = CreateWatcher(directory, includeSubdirectories: false, internalBufferSize: 16 * 1024);
+                    _externalWatchers.Add(directory, watcher);
+                }
+                catch (Exception exception) when (
+                    exception is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            DisposeRootWatcher();
+            foreach (var watcher in _externalWatchers.Values)
+            {
+                DisposeWatcher(watcher);
+            }
+
+            _externalWatchers.Clear();
+        }
+
+        private FileSystemWatcher CreateWatcher(string directory, bool includeSubdirectories, int internalBufferSize)
+        {
+            var watcher = new FileSystemWatcher(directory)
+            {
+                IncludeSubdirectories = includeSubdirectories,
+                NotifyFilter =
+                    NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
+                    NotifyFilters.Size | NotifyFilters.CreationTime,
+                InternalBufferSize = internalBufferSize,
+            };
+            try
+            {
+                watcher.Changed += (_, eventArgs) =>
+                {
+                    // Directory metadata updates (including reads during startup) are not input edits;
+                    // file creation/deletion/rename emits its own event.
+                    if (File.Exists(eventArgs.FullPath))
+                    {
+                        _events.Enqueue($"changed:{eventArgs.FullPath}");
+                    }
+                };
+                watcher.Created += (_, eventArgs) => _events.Enqueue($"created:{eventArgs.FullPath}");
+                watcher.Deleted += (_, eventArgs) => _events.Enqueue($"deleted:{eventArgs.FullPath}");
+                watcher.Renamed += (_, eventArgs) => _events.Enqueue($"renamed:{eventArgs.OldFullPath}->{eventArgs.FullPath}");
+                watcher.Error += (_, _) => _events.Enqueue("overflow");
+                watcher.EnableRaisingEvents = true;
+                return watcher;
+            }
+            catch
+            {
+                watcher.Dispose();
+                throw;
+            }
+        }
+
+        private void DisposeRootWatcher()
+        {
+            if (_rootWatcher is null)
+            {
+                return;
+            }
+
+            DisposeWatcher(_rootWatcher);
+            _rootWatcher = null;
+            _rootDirectory = null;
+        }
+
+        private static void DisposeWatcher(FileSystemWatcher watcher)
+        {
+            try
+            {
+                watcher.EnableRaisingEvents = false;
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            {
+            }
+
+            watcher.Dispose();
+        }
+
+        private static string NormalizeDirectory(string directory) =>
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+
+        private static bool IsSameOrDescendant(string directory, string root)
+        {
+            if (PathComparer.Equals(directory, root))
+            {
+                return true;
+            }
+
+            var prefix = root.EndsWith(Path.DirectorySeparatorChar)
+                ? root
+                : root + Path.DirectorySeparatorChar;
+            return directory.StartsWith(prefix, PathComparison);
+        }
+    }
 }
