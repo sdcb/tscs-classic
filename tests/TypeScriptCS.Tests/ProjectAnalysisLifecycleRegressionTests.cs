@@ -229,10 +229,57 @@ public sealed class ProjectAnalysisLifecycleRegressionTests
 
         using var snapshot = ProjectSnapshot.Create(workspace.Root);
         using (var cancellation = new CancellationTokenSource())
+        using (var release = new ManualResetEventSlim(false))
         {
-            var createTask = ProjectAnalysis.CreateAsync(snapshot, cancellation.Token);
-            cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => createTask);
+            var entered = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var checkpointHits = 0;
+            void Observe(CompilationCheckpoint checkpoint)
+            {
+                if (checkpoint != CompilationCheckpoint.SemanticCheckEntry)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref checkpointHits, 1, 0) != 0)
+                {
+                    return;
+                }
+
+                entered.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("Project analysis cancellation checkpoint was not released.");
+                }
+            }
+
+            var outerFileSystem = new MarkerFileSystem();
+            using (CompilationFileSystem.Use(outerFileSystem, cancellation.Token, Observe))
+            {
+                var createTask = ProjectAnalysis.CreateAsync(snapshot, cancellation.Token);
+                try
+                {
+                    var winner = await Task.WhenAny(entered.Task, createTask);
+                    Assert.Same(entered.Task, winner);
+                    Assert.False(
+                        createTask.IsCompleted,
+                        "Project analysis completed before reaching the cancellation checkpoint.");
+
+                    cancellation.Cancel();
+                    Assert.False(
+                        createTask.IsCompleted,
+                        "Project analysis completed while the cancellation checkpoint was held.");
+                }
+                finally
+                {
+                    release.Set();
+                }
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => createTask);
+                Assert.Equal(1, Volatile.Read(ref checkpointHits));
+                Assert.Same(outerFileSystem, CompilationFileSystem.Current);
+                Assert.Equal(cancellation.Token, CompilationFileSystem.CancellationToken);
+            }
         }
 
         Assert.Equal(0, snapshot.ActiveLeaseCount);
@@ -409,6 +456,22 @@ public sealed class ProjectAnalysisLifecycleRegressionTests
             BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(gateField);
         return Assert.IsType<SemaphoreSlim>(gateField.GetValue(analysis));
+    }
+
+    private sealed class MarkerFileSystem : IFileSystem
+    {
+        public bool FileExists(string path) => throw UnexpectedUse();
+
+        public bool DirectoryExists(string path) => throw UnexpectedUse();
+
+        public byte[] ReadAllBytes(string path) => throw UnexpectedUse();
+
+        public IEnumerable<string> EnumerateFiles(string directory) => throw UnexpectedUse();
+
+        public IEnumerable<string> EnumerateDirectories(string directory) => throw UnexpectedUse();
+
+        private static InvalidOperationException UnexpectedUse() =>
+            new("The outer test file system must not be used during project analysis creation.");
     }
 
     private static int Utf16IndexOf(string line, string value)
