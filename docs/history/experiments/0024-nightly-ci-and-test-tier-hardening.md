@@ -3,13 +3,15 @@
 Date: 2026-12-27 22:40 → 2026-12-28 (Asia/Shanghai)
 
 - Starting baseline: `753675d74ff09919ca41f6bc0eb60b203658ccc2` (docs-only closeout of product freeze `17d4666-a1`).
-- Final product/test/CI code HEAD: `cd8e857e321254b641dd72654a9e4b2bb6f52803`.
-- Final CI evidence for that code HEAD: [run 52137548960](https://github.com/sdcb/tscs/actions/runs/52137548960) — `test (windows-latest)`, `test (ubuntu-latest)`, `native-aot`, and `packages` all green.
-- New product freeze: `cd8e857-a1` (manifest under `artifacts/goal-20261227-0900/freeze/cd8e857-a1/final-freeze-manifest.json`; SHA-256 `AE5A4EC80C469AEAB7F709A41AEB8D73694823E29E98D1D649A3C5FEFEA63F3D`). The docs-only commit containing this record does not change product/test trees; its three sequential green CI runs are recorded in `artifacts/goal-20261228-0900/final-report-0900.md`.
+- Product/freeze code HEAD: `cd8e857e321254b641dd72654a9e4b2bb6f52803`. Final test/CI config HEAD: `29b92837460f648876f252e1b0146b683a1c5fe8` (changes only `eng/test-tiers.ps1` and `eng/xunit.unit.runsettings`; product tree unchanged).
+- CI evidence: product code `cd8e857` — [run 52137548960](https://github.com/sdcb/tscs/actions/runs/52137548960) four jobs green; dynamic-cap config `29b9283` — [run 52143599940](https://github.com/sdcb/tscs/actions/runs/52143599940) four jobs green. The docs-only commit containing this record does not change product/test trees; its three sequential green CI runs are recorded in `artifacts/goal-20261228-0900/final-report-0900.md`.
+- New product freeze: `cd8e857-a1` (manifest under `artifacts/goal-20261227-0900/freeze/cd8e857-a1/final-freeze-manifest.json`; SHA-256 `AE5A4EC80C469AEAB7F709A41AEB8D73694823E29E98D1D649A3C5FEFEA63F3D`). `29b9283` changes only test-tier runner configuration, not `src/`, `tools/`, `eng/process-tree-job.ps1`, or any recorded freeze input, so the product freeze remains applicable.
 
 ## Outcome
 
-The wave closed the three known GitHub Actions failures and the test-tier work without deleting, skipping, or weakening any test. It also caught and fixed two additional cancellation races exposed by parallel full-suite collection execution. Unit, Integration, and Full now have stable commands; full-suite wall time fell from a 172.0 s serial baseline median to a 59.3 s Full median (Unit 42.6 s, Integration 23.7 s), while a strict serial compatibility path remains available and verifies 3,598/3,598 cases.
+The wave closed the three known GitHub Actions failures and the test-tier work without deleting, skipping, or weakening any test. It also caught and fixed two additional cancellation races exposed by parallel full-suite collection execution. Unit, Integration, and Full now have stable commands; full-suite wall time fell from a 172.0 s serial baseline median to a 58.4 s Full median (Unit 43.8 s, Integration 23.7 s), while a strict serial compatibility path remains available and verifies 3,598/3,598 cases in 149.7 s (143.8–149.7 s across two final samples).
+
+CI test wall time did **not** show a clear reduction: the pre-wave CI baseline was already collection-parallel on 4-vCPU runners (Windows 2 m 03 s, Ubuntu 1 m 10 s), and final `29b9283` run 52143599940 measured Windows 2 m 09 s / Ubuntu 1 m 13 s. Run-to-run GitHub runner variance on the same commit spans Windows 1 m 40 s–2 m 39 s and Ubuntu 1 m 07 s–1 m 57 s. A static 8-thread cap reduced local variance but oversubscribed 4-vCPU CI runners (Ubuntu rose to ~1 m 49 s); `29b9283` fixed that by deriving `MaxParallelThreads=min(8, logical CPU count)` per host. Local sleep/cancellation removal and the Full default deliver the large local wall reduction; CI test-step speedup is honestly reported as not clearly achieved, with runner variance and already-parallel baseline as the bottleneck.
 
 The new `cd8e857-a1` freeze published a clean Native AOT CLI (`D14CCD44A0CE107787F1C5539A27FBDC7D3AA1F448663AA25D764E204629628E`, 17,254,912 bytes, `Version 0.4.0`, Windows CUI subsystem), passed serial xUnit 3,598/3,598 (140.2 s), LSP smoke, Watch smoke, Conformance self-check, all 16 robustness seeds, LINQPad package verification and all six samples, and left zero residual processes. Its manifest top-level `passed` is `false` because the strict wrappers were run after user cleanup removed or modified some external fixtures: curated/held-out defaulted to the removed `.reference/typescript-go`, VSCode's checkout was absent, and r3/r4/r5 real-project checkouts had deleted files. Re-running curated and held-out v1–v9 with the official `C:\Users\sdfly\source\repos\typescript-go` oracle path produced a passing curated gate and exactly the same candidate failure case IDs as `17d4666-a1`. No new product correctness regression was found in any executed gate.
 
@@ -33,13 +35,13 @@ The CI output step also now prints captured test-tier stdout/stderr so future fa
 # Build once
 dotnet build TypeScriptCS.slnx -c Release --nologo -m:1
 
-# Unit: Category!=Integration, collection-parallel with MaxParallelThreads=8
+# Unit: Category!=Integration, collection-parallel with effective MaxParallelThreads=min(8, logical CPU count)
 pwsh ./eng/test-tiers.ps1 -Mode unit -NoBuild -ResultsDirectory artifacts/test-tiers/unit
 
 # Integration: Category=Integration, strictly serial collections
 pwsh ./eng/test-tiers.ps1 -Mode integration -NoBuild -ResultsDirectory artifacts/test-tiers/integration
 
-# Full: unfiltered, collection-parallel MaxParallelThreads=8
+# Full: unfiltered, same effective MaxParallelThreads=min(8, logical CPU count)
 pwsh ./eng/test-tiers.ps1 -Mode full -NoBuild -ResultsDirectory artifacts/test-tiers/full
 
 # Full strict serial compatibility path
@@ -49,7 +51,7 @@ pwsh ./eng/test-tiers.ps1 -Mode full -Serial -NoBuild -ResultsDirectory artifact
 pwsh ./eng/intersection-perf.ps1 -NoBuild
 ```
 
-CI Windows and Ubuntu run the same `full -NoBuild` command after one Release build. `eng/xunit.unit.runsettings` caps parallel collection threads at 8 after local trials showed default 16-thread Unit runs fluctuating up to 63–65 s under BelowNormal priority; the 8-thread runs were consistently 42–51 s, while Full remained ~58–63 s. Sensitive classes are isolated in non-parallel xUnit collections (`ProcessSafety`, `SerializedStress`, plus existing `WatchConsole`).
+CI Windows and Ubuntu run the same `full -NoBuild` command after one Release build. `eng/xunit.unit.runsettings` carries the cap template (`8`); `eng/test-tiers.ps1` writes `xunit.effective.runsettings` under each run's results directory with `MaxParallelThreads=min(8, [Environment]::ProcessorCount)` (commit `29b9283`). Local 16-logical-CPU runs therefore use 8 threads and stayed at 43.7–44.6 s Unit / 57.9–58.6 s Full, avoiding the default 16-thread BelowNormal tail of 63–65 s; 4-vCPU CI runners use 4 threads and avoid the oversubscription seen with a static 8. Sensitive classes are isolated in non-parallel xUnit collections (`ProcessSafety`, `SerializedStress`, plus existing `WatchConsole`).
 
 `IntersectionComparisonKeyRegressionTests` retains its nine xUnit correctness cases but the 20,000/100,000/2,000-iteration timing and allocation loops moved to the standalone `tests/TypeScriptCS.Tests.Perf` console project. Final perf run: all three scenarios `verified=true` (relation 20k ~258.7 ms / 25,120,040 B; key 100k ~17.1 ms / 40 B; cold 2k ~15.8 ms / 5,613,232 B).
 
@@ -69,15 +71,15 @@ All final measurements are on the local Ryzen 7 5800X / 16 logical CPU host unde
 
 | Measurement | Baseline (serial) | Final `cd8e857` | Change / note |
 | --- | ---: | ---: | --- |
-| Full wall median (3 runs) | 172.025 s (172.025 / 174.714 / 155.483) | **59.266 s** (63.466 / 57.765 / 59.266) | **−65.5%**; console 54–56 s / 1 m |
-| Unit wall median (3 runs) | n/a (Unit was not separately timed) | **42.575 s** (44.006 / 42.575 / 42.138) | ≤60 s; console 39–41 s |
-| Integration wall median (3 runs) | n/a | **23.669 s** (24.062 / 23.669 / 23.628) | console 21 s each |
-| Strict serial Full (1 run) | 172.025 s median | **143.76 s** | **−16.4%**; console 2 m 20 s |
-| TRX case-duration sum, serial Full | 166.474 s median | **138.232 s** | −17.0% (Unit 117.268 s + Integration 20.964 s) |
-| Serial Full cases >200 ms | 103 median | **89** (Unit 62 + Integration 27) | Unit >500 ms: 5; Unit >1 s: 1 |
-| Max single test, serial Full | 4.607 s (`LspProtocolRegressionTests.CleanupWorker...`) | **1.912 s** (`PowerShellProcessGuardTests` chunk OOM, Integration) | Top Unit is `ProjectSnapshotDiffTests.ShadowDiff...` at 1.335 s |
+| Full wall median (3 runs) | 172.025 s (172.025 / 174.714 / 155.483) | **58.397 s** (58.397 / 58.569 / 57.906) | **−66.1%**; console 55 s each |
+| Unit wall median (3 runs) | n/a (Unit was not separately timed) | **43.797 s** (43.712 / 43.797 / 44.633) | ≤60 s; console 40–42 s |
+| Integration wall median (3 runs) | n/a | **23.662 s** (23.813 / 23.542 / 23.662) | console 21 s each |
+| Strict serial Full (final5; earlier final4 sample) | 172.025 s median | **149.65 s** (2 m 26 s; earlier sample 143.76 s / 2 m 20 s) | −13.0% to −16.4%; range 143.8–149.7 s |
+| TRX case-duration sum, serial Full | 166.474 s median | **144.119 s** (earlier sample 138.232 s) | −13.4% to −17.0% (Unit 123.078 s + Integration 21.041 s in final5) |
+| Serial Full cases >200 ms | 103 median | **92** final5 (Unit 66 + Integration 26; earlier sample 89 = 62 + 27) | Unit >500 ms: 9; Unit >1 s: 4 in final5 |
+| Max single test, serial Full | 4.607 s (`LspProtocolRegressionTests.CleanupWorker...`) | **1.928 s** (`PowerShellProcessGuardTests` chunk OOM, Integration) | Top Unit is `UnionContextualSignatureRegressionTests` at 1.726 s (earlier sample `ProjectSnapshotDiffTests.ShadowDiff...` 1.335 s) |
 
-Parallel-mode TRX durations include CPU contention (e.g. Full sum ~307–308 s over ~59 s wall) and are not used as per-test timings; the strict serial run is the timing reference. Remaining serial Unit cases over 200 ms are in-process compiler parity fixtures with real multi-file/large-source compiler work (top: `ProjectSnapshotDiffTests.ShadowDiff...` 1.335 s, `ForLoopFlowRegressionTests.DestructuringReplay...` 0.642 s, two `UnionContextualSignatureRegressionTests` ~0.62 s, `AuditWave4RegressionTests.FlowNarrowing...` 0.531 s, `ProjectSnapshotEmitCaptureTests.Create_NodeNextJson...` 0.457 s). They contain no fixed sleep or polling; reducing them further requires compiler/fixture performance work or weakening coverage and is carried as an explicit Unit-slow exemption, not claimed as completed.
+Parallel-mode TRX durations include CPU contention (e.g. Full sum ~307–312 s over ~58 s wall) and are not used as per-test timings; the strict serial run is the timing reference. Remaining serial Unit cases over 200 ms are in-process compiler parity fixtures with real multi-file/large-source compiler work (final5 top: `UnionContextualSignatureRegressionTests.OverloadedContextualSignaturesHonorNoImplicitAnyForIdentifiers` 1.726 s, `ProjectSnapshotDiffTests.ShadowDiff...` 1.290 s, `ProjectSnapshotCaptureNextTests.FullSnapshot_A1Emit...` 1.259 s, `UpdateAndRefreshDiagnostics...` 1.039 s, `AuditWave4RegressionTests.FlowNarrowing...` 0.682 s). They contain no fixed sleep or polling; reducing them further requires compiler/fixture performance work or weakening coverage and is carried as an explicit Unit-slow exemption, not claimed as completed.
 
 Fixed sleeps and timing races handled in this wave:
 
@@ -102,4 +104,4 @@ Performance remains **HOLD** based on the `17d4666-a1` A/B evidence, which was n
 
 ## Release boundary and carry-over
 
-`v0.4.0` and all older releases remain pre-release; this wave creates no tag or GitHub Release. Primary carry-over items: three final docs-only HEAD CI runs (recorded in the final report), r3–r6/VSCode fixture restoration or approved alternate paths on a future wave, 62 serial Unit cases >200 ms (compiler-fixture exemptions), performance HOLD attribution and Harness timing-boundary calibration on 3800X, and the unchanged product carry-overs from Experiment 0023 (D2 hard-off, completion disabled, remaining zod/Hono/real-project discrepancies).
+`v0.4.0` and all older releases remain pre-release; this wave creates no tag or GitHub Release. Primary carry-over items: three final docs-only HEAD CI runs (recorded in the final report), r3–r6/VSCode fixture restoration or approved alternate paths on a future wave, 66 serial Unit cases >200 ms in final5 (62 in the quieter final4 sample; compiler-fixture exemptions), CI test-step speedup not clearly demonstrated beyond baseline due to runner variance/already-parallel baseline (documented above), performance HOLD attribution and Harness timing-boundary calibration on 3800X, and the unchanged product carry-overs from Experiment 0023 (D2 hard-off, completion disabled, remaining zod/Hono/real-project discrepancies).
