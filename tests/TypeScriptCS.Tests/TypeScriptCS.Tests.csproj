@@ -17,6 +17,7 @@
     <ProjectReference Include="../../src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
     <ProjectReference Include="../../src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj" />
     <ProjectReference Include="../../tools/Harness/TypeScriptCS.Harness.csproj" />
+    <ProjectReference Include="../../tools/Watch/TypeScriptCS.Watch.csproj" />
     <ProjectReference Include="../TypeScriptCS.Tests.OomProbe/TypeScriptCS.Tests.OomProbe.csproj" ReferenceOutputAssembly="false" AdditionalProperties="Configuration=$(Configuration)" />
   </ItemGroup>
 </Project>

@@ -1,4 +1,259 @@
+param(
+    [switch]$CtrlCPipeProbe,
+    [string]$ProbeDotnet = '',
+    [string]$ProbeWatchDll = '',
+    [string]$ProbeRoot = ''
+)
+
 $ErrorActionPreference = 'Stop'
+
+if ($CtrlCPipeProbe) {
+    if (-not [OperatingSystem]::IsWindows()) {
+        Write-Output '{"pass":false,"skipped":"windows-only"}'
+        exit 2
+    }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace TypeScriptCS.WatchSmoke
+{
+    public static class CtrlCPipeProbe
+    {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_SHARE_ALL = 0x07;
+        private const uint CREATE_ALWAYS = 2;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        private const uint HANDLE_FLAG_INHERIT = 1;
+        private const uint STARTF_USESTDHANDLES = 0x100;
+        private const uint STARTF_USESHOWWINDOW = 0x1;
+        private const uint CREATE_NEW_CONSOLE = 0x10;
+        private const uint CTRL_C_EVENT = 0;
+        private const uint WAIT_OBJECT_0 = 0;
+
+        public static int Run(string dotnetExe, string watchDll, string root)
+        {
+            dotnetExe = Path.GetFullPath(dotnetExe);
+            watchDll = Path.GetFullPath(watchDll);
+            root = Path.GetFullPath(root);
+            var project = Path.Combine(root, "ctrlc-proj");
+            Directory.CreateDirectory(Path.Combine(project, "src"));
+            File.WriteAllText(Path.Combine(project, "tsconfig.json"), "{\"compilerOptions\":{\"strict\":false,\"noEmit\":true},\"include\":[\"src\"]}");
+            File.WriteAllText(Path.Combine(project, "src", "a.ts"), "export const x: number = 1;\n");
+            var stderrPath = Path.Combine(root, "ctrlc-stderr.txt");
+
+            IntPtr readHandle = IntPtr.Zero;
+            IntPtr writeHandle = IntPtr.Zero;
+            IntPtr errHandle = IntPtr.Zero;
+            IntPtr nulHandle = IntPtr.Zero;
+            PROCESS_INFORMATION pi = default(PROCESS_INFORMATION);
+            var stdoutText = "";
+            var stderrText = "";
+            uint exitCode = uint.MaxValue;
+            var ready = false;
+            var attached = false;
+            var signaled = false;
+            var exited = false;
+            try
+            {
+                if (!CreatePipe(out readHandle, out writeHandle, IntPtr.Zero, 0))
+                    throw new IOException("CreatePipe failed: " + Marshal.GetLastWin32Error());
+                if (!SetHandleInformation(writeHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                    throw new IOException("SetHandleInformation failed: " + Marshal.GetLastWin32Error());
+
+                errHandle = CreateFileW(stderrPath, GENERIC_WRITE, FILE_SHARE_ALL, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (errHandle == new IntPtr(-1))
+                {
+                    errHandle = IntPtr.Zero;
+                    throw new IOException("CreateFile(stderr) failed: " + Marshal.GetLastWin32Error());
+                }
+                nulHandle = CreateFileW("NUL", GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (nulHandle == new IntPtr(-1))
+                {
+                    nulHandle = IntPtr.Zero;
+                    throw new IOException("CreateFile(NUL) failed: " + Marshal.GetLastWin32Error());
+                }
+                SetHandleInformation(errHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                SetHandleInformation(nulHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+                var commandLine = new StringBuilder();
+                foreach (var arg in new[] { dotnetExe, watchDll, project, "--debounce-ms", "50", "--idle-exit-ms", "0" })
+                {
+                    if (commandLine.Length > 0) commandLine.Append(' ');
+                    commandLine.Append('"').Append(arg.Replace("\"", "\\\"")).Append('"');
+                }
+                var startup = new STARTUPINFO
+                {
+                    cb = Marshal.SizeOf<STARTUPINFO>(),
+                    dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+                    wShowWindow = 0,
+                    hStdInput = nulHandle,
+                    hStdOutput = writeHandle,
+                    hStdError = errHandle,
+                };
+                if (!CreateProcessW(dotnetExe, commandLine, IntPtr.Zero, IntPtr.Zero, true, CREATE_NEW_CONSOLE, IntPtr.Zero, null, ref startup, out pi))
+                    throw new IOException("CreateProcess failed: " + Marshal.GetLastWin32Error());
+
+                CloseHandle(writeHandle);
+                writeHandle = IntPtr.Zero;
+                CloseHandle(errHandle);
+                errHandle = IntPtr.Zero;
+                CloseHandle(nulHandle);
+                nulHandle = IntPtr.Zero;
+
+                using (var stream = new FileStream(new SafeFileHandle(readHandle, ownsHandle: true), FileAccess.Read))
+                {
+                    readHandle = IntPtr.Zero;
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                    var buffer = new byte[4096];
+                    while (!stdoutText.Contains("=== snapshot 1 reason=initial", StringComparison.Ordinal))
+                    {
+                        var count = stream.ReadAsync(buffer, 0, buffer.Length, timeout.Token).GetAwaiter().GetResult();
+                        if (count == 0) break;
+                        stdoutText += Encoding.UTF8.GetString(buffer, 0, count);
+                    }
+                    ready = stdoutText.Contains("=== snapshot 1 reason=initial", StringComparison.Ordinal);
+                    // Disposing the only read end creates a true broken stdout pipe for the child.
+                }
+
+                if (ready)
+                {
+                    Thread.Sleep(150);
+                    FreeConsole();
+                    attached = AttachConsole((int)pi.dwProcessId);
+                    if (attached)
+                    {
+                        SetConsoleCtrlHandler(IntPtr.Zero, true);
+                        signaled = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                        exited = WaitForSingleObject(pi.hProcess, 8000) == WAIT_OBJECT_0;
+                        if (!exited)
+                        {
+                            TerminateProcess(pi.hProcess, 124);
+                            WaitForSingleObject(pi.hProcess, 2000);
+                        }
+                        GetExitCodeProcess(pi.hProcess, out exitCode);
+                        FreeConsole();
+                    }
+                }
+
+                if (!exited)
+                {
+                    TerminateProcess(pi.hProcess, 125);
+                    WaitForSingleObject(pi.hProcess, 2000);
+                    GetExitCodeProcess(pi.hProcess, out exitCode);
+                }
+            }
+            finally
+            {
+                if (pi.hProcess != IntPtr.Zero)
+                {
+                    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0)
+                    {
+                        TerminateProcess(pi.hProcess, 126);
+                        WaitForSingleObject(pi.hProcess, 2000);
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (writeHandle != IntPtr.Zero) CloseHandle(writeHandle);
+                if (errHandle != IntPtr.Zero) CloseHandle(errHandle);
+                if (nulHandle != IntPtr.Zero) CloseHandle(nulHandle);
+                if (readHandle != IntPtr.Zero) CloseHandle(readHandle);
+            }
+
+            if (File.Exists(stderrPath))
+            {
+                using var errStream = new FileStream(stderrPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(errStream, Encoding.UTF8);
+                stderrText = reader.ReadToEnd();
+            }
+            var pass = ready && attached && signaled && exited && exitCode == 1 &&
+                       stderrText.Contains("tscs-watch:", StringComparison.Ordinal) &&
+                       !stderrText.Contains("Unhandled exception", StringComparison.OrdinalIgnoreCase) &&
+                       !stdoutText.Contains("=== watch stopped", StringComparison.Ordinal);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ready,
+                attached,
+                signaled,
+                exited,
+                exitCode,
+                stderr = stderrText,
+                stdout = stdoutText,
+                pass,
+            }));
+            return pass ? 0 : 3;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, uint nSize);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeConsole();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(int processId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GenerateConsoleCtrlEvent(uint controlEvent, uint processGroupId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public uint dwFlags;
+            public ushort wShowWindow;
+            public ushort cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+    }
+}
+'@
+    exit ([TypeScriptCS.WatchSmoke.CtrlCPipeProbe]::Run($ProbeDotnet, $ProbeWatchDll, $ProbeRoot))
+}
+
 . (Join-Path $PSScriptRoot '..\..\eng\process-tree-job.ps1')
 $dll = Join-Path $PSScriptRoot 'bin\Release\net11.0\tscs-watch.dll'
 if (-not (Test-Path -LiteralPath $dll)) { throw "Build tools/Watch first: missing $dll" }
@@ -472,6 +727,56 @@ try {
         $pipeProcess.Dispose()
     }
 
+    # Ctrl+C during refresh with a broken stdout pipe must still return 1 through the controlled
+    # OCE/error path (no CLR stack trace, no retry loop, no stopped marker to the dead pipe).
+    if ([OperatingSystem]::IsWindows()) {
+        $ctrlCRoot = Join-Path $root 'ctrlc-broken-pipe'
+        New-Item -ItemType Directory -Force -Path $ctrlCRoot | Out-Null
+        $ctrlCHelperPath = (Get-Process -Id $PID).Path
+        if ([string]::IsNullOrWhiteSpace($ctrlCHelperPath)) {
+            $ctrlCHelperPath = Join-Path $PSHOME 'pwsh.exe'
+        }
+        $ctrlCPsi = [Diagnostics.ProcessStartInfo]::new($ctrlCHelperPath)
+        foreach ($argument in @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
+            '-CtrlCPipeProbe', '-ProbeDotnet', (Get-Command dotnet).Source,
+            '-ProbeWatchDll', $dll, '-ProbeRoot', $ctrlCRoot)) {
+            [void]$ctrlCPsi.ArgumentList.Add([string]$argument)
+        }
+        $ctrlCPsi.UseShellExecute = $false
+        $ctrlCPsi.CreateNoWindow = $true
+        $ctrlCPsi.RedirectStandardOutput = $true
+        $ctrlCPsi.RedirectStandardError = $true
+        $ctrlCHelper = [Diagnostics.Process]::Start($ctrlCPsi)
+        $ctrlCJob = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($ctrlCHelper)
+        try {
+            $ctrlCOutTask = $ctrlCHelper.StandardOutput.ReadToEndAsync()
+            $ctrlCErrTask = $ctrlCHelper.StandardError.ReadToEndAsync()
+            Assert-True ($ctrlCHelper.WaitForExit(30000)) 'ctrl-c broken-pipe helper did not exit within 30s'
+            $ctrlCOut = $ctrlCOutTask.GetAwaiter().GetResult()
+            $ctrlCErr = $ctrlCErrTask.GetAwaiter().GetResult()
+            Assert-True ($ctrlCHelper.ExitCode -eq 0) "ctrl-c broken-pipe helper exit $($ctrlCHelper.ExitCode): stdout=$ctrlCOut stderr=$ctrlCErr"
+            $ctrlCResult = $ctrlCOut | ConvertFrom-Json
+            Assert-True ($ctrlCResult.ready -eq $true) "ctrl-c pipe initial snapshot missing: $ctrlCOut"
+            Assert-True ($ctrlCResult.attached -eq $true) "ctrl-c helper could not attach to watch console: $ctrlCOut"
+            Assert-True ($ctrlCResult.signaled -eq $true) "ctrl-c helper could not signal watch console: $ctrlCOut"
+            Assert-True ($ctrlCResult.exited -eq $true) "ctrl-c broken-pipe watch did not exit: $ctrlCOut"
+            Assert-True ($ctrlCResult.exitCode -eq 1) "ctrl-c broken-pipe exit code $($ctrlCResult.exitCode): $ctrlCOut"
+            Assert-True ($ctrlCResult.stderr -match 'tscs-watch:') "ctrl-c broken-pipe stderr missing report: $($ctrlCResult.stderr)"
+            Assert-True ($ctrlCResult.stderr -notmatch 'Unhandled exception') "ctrl-c broken-pipe leaked a CLR exception: $($ctrlCResult.stderr)"
+            Assert-True ($ctrlCResult.stdout -notmatch '=== watch stopped') "ctrl-c broken-pipe unexpectedly wrote a stopped marker: $($ctrlCResult.stdout)"
+            Assert-True ($ctrlCResult.pass -eq $true) "ctrl-c broken-pipe probe failed: $ctrlCOut"
+        }
+        finally {
+            [void](Stop-ProcessTreeBounded -Process $ctrlCHelper -Job $ctrlCJob -TimeoutMs 5000)
+            $ctrlCJob = $null
+            $ctrlCHelper.Dispose()
+        }
+    }
+    else {
+        Write-Output 'WATCH_CTRLC_PIPE_SKIP non-windows'
+    }
+
     # Negative package probes watch bounded external ancestors, but unrelated siblings in the
     # project parent / scope root must not trigger rebuilds.
     $noiseBase = Join-Path $root 'ancestor-noise'
@@ -678,7 +983,7 @@ try {
     }
 
     Write-Output ("WATCH_BURST_METRICS snapshots2500={0} snapshots100k={1} peakGrowthMiB={2:N1} workingSetGrowthMiB={3:N1}" -f $burstSnapshots, $memorySnapshots, ($memoryPeakGrowth / 1MB), ($memoryWorkingSetGrowth / 1MB))
-    Write-Output 'WATCH_SMOKE_PASS changes=modify->fix->create->delete->rename->config regressions=idle0->events->external-delete-recreate->missing-external->scope-outside->broken-pipe->ancestor-noise->lock->initial-race bursts=2500->large-memory'
+    Write-Output 'WATCH_SMOKE_PASS changes=modify->fix->create->delete->rename->config regressions=idle0->events->external-delete-recreate->missing-external->scope-outside->broken-pipe->ctrlc-broken-pipe->ancestor-noise->lock->initial-race bursts=2500->large-memory'
 }
 finally {
     $resolved = [IO.Path]::GetFullPath($root)
