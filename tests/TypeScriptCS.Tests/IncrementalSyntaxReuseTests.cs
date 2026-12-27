@@ -173,6 +173,56 @@ public sealed class IncrementalSyntaxReuseTests
         Assert.Equal(3, session.Cache.Stats.EntryCount);
     }
 
+    [Fact]
+    public async Task SyntaxReuseSession_TwoLiveProgramsKeepInheritedProtectedAccessStable()
+    {
+        using var workspace = new TempWorkspace("reuse-inheritance");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022"},"include":["src/**/*.ts"]}
+            """);
+        workspace.Write("src/classes.ts", """
+            export class Base { protected value: string = ""; }
+            export class Mid extends Base {}
+            export class Leaf extends Mid {
+              read(other: Base): string { return other.value; }
+            }
+            """);
+        workspace.Write("src/extra.ts", "export const extra = 1;\n");
+        workspace.Write("src/main.ts", """
+            import { Base, Leaf } from "./classes";
+            import { extra } from "./extra";
+            export const leaf = new Leaf();
+            export const base = new Base();
+            export const n = extra;
+            """);
+
+        using var session = new SyntaxReuseSession();
+        using var snap0 = session.CreateSnapshot(workspace.Root);
+        var result0 = await session.CompileAsync(snap0, emit: false);
+        Assert.DoesNotContain(result0.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        var overlay = FileOverlay.Create(workspace.Root).WithFile("src/extra.ts", "export const extra = 2;\n");
+        using var snap1 = session.UpdateSnapshot(snap0, overlay);
+        var result1 = await session.CompileAsync(snap1, emit: false);
+        Assert.DoesNotContain(result1.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        var classes0 = FindFile(result0, "classes.ts");
+        var classes1 = FindFile(result1, "classes.ts");
+        Assert.Same(classes0.Syntax, classes1.Syntax);
+
+        // Keep result1/model alive while recompiling the old snapshot: on baseline the
+        // static ClassesBySource table now holds two Base/Mid/Leaf symbol sets for the
+        // same shared SourceText, making multi-level inheritance look ambiguous.
+        var result0Again = await session.CompileAsync(snap0, emit: false);
+        Assert.Equal(DiagnosticSignature(result0), DiagnosticSignature(result0Again));
+        Assert.DoesNotContain(result0Again.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        var result1Again = await session.CompileAsync(snap1, emit: false);
+        Assert.Equal(DiagnosticSignature(result1), DiagnosticSignature(result1Again));
+        Assert.DoesNotContain(result1Again.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        GC.KeepAlive(result1);
+    }
+
     private static FileCompilation FindFile(CompilationResult result, string fileName) =>
         Assert.Single(result.Files, file => file.Source.FilePath.EndsWith(fileName, StringComparison.Ordinal));
 
