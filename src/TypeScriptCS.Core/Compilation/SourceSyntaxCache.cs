@@ -122,7 +122,11 @@ internal sealed class SourceSyntaxCache : IDisposable
             }
         }
 
-        var decodedBytes = SourceTextDecoder.DecodeOwnedBytes(rawBytes);
+        // Take ownership of one immutable copy before decoding. On the no-BOM path SourceText
+        // and CacheEntry.RawBytes intentionally share this private array; it is never exposed
+        // for mutation and no longer aliases the IFileSystem's returned buffer.
+        var ownedRawBytes = rawBytes.ToArray();
+        var decodedBytes = SourceTextDecoder.DecodeOwnedBytes(ownedRawBytes);
         source = SourceText.FromOwnedDecodedBytes(decodedBytes, filePath);
         if (isJson)
         {
@@ -143,7 +147,7 @@ internal sealed class SourceSyntaxCache : IDisposable
                 source,
                 syntax,
                 parseDiagnostics,
-                rawBytes.ToArray(),
+                ownedRawBytes,
                 isJson,
                 experimentalDecorators,
                 _generation);
