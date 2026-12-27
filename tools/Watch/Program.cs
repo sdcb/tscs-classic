@@ -17,6 +17,7 @@ internal static class Program
         string? projectArgument = null;
         var maxEvents = -1;
         var debounceMs = 150;
+        var idleExitMs = 0;
         for (var i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -26,6 +27,9 @@ internal static class Program
                     break;
                 case "--debounce-ms" when i + 1 < args.Length && int.TryParse(args[++i], out var debounce) && debounce >= 0:
                     debounceMs = debounce;
+                    break;
+                case "--idle-exit-ms" when i + 1 < args.Length && int.TryParse(args[++i], out var idle) && idle > 0:
+                    idleExitMs = idle;
                     break;
                 case "--help" or "-h":
                     PrintHelp();
@@ -111,7 +115,18 @@ internal static class Program
             {
                 while (!cancellation.IsCancellationRequested)
                 {
-                    await signal.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                    if (idleExitMs > 0)
+                    {
+                        if (!await signal.WaitAsync(idleExitMs, cancellation.Token).ConfigureAwait(false))
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        await signal.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                    }
+
                     if (debounceMs > 0)
                     {
                         await Task.Delay(debounceMs, cancellation.Token).ConfigureAwait(false);
@@ -217,6 +232,7 @@ internal static class Program
         Console.WriteLine("Usage: tscs-watch <project-or-tsconfig> [--events N] [--debounce-ms N]");
         Console.WriteLine("  --events 0     compile once and exit");
         Console.WriteLine("  --events N     exit after N change-triggered rebuilds (default: run until Ctrl+C)");
+        Console.WriteLine("  --idle-exit-ms N  exit after N ms without further file events (0 disables)");
     }
 
     private static readonly StringComparer PathComparer =
