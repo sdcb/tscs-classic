@@ -51,8 +51,9 @@ public static class CompilationFileSystem
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         var previous = State.Value;
-        State.Value = new AmbientState(fileSystem, cancellationToken);
-        return new Scope(previous);
+        var current = new AmbientState(fileSystem, cancellationToken);
+        State.Value = current;
+        return new Scope(previous, current);
     }
 
     public static bool FileExists(string path)
@@ -85,18 +86,29 @@ public static class CompilationFileSystem
         return Current.EnumerateDirectories(directory).ToArray();
     }
 
-    public readonly struct Scope : IDisposable
+    public sealed class Scope : IDisposable
     {
         private readonly AmbientState? _previous;
+        private readonly AmbientState _current;
+        private int _disposed;
 
-        internal Scope(AmbientState? previous)
+        internal Scope(AmbientState? previous, AmbientState current)
         {
             _previous = previous;
+            _current = current;
         }
 
         public void Dispose()
         {
-            State.Value = _previous;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            if (ReferenceEquals(State.Value, _current))
+            {
+                State.Value = _previous;
+            }
         }
     }
 

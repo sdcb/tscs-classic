@@ -191,7 +191,7 @@ internal sealed class ProjectSession
 
                 newSnapshot = _snapshot is null || request.ForceCreate
                     ? await ProjectSnapshot.CreateAsync(ProjectPath, request.Overlay, cts.Token).ConfigureAwait(false)
-                    : _snapshot.Update(request.Overlay);
+                    : _snapshot.Update(request.Overlay, cts.Token);
                 cts.Token.ThrowIfCancellationRequested();
                 if (!IsCurrent(request, cts))
                 {

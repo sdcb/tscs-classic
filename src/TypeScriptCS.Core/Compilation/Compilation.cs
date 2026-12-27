@@ -95,6 +95,9 @@ public sealed record CompilationWorkMetrics(
 
 public sealed partial class Compiler
 {
+    private static readonly ConcurrentDictionary<string, object> EmitPathLocks =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     public static FileCompilation CompileFile(string filePath)
     {
         var source = SourceText.FromFile(filePath);
@@ -2551,25 +2554,29 @@ public sealed partial class Compiler
 
             try
             {
-                if (artifact.Bytes is not null)
+                var pathLock = EmitPathLocks.GetOrAdd(fullPath, static _ => new object());
+                lock (pathLock)
                 {
-                    File.WriteAllBytes(artifact.Path, artifact.Bytes);
-                }
-                else if (artifact.Text is not null)
-                {
-                    if (emitBom && !artifact.Path.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
+                    if (artifact.Bytes is not null)
                     {
-                        var textBytes = utf8.GetBytes(artifact.Text);
-                        var bytes = new byte[textBytes.Length + 3];
-                        bytes[0] = 0xEF;
-                        bytes[1] = 0xBB;
-                        bytes[2] = 0xBF;
-                        Buffer.BlockCopy(textBytes, 0, bytes, 3, textBytes.Length);
-                        File.WriteAllBytes(artifact.Path, bytes);
+                        File.WriteAllBytes(artifact.Path, artifact.Bytes);
                     }
-                    else
+                    else if (artifact.Text is not null)
                     {
-                        File.WriteAllText(artifact.Path, artifact.Text, utf8);
+                        if (emitBom && !artifact.Path.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var textBytes = utf8.GetBytes(artifact.Text);
+                            var bytes = new byte[textBytes.Length + 3];
+                            bytes[0] = 0xEF;
+                            bytes[1] = 0xBB;
+                            bytes[2] = 0xBF;
+                            Buffer.BlockCopy(textBytes, 0, bytes, 3, textBytes.Length);
+                            File.WriteAllBytes(artifact.Path, bytes);
+                        }
+                        else
+                        {
+                            File.WriteAllText(artifact.Path, artifact.Text, utf8);
+                        }
                     }
                 }
 

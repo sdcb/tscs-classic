@@ -314,7 +314,7 @@ public sealed class ProjectSnapshotLifecycleTests
     }
 
     [Fact]
-    public void PhysicalFallbackIsLastResortAndRecordedAsNotCaptured()
+    public void UncapturedQueriesAreClosedAndRecordedDiagnostics()
     {
         using var project = CreateSimpleProject();
         using var snapshot = ProjectSnapshot.Create(project.ConfigPath);
@@ -335,8 +335,8 @@ public sealed class ProjectSnapshotLifecycleTests
         var novelBytes = Encoding.UTF8.GetBytes("export const novel: number = 1;\n");
         project.Write("src/novel.ts", Encoding.UTF8.GetString(novelBytes));
 
-        Assert.True(snapshot.FileSystem.FileExists(novelPath));
-        Assert.Equal(novelBytes, snapshot.FileSystem.ReadAllBytes(novelPath));
+        Assert.False(snapshot.FileSystem.FileExists(novelPath));
+        Assert.Throws<FileNotFoundException>(() => snapshot.FileSystem.ReadAllBytes(novelPath));
         var afterFallback = snapshot.GetDiagnostics();
         Assert.Equal(2, afterFallback.FileSystem.NotCapturedQueryCount);
         Assert.Equal(2, afterFallback.FileSystem.NotCapturedQueries.Count);
@@ -350,7 +350,7 @@ public sealed class ProjectSnapshotLifecycleTests
         Assert.Equal(0, initial.FileSystem.NotCapturedQueryCount);
         Assert.Empty(initial.FileSystem.NotCapturedQueries);
 
-        Assert.True(snapshot.FileSystem.FileExists(novelPath));
+        Assert.False(snapshot.FileSystem.FileExists(novelPath));
         var repeatedFallback = snapshot.GetDiagnostics();
         Assert.Equal(3, repeatedFallback.FileSystem.NotCapturedQueryCount);
         Assert.Equal(2, repeatedFallback.FileSystem.NotCapturedQueries.Count);

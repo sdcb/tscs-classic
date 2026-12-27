@@ -99,7 +99,7 @@ public sealed class ProjectSnapshot : IDisposable
         Overlay = overlay;
         _effectiveFileSystem = effectiveFileSystem;
         _baseFileSystem = baseFileSystem;
-        ModulePaths = modulePaths;
+        ModulePaths = Array.AsReadOnly(modulePaths.ToArray());
         _files = files;
         Generation = generation;
     }
@@ -192,10 +192,13 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(projectPath);
-        var baseDirectory = Directory.Exists(fullPath)
+        var effectiveOverlay = overlay ?? FileOverlay.Empty;
+        var expectedConfig = Path.Combine(fullPath, "tsconfig.json");
+        var baseDirectory = Directory.Exists(fullPath) ||
+            effectiveOverlay.Resolve(fullPath).ContainsKey(expectedConfig)
             ? fullPath
             : Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory;
-        return Task.Run(() => CreateCore(fullPath, baseDirectory, overlay ?? FileOverlay.Empty, generation: 0, cancellationToken), cancellationToken);
+        return Task.Run(() => CreateCore(fullPath, baseDirectory, effectiveOverlay, generation: 0, cancellationToken), cancellationToken);
     }
 
     /// <summary>
@@ -222,6 +225,7 @@ public sealed class ProjectSnapshot : IDisposable
             var project = ProjectLoader.Load(ProjectPath);
             var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
             _ = CompilerOptionValidator.Validate(project);
+            _ = Compiler.CompileProject(project, emit: false);
             cancellationToken.ThrowIfCancellationRequested();
 
             var baseFileSystem = recording.CreateSnapshot(_baseFileSystem);
@@ -310,7 +314,7 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var target = overlay is null ? this : Update(overlay);
+        var target = overlay is null ? this : Update(overlay, cancellationToken);
         return target.CompileAsync(emit, cancellationToken);
     }
 
@@ -350,6 +354,7 @@ public sealed class ProjectSnapshot : IDisposable
             var project = ProjectLoader.Load(projectPath);
             var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
             _ = CompilerOptionValidator.Validate(project);
+            _ = Compiler.CompileProject(project, emit: false);
             cancellationToken.ThrowIfCancellationRequested();
             var baseFileSystem = recording.CreateSnapshot();
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
@@ -882,7 +887,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
 
         RecordNotCaptured(nameof(FileExists), key);
-        return PhysicalFileSystem.Instance.FileExists(key);
+        return false;
     }
 
     public bool DirectoryExists(string path)
@@ -894,7 +899,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
 
         RecordNotCaptured(nameof(DirectoryExists), key);
-        return PhysicalFileSystem.Instance.DirectoryExists(key);
+        return false;
     }
 
     public byte[] ReadAllBytes(string path)
@@ -911,7 +916,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
 
         RecordNotCaptured(nameof(ReadAllBytes), key);
-        return PhysicalFileSystem.Instance.ReadAllBytes(key);
+        throw new FileNotFoundException($"The file was not present in the captured snapshot: '{key}'.", key);
     }
 
     public IEnumerable<string> EnumerateFiles(string directory)
@@ -928,7 +933,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
 
         RecordNotCaptured(nameof(EnumerateFiles), key);
-        return PhysicalFileSystem.Instance.EnumerateFiles(key).Select(Path.GetFullPath).ToArray();
+        throw new DirectoryNotFoundException($"The directory was not present in the captured snapshot: '{key}'.");
     }
 
     public IEnumerable<string> EnumerateDirectories(string directory)
@@ -945,7 +950,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
 
         RecordNotCaptured(nameof(EnumerateDirectories), key);
-        return PhysicalFileSystem.Instance.EnumerateDirectories(key).Select(Path.GetFullPath).ToArray();
+        throw new DirectoryNotFoundException($"The directory was not present in the captured snapshot: '{key}'.");
     }
 
     private void RecordNotCaptured(string operation, string path)

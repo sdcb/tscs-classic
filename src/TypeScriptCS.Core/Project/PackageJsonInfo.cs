@@ -75,7 +75,9 @@ internal sealed class PackageJsonLookup
     private readonly ConditionalWeakTable<IFileSystem, BoundaryCache> _boundaryCaches = new();
 
     private BoundaryCache GetBoundaryCache() =>
-        _boundaryCaches.GetValue(CompilationFileSystem.Current, static _ => new BoundaryCache());
+        CompilationFileSystem.Current is PhysicalFileSystem
+            ? new BoundaryCache()
+            : _boundaryCaches.GetValue(CompilationFileSystem.Current, static _ => new BoundaryCache());
 
     public PackageJsonInfo Get(string packageDirectory)
     {
