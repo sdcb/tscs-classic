@@ -74,6 +74,12 @@ public sealed class PhysicalFileSystem : IFileSystem
         Directory.EnumerateDirectories(directory, searchPattern).FirstOrDefault();
 }
 
+internal enum CompilationCheckpoint
+{
+    SemanticCheckEntry,
+    TopLevelStatements,
+}
+
 /// <summary>
 /// Ambient scope used by the existing synchronous compiler pipeline. It is an execution-context
 /// boundary, not a request cache: no compilation output or mutable checker state is stored here.
@@ -98,13 +104,36 @@ public static class CompilationFileSystem
 
     public static CancellationToken CancellationToken => State.Value?.CancellationToken ?? CancellationToken.None;
 
-    public static Scope Use(IFileSystem fileSystem, CancellationToken cancellationToken = default)
+    public static Scope Use(IFileSystem fileSystem, CancellationToken cancellationToken = default) =>
+        Use(fileSystem, cancellationToken, State.Value?.CheckpointObserver);
+
+    internal static Scope Use(
+        IFileSystem fileSystem,
+        CancellationToken cancellationToken,
+        Action<CompilationCheckpoint>? checkpointObserver)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         var previous = State.Value;
-        var current = new AmbientState(fileSystem, cancellationToken);
+        var current = new AmbientState(fileSystem, cancellationToken, checkpointObserver);
         State.Value = current;
         return new Scope(previous, current);
+    }
+
+    /// <summary>
+    /// Coarse cancellation checkpoint for synchronous checker work. With no observer installed this
+    /// is only the ambient token check; an internal observer may hold a deterministic test barrier
+    /// before that product cancellation check runs.
+    /// </summary>
+    internal static void CheckCancellation(CompilationCheckpoint checkpoint)
+    {
+        var state = State.Value;
+        if (state is null)
+        {
+            return;
+        }
+
+        state.CheckpointObserver?.Invoke(checkpoint);
+        state.CancellationToken.ThrowIfCancellationRequested();
     }
 
     public static bool FileExists(string path)
@@ -184,5 +213,8 @@ public static class CompilationFileSystem
         public void Dispose() => PathCasingProbeDepth.Value = _previous;
     }
 
-    internal sealed record AmbientState(IFileSystem FileSystem, CancellationToken CancellationToken);
+    internal sealed record AmbientState(
+        IFileSystem FileSystem,
+        CancellationToken CancellationToken,
+        Action<CompilationCheckpoint>? CheckpointObserver);
 }

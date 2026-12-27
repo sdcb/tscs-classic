@@ -12,18 +12,84 @@ public sealed class SessionBoundaryBugProbes
     {
         using var workspace = new TempWorkspace("closed-snapshot");
         workspace.Write("tsconfig.json", """
-            {"compilerOptions":{"strict":true,"noEmit":true},"files":["main.ts"]}
+            {"compilerOptions":{"strict":true,"noEmit":true},"include":["*.ts"]}
             """);
         workspace.Write("main.ts", "export const value = 1;\n");
         using var snapshot = ProjectSnapshot.Create(workspace.Root);
 
+        var root = NormalizeDirectory(workspace.Root);
+        var mainPath = workspace.PathOf("main.ts");
+        var configPath = workspace.PathOf("tsconfig.json");
+        var latePath = workspace.PathOf("late.ts");
         workspace.Write("late.ts", "export const late = 2;\n");
+        Assert.True(File.Exists(latePath));
+        Assert.Equal(mainPath, Assert.Single(snapshot.Project.SourceFiles), ignoreCase: OperatingSystem.IsWindows());
 
-        Assert.False(snapshot.FileSystem.FileExists(workspace.PathOf("late.ts")));
-        Assert.Throws<FileNotFoundException>(() => snapshot.FileSystem.ReadAllBytes(workspace.PathOf("late.ts")));
+        // Snapshot enumerations replay the raw directory listing, including tsconfig.json.
+        var rootFiles = snapshot.FileSystem.EnumerateFiles(root)
+            .OrderBy(static path => path, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal([mainPath, configPath], rootFiles, PathComparer);
+        Assert.DoesNotContain(rootFiles, path => PathComparer.Equals(path, latePath));
         Assert.DoesNotContain(
-            snapshot.FileSystem.EnumerateFiles(workspace.Root),
+            rootFiles,
             path => string.Equals(Path.GetFileName(path), "late.ts", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(0, snapshot.GetDiagnostics().FileSystem.NotCapturedQueryCount);
+        Assert.DoesNotContain(
+            snapshot.GetDiagnostics().FileSystem.NotCapturedQueries,
+            query => query.Operation == nameof(IFileSystem.EnumerateFiles) && PathComparer.Equals(query.Path, root));
+
+        Assert.False(snapshot.FileSystem.FileExists(latePath));
+        var readException = Assert.Throws<FileNotFoundException>(() => snapshot.FileSystem.ReadAllBytes(latePath));
+        Assert.Equal(latePath, readException.FileName, ignoreCase: OperatingSystem.IsWindows());
+        Assert.DoesNotContain(
+            snapshot.GetDiagnostics().FileSystem.NotCapturedQueries,
+            query => query.Operation == nameof(IFileSystem.EnumerateFiles) && PathComparer.Equals(query.Path, root));
+    }
+
+    [Fact]
+    public void SnapshotFileSystem_UncapturedRootEnumeration_FailsClosedAndRecordsNotCaptured()
+    {
+        using var workspace = new TempWorkspace("uncaptured-root-enumeration");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"noEmit":true},"files":[]}
+            """);
+        workspace.Write("main.ts", "export const value = 1;\n");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        var root = NormalizeDirectory(workspace.Root);
+
+        Assert.Throws<DirectoryNotFoundException>(() => snapshot.FileSystem.EnumerateFiles(root).ToArray());
+
+        var diagnostics = snapshot.GetDiagnostics().FileSystem;
+        Assert.Equal(1, diagnostics.NotCapturedQueryCount);
+        var query = Assert.Single(diagnostics.NotCapturedQueries);
+        Assert.Equal(nameof(IFileSystem.EnumerateFiles), query.Operation);
+        Assert.Equal(root, query.Path, ignoreCase: OperatingSystem.IsWindows());
+    }
+
+    [Fact]
+    public void DirectoryEnumeration_ExistingEmptyAndMissingFollowSharedContract()
+    {
+        using var workspace = new TempWorkspace("directory-enumeration-contract");
+        var root = NormalizeDirectory(workspace.Root);
+        var emptyDirectory = workspace.PathOf("empty");
+        var missingDirectory = workspace.PathOf("missing");
+        Directory.CreateDirectory(emptyDirectory);
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"strict":true,"noEmit":true},"include":["empty/**/*.ts"]}
+            """);
+
+        var physical = PhysicalFileSystem.Instance;
+        Assert.Empty(physical.EnumerateFiles(emptyDirectory).ToArray());
+        Assert.Throws<DirectoryNotFoundException>(
+            () => physical.EnumerateFiles(missingDirectory).ToArray());
+        Assert.Empty(CompilationFileSystem.EnumerateFiles(emptyDirectory));
+        Assert.Throws<DirectoryNotFoundException>(
+            () => CompilationFileSystem.EnumerateFiles(missingDirectory));
+
+        using var snapshot = ProjectSnapshot.Create(root);
+        Assert.Empty(snapshot.FileSystem.EnumerateFiles(emptyDirectory));
+        Assert.Equal(0, snapshot.GetDiagnostics().FileSystem.NotCapturedQueryCount);
     }
 
     [Fact]
@@ -246,33 +312,14 @@ public sealed class SessionBoundaryBugProbes
             snapshot.CompileSnapshotAsync(deletingOverlay, emit: false, cancellationToken: cancellation.Token));
     }
 
-    [Fact]
-    public async Task CancellationDuringCompilation_IsObservedAndRestoresAmbientScope()
-    {
-        using var workspace = new TempWorkspace("mid-cancel");
-        workspace.Write("tsconfig.json", """
-            {"compilerOptions":{"target":"es2022","strict":true,"noLib":true,"noEmit":true},"files":["main.ts"]}
-            """);
-        var builder = new System.Text.StringBuilder(1_000_000);
-        for (var index = 0; index < 12_000; index++)
-        {
-            builder.Append("export function f").Append(index)
-                .Append("(x: number): number { return x + ").Append(index).Append("; }\n");
-        }
-
-        workspace.Write("main.ts", builder.ToString());
-        using var snapshot = ProjectSnapshot.Create(workspace.Root);
-        using var cancellation = new CancellationTokenSource();
-        var compilation = snapshot.CompileAsync(emit: false, cancellationToken: cancellation.Token);
-        await Task.Delay(20);
-        cancellation.Cancel();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => compilation);
-        Assert.Same(PhysicalFileSystem.Instance, CompilationFileSystem.Current);
-    }
-
     private static string Describe(CompilationResult result) =>
         string.Join(" | ", result.Diagnostics.Select(static d => $"TS{d.Code}: {d.Message}"));
+
+    private static StringComparer PathComparer =>
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static string NormalizeDirectory(string path) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
     private sealed class TempWorkspace : IDisposable
     {

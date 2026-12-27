@@ -420,6 +420,7 @@ public sealed partial class Checker
 
     public SemanticModel Check()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.SemanticCheckEntry);
         if (_checkedSemanticModel is not null)
         {
             return _checkedSemanticModel;
@@ -3083,6 +3084,7 @@ public sealed partial class Checker
         _checkingTopLevelStatements = true;
         try
         {
+            var checkedStatements = 0;
             foreach (var statement in _sourceFile.Statements)
             {
                 switch (statement)
@@ -3137,6 +3139,11 @@ public sealed partial class Checker
                         var result = CheckStatement(statement);
                         _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
                         break;
+                }
+
+                if ((++checkedStatements & 255) == 0)
+                {
+                    CompilationFileSystem.CheckCancellation(CompilationCheckpoint.TopLevelStatements);
                 }
             }
         }

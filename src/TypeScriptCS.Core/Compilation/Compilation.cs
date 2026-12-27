@@ -9,6 +9,7 @@ using TypeScriptCS.Emit;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
+using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -1679,6 +1680,7 @@ public sealed partial class Compiler
         var parallelOptions = new ParallelOptions
         {
             MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, eligibleModules.Count - 1),
+            CancellationToken = CompilationFileSystem.CancellationToken,
         };
         var parallelResults = new (
             SourceModule Module,
