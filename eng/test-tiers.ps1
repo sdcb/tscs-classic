@@ -197,8 +197,18 @@ if ($PlanOnly) {
     return
 }
 
+function Write-CapturedProcessOutput($Result) {
+    if (-not [string]::IsNullOrEmpty($Result.stdout)) {
+        Write-Output $Result.stdout.TrimEnd()
+    }
+    if (-not [string]::IsNullOrEmpty($Result.stderr)) {
+        [Console]::Error.WriteLine($Result.stderr.TrimEnd())
+    }
+}
+
 if (-not $skipBuild) {
-    $buildResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments $plan.buildArguments -WorkingDirectory $repoRoot -TimeoutSeconds $BuildTimeoutSeconds
+    $buildResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments $plan.buildArguments -WorkingDirectory $repoRoot -TimeoutSeconds $BuildTimeoutSeconds -CaptureOutput
+    Write-CapturedProcessOutput $buildResult
     if ($buildResult.timedOut) {
         throw "Build timed out after $BuildTimeoutSeconds seconds; the process tree was terminated."
     }
@@ -209,7 +219,8 @@ if (-not $skipBuild) {
 
 [void][IO.Directory]::CreateDirectory($plan.resultsDirectory)
 
-$testResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments $plan.testArguments -WorkingDirectory $repoRoot -TimeoutSeconds $TimeoutSeconds
+$testResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments $plan.testArguments -WorkingDirectory $repoRoot -TimeoutSeconds $TimeoutSeconds -CaptureOutput
+Write-CapturedProcessOutput $testResult
 if ($testResult.timedOut) {
     throw "Test tier '$tierMode' timed out after $TimeoutSeconds seconds; the process tree was terminated."
 }
