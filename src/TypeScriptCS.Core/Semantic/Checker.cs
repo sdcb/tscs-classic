@@ -163,7 +163,11 @@ public sealed partial class Checker
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _checkingTopLevelFunctionSymbols =
         new(ReferenceEqualityComparer.Instance);
-    private readonly List<bool> _preResolutionInitializerDependencyFrames = [];
+    // A dependency marks every active initializer frame, while newly entered frames start
+    // unmarked. The true values therefore always form a prefix of the active stack; track
+    // that prefix without mutating a List<bool> for every initializer.
+    private int _preResolutionInitializerDependencyDepth;
+    private int _preResolutionInitializerDependencyMarkedDepth;
     private readonly HashSet<VariableDeclarationSyntax> _deferredTopLevelInitializerDeclarations =
         new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
     private readonly HashSet<ValueSymbol> _deferredTopLevelVariableSymbols =
@@ -1478,15 +1482,12 @@ public sealed partial class Checker
 
     private void MarkActiveInitializerDependencyFrames()
     {
-        for (var i = 0; i < _preResolutionInitializerDependencyFrames.Count; i++)
-        {
-            _preResolutionInitializerDependencyFrames[i] = true;
-        }
+        _preResolutionInitializerDependencyMarkedDepth = _preResolutionInitializerDependencyDepth;
     }
 
     private void MarkDeferredInitializerDependencyIfNeeded(ValueSymbol symbol)
     {
-        if (_preResolutionInitializerDependencyFrames.Count == 0)
+        if (_preResolutionInitializerDependencyDepth == 0)
         {
             return;
         }
@@ -1894,8 +1895,7 @@ public sealed partial class Checker
             var dependsOnProvisionalReturn = false;
             if (declaration.Initializer is { } initializer)
             {
-                var dependencyFrame = _preResolutionInitializerDependencyFrames.Count;
-                _preResolutionInitializerDependencyFrames.Add(false);
+                var dependencyFrameDepth = ++_preResolutionInitializerDependencyDepth;
                 try
                 {
                     if (declaredType is ObjectType { Properties.Count: > 1 } targetObject &&
@@ -1959,8 +1959,14 @@ public sealed partial class Checker
                 }
                 finally
                 {
-                    dependsOnProvisionalReturn = _preResolutionInitializerDependencyFrames[dependencyFrame];
-                    _preResolutionInitializerDependencyFrames.RemoveAt(dependencyFrame);
+                    dependsOnProvisionalReturn =
+                        _preResolutionInitializerDependencyMarkedDepth == dependencyFrameDepth;
+                    _preResolutionInitializerDependencyDepth--;
+                    if (dependsOnProvisionalReturn)
+                    {
+                        _preResolutionInitializerDependencyMarkedDepth =
+                            _preResolutionInitializerDependencyDepth;
+                    }
                 }
             }
 
@@ -3108,11 +3114,14 @@ public sealed partial class Checker
                         break;
                     case VariableStatementSyntax variableStatement:
                         CheckIllegalStatementDecorators(variableStatement);
-                        foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                        if (_provisionalTopLevelFunctionSymbols.Count != 0)
                         {
-                            if (declaration.Initializer is { } initializer)
+                            foreach (var declaration in variableStatement.DeclarationList.Declarations)
                             {
-                                FinalizeProvisionalTopLevelFunctionsReferencedIn(initializer);
+                                if (declaration.Initializer is { } initializer)
+                                {
+                                    FinalizeProvisionalTopLevelFunctionsReferencedIn(initializer);
+                                }
                             }
                         }
                         ResolveSecondaryTopLevelVariableStatement(variableStatement);
