@@ -61,12 +61,25 @@ param(
 $ErrorActionPreference = 'Stop'
 [IO.File]::WriteAllText($PidFile, [string]$PID)
 $chunks = [Collections.Generic.List[byte[]]]::new()
-for ($offset = 0; $offset -lt $TotalMiB; $offset += $ChunkMiB) {
-    $bytes = [byte[]]::new($ChunkMiB * 1024 * 1024)
-    for ($index = 0; $index -lt $bytes.Length; $index += 4096) {
-        $bytes[$index] = 1
+$oomMessage = [Text.Encoding]::UTF8.GetBytes("System.OutOfMemoryException: PowerShell chunk allocation exceeded the process memory limit.`n")
+$stderrStream = [Console]::OpenStandardError()
+try {
+    for ($offset = 0; $offset -lt $TotalMiB; $offset += $ChunkMiB) {
+        $bytes = [byte[]]::new($ChunkMiB * 1024 * 1024)
+        for ($index = 0; $index -lt $bytes.Length; $index += 4096) {
+            $bytes[$index] = 1
+        }
+        $chunks.Add($bytes)
     }
-    $chunks.Add($bytes)
+}
+catch {
+    $exception = $_.Exception
+    if ($exception -is [OutOfMemoryException] -or $exception.GetBaseException() -is [OutOfMemoryException]) {
+        $stderrStream.Write($oomMessage, 0, $oomMessage.Length)
+        $stderrStream.Flush()
+        exit 1
+    }
+    throw
 }
 Start-Sleep -Seconds 60
 """;
