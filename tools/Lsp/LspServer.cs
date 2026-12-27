@@ -74,6 +74,7 @@ internal sealed class LspServer
                 if (workers.Length > 0)
                 {
                     var allWorkers = Task.WhenAll(workers);
+                    ObserveCleanupWorkerFault(allWorkers);
                     await Task.WhenAny(allWorkers, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
                 }
 
@@ -815,6 +816,31 @@ internal sealed class LspServer
                 }
             },
             kind,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static void ObserveCleanupWorkerFault(Task task)
+    {
+        _ = task.ContinueWith(
+            static completed =>
+            {
+                var exception = completed.Exception;
+                if (exception is null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    Log($"LSP cleanup worker task faulted: {exception.GetBaseException().Message}");
+                }
+                catch
+                {
+                    // Fault observation must never create a new unobserved task failure.
+                }
+            },
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);

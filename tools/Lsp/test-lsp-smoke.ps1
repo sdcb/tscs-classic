@@ -675,10 +675,59 @@ function Assert-NoLspMessage {
     }
 }
 
+function Read-LspRemainingFrames {
+    param(
+        [int]$TimeoutMs = 2000,
+        [int]$MaxFrames = 1024
+    )
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $frameCount = 0
+    while ($true) {
+        $remainingMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remainingMs -le 0) {
+            throw "Timed out after $TimeoutMs ms draining tscs-lsp stdout to EOF."
+        }
+
+        $frame = Read-LspMessage -TimeoutMs ([int][Math]::Ceiling($remainingMs))
+        if ($null -eq $frame) {
+            $unexpectedResponses = @($script:Notifications | Where-Object {
+                (Test-JsonProperty $_ 'id') -and -not (Test-JsonProperty $_ 'method')
+            })
+            if ($unexpectedResponses.Count -gt 0) {
+                $ids = @($unexpectedResponses | ForEach-Object { Get-JsonProperty $_ 'id' }) -join ', '
+                throw "Unexpected LSP response frame(s) remained unread after exit (ids: $ids)."
+            }
+            return $frameCount
+        }
+
+        $frameCount++
+        if ($frameCount -gt $MaxFrames) {
+            throw "Exceeded $MaxFrames trailing LSP frames while draining tscs-lsp stdout."
+        }
+        $script:Notifications.Add($frame)
+
+        $jsonRpc = Get-JsonProperty $frame 'jsonrpc'
+        if ($jsonRpc -ne '2.0') {
+            throw "Trailing LSP frame after exit has invalid jsonrpc version: $($frame | ConvertTo-Json -Compress -Depth 8)"
+        }
+        if (Test-JsonProperty $frame 'id') {
+            $id = Get-JsonProperty $frame 'id'
+            throw "Unexpected LSP message with id $id after exit."
+        }
+
+        $method = Get-JsonProperty $frame 'method'
+        if (-not ($method -is [string]) -or [string]::IsNullOrWhiteSpace($method)) {
+            throw "Invalid trailing LSP frame after exit: $($frame | ConvertTo-Json -Compress -Depth 8)"
+        }
+    }
+}
+
 function Send-LspExitAndWait {
     param(
         [int]$ExpectedExitCode = 0,
-        [int]$TimeoutMs = 5000
+        [int]$TimeoutMs = 5000,
+        [int]$DrainTimeoutMs = 2000
     )
 
     Send-LspNotification -Method 'exit' -Parameters $null
@@ -696,6 +745,7 @@ function Send-LspExitAndWait {
     $stderr = Get-ServerStderr
     Assert-True ($exitCode -eq $ExpectedExitCode) "tscs-lsp exited with code $exitCode, expected $ExpectedExitCode. stderr: $stderr"
     Assert-True ($script:Process.HasExited) 'tscs-lsp process must have exited.'
+    [void](Read-LspRemainingFrames -TimeoutMs $DrainTimeoutMs)
     return $exitCode
 }
 
@@ -719,6 +769,7 @@ function Close-LspStdinAndWait {
     $stderr = Get-ServerStderr
     Assert-True ($exitCode -eq $ExpectedExitCode) "tscs-lsp exited with code $exitCode, expected $ExpectedExitCode. stderr: $stderr"
     Assert-True ($script:Process.HasExited) 'tscs-lsp process must have exited.'
+    [void](Read-LspRemainingFrames -TimeoutMs 2000)
     return $exitCode
 }
 
@@ -1037,6 +1088,10 @@ function Invoke-HoverRegressions {
         })
         Assert-True ($lateHover.Count -eq 0) 'hover response must be suppressed after shutdown.'
         [void](Send-LspExitAndWait -ExpectedExitCode 0)
+        $lateHoverAfterExit = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and (Get-JsonProperty $_ 'id') -eq $pendingHoverId
+        })
+        Assert-True ($lateHoverAfterExit.Count -eq 0) 'hover response must remain suppressed through exit drain.'
         Stop-LspServer
     }
     finally {
@@ -1296,6 +1351,10 @@ function hidden() {
         })
         Assert-True ($lateQuery.Count -eq 0) 'query response must be suppressed after shutdown.'
         [void](Send-LspExitAndWait -ExpectedExitCode 0)
+        $lateQueryAfterExit = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and (Get-JsonProperty $_ 'id') -eq $pendingReferenceId
+        })
+        Assert-True ($lateQueryAfterExit.Count -eq 0) 'query response must remain suppressed through exit drain.'
         Stop-LspServer
     }
     finally {
@@ -1351,6 +1410,7 @@ function Invoke-DuplicateRequestIdRegressions {
         })
         [void](Wait-PublishDiagnostics -Uri $mainUri -ExpectedVersion 1)
 
+        $duplicateIds = @(90001, 90002)
         for ($round = 1; $round -le 2; $round++) {
             $version = $round + 1
             $duplicateId = 90000 + $round
@@ -1375,9 +1435,22 @@ function Invoke-DuplicateRequestIdRegressions {
             $duplicateResult = Get-JsonProperty $duplicateFrames[0] 'result'
             Assert-True ($null -ne $duplicateResult) "duplicate request id $duplicateId surviving frame must be the replacement result."
             Assert-True (@($duplicateResult).Count -eq 3) "duplicate request id $duplicateId must return 3 reference locations, got $(@($duplicateResult).Count)."
+            Assert-NoLspMessage -TimeoutMs 250
         }
 
+        $lateDuplicateResponses = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and
+                -not (Test-JsonProperty $_ 'method') -and
+                ($duplicateIds -contains (Get-JsonProperty $_ 'id'))
+        })
+        Assert-True ($lateDuplicateResponses.Count -eq 0) 'duplicate request id received an extra response after its barrier.'
         Complete-LspSession
+        $lateDuplicateResponsesAfterExit = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and
+                -not (Test-JsonProperty $_ 'method') -and
+                ($duplicateIds -contains (Get-JsonProperty $_ 'id'))
+        })
+        Assert-True ($lateDuplicateResponsesAfterExit.Count -eq 0) 'duplicate request id received an extra response during exit drain.'
         Stop-LspServer
     }
     finally {

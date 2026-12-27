@@ -478,6 +478,49 @@ function Register-WatchPumpFaultObserver([System.Threading.Tasks.Task]$Pump) {
         [System.Threading.Tasks.TaskScheduler]::Default)
 }
 
+function Wait-WatchPipeInitialSnapshot($Process, [int]$TimeoutMs = 10000) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $pendingRead = $Process.StandardOutput.ReadLineAsync()
+    try {
+        while ($true) {
+            $remainingMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
+            if ($remainingMs -le 0) {
+                throw "broken-pipe initial snapshot not observed within $TimeoutMs ms."
+            }
+
+            $waitMs = [int][Math]::Min(50, [Math]::Ceiling($remainingMs))
+            $completed = $false
+            try {
+                $completed = $pendingRead.Wait($waitMs)
+            }
+            catch {
+                if ($null -ne $pendingRead.Exception) {
+                    throw "broken-pipe stdout read failed: $($pendingRead.Exception.GetBaseException().Message)"
+                }
+                throw
+            }
+            if (-not $completed) { continue }
+
+            $line = $pendingRead.GetAwaiter().GetResult()
+            $pendingRead = $null
+            if ($null -eq $line) {
+                throw 'broken-pipe stdout reached EOF before the initial snapshot.'
+            }
+            $lines.Add($line)
+            if (($lines -join [Environment]::NewLine) -match '=== snapshot 1 reason=initial') {
+                return @($lines)
+            }
+            $pendingRead = $Process.StandardOutput.ReadLineAsync()
+        }
+    }
+    finally {
+        if ($null -ne $pendingRead) {
+            try { Register-WatchPumpFaultObserver $pendingRead } catch { }
+        }
+    }
+}
+
 function Wait-WatchOutput($Watch, [int]$TimeoutMs = 5000) {
     if ($null -eq $Watch -or $null -eq $Watch.OutputPumps) { return }
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
@@ -598,7 +641,10 @@ function Stop-Watch($Watch) {
     $failures = [Collections.Generic.List[string]]::new()
     try {
         try {
-            [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
+            $stopped = Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000
+            if (-not $stopped) {
+                $failures.Add('process-tree stop did not confirm exit within 5000 ms')
+            }
         }
         catch {
             $failures.Add("process-tree stop failed: $($_.Exception.GetBaseException().Message)")
@@ -653,7 +699,10 @@ function Wait-WatchExit($Watch, [int]$TimeoutMs = 15000) {
         $failure = $_
         try {
             try {
-                [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
+                $stopped = Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000
+                if (-not $stopped) {
+                    Write-Warning -Message 'watch cleanup after failure did not confirm process-tree exit within 5000 ms' -WarningAction Continue
+                }
             }
             catch {
                 Write-Warning -Message "watch cleanup after failure could not stop process tree: $($_.Exception.GetBaseException().Message)" -WarningAction Continue
@@ -968,31 +1017,31 @@ try {
     $pipePsi.RedirectStandardError = $true
     $pipeProcess = [Diagnostics.Process]::Start($pipePsi)
     $pipeJob = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($pipeProcess)
+    $pipeStderrTask = $pipeProcess.StandardError.ReadToEndAsync()
+    $pipeWatch = [pscustomobject]@{
+        Process = $pipeProcess
+        Job = $pipeJob
+        OutFile = ''
+        ErrFile = ''
+        OutputPumps = @($pipeStderrTask)
+        OutputStreams = @()
+        CleanedUp = $false
+        CleanupFailure = $null
+    }
     try {
-        $pipeLines = [Collections.Generic.List[string]]::new()
-        $pipeClock = [Diagnostics.Stopwatch]::StartNew()
-        while ($pipeClock.ElapsedMilliseconds -lt 10000 -and
-               -not (($pipeLines -join "`n") -match '=== snapshot 1 reason=initial')) {
-            if ($pipeProcess.StandardOutput.Peek() -ge 0) {
-                $pipeLines.Add($pipeProcess.StandardOutput.ReadLine())
-            }
-            else {
-                Start-Sleep -Milliseconds 20
-            }
-        }
-        Assert-True (($pipeLines -join "`n") -match '=== snapshot 1 reason=initial') 'broken-pipe initial snapshot not observed'
+        $pipeLines = @(Wait-WatchPipeInitialSnapshot -Process $pipeProcess -TimeoutMs 10000)
+        Assert-True (($pipeLines -join [Environment]::NewLine) -match '=== snapshot 1 reason=initial') 'broken-pipe initial snapshot not observed'
         $pipeProcess.StandardOutput.Dispose()
         Start-Sleep -Milliseconds 100
         [IO.File]::WriteAllText($pipeSource, 'export const x: number = "bad";' + $nl, $utf8)
         Assert-True ($pipeProcess.WaitForExit(5000)) 'broken-pipe watch did not exit within 5s'
-        $pipeStderr = $pipeProcess.StandardError.ReadToEnd()
+        Assert-True ($pipeStderrTask.Wait(5000)) 'broken-pipe stderr drain did not complete within 5s'
+        $pipeStderr = $pipeStderrTask.GetAwaiter().GetResult()
         Assert-True ($pipeProcess.ExitCode -eq 1) "broken-pipe watch exit code $($pipeProcess.ExitCode)"
         Assert-True ($pipeStderr -match 'tscs-watch:') "broken-pipe stderr missing report: $pipeStderr"
     }
     finally {
-        [void](Stop-ProcessTreeBounded -Process $pipeProcess -Job $pipeJob -TimeoutMs 5000)
-        $pipeJob = $null
-        $pipeProcess.Dispose()
+        Stop-Watch $pipeWatch
     }
 
     # Ctrl+C during refresh with a broken stdout pipe must still return 1 through the controlled

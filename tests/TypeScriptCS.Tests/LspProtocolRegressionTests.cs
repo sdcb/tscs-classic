@@ -70,6 +70,84 @@ public sealed class LspProtocolRegressionTests
     }
 
     [Fact]
+    public async Task CleanupWorkerAggregationFaultIsObservedWithoutUnobservedTaskException()
+    {
+        var marker = "simulated cleanup worker aggregation failure " + Guid.NewGuid().ToString("N");
+        var unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs args)
+        {
+            if (args.Exception.Flatten().InnerExceptions.Any(
+                    exception => exception.Message.Contains(marker, StringComparison.Ordinal)))
+            {
+                Interlocked.Increment(ref unobserved);
+                args.SetObserved();
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        CancellationTokenSource? cancellation = null;
+        CancellationTokenSource? secondCancellation = null;
+        TaskCompletionSource<object>? pendingWorker = null;
+        try
+        {
+            var input = new BlockingInputStream(Array.Empty<byte>());
+            var server = new LspServer(new JsonRpcTransport(input, Stream.Null));
+            var serverType = typeof(LspServer);
+            var stateType = serverType.GetNestedType("QueryRequestState", BindingFlags.NonPublic)
+                ?? throw new MissingMemberException(nameof(LspServer), "QueryRequestState");
+            var state = Activator.CreateInstance(stateType, nonPublic: true)
+                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
+            cancellation = new CancellationTokenSource();
+            SetProperty(stateType, state, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
+            SetProperty(stateType, state, "FilePath", "synthetic-cleanup-worker");
+            SetProperty(stateType, state, "Cancellation", cancellation);
+
+            var faultedWorker = new TaskCompletionSource<object>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            SetProperty(stateType, state, "Task", faultedWorker.Task);
+
+            var queryRequests = (IDictionary)GetField(serverType, "_queryRequests").GetValue(server)!;
+            queryRequests.Add("77", state);
+
+            secondCancellation = new CancellationTokenSource();
+            pendingWorker = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondState = Activator.CreateInstance(stateType, nonPublic: true)
+                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
+            SetProperty(stateType, secondState, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
+            SetProperty(stateType, secondState, "FilePath", "synthetic-pending-cleanup-worker");
+            SetProperty(stateType, secondState, "Cancellation", secondCancellation);
+            SetProperty(stateType, secondState, "Task", pendingWorker.Task);
+            queryRequests.Add("78", secondState);
+
+            var runTask = server.RunAsync();
+            input.ReleaseEof();
+            await Task.Delay(200);
+            faultedWorker.TrySetException(new InvalidOperationException(marker));
+            _ = faultedWorker.Task.Exception; // Observe the child; cleanup's WhenAll wrapper must be observed too.
+            var exitCode = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+            pendingWorker.TrySetResult(new object());
+
+            await Task.Delay(2300);
+            for (var pass = 0; pass < 6; pass++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                await Task.Delay(25);
+            }
+
+            Assert.Equal(1, exitCode);
+            Assert.Equal(0, Volatile.Read(ref unobserved));
+        }
+        finally
+        {
+            pendingWorker?.TrySetResult(new object());
+            cancellation?.Dispose();
+            secondCancellation?.Dispose();
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+    }
+
+    [Fact]
     public async Task SupersededQueryCancellationContinuationIsSuppressedBeforeReplacementCompletes()
     {
         using var project = new TemporaryLspProject();
