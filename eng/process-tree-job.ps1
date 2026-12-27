@@ -142,3 +142,164 @@ namespace TypeScriptCS.Eng
 }
 '@
 }
+
+function Stop-ProcessTreeBounded {
+    param(
+        [AllowNull()][Diagnostics.Process]$Process = $null,
+        [AllowNull()]$Job = $null,
+        [ValidateRange(1, 60000)][int]$TimeoutMs = 5000
+    )
+
+    $exited = $true
+    if ($null -ne $Process) {
+        try { $exited = $Process.HasExited } catch { $exited = $false }
+    }
+
+    # Closing the job first triggers KILL_ON_JOB_CLOSE for the whole tree; the
+    # Kill(true) call remains a fallback when a job could not be attached.
+    if ($null -ne $Job) {
+        try { $Job.Dispose() } catch { }
+    }
+
+    if ($null -ne $Process) {
+        if (-not $exited) {
+            try { $Process.Kill($true) } catch { }
+        }
+        try {
+            $waitResult = $Process.WaitForExit($TimeoutMs)
+            if ($waitResult) { $exited = $true }
+        }
+        catch { }
+    }
+
+    return $exited
+}
+
+function Wait-ProcessOutputBounded {
+    param(
+        [AllowNull()][System.Threading.Tasks.Task]$Task = $null,
+        [ValidateRange(1, 60000)][int]$TimeoutMs = 5000
+    )
+
+    if ($null -eq $Task) { return '' }
+    try {
+        if (-not $Task.Wait($TimeoutMs)) { return '' }
+        if ($Task.IsCanceled -or $Task.IsFaulted) { return '' }
+        return [string]$Task.GetAwaiter().GetResult()
+    }
+    catch {
+        return ''
+    }
+}
+
+function Invoke-HiddenProcess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = $null,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 300,
+        [switch]$CaptureOutput
+    )
+
+    $resolvedFile = $FilePath
+    if (-not [IO.Path]::IsPathRooted($FilePath)) {
+        if ($FilePath.IndexOfAny([char[]]@('\', '/')) -ge 0) {
+            $resolvedFile = [IO.Path]::GetFullPath($FilePath)
+        }
+        else {
+            $command = Get-Command -Name $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1
+            $resolvedFile = $command.Source
+        }
+    }
+
+    $resolvedWorkingDirectory = if ([string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        (Get-Location).ProviderPath
+    }
+    else {
+        [IO.Path]::GetFullPath($WorkingDirectory)
+    }
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $resolvedFile
+    $startInfo.WorkingDirectory = $resolvedWorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    if ($CaptureOutput) {
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $startInfo.StandardOutputEncoding = $utf8
+        $startInfo.StandardErrorEncoding = $utf8
+    }
+    foreach ($argument in @($Arguments)) {
+        if ($null -ne $argument) {
+            [void]$startInfo.ArgumentList.Add([string]$argument)
+        }
+    }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $started = $process.Start()
+    }
+    catch {
+        $stopwatch.Stop()
+        $process.Dispose()
+        throw
+    }
+    if (-not $started) {
+        $stopwatch.Stop()
+        $process.Dispose()
+        throw "Failed to start '$FilePath'."
+    }
+
+    $job = $null
+    $cleanupAttempted = $false
+    try {
+        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+        $stdoutTask = if ($CaptureOutput) { $process.StandardOutput.ReadToEndAsync() } else { $null }
+        $stderrTask = if ($CaptureOutput) { $process.StandardError.ReadToEndAsync() } else { $null }
+
+        $timedOut = $false
+        $exited = $false
+        try { $exited = $process.WaitForExit($TimeoutSeconds * 1000) } catch { }
+        if (-not $exited) {
+            $timedOut = $true
+        }
+
+        [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+        $job = $null
+        $cleanupAttempted = $true
+        $stopwatch.Stop()
+
+        $stdout = if ($CaptureOutput) { Wait-ProcessOutputBounded -Task $stdoutTask -TimeoutMs 5000 } else { '' }
+        $stderr = if ($CaptureOutput) { Wait-ProcessOutputBounded -Task $stderrTask -TimeoutMs 5000 } else { '' }
+        $exitCode = -1
+        if (-not $timedOut) {
+            try {
+                if ($process.HasExited) { $exitCode = $process.ExitCode }
+            }
+            catch { }
+        }
+
+        return [ordered]@{
+            exitCode = $exitCode
+            timedOut = $timedOut
+            elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            stdout = $stdout
+            stderr = $stderr
+        }
+    }
+    finally {
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
+        }
+        elseif ($null -ne $job) {
+            try { $job.Dispose() } catch { }
+        }
+        try { $process.Dispose() } catch { }
+    }
+}

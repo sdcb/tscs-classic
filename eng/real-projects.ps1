@@ -850,13 +850,28 @@ function Write-FreezeManifest {
         }
     }
 
+    $dotnetVersionResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($dotnetVersionResult.timedOut -or $dotnetVersionResult.exitCode -ne 0) {
+        throw 'dotnet --version failed while freezing the manifest.'
+    }
+    $dotnetRuntimesResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @('--list-runtimes') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($dotnetRuntimesResult.timedOut -or $dotnetRuntimesResult.exitCode -ne 0) {
+        throw 'dotnet --list-runtimes failed while freezing the manifest.'
+    }
+    $dotnetSdkLine = @((([string]$dotnetVersionResult.stdout) -split "`r?`n") |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+    $dotnetRuntimeLine = @((([string]$dotnetRuntimesResult.stdout) -split "`r?`n") |
+        Where-Object { $_ -match '^Microsoft\.NETCore\.App 11\.' } | Select-Object -Last 1)
+    if ($dotnetSdkLine.Count -eq 0) { throw 'dotnet --version returned no SDK version.' }
+    if ($dotnetRuntimeLine.Count -eq 0) { throw 'No Microsoft.NETCore.App 11 runtime was found.' }
+
     $manifest = [ordered]@{
         schemaVersion = 1
         name = "ten-hour-real-projects-$Batch"
         frozenAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
         toolchain = [ordered]@{
-            dotnetSdk = (& dotnet --version | Select-Object -First 1).Trim()
-            dotnetRuntime = (& dotnet --list-runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 11\.' } | Select-Object -Last 1).Trim()
+            dotnetSdk = ([string]$dotnetSdkLine[0]).Trim()
+            dotnetRuntime = ([string]$dotnetRuntimeLine[0]).Trim()
             typescriptGoCommit = $typescriptGoCommit
             typescriptSubmoduleCommit = $typescriptSubmoduleCommit
             goOracleToolchain = 'go1.26.3 (from upstream.lock.json)'
@@ -981,8 +996,10 @@ function Assert-ToolProvenance {
         throw "Oracle size $($oracleIdentity.bytes) does not match upstream.lock.json $($lock.oracle.observedSizeBytes)."
     }
     $expectedOracleVersion = "Version $($lock.upstream.reportedVersion)"
-    $oracleVersion = ((& $Oracle --version) | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $oracleVersion -ne $expectedOracleVersion) {
+    $oracleVersionResult = Invoke-HiddenProcess -FilePath $Oracle -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($oracleVersionResult.timedOut) { throw 'Oracle version probe timed out after 30 seconds.' }
+    $oracleVersion = ([string]$oracleVersionResult.stdout).Trim()
+    if ($oracleVersionResult.exitCode -ne 0 -or $oracleVersion -ne $expectedOracleVersion) {
         throw "Unexpected oracle version '$oracleVersion'; expected '$expectedOracleVersion'."
     }
 
@@ -1006,8 +1023,10 @@ function Assert-ToolProvenance {
     if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
         throw "Candidate not found: $Candidate"
     }
-    $candidateVersion = ((& $Candidate --version) | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $candidateVersion -ne $expectedCandidateVersion) {
+    $candidateVersionResult = Invoke-HiddenProcess -FilePath $Candidate -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($candidateVersionResult.timedOut) { throw 'Candidate version probe timed out after 30 seconds.' }
+    $candidateVersion = ([string]$candidateVersionResult.stdout).Trim()
+    if ($candidateVersionResult.exitCode -ne 0 -or $candidateVersion -ne $expectedCandidateVersion) {
         throw "Unexpected candidate version '$candidateVersion'; expected '$expectedCandidateVersion'."
     }
     $candidateIdentity = Get-ToolIdentity $Candidate
@@ -1217,8 +1236,10 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
     $process.StartInfo = $startInfo
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     [void]$process.Start()
-    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    $job = $null
+    $cleanupAttempted = $false
     try {
+        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $peakWorkingSet = 0L
@@ -1226,34 +1247,44 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
         $memoryLimitExceeded = $false
         $memoryLimitBytes = if ($MaxWorkingSetMiB -gt 0) { [int64]$MaxWorkingSetMiB * 1MB } else { 0L }
         while (-not $process.HasExited) {
+            $currentWorkingSet = 0L
             try {
                 $process.Refresh()
-                if ($process.WorkingSet64 -gt $peakWorkingSet) {
-                    $peakWorkingSet = $process.WorkingSet64
+                $currentWorkingSet = $process.WorkingSet64
+                if ($currentWorkingSet -gt $peakWorkingSet) {
+                    $peakWorkingSet = $currentWorkingSet
                 }
             }
             catch {
             }
 
-            if ($memoryLimitBytes -gt 0 -and $process.WorkingSet64 -ge $memoryLimitBytes) {
+            if ($memoryLimitBytes -gt 0 -and $currentWorkingSet -ge $memoryLimitBytes) {
                 $memoryLimitExceeded = $true
-                try { $process.Kill($true) } catch { }
+                [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+                $job = $null
+                $cleanupAttempted = $true
                 break
             }
 
             if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
                 $timedOut = $true
-                try { $process.Kill($true) } catch { }
+                [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+                $job = $null
+                $cleanupAttempted = $true
                 break
             }
 
             Start-Sleep -Milliseconds 20
         }
 
-        $process.WaitForExit()
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
+            $cleanupAttempted = $true
+        }
         $stopwatch.Stop()
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $stdout = Wait-ProcessOutputBounded -Task $stdoutTask -TimeoutMs 5000
+        $stderr = Wait-ProcessOutputBounded -Task $stderrTask -TimeoutMs 5000
         $artifacts = New-Object System.Collections.Generic.List[object]
         if ($VariantName -eq 'emit' -and (Test-Path -LiteralPath $emitDirectory)) {
             foreach ($file in (Get-ChildItem -LiteralPath $emitDirectory -Recurse -File | Sort-Object FullName)) {
@@ -1265,12 +1296,23 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
             }
         }
 
+        $exitCode = -1
+        $cpuMs = 0.0
+        try {
+            if ($process.HasExited) {
+                $exitCode = $process.ExitCode
+                $cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
+            }
+        }
+        catch {
+        }
+
         return [ordered]@{
-            exitCode = $process.ExitCode
+            exitCode = $exitCode
             timedOut = $timedOut
             memoryLimitExceeded = $memoryLimitExceeded
             elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
-            cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
+            cpuMs = $cpuMs
             peakWorkingSetBytes = $peakWorkingSet
             stdout = $stdout
             stderr = $stderr
@@ -1280,15 +1322,14 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
         }
     }
     finally {
-        if ($null -ne $job) { $job.Dispose() }
-        try {
-            if (-not $process.HasExited) {
-                try { $process.Kill($true) } catch { }
-                try { $process.WaitForExit() } catch { }
-            }
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
         }
-        catch { }
-        $process.Dispose()
+        elseif ($null -ne $job) {
+            try { $job.Dispose() } catch { }
+        }
+        try { $process.Dispose() } catch { }
     }
 }
 
@@ -1341,8 +1382,12 @@ function Run-FrozenProjects {
     $candidateIsDefault = $candidateFull -eq $defaultCandidate
     $candidateIsManaged = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $candidateFull) 'tscs.dll') -PathType Leaf
     if ($candidateIsDefault -or $candidateIsManaged) {
-        dotnet build (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj') -c Release --nologo
-        if ($LASTEXITCODE -ne 0) { throw 'Release CLI candidate build failed.' }
+        $buildResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @(
+            'build', (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj'),
+            '-c', 'Release', '--nologo'
+        ) -WorkingDirectory $repoRoot -TimeoutSeconds 600
+        if ($buildResult.timedOut) { throw 'Release CLI candidate build timed out after 600 seconds.' }
+        if ($buildResult.exitCode -ne 0) { throw 'Release CLI candidate build failed.' }
     }
     elseif (-not (Test-Path -LiteralPath $candidateFull -PathType Leaf)) {
         throw "Candidate not found: $Candidate"

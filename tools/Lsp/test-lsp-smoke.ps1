@@ -28,10 +28,12 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\..\eng\process-tree-job.ps1')
 
 $script:Sequence = 0
 $script:Notifications = [System.Collections.Generic.List[object]]::new()
 $script:Process = $null
+$script:Job = $null
 $script:Stdout = $null
 $script:StderrTask = $null
 
@@ -332,10 +334,12 @@ function Start-LspServer {
     if (-not $process.Start()) {
         throw 'Failed to start tscs-lsp.'
     }
+    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
 
     $script:Sequence = 0
     $script:Notifications.Clear()
     $script:Process = $process
+    $script:Job = $job
     $script:Stdout = $process.StandardOutput.BaseStream
     $script:StderrTask = $process.StandardError.ReadToEndAsync()
 }
@@ -354,28 +358,34 @@ function Get-ServerStderr {
 }
 
 function Stop-LspServer {
-    if ($null -eq $script:Process) {
+    if ($null -eq $script:Process -and $null -eq $script:Job) {
         return
     }
 
     try {
-        if (-not $script:Process.HasExited) {
-            $script:Process.Kill($true)
-            [void]$script:Process.WaitForExit(5000)
+        if ($null -ne $script:Process) {
+            [void](Stop-ProcessTreeBounded -Process $script:Process -Job $script:Job -TimeoutMs 5000)
+        }
+        elseif ($null -ne $script:Job) {
+            try { $script:Job.Dispose() } catch { }
         }
     }
     catch {
         # Best-effort cleanup after an already-failed assertion.
     }
+    finally {
+        $script:Job = $null
+        if ($null -ne $script:Process) {
+            try {
+                $script:Process.Dispose()
+            }
+            catch {
+            }
+        }
 
-    try {
-        $script:Process.Dispose()
+        $script:Process = $null
+        $script:Stdout = $null
     }
-    catch {
-    }
-
-    $script:Process = $null
-    $script:Stdout = $null
 }
 
 function Get-MatchingServerProcessIds {
@@ -715,9 +725,14 @@ $projectPath = Join-Path $scriptDirectory 'TypeScriptCS.Lsp.csproj'
 $dotnetExecutable = (Get-Command dotnet -ErrorAction Stop).Source
 
 if (-not $NoBuild -and [string]::IsNullOrWhiteSpace($ServerDll)) {
-    & $dotnetExecutable build $projectPath -c $Configuration --nologo
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet build failed with exit code $LASTEXITCODE."
+    $buildResult = Invoke-HiddenProcess -FilePath $dotnetExecutable -Arguments @(
+        'build', $projectPath, '-c', $Configuration, '--nologo'
+    ) -WorkingDirectory $repoRoot -TimeoutSeconds 600
+    if ($buildResult.timedOut) {
+        throw 'dotnet build timed out after 600 seconds.'
+    }
+    if ($buildResult.exitCode -ne 0) {
+        throw "dotnet build failed with exit code $($buildResult.exitCode)."
     }
 }
 

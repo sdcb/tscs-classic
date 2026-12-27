@@ -194,20 +194,27 @@ function Get-ProcessResult(
     if (-not $process.Start()) {
         throw "Failed to start $Executable"
     }
-    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    $job = $null
+    $cleanupAttempted = $false
     try {
+        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $timedOut = $false
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+        $exited = $false
+        try { $exited = $process.WaitForExit($TimeoutSeconds * 1000) } catch { }
+        if (-not $exited) {
             $timedOut = $true
-            try { $process.Kill($true) } catch { }
-            $process.WaitForExit()
         }
+        [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+        $job = $null
+        $cleanupAttempted = $true
         $stopwatch.Stop()
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
+        $stdout = Wait-ProcessOutputBounded -Task $stdoutTask -TimeoutMs 5000
+        $stderr = Wait-ProcessOutputBounded -Task $stderrTask -TimeoutMs 5000
+        $exitCode = if ($timedOut) { -1 } else {
+            try { $process.ExitCode } catch { -1 }
+        }
 
         return [ordered]@{
             exitCode = $exitCode
@@ -218,15 +225,14 @@ function Get-ProcessResult(
         }
     }
     finally {
-        if ($null -ne $job) { $job.Dispose() }
-        try {
-            if (-not $process.HasExited) {
-                try { $process.Kill($true) } catch { }
-                try { $process.WaitForExit() } catch { }
-            }
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
         }
-        catch { }
-        $process.Dispose()
+        elseif ($null -ne $job) {
+            try { $job.Dispose() } catch { }
+        }
+        try { $process.Dispose() } catch { }
     }
 }
 
@@ -338,14 +344,20 @@ function Initialize-Setup {
 
     if ($Candidate -eq $defaultCandidate) {
         Write-Host '==> Building fresh Release CLI candidate'
-        $dotnetVersion = (& dotnet --version).Trim()
+        $dotnetVersionResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+        if ($dotnetVersionResult.timedOut) { throw 'dotnet --version timed out after 30 seconds.' }
+        if ($dotnetVersionResult.exitCode -ne 0) { throw "dotnet --version failed with exit code $($dotnetVersionResult.exitCode)." }
+        $dotnetVersion = ([string]$dotnetVersionResult.stdout).Trim()
         if ($dotnetVersion -ne '11.0.101') {
             throw "dotnet SDK is $dotnetVersion; expected 11.0.101."
         }
-        Invoke-SetupCommand 'dotnet build tscs candidate' dotnet @(
+        Write-Host '==> dotnet build tscs candidate'
+        $buildResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @(
             'build', 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj',
             '-c', 'Release', '--nologo'
-        ) $repoRoot
+        ) -WorkingDirectory $repoRoot -TimeoutSeconds 600
+        if ($buildResult.timedOut) { throw 'dotnet build tscs candidate timed out after 600 seconds.' }
+        if ($buildResult.exitCode -ne 0) { throw "dotnet build tscs candidate failed with exit code $($buildResult.exitCode)." }
     }
     elseif (-not (Test-Path -LiteralPath $Candidate)) {
         throw "Candidate is missing: $Candidate"
@@ -392,8 +404,16 @@ function Assert-PinnedInputs {
     if (-not (Test-Path -LiteralPath $Oracle)) { throw "Pinned oracle is missing: $Oracle" }
     if ((Get-FileSha256 $Oracle) -ne $expectedOracleSha256) { throw 'Pinned oracle SHA-256 mismatch.' }
     if (-not (Test-Path -LiteralPath $Candidate)) { throw "Candidate is missing: $Candidate" }
-    if (((& $Oracle --version) | Out-String).Trim() -ne 'Version 7.1.0-dev') { throw 'Unexpected oracle version.' }
-    if (((& $Candidate --version) | Out-String).Trim() -ne $expectedCandidateVersion) { throw 'Unexpected candidate version.' }
+    $oracleVersionResult = Invoke-HiddenProcess -FilePath $Oracle -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($oracleVersionResult.timedOut) { throw 'Oracle version probe timed out after 30 seconds.' }
+    if ($oracleVersionResult.exitCode -ne 0 -or ([string]$oracleVersionResult.stdout).Trim() -ne 'Version 7.1.0-dev') {
+        throw 'Unexpected oracle version.'
+    }
+    $candidateVersionResult = Invoke-HiddenProcess -FilePath $Candidate -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($candidateVersionResult.timedOut) { throw 'Candidate version probe timed out after 30 seconds.' }
+    if ($candidateVersionResult.exitCode -ne 0 -or ([string]$candidateVersionResult.stdout).Trim() -ne $expectedCandidateVersion) {
+        throw 'Unexpected candidate version.'
+    }
     foreach ($requiredPath in @(
         (Join-Path $vscodeRoot 'node_modules\.modules.yaml'),
         (Join-Path $vscodeRoot 'extensions\search-result\node_modules\@types\node'),
@@ -768,7 +788,10 @@ try {
     $hostNpm = $null
     try { $hostNode = ((& node --version) | Out-String).Trim() } catch { }
     try { $hostNpm = ((& npm --version) | Out-String).Trim() } catch { }
-    $dotnetVersion = ((& dotnet --version) | Out-String).Trim()
+    $dotnetVersionResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @('--version') -WorkingDirectory $repoRoot -TimeoutSeconds 30 -CaptureOutput
+    if ($dotnetVersionResult.timedOut) { throw 'dotnet --version timed out after 30 seconds.' }
+    if ($dotnetVersionResult.exitCode -ne 0) { throw "dotnet --version failed with exit code $($dotnetVersionResult.exitCode)." }
+    $dotnetVersion = ([string]$dotnetVersionResult.stdout).Trim()
     $gitVersion = ((& git --version) | Out-String).Trim()
     $candidateIdentity = $initialCandidateIdentity
     $oracleAfterIdentity = Get-ToolIdentity $Oracle

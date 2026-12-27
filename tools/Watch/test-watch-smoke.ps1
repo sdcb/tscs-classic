@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\..\eng\process-tree-job.ps1')
 $dll = Join-Path $PSScriptRoot 'bin\Release\net11.0\tscs-watch.dll'
 if (-not (Test-Path -LiteralPath $dll)) { throw "Build tools/Watch first: missing $dll" }
 $root = Join-Path $env:TEMP ('tscs-watch-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -64,8 +65,10 @@ function Start-Watch([string]$ProjectPath, [string[]]$WatchArguments, [string]$N
     $errFile = Join-Path $logs ($Name + '.stderr.txt')
     $arguments = @($dll, $ProjectPath) + $WatchArguments
     $process = Start-Process -FilePath 'dotnet' -ArgumentList $arguments -RedirectStandardOutput $outFile -RedirectStandardError $errFile -WindowStyle Hidden -PassThru
+    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
     return [pscustomobject]@{
         Process = $process
+        Job = $job
         OutFile = $outFile
         ErrFile = $errFile
     }
@@ -73,10 +76,8 @@ function Start-Watch([string]$ProjectPath, [string[]]$WatchArguments, [string]$N
 
 function Stop-Watch($Watch) {
     if ($null -eq $Watch) { return }
-    if (-not $Watch.Process.HasExited) {
-        try { $Watch.Process.Kill($true) } catch { }
-    }
-    try { [void]$Watch.Process.WaitForExit(5000) } catch { }
+    [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
+    $Watch.Job = $null
 }
 
 function Wait-WatchExit($Watch, [int]$TimeoutMs = 15000) {
