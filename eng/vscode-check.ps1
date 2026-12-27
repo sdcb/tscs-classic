@@ -62,6 +62,23 @@ $npmCache = Join-Path $toolchainRoot 'npm-cache'
 $tempRoot = Join-Path $toolchainRoot 'temp'
 
 # Keep package-manager state and temporary files inside the ignored challenge tree.
+# Save every process-level override first so callers that invoke this script in-process
+# get their original environment back on all exit paths (including exit 0/1/2).
+$script:previousProcessEnvironment = [ordered]@{}
+foreach ($environmentName in @('PNPM_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'npm_config_cache', 'TMP', 'TEMP', 'NO_COLOR')) {
+    $script:previousProcessEnvironment[$environmentName] = [Environment]::GetEnvironmentVariable($environmentName, 'Process')
+}
+function Restore-ProcessEnvironment {
+    foreach ($environmentName in @($script:previousProcessEnvironment.Keys)) {
+        $previousValue = $script:previousProcessEnvironment[$environmentName]
+        if ($null -eq $previousValue) {
+            Remove-Item -LiteralPath "Env:$environmentName" -ErrorAction SilentlyContinue
+        }
+        else {
+            [Environment]::SetEnvironmentVariable($environmentName, [string]$previousValue, 'Process')
+        }
+    }
+}
 $env:PNPM_HOME = Join-Path $toolchainRoot 'pnpm-home'
 $env:XDG_CACHE_HOME = Join-Path $toolchainRoot 'xdg-cache'
 $env:XDG_DATA_HOME = Join-Path $toolchainRoot 'xdg-data'
@@ -966,5 +983,8 @@ try {
 catch {
     Write-Error "$($_)$([Environment]::NewLine)$($_.ScriptStackTrace)"
     exit 2
+}
+finally {
+    Restore-ProcessEnvironment
 }
 
