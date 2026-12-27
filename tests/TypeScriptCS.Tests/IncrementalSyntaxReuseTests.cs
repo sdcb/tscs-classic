@@ -184,7 +184,7 @@ public sealed class IncrementalSyntaxReuseTests
             export class Base { protected value: string = ""; }
             export class Mid extends Base {}
             export class Leaf extends Mid {
-              read(other: Base): string { return other.value; }
+              read(other: Leaf): string { return other.value; }
             }
             """);
         workspace.Write("src/extra.ts", "export const extra = 1;\n");
