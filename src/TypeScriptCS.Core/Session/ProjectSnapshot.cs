@@ -290,7 +290,7 @@ public sealed class ProjectSnapshot : IDisposable
                         cancellationToken.ThrowIfCancellationRequested();
                         using (CompilationFileSystem.Use(_effectiveFileSystem, cancellationToken))
                         {
-                            var result = Compiler.CompileProject(_project, emit);
+                    var result = Compiler.CompileProject(SnapshotProjectCloner.Clone(_project), emit);
                             cancellationToken.ThrowIfCancellationRequested();
                             return result;
                         }
