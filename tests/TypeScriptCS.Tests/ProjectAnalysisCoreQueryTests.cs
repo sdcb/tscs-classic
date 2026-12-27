@@ -1,5 +1,6 @@
 using System.Reflection;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Tests;
@@ -510,7 +511,7 @@ public sealed class ProjectAnalysisCoreQueryTests
     public async Task RunningReferencesScanObservesCancellationAndSubsequentDefinitionRecovers()
     {
         var source = new System.Text.StringBuilder("const value: number = 0;\n");
-        for (var index = 0; index < 40_000; index++)
+        for (var index = 0; index < 600; index++)
         {
             source.Append("value;\n");
         }
@@ -523,17 +524,50 @@ public sealed class ProjectAnalysisCoreQueryTests
         using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
         using var lease = analysis.AcquireLease();
         using var cancellation = new CancellationTokenSource();
+        using var release = new ManualResetEventSlim(false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var midScanCheckpoints = 0;
 
-        var query = Task.Run(() => lease.ReferencesAsync(
-            new ReferencesRequest(path, Line: 1, Character: 1, IncludeDeclaration: false),
-            cancellation.Token));
-        var entered = SpinWait.SpinUntil(
-            () => analysis.GetDiagnostics().ActiveQueryCount > 0 || query.IsCompleted,
-            TimeSpan.FromSeconds(10));
-        Assert.True(entered, "reference scan did not enter the serialized query gate.");
-        Assert.False(query.IsCompleted, "40k reference scan completed before cancellation could be injected.");
-        cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+        void Observe(int index)
+        {
+            if (index == 0 || Interlocked.Increment(ref midScanCheckpoints) != 1)
+            {
+                return;
+            }
+
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("Reference scan cancellation checkpoint was not released.");
+            }
+        }
+
+        using (SemanticQueryCancellationObserver.Use(Observe))
+        {
+            var query = Task.Run(() => lease.ReferencesAsync(
+                new ReferencesRequest(path, Line: 1, Character: 1, IncludeDeclaration: false),
+                cancellation.Token));
+            try
+            {
+                var winner = await Task.WhenAny(entered.Task, query);
+                Assert.Same(entered.Task, winner);
+                Assert.False(
+                    query.IsCompleted,
+                    "Reference scan completed before reaching the cancellation checkpoint.");
+
+                cancellation.Cancel();
+                Assert.False(
+                    query.IsCompleted,
+                    "Reference scan completed while the cancellation checkpoint was held.");
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+            Assert.Equal(1, Volatile.Read(ref midScanCheckpoints));
+        }
 
         var diagnostics = analysis.GetDiagnostics();
         Assert.Equal(0, diagnostics.ActiveQueryCount);

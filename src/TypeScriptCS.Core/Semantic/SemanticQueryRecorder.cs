@@ -962,6 +962,7 @@ internal sealed class SemanticQueryIndex
     {
         if ((index & (CancellationCheckStride - 1)) == 0)
         {
+            SemanticQueryCancellationObserver.Observe(index);
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
@@ -1157,6 +1158,34 @@ internal sealed class SemanticQueryIndex
     }
 
     private readonly record struct IndexedFact(SemanticQueryFile File, SemanticQueryFact Fact);
+}
+
+/// <summary>
+/// Test-only execution-context observer for the periodic cancellation checks in long query scans.
+/// With no active scope this is a no-op; it allows tests to hold a deterministic barrier immediately
+/// before the product cancellation check.
+/// </summary>
+internal static class SemanticQueryCancellationObserver
+{
+    private static readonly AsyncLocal<Action<int>?> CurrentObserver = new();
+
+    internal static Scope Use(Action<int>? observer)
+    {
+        var previous = CurrentObserver.Value;
+        CurrentObserver.Value = observer;
+        return new Scope(previous);
+    }
+
+    internal static void Observe(int index) => CurrentObserver.Value?.Invoke(index);
+
+    internal readonly struct Scope : IDisposable
+    {
+        private readonly Action<int>? _previous;
+
+        internal Scope(Action<int>? previous) => _previous = previous;
+
+        public void Dispose() => CurrentObserver.Value = _previous;
+    }
 }
 
 internal sealed class SemanticQueryFile(
