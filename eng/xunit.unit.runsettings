@@ -6,7 +6,7 @@
   <xUnit>
     <ParallelizeAssembly>false</ParallelizeAssembly>
     <ParallelizeTestCollections>true</ParallelizeTestCollections>
-    <!-- Cap collection parallelism to limit CPU/GC contention under BelowNormal priority while keeping Unit and Full well inside their wall-time budgets. -->
+    <!-- Template cap for parallel collection mode; test-tiers.ps1 derives an effective copy capped at min(8, logical CPU count). -->
     <MaxParallelThreads>8</MaxParallelThreads>
   </xUnit>
 </RunSettings>

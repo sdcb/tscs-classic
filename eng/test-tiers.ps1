@@ -9,10 +9,12 @@ Full        : unfiltered; every test (including all Integration cases) runs
 
 Runsettings per tier:
 Unit        : eng/xunit.unit.runsettings (single testhost, xUnit collection
-              parallelism enabled; MaxParallelThreads omitted -> logical CPU count)
+              parallelism enabled; test-tiers.ps1 derives an effective copy under
+              the results directory with MaxParallelThreads=min(8, logical CPU count))
 Integration : eng/xunit.serial.runsettings (single testhost, serial collections)
 Full        : eng/xunit.unit.runsettings by default (single testhost, parallel
-              collections; unfiltered). Pass -Serial for strict serial collections.
+              collections; unfiltered; same min(8, logical CPU count) effective
+              runsettings as Unit). Pass -Serial for strict serial collections.
 
 All modes build and test through Invoke-HiddenProcess from process-tree-job.ps1,
 which uses CreateNoWindow and a Windows Job Object (TerminateJobObject with a
@@ -192,6 +194,24 @@ $resolvedResultsDirectory = Resolve-NewResultsDirectory -Requested $ResultsDirec
 $skipBuild = [bool]$NoBuild
 $plan = New-TestTierPlan -TierMode $tierMode -ConfigurationName $configurationName -SkipBuild $skipBuild -ResultsDir $resolvedResultsDirectory -RepoRoot $repoRoot -TestProject $testProjectPath -UnitRunSettings $unitRunSettingsPath -SerialRunSettings $serialRunSettingsPath -SerialCollections ([bool]$Serial) -TestTimeoutSeconds $TimeoutSeconds -BuildTimeoutSeconds $BuildTimeoutSeconds
 
+if ($plan.runSettingsKind -eq 'unit-collection-parallel') {
+    $effectiveParallelThreads = [Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount))
+    $plan['maxParallelThreads'] = $effectiveParallelThreads
+    $plan['effectiveRunSettings'] = Join-Path $plan.resultsDirectory 'xunit.effective.runsettings'
+
+    $testArguments = [string[]]$plan.testArguments
+    $settingsIndex = [Array]::IndexOf($testArguments, '--settings')
+    if ($settingsIndex -lt 0 -or $settingsIndex + 1 -ge $testArguments.Length) {
+        throw 'Test tier plan is missing the --settings argument pair.'
+    }
+    $testArguments[$settingsIndex + 1] = $plan.effectiveRunSettings
+    $plan['testArguments'] = $testArguments
+}
+else {
+    $plan['maxParallelThreads'] = 1
+    $plan['effectiveRunSettings'] = $plan.runSettings
+}
+
 if ($PlanOnly) {
     $plan | ConvertTo-Json -Depth 6
     return
@@ -218,6 +238,20 @@ if (-not $skipBuild) {
 }
 
 [void][IO.Directory]::CreateDirectory($plan.resultsDirectory)
+
+if ($plan.runSettingsKind -eq 'unit-collection-parallel') {
+    $templateText = [IO.File]::ReadAllText($plan.runSettings)
+    $marker = '<MaxParallelThreads>8</MaxParallelThreads>'
+    $markerCount = ([regex]::Matches($templateText, [regex]::Escape($marker))).Count
+    if ($markerCount -ne 1) {
+        throw "Parallel unit runsettings must contain exactly one $marker marker; found $markerCount."
+    }
+
+    $effectiveText = $templateText.Replace(
+        $marker,
+        "<MaxParallelThreads>$($plan.maxParallelThreads)</MaxParallelThreads>")
+    [IO.File]::WriteAllText($plan.effectiveRunSettings, $effectiveText, [Text.UTF8Encoding]::new($false))
+}
 
 $testResult = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments $plan.testArguments -WorkingDirectory $repoRoot -TimeoutSeconds $TimeoutSeconds -CaptureOutput
 Write-CapturedProcessOutput $testResult
