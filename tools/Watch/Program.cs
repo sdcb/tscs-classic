@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Session;
@@ -10,6 +12,7 @@ namespace TypeScriptCS.Watch;
 internal static class Program
 {
     private const int RetryDelayMs = 150;
+    private const int StdOutputHandle = -11;
 
     public static async Task<int> Main(string[] args)
     {
@@ -33,8 +36,16 @@ internal static class Program
                     idleExitMs = idle;
                     break;
                 case "--help" or "-h":
-                    PrintHelp();
-                    return 0;
+                    try
+                    {
+                        PrintHelp();
+                        return 0;
+                    }
+                    catch (Exception exception) when (IsControlledOutputFailure(exception))
+                    {
+                        TryReportError(exception);
+                        return 1;
+                    }
                 default:
                     if (projectArgument is null && !args[i].StartsWith("--", StringComparison.Ordinal))
                     {
@@ -42,7 +53,7 @@ internal static class Program
                     }
                     else
                     {
-                        Console.Error.WriteLine($"tscs-watch: unrecognized argument '{args[i]}'.");
+                        TryWriteStderr($"tscs-watch: unrecognized argument '{args[i]}'.");
                         return 2;
                     }
 
@@ -81,7 +92,7 @@ internal static class Program
                 cancellationToken: cancellation.Token).ConfigureAwait(false);
             currentSnapshot = initialCompilation.Snapshot;
             cancellation.Token.ThrowIfCancellationRequested();
-            watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
+            watchers.Reconcile(currentSnapshot);
 
             var initialResult = PrintCompilationResult(
                 currentSnapshot,
@@ -119,46 +130,58 @@ internal static class Program
                 }
 
                 var handled = changeEvents.MarkHandled();
+                var requiresFullRebuild = handled.RequiresFullRebuild;
                 ProjectSnapshot? nextSnapshot = null;
                 CompilationResult? nextResult = null;
                 while (true)
                 {
                     cancellation.Token.ThrowIfCancellationRequested();
+                    ProjectSnapshotCompilation nextCompilation;
                     try
                     {
-                        // RefreshForDiagnosticsAsync always rebuilds the complete snapshot,
-                        // including when handled.RequiresFullRebuild latches a watcher overflow.
-                        var nextCompilation = await currentSnapshot.RefreshForDiagnosticsAsync(
-                            cancellationToken: cancellation.Token).ConfigureAwait(false);
-                        nextSnapshot = nextCompilation.Snapshot;
+                        // Phase 0 has no incremental/no-op refresh path: both branches always
+                        // capture a complete snapshot. Keep the overflow/Error latch explicit so
+                        // any future fast path cannot silently downgrade a required full rebuild.
+                        nextCompilation = requiresFullRebuild
+                            ? await currentSnapshot.RefreshForDiagnosticsAsync(
+                                cancellationToken: cancellation.Token).ConfigureAwait(false)
+                            : await currentSnapshot.RefreshForDiagnosticsAsync(
+                                cancellationToken: cancellation.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        await Task.Delay(RetryDelayMs, cancellation.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    nextSnapshot = nextCompilation.Snapshot;
+                    try
+                    {
+                        // Only refresh/capture I/O is retryable. Output, formatting, and watcher
+                        // failures must terminate rather than re-enter the refresh retry loop.
                         cancellation.Token.ThrowIfCancellationRequested();
+                        watchers.Reconcile(nextSnapshot);
                         nextResult = PrintCompilationResult(
                             nextSnapshot,
                             nextCompilation.Result,
                             publishedSnapshots + 1,
                             "change");
-                        break;
                     }
-                    catch (OperationCanceledException)
+                    catch
                     {
-                        nextSnapshot?.Dispose();
+                        nextSnapshot.Dispose();
                         nextSnapshot = null;
                         nextResult = null;
                         throw;
                     }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                    {
-                        nextSnapshot?.Dispose();
-                        nextSnapshot = null;
-                        nextResult = null;
-                        await Task.Delay(RetryDelayMs, cancellation.Token).ConfigureAwait(false);
-                    }
+
+                    break;
                 }
 
                 var previousSnapshot = currentSnapshot;
                 currentSnapshot = nextSnapshot!;
+                nextSnapshot = null;
                 publishedSnapshots++;
-                watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
                 previousSnapshot.Dispose();
                 handledVersion = handled.Version;
                 steadyExitCode = CompilerExitCodes.FromResult(
@@ -177,14 +200,22 @@ internal static class Program
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            PrintStopped(publishedSnapshots);
-            return steadyExitCode;
+            try
+            {
+                PrintStopped(publishedSnapshots);
+                return steadyExitCode;
+            }
+            catch (Exception exception) when (IsControlledOutputFailure(exception))
+            {
+                TryReportError(exception);
+                return 1;
+            }
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException or FileNotFoundException or
-                JsonException or ArgumentException)
+                JsonException or ArgumentException or ObjectDisposedException)
         {
-            Console.Error.WriteLine($"tscs-watch: {exception.Message}");
+            TryReportError(exception);
             return 1;
         }
         finally
@@ -214,21 +245,17 @@ internal static class Program
         };
         foreach (var diagnostic in diagnostics)
         {
-            lines.Add(FormatDiagnostic(diagnostic, snapshot.ProjectDirectory, sources));
+            lines.Add(FormatDiagnostic(diagnostic, snapshot, sources));
         }
 
-        foreach (var line in lines)
-        {
-            Console.WriteLine(line);
-        }
-
-        Console.Out.Flush();
+        var block = string.Join(Environment.NewLine, lines) + Environment.NewLine;
+        WriteStdout(block);
         return result;
     }
 
     private static string FormatDiagnostic(
         Diagnostic diagnostic,
-        string projectDirectory,
+        ProjectSnapshot snapshot,
         IReadOnlyDictionary<string, SourceText> sources)
     {
         var severity = diagnostic.Severity switch
@@ -242,11 +269,27 @@ internal static class Program
             return $"{severity} TS{diagnostic.Code}: {diagnostic.Message}";
         }
 
-        var source = sources.TryGetValue(diagnostic.FilePath, out var compiledSource)
-            ? compiledSource
-            : SourceText.FromFile(diagnostic.FilePath);
+        var displayPath = Path.GetRelativePath(snapshot.ProjectDirectory, diagnostic.FilePath).Replace('\\', '/');
+        SourceText source;
+        if (!sources.TryGetValue(diagnostic.FilePath, out source!))
+        {
+            try
+            {
+                // Closed-world formatting: config diagnostics (e.g. tsconfig.json) come from
+                // the snapshot's captured FS bytes, never the live disk.
+                var capturedBytes = snapshot.FileSystem.ReadAllBytes(diagnostic.FilePath);
+                source = SourceText.FromUtf8(
+                    SourceTextDecoder.DecodeBytes(capturedBytes),
+                    diagnostic.FilePath);
+            }
+            catch (Exception exception) when (
+                exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return $"{displayPath}: {severity} TS{diagnostic.Code}: {diagnostic.Message}";
+            }
+        }
+
         var position = source.GetLinePosition(diagnostic.Span.Start);
-        var displayPath = Path.GetRelativePath(projectDirectory, diagnostic.FilePath).Replace('\\', '/');
         return $"{displayPath}({position.Line + 1},{position.Character + 1}): {severity} TS{diagnostic.Code}: {diagnostic.Message}";
     }
 
@@ -275,17 +318,62 @@ internal static class Program
 
     private static void PrintStopped(long generation)
     {
-        Console.WriteLine($"=== watch stopped snapshots={generation} ===");
+        WriteStdout($"=== watch stopped snapshots={generation} ==={Environment.NewLine}");
+    }
+
+    private static void WriteStdout(string text)
+    {
+        if (OperatingSystem.IsWindows() && Console.IsOutputRedirected)
+        {
+            var handle = GetStdHandle(StdOutputHandle);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1))
+            {
+                throw new IOException("Standard output handle is unavailable.");
+            }
+
+            var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(text);
+            using var safeHandle = new SafeFileHandle(handle, ownsHandle: false);
+            using var stream = new FileStream(safeHandle, FileAccess.Write);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+            return;
+        }
+
+        Console.Out.Write(text);
         Console.Out.Flush();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    private static bool IsControlledOutputFailure(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException or ObjectDisposedException;
+
+    private static void TryReportError(Exception exception) =>
+        TryWriteStderr($"tscs-watch: {exception.Message}");
+
+    private static void TryWriteStderr(string message)
+    {
+        try
+        {
+            Console.Error.WriteLine(message);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+        }
     }
 
     private static void PrintHelp()
     {
-        Console.WriteLine("TypeScriptCS watch (Phase 0): full ProjectSnapshot rebuild on every source/config change.");
-        Console.WriteLine("Usage: tscs-watch <project-or-tsconfig> [--events N] [--debounce-ms N]");
-        Console.WriteLine("  --events 0     compile once and exit");
-        Console.WriteLine("  --events N     exit after N change-triggered rebuilds (default: run until Ctrl+C)");
-        Console.WriteLine("  --idle-exit-ms N  exit after N ms without further file events (0 disables)");
+        WriteStdout(string.Join(Environment.NewLine,
+        [
+            "TypeScriptCS watch (Phase 0): full ProjectSnapshot rebuild on every source/config change.",
+            "Usage: tscs-watch <project-or-tsconfig> [--events N] [--debounce-ms N]",
+            "  --events 0     compile once and exit",
+            "  --events N     exit after N change-triggered rebuilds (default: run until Ctrl+C)",
+            "  --idle-exit-ms N  exit after N ms without further file events (0 disables)",
+        ]) + Environment.NewLine);
     }
 
     private static readonly StringComparer PathComparer =
@@ -422,9 +510,14 @@ internal static class Program
 
     private sealed class ProjectWatchers : IDisposable
     {
+        private const int MaxWatcherCreateRetries = 3;
+        private const int WatcherRetryBaseDelayMs = 250;
+
         private readonly WatchEventQueue _events;
-        private readonly Dictionary<string, FileSystemWatcher> _externalWatchers = new(PathComparer);
-        private FileSystemWatcher? _rootWatcher;
+        private readonly Dictionary<string, ExternalWatcher> _externalWatchers = new(PathComparer);
+        private readonly Dictionary<string, WatcherFailure> _watcherFailures = new(PathComparer);
+        private readonly CancellationTokenSource _watcherRetryCancellation = new();
+        private RootWatcher? _rootWatcher;
         private string? _rootDirectory;
         private bool _disposed;
 
@@ -441,89 +534,71 @@ internal static class Program
             }
 
             var normalized = NormalizeDirectory(directory);
-            if (_rootWatcher is not null && PathComparer.Equals(_rootDirectory, normalized))
+            if (_rootWatcher is not null && !_rootWatcher.IsInvalidated &&
+                PathComparer.Equals(_rootDirectory, normalized))
             {
                 return;
             }
 
-            var watcher = CreateWatcher(normalized, includeSubdirectories: true, internalBufferSize: 64 * 1024);
+            var watcher = CreateRootWatcher(normalized);
             DisposeRootWatcher();
             _rootWatcher = watcher;
             _rootDirectory = normalized;
         }
 
-        public void Reconcile(string projectDirectory, IEnumerable<string> capturedFiles)
+        public void Reconcile(ProjectSnapshot snapshot)
         {
             if (_disposed)
             {
                 return;
             }
 
-            var root = NormalizeDirectory(projectDirectory);
+            var root = NormalizeDirectory(snapshot.ProjectDirectory);
             SetRoot(root);
+            var groups = new Dictionary<string, WatchGroup>(PathComparer);
 
-            // Files contains positively captured inputs (sources, configs, package metadata,
-            // declarations). Negative existence probes and unresolved directory candidates are
-            // not enumerable here, so external watch coverage is bounded by these captured files.
-            var desiredDirectories = new HashSet<string>(PathComparer);
-            foreach (var filePath in capturedFiles)
+            // Every generation projects watch subscriptions from the current snapshot.
+            // Removed imports/configs release old handles, and watcher count is bounded by the
+            // current query surface rather than by edit history. All external positive and
+            // negative queries participate regardless of project depth/location; unrelated
+            // churn is rejected by non-recursive per-directory leaf filters before enqueueing.
+            foreach (var filePath in snapshot.Files.Keys)
             {
-                string? directory;
-                try
+                if (TryNormalizePath(filePath, out var normalized) && !IsSameOrDescendant(normalized, root))
                 {
-                    directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
-                }
-                catch (Exception exception) when (
-                    exception is ArgumentException or NotSupportedException or PathTooLongException)
-                {
-                    continue;
-                }
-
-                if (string.IsNullOrEmpty(directory))
-                {
-                    continue;
-                }
-
-                directory = NormalizeDirectory(directory);
-                if (IsSameOrDescendant(directory, root))
-                {
-                    continue;
-                }
-
-                if (Directory.Exists(directory))
-                {
-                    desiredDirectories.Add(directory);
+                    AddCapturedFileSubscription(groups, normalized, root);
                 }
             }
 
-            foreach (var directory in _externalWatchers.Keys.ToArray())
+            foreach (var query in snapshot.Observation.Queries)
             {
-                if (desiredDirectories.Contains(directory))
+                if (!TryNormalizePath(query.Path, out var normalized) ||
+                    IsSameOrDescendant(normalized, root))
                 {
                     continue;
                 }
 
-                DisposeWatcher(_externalWatchers[directory]);
-                _externalWatchers.Remove(directory);
-            }
-
-            foreach (var directory in desiredDirectories)
-            {
-                if (_externalWatchers.ContainsKey(directory))
+                switch (query.Kind)
                 {
-                    continue;
+                    case SnapshotQueryKind.FileExists:
+                    case SnapshotQueryKind.ReadAllBytes:
+                    case SnapshotQueryKind.DirectoryExists:
+                        AddSubscription(groups, normalized, watchContents: false, root);
+                        break;
+                    case SnapshotQueryKind.EnumerateFiles:
+                    case SnapshotQueryKind.EnumerateDirectories:
+                        AddSubscription(groups, normalized, watchContents: false, root);
+                        AddSubscription(groups, normalized, watchContents: true, root);
+                        break;
                 }
 
-                try
+                if (IsMissingQuery(query))
                 {
-                    var watcher = CreateWatcher(directory, includeSubdirectories: false, internalBufferSize: 16 * 1024);
-                    _externalWatchers.Add(directory, watcher);
-                }
-                catch (Exception exception) when (
-                    exception is IOException or UnauthorizedAccessException or ArgumentException)
-                {
+                    AddMissingProbe(groups, normalized, root, query.Kind);
                 }
             }
+
+            RebuildExternalWatchers(groups, snapshot, root);
         }
 
         public void Dispose()
@@ -537,29 +612,375 @@ internal static class Program
             DisposeRootWatcher();
             foreach (var watcher in _externalWatchers.Values)
             {
-                DisposeWatcher(watcher);
+                DisposeWatcher(watcher.Watcher);
             }
 
             _externalWatchers.Clear();
+            _watcherFailures.Clear();
+            _watcherRetryCancellation.Cancel();
+            _watcherRetryCancellation.Dispose();
         }
 
-        private FileSystemWatcher CreateWatcher(string directory, bool includeSubdirectories, int internalBufferSize)
+        private void RebuildExternalWatchers(
+            Dictionary<string, WatchGroup> groups,
+            ProjectSnapshot snapshot,
+            string root)
+        {
+            var desired = groups.Values
+                .OrderBy(static group => group.Directory, StringComparer.Ordinal)
+                .ToArray();
+            var desiredDirectories = new HashSet<string>(
+                desired.Select(static group => group.Directory),
+                PathComparer);
+            var coverageChanged = false;
+            // Install/update all new coverage before releasing old watchers, minimizing gaps.
+            foreach (var group in desired)
+            {
+                var filter = group.BuildFilter();
+                if (_externalWatchers.TryGetValue(group.Directory, out var existing))
+                {
+                    if (!existing.IsInvalidated)
+                    {
+                        if (!existing.Filter.SameAs(filter))
+                        {
+                            existing.SetFilter(filter);
+                            coverageChanged = true;
+                        }
+
+                        _watcherFailures.Remove(group.Directory);
+                        continue;
+                    }
+
+                    DisposeWatcher(existing.Watcher);
+                    _externalWatchers.Remove(group.Directory);
+                }
+
+                try
+                {
+                    _externalWatchers.Add(
+                        group.Directory,
+                        CreateExternalWatcher(group.Directory, filter));
+                    _watcherFailures.Remove(group.Directory);
+                    coverageChanged = true;
+                }
+                catch (Exception exception) when (
+                    exception is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    RecordWatcherFailure(group.Directory, exception);
+                }
+            }
+
+            foreach (var directory in _externalWatchers.Keys.ToArray())
+            {
+                if (desiredDirectories.Contains(directory))
+                {
+                    continue;
+                }
+
+                DisposeWatcher(_externalWatchers[directory].Watcher);
+                _externalWatchers.Remove(directory);
+            }
+
+            foreach (var directory in _watcherFailures.Keys.ToArray())
+            {
+                if (!desiredDirectories.Contains(directory))
+                {
+                    _watcherFailures.Remove(directory);
+                }
+            }
+
+            // Close the capture -> watcher-installation race. Re-resolve every negative probe
+            // (an intermediate missing directory may have appeared) and re-check the snapshot's
+            // external query/file answers whenever watcher coverage changed in this generation.
+            var needsRaceRefresh = MissingProbesMoved(desired) ||
+                                   (coverageChanged && !ExternalObservationStillMatches(snapshot, root));
+            if (needsRaceRefresh)
+            {
+                _events.Enqueue();
+            }
+        }
+
+        private void RecordWatcherFailure(string directory, Exception exception)
+        {
+            if (!_watcherFailures.TryGetValue(directory, out var failure))
+            {
+                failure = new WatcherFailure();
+                _watcherFailures.Add(directory, failure);
+            }
+
+            failure.Attempts++;
+            if (failure.Attempts > MaxWatcherCreateRetries)
+            {
+                // A later filesystem event still retries reconciliation; avoid log spam and
+                // unbounded automatic refresh loops after the bounded backoff is exhausted.
+                return;
+            }
+
+            var finalAttempt = failure.Attempts == MaxWatcherCreateRetries;
+            WriteWatcherError(
+                $"cannot watch '{directory}' ({exception.Message}); " +
+                (finalAttempt
+                    ? "automatic retries exhausted; waiting for the next filesystem change."
+                    : $"retry {failure.Attempts}/{MaxWatcherCreateRetries} scheduled."));
+            if (!finalAttempt)
+            {
+                var delayMs = WatcherRetryBaseDelayMs << (failure.Attempts - 1);
+                _ = RetryWatcherReconcileAsync(delayMs);
+            }
+        }
+
+        private async Task RetryWatcherReconcileAsync(int delayMs)
+        {
+            try
+            {
+                await Task.Delay(delayMs, _watcherRetryCancellation.Token).ConfigureAwait(false);
+                if (!_disposed)
+                {
+                    _events.Enqueue();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        private static void WriteWatcherError(string message)
+        {
+            try
+            {
+                Console.Error.WriteLine($"tscs-watch: {message}");
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            {
+            }
+        }
+
+        private static bool MissingProbesMoved(IEnumerable<WatchGroup> groups)
+        {
+            foreach (var group in groups)
+            {
+                foreach (var probe in group.MissingProbes)
+                {
+                    if (ProbeNowExists(probe.Path, probe.Kind))
+                    {
+                        return true;
+                    }
+
+                    if (!TryResolveSubscription(
+                            probe.Path,
+                            watchContents: false,
+                            out var currentDirectory,
+                            out var currentLeaf,
+                            out _) ||
+                        !PathComparer.Equals(currentDirectory, probe.WatchDirectory) ||
+                        !string.Equals(currentLeaf ?? string.Empty, probe.Leaf ?? string.Empty, PathComparison))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ExternalObservationStillMatches(ProjectSnapshot snapshot, string root)
+        {
+            foreach (var query in snapshot.Observation.Queries)
+            {
+                if (!TryNormalizePath(query.Path, out var normalized) ||
+                    IsSameOrDescendant(normalized, root))
+                {
+                    continue;
+                }
+
+                if (!ExternalQueryNowMatches(query))
+                {
+                    return false;
+                }
+            }
+
+            foreach (var file in snapshot.Files.Values)
+            {
+                if (file.IsOverlay ||
+                    !TryNormalizePath(file.Path, out var normalized) ||
+                    IsSameOrDescendant(normalized, root))
+                {
+                    continue;
+                }
+
+                if (!ExternalFileNowMatches(file))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool ExternalQueryNowMatches(SnapshotQueryObservation query)
+        {
+            try
+            {
+                switch (query.Kind)
+                {
+                    case SnapshotQueryKind.FileExists:
+                        return !query.Succeeded || File.Exists(query.Path) == (query.BooleanResult == true);
+                    case SnapshotQueryKind.DirectoryExists:
+                        return !query.Succeeded || Directory.Exists(query.Path) == (query.BooleanResult == true);
+                    case SnapshotQueryKind.ReadAllBytes:
+                        if (!query.Succeeded)
+                        {
+                            return !IsMissingError(query.ErrorType) || !File.Exists(query.Path);
+                        }
+
+                        return File.Exists(query.Path) &&
+                               string.Equals(
+                                   SnapshotHash.Sha256Version(File.ReadAllBytes(query.Path)),
+                                   query.ContentVersion,
+                                   StringComparison.Ordinal);
+                    case SnapshotQueryKind.EnumerateFiles:
+                        if (!query.Succeeded)
+                        {
+                            return !IsMissingError(query.ErrorType) || !Directory.Exists(query.Path);
+                        }
+
+                        return Directory.Exists(query.Path) &&
+                               Directory.EnumerateFiles(query.Path)
+                                   .Select(static path => Path.GetFullPath(path))
+                                   .OrderBy(static path => path, StringComparer.Ordinal)
+                                   .SequenceEqual(query.Entries, StringComparer.Ordinal);
+                    case SnapshotQueryKind.EnumerateDirectories:
+                        if (!query.Succeeded)
+                        {
+                            return !IsMissingError(query.ErrorType) || !Directory.Exists(query.Path);
+                        }
+
+                        return Directory.Exists(query.Path) &&
+                               Directory.EnumerateDirectories(query.Path)
+                                   .Select(static path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
+                                   .OrderBy(static path => path, StringComparer.Ordinal)
+                                   .SequenceEqual(query.Entries, StringComparer.Ordinal);
+                    default:
+                        return true;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool ExternalFileNowMatches(ProjectSnapshotFile file)
+        {
+            try
+            {
+                return File.Exists(file.Path) &&
+                       new FileInfo(file.Path).Length == file.Length &&
+                       string.Equals(
+                           SnapshotHash.Sha256Version(File.ReadAllBytes(file.Path)),
+                           file.ContentVersion,
+                           StringComparison.Ordinal);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool IsMissingError(string? errorType) =>
+            errorType is null or "" or "FileNotFoundException" or "DirectoryNotFoundException";
+
+        private void AddCapturedFileSubscription(
+            Dictionary<string, WatchGroup> groups,
+            string filePath,
+            string root)
+        {
+            var parent = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                var normalizedParent = NormalizeDirectory(parent);
+                if (Directory.Exists(normalizedParent) && !IsSameOrDescendant(normalizedParent, root))
+                {
+                    GetOrAddGroup(groups, normalizedParent).AnyChild = true;
+                    return;
+                }
+            }
+
+            AddSubscription(groups, filePath, watchContents: false, root);
+        }
+
+        private void AddSubscription(
+            Dictionary<string, WatchGroup> groups,
+            string targetPath,
+            bool watchContents,
+            string root)
+        {
+            if (!TryResolveSubscription(targetPath, watchContents, out var watchDirectory, out var leaf, out var anyChild) ||
+                IsSameOrDescendant(watchDirectory, root))
+            {
+                return;
+            }
+
+            var group = GetOrAddGroup(groups, watchDirectory);
+            if (anyChild)
+            {
+                group.AnyChild = true;
+            }
+            else if (!string.IsNullOrEmpty(leaf))
+            {
+                group.Leaves.Add(leaf);
+            }
+        }
+
+        private void AddMissingProbe(
+            Dictionary<string, WatchGroup> groups,
+            string targetPath,
+            string root,
+            SnapshotQueryKind queryKind)
+        {
+            if (!TryResolveSubscription(targetPath, watchContents: false, out var watchDirectory, out var leaf, out _) ||
+                IsSameOrDescendant(watchDirectory, root))
+            {
+                return;
+            }
+
+            var kind = queryKind is SnapshotQueryKind.FileExists or SnapshotQueryKind.ReadAllBytes
+                ? ExternalProbeKind.File
+                : ExternalProbeKind.Directory;
+            GetOrAddGroup(groups, watchDirectory).MissingProbes.Add(
+                new ExternalProbe(targetPath, kind, watchDirectory, leaf));
+        }
+
+        private static WatchGroup GetOrAddGroup(Dictionary<string, WatchGroup> groups, string watchDirectory)
+        {
+            if (!groups.TryGetValue(watchDirectory, out var group))
+            {
+                group = new WatchGroup(watchDirectory);
+                groups.Add(watchDirectory, group);
+            }
+
+            return group;
+        }
+
+        private RootWatcher CreateRootWatcher(string directory)
         {
             var watcher = new FileSystemWatcher(directory)
             {
-                IncludeSubdirectories = includeSubdirectories,
+                IncludeSubdirectories = true,
                 NotifyFilter =
                     NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
                     NotifyFilters.Size | NotifyFilters.CreationTime,
-                InternalBufferSize = internalBufferSize,
+                InternalBufferSize = 64 * 1024,
             };
+            var rootWatcher = new RootWatcher(watcher);
             try
             {
                 watcher.Changed += (_, eventArgs) =>
                 {
                     // Directory metadata updates (including reads during startup) are not input edits;
                     // file creation/deletion/rename emits its own event.
-                    if (File.Exists(eventArgs.FullPath))
+                    if (IsExistingFile(eventArgs.FullPath))
                     {
                         _events.Enqueue();
                     }
@@ -567,14 +988,195 @@ internal static class Program
                 watcher.Created += (_, _) => _events.Enqueue();
                 watcher.Deleted += (_, _) => _events.Enqueue();
                 watcher.Renamed += (_, _) => _events.Enqueue();
-                watcher.Error += (_, _) => _events.Enqueue(requiresFullRebuild: true);
+                watcher.Error += (_, _) =>
+                {
+                    rootWatcher.Invalidate();
+                    _events.Enqueue(requiresFullRebuild: true);
+                };
                 watcher.EnableRaisingEvents = true;
-                return watcher;
+                return rootWatcher;
             }
             catch
             {
                 watcher.Dispose();
                 throw;
+            }
+        }
+
+        private ExternalWatcher CreateExternalWatcher(string directory, ExternalFilter filter)
+        {
+            var watcher = new FileSystemWatcher(directory)
+            {
+                IncludeSubdirectories = false,
+                NotifyFilter =
+                    NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
+                    NotifyFilters.Size | NotifyFilters.CreationTime,
+                InternalBufferSize = 64 * 1024,
+            };
+            try
+            {
+                var external = new ExternalWatcher(watcher, filter);
+                watcher.Changed += (_, eventArgs) =>
+                {
+                    if (IsExistingFile(eventArgs.FullPath) && external.Matches(eventArgs.FullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Created += (_, eventArgs) =>
+                {
+                    if (external.Matches(eventArgs.FullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Deleted += (_, eventArgs) =>
+                {
+                    if (external.Matches(eventArgs.FullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Renamed += (_, eventArgs) =>
+                {
+                    if (external.Matches(eventArgs.FullPath) || external.Matches(eventArgs.OldFullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Error += (_, _) =>
+                {
+                    external.Invalidate();
+                    _events.Enqueue(requiresFullRebuild: true);
+                };
+                watcher.EnableRaisingEvents = true;
+                return external;
+            }
+            catch
+            {
+                watcher.Dispose();
+                throw;
+            }
+        }
+
+        private static bool IsMissingQuery(SnapshotQueryObservation query) => query.Kind switch
+        {
+            SnapshotQueryKind.FileExists or SnapshotQueryKind.DirectoryExists =>
+                query.Succeeded && query.BooleanResult == false,
+            SnapshotQueryKind.ReadAllBytes or SnapshotQueryKind.EnumerateFiles or
+                SnapshotQueryKind.EnumerateDirectories =>
+                !query.Succeeded && IsMissingError(query.ErrorType),
+            _ => false,
+        };
+
+        private static bool TryResolveSubscription(
+            string targetPath,
+            bool watchContents,
+            out string watchDirectory,
+            out string? leaf,
+            out bool anyChild)
+        {
+            watchDirectory = string.Empty;
+            leaf = null;
+            anyChild = false;
+            if (watchContents && Directory.Exists(targetPath))
+            {
+                watchDirectory = targetPath;
+                anyChild = true;
+                return true;
+            }
+
+            var parent = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrEmpty(parent))
+            {
+                return false;
+            }
+
+            var targetName = Path.GetFileName(targetPath);
+            if (string.IsNullOrEmpty(targetName))
+            {
+                return false;
+            }
+
+            if (Directory.Exists(parent))
+            {
+                watchDirectory = NormalizeDirectory(parent);
+                leaf = targetName;
+                return true;
+            }
+
+            var firstMissing = targetName;
+            var current = parent;
+            while (!string.IsNullOrEmpty(current) && !Directory.Exists(current))
+            {
+                var name = Path.GetFileName(current);
+                if (!string.IsNullOrEmpty(name))
+                {
+                    firstMissing = name;
+                }
+
+                var next = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(next) || PathComparer.Equals(next, current))
+                {
+                    return false;
+                }
+
+                current = next;
+            }
+
+            if (!Directory.Exists(current))
+            {
+                return false;
+            }
+
+            watchDirectory = NormalizeDirectory(current);
+            leaf = firstMissing;
+            return true;
+        }
+
+        private static bool ProbeNowExists(string path, ExternalProbeKind kind)
+        {
+            try
+            {
+                return kind == ExternalProbeKind.File
+                    ? File.Exists(path)
+                    : Directory.Exists(path);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool IsExistingFile(string path)
+        {
+            try
+            {
+                return File.Exists(path);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool TryNormalizePath(string? path, out string normalized)
+        {
+            normalized = string.Empty;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            try
+            {
+                normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                return true;
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
             }
         }
 
@@ -585,7 +1187,7 @@ internal static class Program
                 return;
             }
 
-            DisposeWatcher(_rootWatcher);
+            DisposeWatcher(_rootWatcher.Watcher);
             _rootWatcher = null;
             _rootDirectory = null;
         }
@@ -618,6 +1220,121 @@ internal static class Program
                 ? root
                 : root + Path.DirectorySeparatorChar;
             return directory.StartsWith(prefix, PathComparison);
+        }
+
+        private enum ExternalProbeKind
+        {
+            File,
+            Directory,
+        }
+
+        private sealed record ExternalProbe(
+            string Path,
+            ExternalProbeKind Kind,
+            string WatchDirectory,
+            string? Leaf);
+
+        private sealed class WatcherFailure
+        {
+            public int Attempts { get; set; }
+        }
+
+        private sealed class WatchGroup(string directory)
+        {
+            public string Directory { get; } = directory;
+
+            public bool AnyChild { get; set; }
+
+            public HashSet<string> Leaves { get; } = new(PathComparer);
+
+            public List<ExternalProbe> MissingProbes { get; } = [];
+
+            public ExternalFilter BuildFilter() =>
+                AnyChild ? ExternalFilter.AnyChildFilter : ExternalFilter.ForLeaves(Leaves);
+        }
+
+        private sealed class ExternalFilter
+        {
+            public static readonly ExternalFilter AnyChildFilter = new(anyChild: true, []);
+
+            private ExternalFilter(bool anyChild, IEnumerable<string> leaves)
+            {
+                AnyChild = anyChild;
+                Leaves = new HashSet<string>(leaves, PathComparer);
+            }
+
+            public bool AnyChild { get; }
+
+            public HashSet<string> Leaves { get; }
+
+            public static ExternalFilter ForLeaves(IEnumerable<string> leaves) =>
+                new(anyChild: false, leaves);
+
+            public bool SameAs(ExternalFilter other) =>
+                AnyChild == other.AnyChild &&
+                (AnyChild || Leaves.SetEquals(other.Leaves));
+        }
+
+        private sealed class ExternalWatcher
+        {
+            private ExternalFilter _filter;
+            private int _invalidated;
+
+            public ExternalWatcher(FileSystemWatcher watcher, ExternalFilter filter)
+            {
+                Watcher = watcher;
+                _filter = filter;
+            }
+
+            public FileSystemWatcher Watcher { get; }
+
+            public ExternalFilter Filter => Volatile.Read(ref _filter);
+
+            public bool IsInvalidated => Volatile.Read(ref _invalidated) != 0;
+
+            public void Invalidate() => Volatile.Write(ref _invalidated, 1);
+
+            public void SetFilter(ExternalFilter filter) => Volatile.Write(ref _filter, filter);
+
+            public bool Matches(string? path)
+            {
+                var filter = Volatile.Read(ref _filter);
+                if (filter.AnyChild)
+                {
+                    return true;
+                }
+
+                if (!TryNormalizePath(path, out var normalized))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    var leaf = Path.GetFileName(normalized);
+                    return !string.IsNullOrEmpty(leaf) && filter.Leaves.Contains(leaf);
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+        }
+
+        private sealed class RootWatcher
+        {
+            private int _invalidated;
+
+            public RootWatcher(FileSystemWatcher watcher)
+            {
+                Watcher = watcher;
+            }
+
+            public FileSystemWatcher Watcher { get; }
+
+            public bool IsInvalidated => Volatile.Read(ref _invalidated) != 0;
+
+            public void Invalidate() => Volatile.Write(ref _invalidated, 1);
         }
     }
 }

@@ -264,7 +264,8 @@ try {
         if ($null -ne $eventsTwoWatch) { $eventsTwoWatch.Process.Dispose() }
     }
 
-    # Resolved dependency outside the project directory.
+    # Resolved dependency outside the project directory: modify, fix, delete/recreate the
+    # unique file, then delete/recreate its directory. Every transition must auto-refresh.
     $externalBase = Join-Path $root 'external'
     $externalProject = Join-Path $externalBase 'project'
     $externalShared = Join-Path $externalBase 'shared'
@@ -275,19 +276,236 @@ try {
 
     $externalWatch = $null
     try {
-        $externalWatch = Start-Watch $externalProject @('--idle-exit-ms', '500', '--debounce-ms', '60') 'external'
+        $externalWatch = Start-Watch $externalProject @('--events', '6', '--debounce-ms', '60') 'external'
         $null = Wait-Marker $externalWatch.OutFile '=== snapshot 1 reason=initial exit=0 diagnostics=0 ==='
         [IO.File]::WriteAllText((Join-Path $externalShared 'outside.ts'), 'export const outside: string = "bad";' + $nl, $utf8)
         $null = Wait-Marker $externalWatch.OutFile 'src/main\.ts\(2,14\): error TS2322:'
+        $externalDep = Join-Path $externalShared 'outside.ts'
+        [IO.File]::WriteAllText($externalDep, 'export const outside: number = 1;' + $nl, $utf8)
+        $null = Wait-Marker $externalWatch.OutFile '=== snapshot 3 reason=change exit=0 diagnostics=0 ==='
+        [IO.File]::Delete($externalDep)
+        $null = Wait-Marker $externalWatch.OutFile '=== snapshot 4 reason=change exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $externalWatch.OutFile 'src/main\.ts\(1,25\): error TS2307:'
+        [IO.File]::WriteAllText($externalDep, 'export const outside: number = 2;' + $nl, $utf8)
+        $null = Wait-Marker $externalWatch.OutFile '=== snapshot 5 reason=change exit=0 diagnostics=0 ==='
+        Remove-Item -LiteralPath $externalShared -Recurse -Force
+        $null = Wait-Marker $externalWatch.OutFile '=== snapshot 6 reason=change exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $externalWatch.OutFile 'src/main\.ts\(1,25\): error TS2307:'
+        New-Item -ItemType Directory -Force -Path $externalShared | Out-Null
+        [IO.File]::WriteAllText($externalDep, 'export const outside: number = 3;' + $nl, $utf8)
+        $null = Wait-Marker $externalWatch.OutFile '=== snapshot 7 reason=change exit=0 diagnostics=0 ==='
         Wait-WatchExit $externalWatch 15000
         Assert-NoStderr $externalWatch
-        Assert-True ($externalWatch.Process.ExitCode -eq 2) "external watch exit code $($externalWatch.Process.ExitCode)"
+        Assert-True ($externalWatch.Process.ExitCode -eq 0) "external watch exit code $($externalWatch.Process.ExitCode)"
         $externalStdout = [IO.File]::ReadAllText($externalWatch.OutFile)
         Assert-True ($externalStdout -match 'src/main\.ts\(2,14\): error TS2322:') 'missing external dependency diagnostic'
+        Assert-True ($externalStdout -match 'src/main\.ts\(1,25\): error TS2307:') 'missing external deletion diagnostic'
+        Assert-True ($externalStdout -match '=== watch stopped snapshots=7 ===') 'external watch stopped marker mismatch'
     }
     finally {
         Stop-Watch $externalWatch
         if ($null -ne $externalWatch) { $externalWatch.Process.Dispose() }
+    }
+
+    # Initially missing external candidates must become visible without in-project edits:
+    # relative import, tsconfig extends, and a bare package in an ancestor node_modules.
+    $missingBase = Join-Path $root 'missing-candidates'
+    New-Item -ItemType Directory -Force -Path $missingBase | Out-Null
+
+    $missingImportProject = Join-Path $missingBase 'import-project'
+    New-Item -ItemType Directory -Force -Path (Join-Path $missingImportProject 'src') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $missingImportProject 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true},"include":["src"]}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $missingImportProject 'src\main.ts'), 'import { outside } from "../../shared/outside";' + $nl + 'export const v: number = outside;' + $nl, $utf8)
+    $missingImportWatch = $null
+    try {
+        $missingImportWatch = Start-Watch $missingImportProject @('--events', '1', '--debounce-ms', '50') 'missing-import'
+        $null = Wait-Marker $missingImportWatch.OutFile '=== snapshot 1 reason=initial exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $missingImportWatch.OutFile 'error TS2307:'
+        $missingShared = Join-Path $missingBase 'shared'
+        New-Item -ItemType Directory -Force -Path $missingShared | Out-Null
+        [IO.File]::WriteAllText((Join-Path $missingShared 'outside.ts'), 'export const outside: number = 1;' + $nl, $utf8)
+        $null = Wait-Marker $missingImportWatch.OutFile '=== snapshot 2 reason=change exit=0 diagnostics=0 ==='
+        Wait-WatchExit $missingImportWatch 15000
+        Assert-NoStderr $missingImportWatch
+        Assert-True ($missingImportWatch.Process.ExitCode -eq 0) "missing-import watch exit code $($missingImportWatch.Process.ExitCode)"
+    }
+    finally {
+        Stop-Watch $missingImportWatch
+        if ($null -ne $missingImportWatch) { $missingImportWatch.Process.Dispose() }
+    }
+
+    $missingExtendsProject = Join-Path $missingBase 'extends-project'
+    New-Item -ItemType Directory -Force -Path (Join-Path $missingExtendsProject 'src') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $missingExtendsProject 'tsconfig.json'), '{"extends":"../cfg/missing.json","compilerOptions":{"strict":false,"noEmit":true},"include":["src"]}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $missingExtendsProject 'src\main.ts'), 'export const v: number = 1;' + $nl, $utf8)
+    $missingExtendsWatch = $null
+    try {
+        $missingExtendsWatch = Start-Watch $missingExtendsProject @('--events', '1', '--debounce-ms', '50') 'missing-extends'
+        $null = Wait-Marker $missingExtendsWatch.OutFile '=== snapshot 1 reason=initial exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $missingExtendsWatch.OutFile 'TS5083:'
+        $missingConfigDir = Join-Path $missingBase 'cfg'
+        New-Item -ItemType Directory -Force -Path $missingConfigDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $missingConfigDir 'missing.json'), '{"compilerOptions":{"strict":false}}' + $nl, $utf8)
+        $null = Wait-Marker $missingExtendsWatch.OutFile '=== snapshot 2 reason=change exit=0 diagnostics=0 ==='
+        Wait-WatchExit $missingExtendsWatch 15000
+        Assert-NoStderr $missingExtendsWatch
+        Assert-True ($missingExtendsWatch.Process.ExitCode -eq 0) "missing-extends watch exit code $($missingExtendsWatch.Process.ExitCode)"
+    }
+    finally {
+        Stop-Watch $missingExtendsWatch
+        if ($null -ne $missingExtendsWatch) { $missingExtendsWatch.Process.Dispose() }
+    }
+
+    $missingPackageProject = Join-Path $missingBase 'package-project'
+    New-Item -ItemType Directory -Force -Path (Join-Path $missingPackageProject 'src') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $missingPackageProject 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true},"include":["src"]}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $missingPackageProject 'src\main.ts'), 'import { x } from "missing-pkg";' + $nl + 'export const v: number = x;' + $nl, $utf8)
+    $missingPackageWatch = $null
+    try {
+        $missingPackageWatch = Start-Watch $missingPackageProject @('--events', '1', '--debounce-ms', '50') 'missing-package'
+        $null = Wait-Marker $missingPackageWatch.OutFile '=== snapshot 1 reason=initial exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $missingPackageWatch.OutFile 'error TS2307:'
+        $missingPackageDir = Join-Path $missingBase 'node_modules\missing-pkg'
+        New-Item -ItemType Directory -Force -Path $missingPackageDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $missingPackageDir 'package.json'), '{"name":"missing-pkg","version":"1.0.0","types":"index.ts","main":"index.ts"}' + $nl, $utf8)
+        [IO.File]::WriteAllText((Join-Path $missingPackageDir 'index.ts'), 'export const x: number = 1;' + $nl, $utf8)
+        $null = Wait-Marker $missingPackageWatch.OutFile '=== snapshot 2 reason=change exit=0 diagnostics=0 ==='
+        Wait-WatchExit $missingPackageWatch 15000
+        Assert-NoStderr $missingPackageWatch
+        Assert-True ($missingPackageWatch.Process.ExitCode -eq 0) "missing-package watch exit code $($missingPackageWatch.Process.ExitCode)"
+    }
+    finally {
+        Stop-Watch $missingPackageWatch
+        if ($null -ne $missingPackageWatch) { $missingPackageWatch.Process.Dispose() }
+    }
+
+    # Projects near %TEMP% / drive / deep roots must still watch external shared dependencies
+    # outside the project's parent chain, both delete -> recreate and initial missing -> create.
+    $scopeBase = Join-Path $root 'scope-boundary'
+    $scopeProject = Join-Path $scopeBase 'project'
+    $scopeMissingProject = Join-Path $scopeBase 'missing-project'
+    New-Item -ItemType Directory -Force -Path (Join-Path $scopeProject 'src'), (Join-Path $scopeMissingProject 'src') | Out-Null
+    $outsideLeaf = 'tscs-watch-outside-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $outsideDir = Join-Path $env:TEMP $outsideLeaf
+    $missingOutsideLeaf = 'tscs-watch-missing-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $missingOutsideDir = Join-Path $env:TEMP $missingOutsideLeaf
+    New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $outsideDir 'outside.ts'), 'export const outside: number = 1;' + $nl, $utf8)
+    [IO.File]::WriteAllText((Join-Path $scopeProject 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true},"include":["src"]}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $scopeProject 'src\main.ts'), 'import { outside } from "../../../../' + $outsideLeaf + '/outside";' + $nl + 'export const v: number = outside;' + $nl, $utf8)
+    [IO.File]::WriteAllText((Join-Path $scopeMissingProject 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true},"include":["src"]}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $scopeMissingProject 'src\main.ts'), 'import { outside } from "../../../../' + $missingOutsideLeaf + '/outside";' + $nl + 'export const v: number = outside;' + $nl, $utf8)
+    $scopeWatch = $null
+    $scopeMissingWatch = $null
+    try {
+        $scopeWatch = Start-Watch $scopeProject @('--events', '2', '--debounce-ms', '50') 'scope-outside-recreate'
+        $null = Wait-Marker $scopeWatch.OutFile '=== snapshot 1 reason=initial exit=0 diagnostics=0 ==='
+        [IO.File]::Delete((Join-Path $outsideDir 'outside.ts'))
+        $null = Wait-Marker $scopeWatch.OutFile '=== snapshot 2 reason=change exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $scopeWatch.OutFile 'error TS2307:'
+        [IO.File]::WriteAllText((Join-Path $outsideDir 'outside.ts'), 'export const outside: number = 2;' + $nl, $utf8)
+        $null = Wait-Marker $scopeWatch.OutFile '=== snapshot 3 reason=change exit=0 diagnostics=0 ==='
+        Wait-WatchExit $scopeWatch 15000
+        Assert-NoStderr $scopeWatch
+        Assert-True ($scopeWatch.Process.ExitCode -eq 0) "scope-outside-recreate exit $($scopeWatch.Process.ExitCode)"
+
+        $scopeMissingWatch = Start-Watch $scopeMissingProject @('--events', '1', '--debounce-ms', '50') 'scope-outside-missing'
+        $null = Wait-Marker $scopeMissingWatch.OutFile '=== snapshot 1 reason=initial exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $scopeMissingWatch.OutFile 'error TS2307:'
+        New-Item -ItemType Directory -Force -Path $missingOutsideDir | Out-Null
+        Start-Sleep -Milliseconds 20
+        [IO.File]::WriteAllText((Join-Path $missingOutsideDir 'outside.ts'), 'export const outside: number = 3;' + $nl, $utf8)
+        $null = Wait-Marker $scopeMissingWatch.OutFile '=== snapshot 2 reason=change exit=0 diagnostics=0 ===' 20000
+        Wait-WatchExit $scopeMissingWatch 15000
+        Assert-NoStderr $scopeMissingWatch
+        Assert-True ($scopeMissingWatch.Process.ExitCode -eq 0) "scope-outside-missing exit $($scopeMissingWatch.Process.ExitCode)"
+    }
+    finally {
+        Stop-Watch $scopeMissingWatch
+        if ($null -ne $scopeMissingWatch) { $scopeMissingWatch.Process.Dispose() }
+        Stop-Watch $scopeWatch
+        if ($null -ne $scopeWatch) { $scopeWatch.Process.Dispose() }
+        Remove-Item -LiteralPath $outsideDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $missingOutsideDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Broken stdout must terminate with exit 1 and a stderr report rather than retrying output.
+    $pipeProject = Join-Path $root 'broken-pipe'
+    New-Item -ItemType Directory -Force -Path (Join-Path $pipeProject 'src') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $pipeProject 'tsconfig.json'), '{"compilerOptions":{"strict":false,"noEmit":true},"include":["src"]}', $utf8)
+    $pipeSource = Join-Path $pipeProject 'src\a.ts'
+    [IO.File]::WriteAllText($pipeSource, 'export const x: number = 1;' + $nl, $utf8)
+    $pipePsi = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet).Source)
+    foreach ($argument in @($dll, $pipeProject, '--events', '1', '--debounce-ms', '50')) {
+        [void]$pipePsi.ArgumentList.Add($argument)
+    }
+    $pipePsi.UseShellExecute = $false
+    $pipePsi.CreateNoWindow = $true
+    $pipePsi.RedirectStandardOutput = $true
+    $pipePsi.RedirectStandardError = $true
+    $pipeProcess = [Diagnostics.Process]::Start($pipePsi)
+    $pipeJob = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($pipeProcess)
+    try {
+        $pipeLines = [Collections.Generic.List[string]]::new()
+        $pipeClock = [Diagnostics.Stopwatch]::StartNew()
+        while ($pipeClock.ElapsedMilliseconds -lt 10000 -and
+               -not (($pipeLines -join "`n") -match '=== snapshot 1 reason=initial')) {
+            if ($pipeProcess.StandardOutput.Peek() -ge 0) {
+                $pipeLines.Add($pipeProcess.StandardOutput.ReadLine())
+            }
+            else {
+                Start-Sleep -Milliseconds 20
+            }
+        }
+        Assert-True (($pipeLines -join "`n") -match '=== snapshot 1 reason=initial') 'broken-pipe initial snapshot not observed'
+        $pipeProcess.StandardOutput.Dispose()
+        Start-Sleep -Milliseconds 100
+        [IO.File]::WriteAllText($pipeSource, 'export const x: number = "bad";' + $nl, $utf8)
+        Assert-True ($pipeProcess.WaitForExit(5000)) 'broken-pipe watch did not exit within 5s'
+        $pipeStderr = $pipeProcess.StandardError.ReadToEnd()
+        Assert-True ($pipeProcess.ExitCode -eq 1) "broken-pipe watch exit code $($pipeProcess.ExitCode)"
+        Assert-True ($pipeStderr -match 'tscs-watch:') "broken-pipe stderr missing report: $pipeStderr"
+    }
+    finally {
+        [void](Stop-ProcessTreeBounded -Process $pipeProcess -Job $pipeJob -TimeoutMs 5000)
+        $pipeJob = $null
+        $pipeProcess.Dispose()
+    }
+
+    # Negative package probes watch bounded external ancestors, but unrelated siblings in the
+    # project parent / scope root must not trigger rebuilds.
+    $noiseBase = Join-Path $root 'ancestor-noise'
+    $noiseProject = Join-Path $noiseBase 'project'
+    New-Item -ItemType Directory -Force -Path (Join-Path $noiseProject 'src') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $noiseProject 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmit":true},"include":["src"]}', $utf8)
+    $noiseMain = Join-Path $noiseProject 'src\main.ts'
+    [IO.File]::WriteAllText($noiseMain, 'import { x } from "missing-pkg";' + $nl + 'export const v: number = x;' + $nl, $utf8)
+    $noiseWatch = $null
+    try {
+        $noiseWatch = Start-Watch $noiseProject @('--events', '1', '--debounce-ms', '60') 'ancestor-noise'
+        $null = Wait-Marker $noiseWatch.OutFile '=== snapshot 1 reason=initial exit=2 diagnostics=1 ==='
+        $null = Wait-Marker $noiseWatch.OutFile 'error TS2307:'
+        for ($index = 0; $index -lt 16; $index++) {
+            $noiseParent = Join-Path $noiseBase ('unrelated-parent-' + $index)
+            $noiseRoot = Join-Path $root ('unrelated-root-' + $index)
+            New-Item -ItemType Directory -Force -Path $noiseParent, $noiseRoot | Out-Null
+            [IO.File]::WriteAllText((Join-Path $noiseParent 'noise.txt'), [string]$index, $utf8)
+            [IO.File]::WriteAllText((Join-Path $noiseRoot 'noise.txt'), [string]$index, $utf8)
+        }
+        Start-Sleep -Milliseconds 600
+        $noiseBefore = [regex]::Matches((Read-SharedText $noiseWatch.OutFile), '=== snapshot \d+ reason=').Count
+        Assert-True ($noiseBefore -eq 1) "unrelated ancestor siblings triggered $noiseBefore snapshots"
+        [IO.File]::WriteAllText($noiseMain, 'export const v: number = 1;' + $nl, $utf8)
+        $null = Wait-Marker $noiseWatch.OutFile '=== snapshot 2 reason=change exit=0 diagnostics=0 ==='
+        Wait-WatchExit $noiseWatch 15000
+        Assert-NoStderr $noiseWatch
+        Assert-True ($noiseWatch.Process.ExitCode -eq 0) "ancestor-noise watch exit code $($noiseWatch.Process.ExitCode)"
+        $noiseStdout = [IO.File]::ReadAllText($noiseWatch.OutFile)
+        Assert-True ([regex]::Matches($noiseStdout, '=== snapshot \d+ reason=').Count -eq 2) 'ancestor-noise published unexpected snapshots'
+    }
+    finally {
+        Stop-Watch $noiseWatch
+        if ($null -ne $noiseWatch) { $noiseWatch.Process.Dispose() }
     }
 
     # Transient sharing violation during refresh must survive, retry, and converge.
@@ -460,7 +678,7 @@ try {
     }
 
     Write-Output ("WATCH_BURST_METRICS snapshots2500={0} snapshots100k={1} peakGrowthMiB={2:N1} workingSetGrowthMiB={3:N1}" -f $burstSnapshots, $memorySnapshots, ($memoryPeakGrowth / 1MB), ($memoryWorkingSetGrowth / 1MB))
-    Write-Output 'WATCH_SMOKE_PASS changes=modify->fix->create->delete->rename->config regressions=idle0->events->external->lock->initial-race bursts=2500->large-memory'
+    Write-Output 'WATCH_SMOKE_PASS changes=modify->fix->create->delete->rename->config regressions=idle0->events->external-delete-recreate->missing-external->scope-outside->broken-pipe->ancestor-noise->lock->initial-race bursts=2500->large-memory'
 }
 finally {
     $resolved = [IO.Path]::GetFullPath($root)
