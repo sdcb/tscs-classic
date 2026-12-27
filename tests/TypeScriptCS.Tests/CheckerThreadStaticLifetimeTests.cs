@@ -262,7 +262,44 @@ public sealed class CheckerThreadStaticLifetimeTests
 
         var result = worker.Run(RunGlobalScopeCacheProbe);
         Assert.True(result.CachePopulatedBefore);
-        Assert.False(result.CachePresentAfter);
+        Assert.False(result.CacheRetainedAfter);
+        Assert.True(result.CacheContainerPresentAfter);
+        Assert.True(result.SameContainerAfter);
+        Assert.Equal(ThreadStaticFlags.Clear, worker.Run(CaptureThreadStaticFlags));
+    }
+
+    [Fact]
+    public void ClearedInstantiationKeyCacheReusesShellsAndReleasesDirectAndCompiledObjects()
+    {
+        using var worker = new DedicatedThread("tscs-checker-cache-reuse");
+
+        var probe = worker.Run(RunCacheReuseProbe);
+        Assert.True(probe.SameArrayAfterClear);
+        Assert.True(probe.SameEntryAfterClear);
+        Assert.True(probe.EmptyAfterClear);
+        Assert.True(probe.SameEntryAfterReuse);
+        Assert.True(probe.SameKeyAfterReuse);
+        Assert.True(probe.EmptyAfterSecondClear);
+        Assert.True(probe.SameArrayAcrossCheckerBoundary);
+        Assert.True(probe.EmptyAfterCheckerBoundary);
+        Assert.Equal(ThreadStaticFlags.Clear, probe.CheckerThreadStatics);
+        Assert.True(CollectAll(probe.References), FailureMessage(probe.References));
+        Assert.Equal(ThreadStaticFlags.Clear, worker.Run(CaptureThreadStaticFlags));
+    }
+
+    [Fact]
+    public void ConsecutiveGenericCompilationsReuseEmptyCacheShellsWithoutRetainingTypes()
+    {
+        using var workspace = new TemporaryWorkspace("cache-shell-generations");
+        workspace.WriteSimpleProject(GenericSource);
+        using var worker = new DedicatedThread("tscs-checker-cache-shell-generations");
+
+        var capture = worker.Run(() => CaptureCompilationGenerations(workspace.Root));
+        Assert.True(capture.SameArrayAcrossGenerations);
+        Assert.True(capture.EmptyAfterSecondCompilation);
+        Assert.Equal([0, 0], capture.DiagnosticCounts);
+        Assert.Equal([1, 1], capture.FileCounts);
+        Assert.True(CollectAll(capture.References), FailureMessage(capture.References));
         Assert.Equal(ThreadStaticFlags.Clear, worker.Run(CaptureThreadStaticFlags));
     }
 
@@ -278,6 +315,7 @@ public sealed class CheckerThreadStaticLifetimeTests
             references.Add(new WeakReference(file.Syntax));
             references.Add(new WeakReference(file.Semantics));
             references.Add(new WeakReference(file.Diagnostics));
+            AddGenericValueTypeReferences(file.Semantics.Values, references);
         }
 
         var diagnosticCodes = result.Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray();
@@ -350,16 +388,32 @@ public sealed class CheckerThreadStaticLifetimeTests
         var checker = new Checker(syntax, diagnostics);
         var model = checker.Check();
         var codes = diagnostics.Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray();
+        var references = new List<WeakReference>
+        {
+            new(checker),
+            new(source),
+            new(syntax),
+            new(model),
+            new(diagnostics),
+        };
+        AddGenericValueTypeReferences(model.Values, references);
         return new CheckerCapture(
-            [
-                new WeakReference(checker),
-                new WeakReference(source),
-                new WeakReference(syntax),
-                new WeakReference(model),
-                new WeakReference(diagnostics),
-            ],
+            references.ToArray(),
             CaptureThreadStaticFlags(),
             codes);
+    }
+
+    private static void AddGenericValueTypeReferences(
+        IReadOnlyDictionary<string, ValueSymbol> values,
+        List<WeakReference> references)
+    {
+        foreach (var name in new[] { "example", "box", "pair" })
+        {
+            if (values.TryGetValue(name, out var symbol))
+            {
+                references.Add(new WeakReference(symbol.Type));
+            }
+        }
     }
 
     private static CheckerFollowUp CheckMismatchedSourceOnThread(string sourceText)
@@ -436,12 +490,121 @@ public sealed class CheckerThreadStaticLifetimeTests
             "BuildInstantiationKey",
             BindingFlags.Static | BindingFlags.NonPublic)!;
         buildKey.Invoke(null, [new TsType[] { PrimitiveType.String }]);
-        var populatedBefore = GetInstantiationKeyCache() is not null;
+        var cacheBefore = GetInstantiationKeyCache();
+        var populatedBefore = GetInstantiationKeyCacheHasRetainedState();
         var ensure = typeof(Checker).GetMethod(
             "EnsureProgramGlobalScope",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
         ensure.Invoke(checker, null);
-        return new GlobalScopeCacheProbe(populatedBefore, GetInstantiationKeyCache() is not null);
+        var cacheAfter = GetInstantiationKeyCache();
+        return new GlobalScopeCacheProbe(
+            populatedBefore,
+            GetInstantiationKeyCacheHasRetainedState(),
+            cacheAfter is not null,
+            ReferenceEquals(cacheBefore, cacheAfter));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CacheReuseProbe RunCacheReuseProbe()
+    {
+        var direct = ExerciseDirectCacheReuse();
+        var cacheBeforeCheck = GetInstantiationKeyCache();
+        var check = CheckSourceOnThread(GenericSource);
+        var cacheAfterCheck = GetInstantiationKeyCache();
+        return new CacheReuseProbe(
+            direct.SameArrayAfterClear,
+            direct.SameEntryAfterClear,
+            direct.EmptyAfterClear,
+            direct.SameEntryAfterReuse,
+            direct.SameKeyAfterReuse,
+            direct.EmptyAfterSecondClear,
+            cacheBeforeCheck is not null && ReferenceEquals(cacheBeforeCheck, cacheAfterCheck),
+            !GetInstantiationKeyCacheHasRetainedState(),
+            check.ThreadStatics,
+            [.. direct.References, .. check.References]);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static DirectCacheReuseProbe ExerciseDirectCacheReuse()
+    {
+        var argument = new TrackedCacheType("cache-reuse-argument");
+        var arguments = new TsType[] { argument };
+        var firstKey = InvokeBuildInstantiationKey(arguments);
+        var cache = (Array)GetInstantiationKeyCache()!;
+        var slotIndex = FindCacheSlot(cache, argument);
+        Assert.True(slotIndex >= 0);
+        var entry = cache.GetValue(slotIndex)!;
+        var references = new WeakReference[]
+        {
+            new(argument),
+            new(firstKey),
+        };
+
+        InvokeClearInstantiationKeyThreadCache();
+        var sameArrayAfterClear = ReferenceEquals(cache, GetInstantiationKeyCache());
+        var sameEntryAfterClear = ReferenceEquals(entry, cache.GetValue(slotIndex));
+        var emptyAfterClear = IsInstantiationKeyCacheEntryEmpty(entry);
+
+        var secondKey = InvokeBuildInstantiationKey(arguments);
+        var sameEntryAfterReuse = ReferenceEquals(entry, cache.GetValue(slotIndex));
+        var sameKeyAfterReuse = string.Equals(firstKey, secondKey, StringComparison.Ordinal);
+
+        InvokeClearInstantiationKeyThreadCache();
+        var emptyAfterSecondClear = IsInstantiationKeyCacheEntryEmpty(entry);
+        return new DirectCacheReuseProbe(
+            sameArrayAfterClear,
+            sameEntryAfterClear,
+            emptyAfterClear,
+            sameEntryAfterReuse,
+            sameKeyAfterReuse,
+            emptyAfterSecondClear,
+            references);
+    }
+
+    private static string InvokeBuildInstantiationKey(IReadOnlyList<TsType> arguments)
+    {
+        var buildKey = typeof(TypeSymbol).GetMethod(
+            "BuildInstantiationKey",
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+        return (string)buildKey.Invoke(null, [arguments])!;
+    }
+
+    private static void InvokeClearInstantiationKeyThreadCache()
+    {
+        var clear = typeof(TypeSymbol).GetMethod(
+            "ClearInstantiationKeyThreadCache",
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+        clear.Invoke(null, null);
+    }
+
+    private static int FindCacheSlot(Array cache, TsType firstArgument)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        for (var index = 0; index < cache.Length; index++)
+        {
+            var slot = cache.GetValue(index);
+            if (slot is not null &&
+                ReferenceEquals(slot.GetType().GetField("First", flags)!.GetValue(slot), firstArgument))
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static CompilationGenerationsCapture CaptureCompilationGenerations(string directory)
+    {
+        var first = CaptureCompilation(directory);
+        var cacheAfterFirst = GetInstantiationKeyCache();
+        var second = CaptureCompilation(directory);
+        var cacheAfterSecond = GetInstantiationKeyCache();
+        return new CompilationGenerationsCapture(
+            cacheAfterFirst is not null && ReferenceEquals(cacheAfterFirst, cacheAfterSecond),
+            !GetInstantiationKeyCacheHasRetainedState(),
+            [first.DiagnosticCodes.Length, second.DiagnosticCodes.Length],
+            [first.FileCount, second.FileCount],
+            [.. first.References, .. second.References]);
     }
 
     private static Checker? GetActiveFlowChecker() =>
@@ -468,12 +631,43 @@ public sealed class CheckerThreadStaticLifetimeTests
             .GetField("t_instantiationKeyCache", BindingFlags.Static | BindingFlags.NonPublic)!
             .GetValue(null);
 
+    private static bool GetInstantiationKeyCacheHasRetainedState()
+    {
+        if (GetInstantiationKeyCache() is not Array cache)
+        {
+            return false;
+        }
+
+        foreach (var slot in cache)
+        {
+            if (slot is not null && !IsInstantiationKeyCacheEntryEmpty(slot))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsInstantiationKeyCacheEntryEmpty(object slot)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var type = slot.GetType();
+        return (int)type.GetField("Count", flags)!.GetValue(slot)! == 0 &&
+               type.GetField("First", flags)!.GetValue(slot) is null &&
+               type.GetField("Second", flags)!.GetValue(slot) is null &&
+               type.GetField("Third", flags)!.GetValue(slot) is null &&
+               type.GetField("Fourth", flags)!.GetValue(slot) is null &&
+               type.GetField("Rest", flags)!.GetValue(slot) is null &&
+               type.GetField("Key", flags)!.GetValue(slot) is null;
+    }
+
     private static ThreadStaticFlags CaptureThreadStaticFlags() => new(
         GetActiveFlowChecker() is not null,
         GetCheckerThreadStatic("t_lastConstructedFlowResult") is not null,
         GetCheckerThreadStatic("t_pendingForIncrementorFlowResult") is not null,
         GetLastStrictFunctionTypesContext() is not null,
-        GetInstantiationKeyCache() is not null);
+        GetInstantiationKeyCacheHasRetainedState());
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool CollectAll(WeakReference[] references)
@@ -528,14 +722,49 @@ public sealed class CheckerThreadStaticLifetimeTests
 
     private sealed record GlobalScopeCacheProbe(
         bool CachePopulatedBefore,
-        bool CachePresentAfter);
+        bool CacheRetainedAfter,
+        bool CacheContainerPresentAfter,
+        bool SameContainerAfter);
+
+    private sealed record CacheReuseProbe(
+        bool SameArrayAfterClear,
+        bool SameEntryAfterClear,
+        bool EmptyAfterClear,
+        bool SameEntryAfterReuse,
+        bool SameKeyAfterReuse,
+        bool EmptyAfterSecondClear,
+        bool SameArrayAcrossCheckerBoundary,
+        bool EmptyAfterCheckerBoundary,
+        ThreadStaticFlags CheckerThreadStatics,
+        WeakReference[] References);
+
+    private sealed record DirectCacheReuseProbe(
+        bool SameArrayAfterClear,
+        bool SameEntryAfterClear,
+        bool EmptyAfterClear,
+        bool SameEntryAfterReuse,
+        bool SameKeyAfterReuse,
+        bool EmptyAfterSecondClear,
+        WeakReference[] References);
+
+    private sealed record CompilationGenerationsCapture(
+        bool SameArrayAcrossGenerations,
+        bool EmptyAfterSecondCompilation,
+        int[] DiagnosticCounts,
+        int[] FileCounts,
+        WeakReference[] References);
+
+    private sealed class TrackedCacheType(string name) : TsType
+    {
+        public override string DisplayName { get; } = name;
+    }
 
     private readonly record struct ThreadStaticFlags(
         bool ActiveFlowChecker,
         bool LastConstructedFlowResult,
         bool PendingForIncrementorFlowResult,
         bool StrictFunctionTypesContext,
-        bool InstantiationKeyCache)
+        bool InstantiationKeyCacheRetainsReferences)
     {
         public static ThreadStaticFlags Clear { get; } = new(false, false, false, false, false);
     }

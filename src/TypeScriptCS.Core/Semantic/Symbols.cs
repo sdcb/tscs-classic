@@ -39,15 +39,40 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         public TsType? Third;
         public TsType? Fourth;
         public TsType[]? Rest;
-        public string Key = string.Empty;
+        public string? Key;
     }
 
     [ThreadStatic]
     private static InstantiationKeyCacheEntry[]? t_instantiationKeyCache;
 
     // The cache only avoids rebuilding deterministic key strings. Clearing it at semantic
-    // boundaries releases the strong TsType arguments that otherwise retain old graphs.
-    internal static void ClearInstantiationKeyThreadCache() => t_instantiationKeyCache = null;
+    // boundaries releases every strong semantic reference while retaining the fixed-size
+    // array and entry shells for reuse on the same thread.
+    internal static void ClearInstantiationKeyThreadCache()
+    {
+        var cache = t_instantiationKeyCache;
+        if (cache is null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < cache.Length; i++)
+        {
+            var slot = cache[i];
+            if (slot is null)
+            {
+                continue;
+            }
+
+            slot.Count = 0;
+            slot.First = null;
+            slot.Second = null;
+            slot.Third = null;
+            slot.Fourth = null;
+            slot.Rest = null;
+            slot.Key = null;
+        }
+    }
 
     internal static string BuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
@@ -67,7 +92,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
 
         var slotIndex = (int)(hash & (InstantiationKeyCacheSize - 1));
         var slot = cache[slotIndex] ??= new InstantiationKeyCacheEntry();
-        if (slot.Count == arguments.Count && MatchesCachedArguments(slot, arguments))
+        if (slot.Count == arguments.Count && slot.Key is not null && MatchesCachedArguments(slot, arguments))
         {
             return slot.Key;
         }
