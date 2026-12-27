@@ -14,7 +14,8 @@ param(
     [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
     [switch]$Force,
     [switch]$FailOnDifference,
-    [int]$TimeoutSeconds = 90
+    [int]$TimeoutSeconds = 90,
+    [int]$MaxWorkingSetMiB = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1194,7 +1195,7 @@ function Compare-DiagnosticSets($OracleDiagnostics, $CandidateDiagnostics) {
     }
 }
 
-function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName, [int]$TimeoutSeconds) {
+function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName, [int]$TimeoutSeconds, [int]$MaxWorkingSetMiB) {
     $emitDirectory = Join-Path $WorkDirectory 'out'
     if ($VariantName -eq 'emit') {
         Remove-ArtifactDirectory $emitDirectory
@@ -1222,6 +1223,8 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $peakWorkingSet = 0L
         $timedOut = $false
+        $memoryLimitExceeded = $false
+        $memoryLimitBytes = if ($MaxWorkingSetMiB -gt 0) { [int64]$MaxWorkingSetMiB * 1MB } else { 0L }
         while (-not $process.HasExited) {
             try {
                 $process.Refresh()
@@ -1230,6 +1233,12 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
                 }
             }
             catch {
+            }
+
+            if ($memoryLimitBytes -gt 0 -and $process.WorkingSet64 -ge $memoryLimitBytes) {
+                $memoryLimitExceeded = $true
+                try { $process.Kill($true) } catch { }
+                break
             }
 
             if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
@@ -1259,6 +1268,7 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
         return [ordered]@{
             exitCode = $process.ExitCode
             timedOut = $timedOut
+            memoryLimitExceeded = $memoryLimitExceeded
             elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
             cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
             peakWorkingSetBytes = $peakWorkingSet
@@ -1371,14 +1381,14 @@ function Run-FrozenProjects {
         New-Item -ItemType Directory -Force -Path $projectOutput | Out-Null
 
         Write-Output "[RUN ] $($project.id) $Variant oracle..."
-        $oracleRun = Invoke-Compiler $Oracle $work $Variant $TimeoutSeconds
+        $oracleRun = Invoke-Compiler $Oracle $work $Variant $TimeoutSeconds $MaxWorkingSetMiB
         Copy-EmittedTree $work (Join-Path $projectOutput 'oracle-out')
         if ($Variant -eq 'emit') {
             Remove-ArtifactDirectory (Join-Path $work 'out')
         }
 
         Write-Output "[RUN ] $($project.id) $Variant candidate..."
-        $candidateRun = Invoke-Compiler $Candidate $work $Variant $TimeoutSeconds
+        $candidateRun = Invoke-Compiler $Candidate $work $Variant $TimeoutSeconds $MaxWorkingSetMiB
         Copy-EmittedTree $work (Join-Path $projectOutput 'candidate-out')
 
         [IO.File]::WriteAllText((Join-Path $projectOutput 'oracle.stdout.txt'), $oracleRun.stdout, $utf8NoBom)
@@ -1398,6 +1408,7 @@ function Run-FrozenProjects {
         }
 
         $pass = (-not $oracleRun.timedOut) -and (-not $candidateRun.timedOut) -and
+                (-not $oracleRun.memoryLimitExceeded) -and (-not $candidateRun.memoryLimitExceeded) -and
                 ($oracleRun.exitCode -eq $candidateRun.exitCode) -and
                 $diagnosticComparison.match -and $stderrMatch -and $artifactComparison.match
         $result = [ordered]@{
@@ -1414,6 +1425,7 @@ function Run-FrozenProjects {
             oracle = [ordered]@{
                 exitCode = $oracleRun.exitCode
                 timedOut = $oracleRun.timedOut
+                memoryLimitExceeded = $oracleRun.memoryLimitExceeded
                 elapsedMs = $oracleRun.elapsedMs
                 cpuMs = $oracleRun.cpuMs
                 peakWorkingSetBytes = $oracleRun.peakWorkingSetBytes
@@ -1426,6 +1438,7 @@ function Run-FrozenProjects {
             candidate = [ordered]@{
                 exitCode = $candidateRun.exitCode
                 timedOut = $candidateRun.timedOut
+                memoryLimitExceeded = $candidateRun.memoryLimitExceeded
                 elapsedMs = $candidateRun.elapsedMs
                 cpuMs = $candidateRun.cpuMs
                 peakWorkingSetBytes = $candidateRun.peakWorkingSetBytes
@@ -1440,6 +1453,8 @@ function Run-FrozenProjects {
                 stderrMatch = $stderrMatch
                 oracleTimedOut = $oracleRun.timedOut
                 candidateTimedOut = $candidateRun.timedOut
+                oracleMemoryLimitExceeded = $oracleRun.memoryLimitExceeded
+                candidateMemoryLimitExceeded = $candidateRun.memoryLimitExceeded
                 diagnostics = $diagnosticComparison
                 artifacts = $artifactComparison
             }
