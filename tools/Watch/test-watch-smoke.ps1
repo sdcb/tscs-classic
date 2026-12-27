@@ -396,14 +396,76 @@ function Write-SharedUtf8([string]$Path, [string]$Content) {
 function Start-Watch([string]$ProjectPath, [string[]]$WatchArguments, [string]$Name) {
     $outFile = Join-Path $logs ($Name + '.stdout.txt')
     $errFile = Join-Path $logs ($Name + '.stderr.txt')
-    $arguments = @($dll, $ProjectPath) + $WatchArguments
-    $process = Start-Process -FilePath 'dotnet' -ArgumentList $arguments -RedirectStandardOutput $outFile -RedirectStandardError $errFile -WindowStyle Hidden -PassThru
+    $startInfo = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet -ErrorAction Stop).Source)
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($argument in @($dll, $ProjectPath) + $WatchArguments) {
+        [void]$startInfo.ArgumentList.Add([string]$argument)
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        $started = $process.Start()
+    }
+    catch {
+        $process.Dispose()
+        throw
+    }
+    if (-not $started) {
+        $process.Dispose()
+        throw "Failed to start watch process for '$Name'."
+    }
     $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $outStream = $null
+    $errStream = $null
+    try {
+        $outStream = [IO.FileStream]::new($outFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, $share, 1)
+        $errStream = [IO.FileStream]::new($errFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, $share, 1)
+        $outputPumps = @(
+            $process.StandardOutput.BaseStream.CopyToAsync($outStream)
+            $process.StandardError.BaseStream.CopyToAsync($errStream)
+        )
+    }
+    catch {
+        [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+        if ($null -ne $outStream) { $outStream.Dispose() }
+        if ($null -ne $errStream) { $errStream.Dispose() }
+        $process.Dispose()
+        throw
+    }
     return [pscustomobject]@{
         Process = $process
         Job = $job
         OutFile = $outFile
         ErrFile = $errFile
+        OutputPumps = $outputPumps
+        OutputStreams = @($outStream, $errStream)
+    }
+}
+
+function Wait-WatchOutput($Watch, [int]$TimeoutMs = 5000) {
+    if ($null -eq $Watch -or $null -eq $Watch.OutputPumps) { return }
+    $pumps = @($Watch.OutputPumps)
+    $streams = @($Watch.OutputStreams)
+    $Watch.OutputPumps = $null
+    $Watch.OutputStreams = $null
+    foreach ($pump in $pumps) {
+        if ($null -ne $pump) {
+            try { [void]$pump.Wait($TimeoutMs) } catch { }
+        }
+    }
+    foreach ($stream in $streams) {
+        if ($null -ne $stream) {
+            try { $stream.Flush() } catch { }
+            try { $stream.Dispose() } catch { }
+        }
+    }
+    if ($null -ne $Watch.Process) {
+        try { $Watch.Process.StandardOutput.Dispose() } catch { }
+        try { $Watch.Process.StandardError.Dispose() } catch { }
     }
 }
 
@@ -411,12 +473,14 @@ function Stop-Watch($Watch) {
     if ($null -eq $Watch) { return }
     [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
     $Watch.Job = $null
+    Wait-WatchOutput $Watch
 }
 
 function Wait-WatchExit($Watch, [int]$TimeoutMs = 15000) {
     if (-not $Watch.Process.WaitForExit($TimeoutMs)) {
         throw "watch process did not exit within $TimeoutMs ms"
     }
+    Wait-WatchOutput $Watch
 }
 
 function Assert-NoStderr($Watch) {
