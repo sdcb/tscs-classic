@@ -10896,10 +10896,14 @@ public sealed class TypeResolver
             _currentTypeReferenceSpan == referenceSpan &&
             _currentTypeReferenceNameSpan is { } referenceNameSpan)
         {
-            var aliasIdentity = originalSymbol is ImportedTypeSymbol imported &&
-                !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal)
-                ? originalSymbol
-                : symbol;
+            var imported = originalSymbol as ImportedTypeSymbol;
+            var importsPublicAlias = imported is not null &&
+                ModuleBinder.IsNonIdentityPublicExportAlias(imported.Target, imported.ExportName);
+            var aliasIdentity = imported is not null &&
+                (importsPublicAlias ||
+                 !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal))
+                    ? originalSymbol
+                    : symbol;
             QueryRecorder.RecordType(
                 _source,
                 referenceNameSpan,
@@ -10909,7 +10913,8 @@ public sealed class TypeResolver
                 isTopLevel: false,
                 isCompletionVisible: false,
                 typeDefinitionSymbol: symbol,
-                definitionTargetSymbol: ReferenceEquals(aliasIdentity, symbol) ? null : symbol);
+                definitionTargetSymbol: ReferenceEquals(aliasIdentity, symbol) ? null : symbol,
+                markUnsupported: importsPublicAlias);
         }
 
         var typeParameters = symbol switch

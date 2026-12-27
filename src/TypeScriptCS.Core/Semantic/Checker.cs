@@ -133,6 +133,8 @@ public sealed partial class Checker
     private readonly ModuleLinkContext? _linkContext;
     private readonly BundledLibraryLoader? _libraries;
     private readonly SemanticQueryRecorder? _queryRecorder;
+    private readonly HashSet<ValueSymbol> _jsDocTypedQueryParameters =
+        new(ReferenceEqualityComparer.Instance);
     private TsType _currentReturnType = PrimitiveType.Any;
     private TsType? _currentAsyncReturnType;
     private TsType? _currentAsyncReturnExpressionContext;
@@ -3862,7 +3864,11 @@ public sealed partial class Checker
                     functionScope,
                     functionFlow,
                     hasExplicitTypeAnnotation: parameterSyntax.Type is not null,
-                    includeHoverText: true);
+                    includeHoverText: true,
+                    suppressHoverText: IsJsDocTypedParameter(
+                        declaration.Span,
+                        declaration.Parameters,
+                        i + runtimeParameterOffset));
                 if (parameterSyntax.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -7781,11 +7787,16 @@ public sealed partial class Checker
 
     private void RecordTopLevelMemberDeclarations()
     {
-        if (_queryRecorder is null)
+        var path = _sourceFile.Source.FilePath;
+        if (_queryRecorder is null ||
+            string.IsNullOrEmpty(path) ||
+            path.StartsWith("<bundled>/", StringComparison.Ordinal))
         {
             return;
         }
 
+        var overrideCache = new Dictionary<TypeSymbol, HashSet<string>?>(
+            ReferenceEqualityComparer.Instance);
         foreach (var symbol in _types.Values)
         {
             if (symbol is not (ClassSymbol or InterfaceSymbol) ||
@@ -7794,13 +7805,35 @@ public sealed partial class Checker
                 continue;
             }
 
+            var overrideMemberNames = CollectQueryOverrideMemberNames(symbol, overrideCache);
+            var ownMemberDeclarations = overrideMemberNames is null
+                ? null
+                : CollectOwnQueryMemberDeclarations(symbol);
+
             foreach (var property in objectType.Properties)
             {
+                var isOverridePath = overrideMemberNames?.Contains(property.Name) == true;
+                if (isOverridePath)
+                {
+                    // Mark the owner key even when the declaration lives in another file;
+                    // references and rename from an importing file use that same owner key.
+                    _queryRecorder.MarkMemberUnsupported(symbol, property.Name);
+                }
+
                 if (property.NameSpan is not { Length: > 0 } nameSpan ||
                     property.Declaration is null ||
                     !ReferenceEquals(property.Declaration.Source, _sourceFile.Source))
                 {
                     continue;
+                }
+
+                if (isOverridePath &&
+                    ownMemberDeclarations!.Contains(property.Declaration))
+                {
+                    MarkQueryBaseOwnersUnsupported(
+                        symbol,
+                        property.Name,
+                        new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance));
                 }
 
                 _queryRecorder.RecordMember(
@@ -7812,7 +7845,269 @@ public sealed partial class Checker
                     SemanticQueryFactKind.Declaration,
                     property.IsMethod || TypeRelations.Materialize(property.Type) is FunctionType
                         ? CompletionItemKind.Method
-                        : CompletionItemKind.Property);
+                        : CompletionItemKind.Property,
+                    markUnsupported: isOverridePath);
+            }
+        }
+    }
+
+    private static HashSet<SyntaxNode> CollectOwnQueryMemberDeclarations(TypeSymbol symbol)
+    {
+        var declarations = new HashSet<SyntaxNode>();
+        switch (symbol)
+        {
+            case InterfaceSymbol interfaceSymbol:
+                foreach (var item in interfaceSymbol.AllDeclarations)
+                {
+                    foreach (var member in item.Declaration.Members)
+                    {
+                        declarations.Add(member);
+                    }
+                }
+
+                break;
+            case ClassSymbol classSymbol:
+                foreach (var member in classSymbol.Declaration.Members)
+                {
+                    declarations.Add(member);
+                    if (member is ConstructorDeclarationSyntax constructor)
+                    {
+                        foreach (var parameter in constructor.Parameters)
+                        {
+                            if ((parameter.Modifiers &
+                                (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
+                            {
+                                declarations.Add(parameter);
+                            }
+                        }
+                    }
+                }
+
+                foreach (var merged in classSymbol.MergedInterfaceDeclarations)
+                {
+                    foreach (var member in merged.Members)
+                    {
+                        declarations.Add(member);
+                    }
+                }
+
+                break;
+        }
+
+        return declarations;
+    }
+
+    private static HashSet<string> CollectOwnQueryMemberNames(TypeSymbol symbol)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (TypeRelations.Materialize(symbol.Type) is not ObjectType objectType)
+        {
+            return names;
+        }
+
+        var ownDeclarations = CollectOwnQueryMemberDeclarations(symbol);
+        foreach (var property in objectType.Properties)
+        {
+            if (property.Declaration is not null && ownDeclarations.Contains(property.Declaration))
+            {
+                names.Add(property.Name);
+            }
+        }
+
+        return names;
+    }
+
+    private static List<TsType> ResolveQueryBaseTypes(TypeSymbol symbol)
+    {
+        var baseTypes = new List<TsType>();
+        switch (symbol)
+        {
+            case InterfaceSymbol interfaceSymbol:
+                foreach (var item in interfaceSymbol.AllDeclarations)
+                {
+                    if (item.Declaration.Extends.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var resolver = item.Resolver;
+                    var environment = resolver.CreateTypeArgumentMap(item.Declaration.TypeParameters);
+                    foreach (var extended in item.Declaration.Extends)
+                    {
+                        baseTypes.Add(resolver.ResolveInterfaceHeritageType(item.Declaration, extended, environment));
+                    }
+                }
+
+                break;
+            case ClassSymbol classSymbol:
+                if (classSymbol.Declaration.HeritageClauses.Count == 0)
+                {
+                    break;
+                }
+
+                var classResolver = classSymbol.Resolver;
+                var classEnvironment = classResolver.CreateTypeArgumentMap(classSymbol.Declaration.TypeParameters);
+                foreach (var clause in classSymbol.Declaration.HeritageClauses)
+                {
+                    foreach (var heritage in clause.Types)
+                    {
+                        TsType? baseType = clause.Token switch
+                        {
+                            SyntaxKind.ExtendsKeyword => classResolver.ResolveClassHeritageType(heritage, classEnvironment),
+                            SyntaxKind.ImplementsKeyword => classResolver.ResolveImplementedInterfaceType(heritage, classEnvironment),
+                            _ => null,
+                        };
+                        if (baseType is not null)
+                        {
+                            baseTypes.Add(baseType);
+                        }
+                    }
+                }
+
+                break;
+        }
+
+        return baseTypes;
+    }
+
+    private static void CollectQueryBaseMemberNames(
+        TsType rawType,
+        HashSet<string> names,
+        int depth)
+    {
+        if (depth >= 16)
+        {
+            return;
+        }
+
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType objectType:
+                foreach (var property in objectType.Properties)
+                {
+                    names.Add(property.Name);
+                }
+
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectQueryBaseMemberNames(member, names, depth + 1);
+                }
+
+                break;
+            case ArrayType:
+                names.Add("length");
+                break;
+        }
+    }
+
+    private static IEnumerable<TypeSymbol> EnumerateQueryBaseOwners(TsType rawType, int depth = 0)
+    {
+        if (depth >= 16)
+        {
+            yield break;
+        }
+
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType { GenericSymbol: TypeSymbol genericOwner }
+                when genericOwner is ClassSymbol or InterfaceSymbol:
+                yield return genericOwner;
+                break;
+            case NamedObjectReference { Target.GenericSymbol: TypeSymbol namedOwner }
+                when namedOwner is ClassSymbol or InterfaceSymbol:
+                yield return namedOwner;
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    foreach (var owner in EnumerateQueryBaseOwners(member, depth + 1))
+                    {
+                        yield return owner;
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static HashSet<string>? CollectQueryOverrideMemberNames(
+        TypeSymbol symbol,
+        Dictionary<TypeSymbol, HashSet<string>?> cache,
+        HashSet<TypeSymbol>? active = null)
+    {
+        if (cache.TryGetValue(symbol, out var cached))
+        {
+            return cached;
+        }
+
+        active ??= new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(symbol))
+        {
+            return null;
+        }
+
+        try
+        {
+            HashSet<string>? overrides = null;
+            var ownNames = CollectOwnQueryMemberNames(symbol);
+            foreach (var baseType in ResolveQueryBaseTypes(symbol))
+            {
+                var baseNames = new HashSet<string>(StringComparer.Ordinal);
+                CollectQueryBaseMemberNames(baseType, baseNames, depth: 0);
+                foreach (var ownName in ownNames)
+                {
+                    if (baseNames.Contains(ownName))
+                    {
+                        overrides ??= new HashSet<string>(StringComparer.Ordinal);
+                        overrides.Add(ownName);
+                    }
+                }
+
+                foreach (var baseOwner in EnumerateQueryBaseOwners(baseType))
+                {
+                    var inheritedOverrides = CollectQueryOverrideMemberNames(
+                        baseOwner,
+                        cache,
+                        active);
+                    if (inheritedOverrides is not null)
+                    {
+                        overrides ??= new HashSet<string>(StringComparer.Ordinal);
+                        overrides.UnionWith(inheritedOverrides);
+                    }
+                }
+            }
+
+            cache[symbol] = overrides;
+            return overrides;
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
+    }
+
+    private void MarkQueryBaseOwnersUnsupported(
+        TypeSymbol symbol,
+        string memberName,
+        HashSet<TypeSymbol> visited)
+    {
+        if (_queryRecorder is null || !visited.Add(symbol))
+        {
+            return;
+        }
+
+        foreach (var baseType in ResolveQueryBaseTypes(symbol))
+        {
+            foreach (var baseOwner in EnumerateQueryBaseOwners(baseType))
+            {
+                if (TypeRelations.Materialize(baseOwner.Type) is ObjectType baseObject &&
+                    baseObject.Properties.Any(property => property.Name == memberName))
+                {
+                    _queryRecorder.MarkMemberUnsupported(baseOwner, memberName);
+                    MarkQueryBaseOwnersUnsupported(baseOwner, memberName, visited);
+                }
             }
         }
     }
@@ -7980,12 +8275,38 @@ public sealed partial class Checker
                     foreach (var specifier in import.NamedImports)
                     {
                         var localName = specifier.LocalName;
+                        var importsPublicAlias =
+                            _values.TryGetValue(localName.Value, out var rawValue) &&
+                            rawValue is ImportedValueSymbol importedValue &&
+                            ModuleBinder.IsNonIdentityPublicExportAlias(importedValue.Target, importedValue.ExportName) ||
+                            _types.TryGetValue(localName.Value, out var rawType) &&
+                            rawType is ImportedTypeSymbol importedType &&
+                            ModuleBinder.IsNonIdentityPublicExportAlias(importedType.Target, importedType.ExportName);
                         RecordQueryOccurrence(
                             localName.Span,
                             localName.Value,
                             localName.Value,
                             isTypeOnly: import.IsTypeOnly || specifier.IsTypeOnly,
                             includeCompletion: true);
+                        if (importsPublicAlias &&
+                            specifier.ImportedName is IdentifierNameSyntax importedName &&
+                            importedName.Span != localName.Span)
+                        {
+                            _queryRecorder.RecordUnsupportedOccurrence(
+                                _sourceFile.Source,
+                                importedName.Span,
+                                importedName.Value,
+                                CompletionItemKind.Variable,
+                                SemanticQueryFactKind.Reference);
+                        }
+                        else if (specifier.ImportedName is IdentifierNameSyntax aliasedImportedName &&
+                                 aliasedImportedName.Span != localName.Span)
+                        {
+                            RecordImportedNameOccurrence(
+                                aliasedImportedName,
+                                localName.Value,
+                                isTypeOnly: import.IsTypeOnly || specifier.IsTypeOnly);
+                        }
                     }
 
                     break;
@@ -8016,6 +8337,10 @@ public sealed partial class Checker
                             continue;
                         }
 
+                        var exportedName = specifier.ExportedName as IdentifierNameSyntax;
+                        var isPublicAlias = exportedName is not null &&
+                            !string.Equals(localName.Value, exportedName.Value, StringComparison.Ordinal);
+
                         RecordQueryOccurrence(
                             localName.Span,
                             localName.Value,
@@ -8026,9 +8351,74 @@ public sealed partial class Checker
                         // `export { local as publicAlias }` gives the exported alias its
                         // own public identity. Do not attach the alias token to the local
                         // symbol: local references/rename must leave `publicAlias` intact.
+                        if (isPublicAlias)
+                        {
+                            _queryRecorder.RecordUnsupportedOccurrence(
+                                _sourceFile.Source,
+                                exportedName!.Span,
+                                exportedName.Value,
+                                CompletionItemKind.Variable);
+                        }
                     }
 
                     break;
+            }
+        }
+    }
+
+    private void RecordImportedNameOccurrence(
+        IdentifierNameSyntax importedName,
+        string localName,
+        bool isTypeOnly)
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        if (!isTypeOnly &&
+            _values.TryGetValue(localName, out var rawValue) &&
+            rawValue is ImportedValueSymbol importedValue &&
+            _linkContext is not null)
+        {
+            var resolution = _linkContext.ResolveImportedValue(importedValue);
+            if ((resolution.Status == ValueResolutionStatus.Found ||
+                 resolution.Status == ValueResolutionStatus.SyntheticDefault) &&
+                resolution.Symbol is not null &&
+                resolution.Symbol.Type is not ErrorType)
+            {
+                var target = ResolveCanonicalQuerySymbol(resolution.Symbol);
+                RecordQueryValue(
+                    importedName.Span,
+                    importedName.Value,
+                    target,
+                    target.Type,
+                    SemanticQueryFactKind.Reference,
+                    isTopLevel: true,
+                    isCompletionVisible: false,
+                    includeHoverText: false,
+                    typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(target.Type, target));
+                return;
+            }
+        }
+
+        if (_types.TryGetValue(localName, out var rawType) &&
+            rawType is ImportedTypeSymbol importedType)
+        {
+            var target = ResolveCanonicalQueryTypeSymbol(importedType);
+            if (target is not ErrorTypeSymbol &&
+                target is not AnyTypeSymbol &&
+                !ReferenceEquals(target, importedType))
+            {
+                _queryRecorder.RecordType(
+                    _sourceFile.Source,
+                    importedName.Span,
+                    importedName.Value,
+                    target,
+                    SemanticQueryFactKind.Reference,
+                    isTopLevel: true,
+                    isCompletionVisible: false,
+                    typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(target));
             }
         }
     }
@@ -8039,7 +8429,8 @@ public sealed partial class Checker
         string lookupName,
         bool isTypeOnly,
         bool includeCompletion,
-        SemanticQueryFactKind kind = SemanticQueryFactKind.ImportOccurrence)
+        SemanticQueryFactKind kind = SemanticQueryFactKind.ImportOccurrence,
+        bool markUnsupported = false)
     {
         if (_queryRecorder is null)
         {
@@ -8048,15 +8439,20 @@ public sealed partial class Checker
 
         TypeSymbol? typeSymbol = null;
         TypeSymbol? typeIdentitySymbol = null;
+        var typeIsPublicAlias = false;
         if (_types.TryGetValue(lookupName, out var rawType) &&
             rawType is not ErrorTypeSymbol &&
             rawType is not AnyTypeSymbol)
         {
             typeSymbol = ResolveCanonicalQueryTypeSymbol(rawType);
-            typeIdentitySymbol = rawType is ImportedTypeSymbol importedType &&
-                !string.Equals(importedType.Name, importedType.ExportName, StringComparison.Ordinal)
-                ? importedType
-                : typeSymbol;
+            var importedType = rawType as ImportedTypeSymbol;
+            typeIsPublicAlias = importedType is not null &&
+                ModuleBinder.IsNonIdentityPublicExportAlias(importedType.Target, importedType.ExportName);
+            typeIdentitySymbol = importedType is not null &&
+                (typeIsPublicAlias ||
+                 !string.Equals(importedType.Name, importedType.ExportName, StringComparison.Ordinal))
+                    ? importedType
+                    : typeSymbol;
         }
 
         ValueSymbol? valueSymbol = null;
@@ -8096,7 +8492,8 @@ public sealed partial class Checker
                 includeHoverText: false,
                 typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(
                     ResolveCanonicalQuerySymbol(valueSymbol).Type,
-                    ResolveCanonicalQuerySymbol(valueSymbol)));
+                    ResolveCanonicalQuerySymbol(valueSymbol)),
+                markUnsupported: markUnsupported);
             return;
         }
 
@@ -8111,7 +8508,8 @@ public sealed partial class Checker
                 isTopLevel: true,
                 isCompletionVisible: includeCompletion,
                 typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(typeSymbol),
-                definitionTargetSymbol: ReferenceEquals(typeIdentitySymbol, typeSymbol) ? null : typeSymbol);
+                definitionTargetSymbol: ReferenceEquals(typeIdentitySymbol, typeSymbol) ? null : typeSymbol,
+                markUnsupported: markUnsupported || typeIsPublicAlias);
         }
     }
 
@@ -8125,7 +8523,9 @@ public sealed partial class Checker
         bool isCompletionVisible,
         bool includeHoverText = true,
         CompletionItemKind? symbolKindOverride = null,
-        TypeSymbol? typeSymbolOverride = null)
+        TypeSymbol? typeSymbolOverride = null,
+        bool markUnsupported = false,
+        bool suppressHoverText = false)
     {
         if (_queryRecorder is null || type is ErrorType)
         {
@@ -8133,8 +8533,12 @@ public sealed partial class Checker
         }
 
         var canonicalSymbol = ResolveCanonicalQuerySymbol(symbol);
-        var distinctAlias = symbol is ImportedValueSymbol imported &&
-            !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+        var imported = symbol as ImportedValueSymbol;
+        var importsPublicAlias = imported is not null &&
+            ModuleBinder.IsNonIdentityPublicExportAlias(imported.Target, imported.ExportName);
+        var distinctAlias = imported is not null &&
+            (importsPublicAlias ||
+             !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal));
         var identitySymbol = distinctAlias ? symbol : canonicalSymbol;
         var definitionTargetSymbol = distinctAlias && !ReferenceEquals(canonicalSymbol, symbol)
             ? canonicalSymbol
@@ -8145,6 +8549,26 @@ public sealed partial class Checker
             SemanticQueryRecorder.GetValueSymbolKind(canonicalSymbol, isFunction);
         var typeDefinitionSymbol = typeSymbolOverride ??
             ResolveQueryTypeDefinitionSymbol(effectiveType, canonicalSymbol);
+
+        string? hoverTextOverride = null;
+        var suppressHover =
+            suppressHoverText ||
+            _jsDocTypedQueryParameters.Contains(canonicalSymbol) ||
+            _jsDocTypedQueryParameters.Contains(identitySymbol);
+        if (includeHoverText)
+        {
+            if (identitySymbol is NamespaceValueSymbol namespaceSymbol &&
+                TryFormatNamespaceImportHover(namespaceSymbol, displayName, out var namespaceHover))
+            {
+                hoverTextOverride = namespaceHover;
+            }
+            else if (identitySymbol is NamespaceValueSymbol &&
+                     TypeRelations.Materialize(effectiveType) is ModuleNamespaceType)
+            {
+                suppressHover = true;
+            }
+        }
+
         _queryRecorder.RecordValue(
             _sourceFile.Source,
             span,
@@ -8158,7 +8582,261 @@ public sealed partial class Checker
             isCompletionVisible,
             includeHoverText,
             typeDefinitionSymbol,
-            definitionTargetSymbol);
+            definitionTargetSymbol,
+            hoverTextOverride,
+            suppressHover,
+            markUnsupported || importsPublicAlias);
+    }
+
+    private bool TryFormatNamespaceImportHover(
+        NamespaceValueSymbol symbol,
+        string displayName,
+        out string text)
+    {
+        foreach (var statement in _sourceFile.Statements)
+        {
+            if (statement is ImportEqualsDeclarationSyntax importEquals &&
+                importEquals.Name.Span == symbol.Span &&
+                importEquals.ModuleReference is ExternalModuleReferenceSyntax
+                {
+                    Expression: LiteralExpressionSyntax literal,
+                })
+            {
+                text = $"import {displayName} = require({literal.Text})";
+                return true;
+            }
+
+            if (statement is ImportDeclarationSyntax import &&
+                import.NamespaceImport is { } namespaceImport &&
+                namespaceImport.Span == symbol.Span)
+            {
+                text = $"import {displayName}";
+                return true;
+            }
+        }
+
+        text = string.Empty;
+        return false;
+    }
+
+    private bool IsJsDocTypedParameter(
+        TextSpan functionSpan,
+        IReadOnlyList<ParameterSyntax> parameters,
+        int parameterIndex)
+    {
+        if (!IsJavaScriptSourcePath(_sourceFile.Source.FilePath) ||
+            parameterIndex < 0 ||
+            parameterIndex >= parameters.Count ||
+            !TryGetPrecedingJsDocComment(_sourceFile.Source, functionSpan.Start, out var comment))
+        {
+            return false;
+        }
+
+        var tags = ParseJsDocParamTags(comment);
+        if (tags.Count == 0)
+        {
+            return false;
+        }
+
+        var parameter = parameters[parameterIndex];
+        if (parameter.Name is IdentifierNameSyntax identifier)
+        {
+            foreach (var tag in tags)
+            {
+                if (string.Equals(tag.Name, identifier.Value, StringComparison.Ordinal))
+                {
+                    return tag.IsTyped;
+                }
+            }
+
+            return false;
+        }
+
+        // Destructured parameters have no outer identifier to match. JSDoc conventionally
+        // names the outer value (for example `@param {{x: string}} opts`) and lists tags in
+        // parameter order, so bind the tag by position and propagate suppression to all leaves.
+        return parameterIndex < tags.Count && tags[parameterIndex].IsTyped;
+    }
+
+    private static bool IsJavaScriptSourcePath(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".js", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".jsx", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".mjs", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".cjs", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryGetPrecedingJsDocComment(
+        SourceText source,
+        int functionStart,
+        out string comment)
+    {
+        const int SearchWindow = 16 * 1024;
+        var bytes = source.Bytes;
+        comment = string.Empty;
+        var limit = Math.Clamp(functionStart, 0, bytes.Length);
+        var searchStart = Math.Max(0, limit - SearchWindow);
+        var close = -1;
+        for (var index = limit - 2; index >= searchStart; index--)
+        {
+            if (bytes[index] == (byte)'*' && bytes[index + 1] == (byte)'/')
+            {
+                close = index;
+                break;
+            }
+
+            if (bytes[index] is (byte)';' or (byte)'{' or (byte)'}')
+            {
+                return false;
+            }
+        }
+
+        if (close < 0)
+        {
+            comment = string.Empty;
+            return false;
+        }
+
+        var newlineCount = 0;
+        for (var index = close + 2; index < limit; index++)
+        {
+            if (bytes[index] == (byte)'\n')
+            {
+                newlineCount++;
+                if (newlineCount > 1)
+                {
+                    comment = string.Empty;
+                    return false;
+                }
+            }
+        }
+
+        var openSearchStart = Math.Max(0, close - SearchWindow);
+        var open = -1;
+        for (var index = close - 3; index >= openSearchStart; index--)
+        {
+            if (bytes[index] == (byte)'/' &&
+                bytes[index + 1] == (byte)'*' &&
+                bytes[index + 2] == (byte)'*')
+            {
+                open = index;
+                break;
+            }
+        }
+
+        if (open < 0)
+        {
+            comment = string.Empty;
+            return false;
+        }
+
+        comment = source.ToString(open, close + 2 - open);
+        return true;
+    }
+
+    private static List<(string Name, bool IsTyped)> ParseJsDocParamTags(string comment)
+    {
+        var tags = new List<(string Name, bool IsTyped)>();
+        var search = 0;
+        while (search < comment.Length)
+        {
+            var position = comment.IndexOf("@param", search, StringComparison.Ordinal);
+            if (position < 0)
+            {
+                break;
+            }
+
+            var afterTag = position + 6;
+            if ((position > 0 && (char.IsLetterOrDigit(comment[position - 1]) || comment[position - 1] is '_' or '$')) ||
+                (afterTag < comment.Length && (char.IsLetterOrDigit(comment[afterTag]) || comment[afterTag] is '_' or '$')))
+            {
+                search = afterTag;
+                continue;
+            }
+
+            var index = SkipJsDocTrivia(comment, afterTag);
+            var isTyped = false;
+            if (index < comment.Length && comment[index] == '{')
+            {
+                isTyped = true;
+                var depth = 0;
+                for (; index < comment.Length; index++)
+                {
+                    if (comment[index] == '{')
+                    {
+                        depth++;
+                    }
+                    else if (comment[index] == '}')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            index++;
+                            break;
+                        }
+                    }
+                }
+
+                index = SkipJsDocTrivia(comment, index);
+            }
+
+            var nameStart = index;
+            while (index < comment.Length &&
+                   !char.IsWhiteSpace(comment[index]) &&
+                   comment[index] is not ('*' or '-' or ','))
+            {
+                index++;
+            }
+
+            var name = comment[nameStart..index];
+            if (name.StartsWith('['))
+            {
+                name = name[1..];
+                var equals = name.IndexOf('=');
+                if (equals >= 0)
+                {
+                    name = name[..equals];
+                }
+
+                var closeBracket = name.IndexOf(']');
+                if (closeBracket >= 0)
+                {
+                    name = name[..closeBracket];
+                }
+            }
+
+            if (name.StartsWith("...", StringComparison.Ordinal))
+            {
+                name = name[3..];
+            }
+
+            var dot = name.IndexOf('.');
+            if (dot > 0)
+            {
+                name = name[..dot];
+            }
+
+            if (name.Length > 0)
+            {
+                tags.Add((name, isTyped));
+            }
+
+            search = index > position ? index : afterTag;
+        }
+
+        return tags;
+    }
+
+    private static int SkipJsDocTrivia(string comment, int index)
+    {
+        while (index < comment.Length &&
+               (char.IsWhiteSpace(comment[index]) || comment[index] is '*' or '/'))
+        {
+            index++;
+        }
+
+        return index;
     }
 
     private ValueSymbol ResolveCanonicalQuerySymbol(ValueSymbol symbol)
@@ -28895,7 +29573,11 @@ public sealed partial class Checker
                     arrowScope,
                     arrowFlow,
                     hasExplicitTypeAnnotation: arrow.Parameters[i].Type is not null,
-                    includeHoverText: true);
+                    includeHoverText: true,
+                    suppressHoverText: IsJsDocTypedParameter(
+                        arrow.Span,
+                        arrow.Parameters,
+                        i));
                 if (arrow.Parameters[i].Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -29552,7 +30234,8 @@ public sealed partial class Checker
         FlowState flow,
         bool isConst = true,
         bool hasExplicitTypeAnnotation = false,
-        bool includeHoverText = false)
+        bool includeHoverText = false,
+        bool suppressHoverText = false)
     {
         var group = name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
             ? CreateDestructuredBindingGroup(type)
@@ -29566,7 +30249,8 @@ public sealed partial class Checker
             group,
             propertyPath: null,
             hasExplicitTypeAnnotation: hasExplicitTypeAnnotation,
-            includeHoverText: includeHoverText);
+            includeHoverText: includeHoverText,
+            suppressHoverText: suppressHoverText);
     }
 
     // Provenance: pinned typescript-go internal/binder/binder.go ParameterExcludes
@@ -29878,7 +30562,8 @@ public sealed partial class Checker
         VariableDeclarationSyntax? declaration = null,
         SyntaxKind? declarationKind = null,
         bool hasExplicitTypeAnnotation = false,
-        bool includeHoverText = false)
+        bool includeHoverText = false,
+        bool suppressHoverText = false)
     {
         var explicitBindingType = hasExplicitTypeAnnotation || declaration?.Type is not null;
         var preserveLiteralDefault = declaration is not null && declarationKind == SyntaxKind.ConstKeyword;
@@ -29962,7 +30647,8 @@ public sealed partial class Checker
                     declaration,
                     declarationKind,
                     hasExplicitTypeAnnotation: explicitBindingType,
-                    includeHoverText: includeHoverText);
+                    includeHoverText: includeHoverText,
+                    suppressHoverText: suppressHoverText);
             }
 
             return;
@@ -30042,7 +30728,8 @@ public sealed partial class Checker
                     declaration,
                     declarationKind,
                     hasExplicitTypeAnnotation: explicitBindingType,
-                    includeHoverText: includeHoverText);
+                    includeHoverText: includeHoverText,
+                    suppressHoverText: suppressHoverText);
             }
 
             return;
@@ -30100,6 +30787,11 @@ public sealed partial class Checker
 
         if (name is IdentifierNameSyntax parameterOrLocalName)
         {
+            if (suppressHoverText)
+            {
+                _jsDocTypedQueryParameters.Add(simple);
+            }
+
             RecordQueryValue(
                 parameterOrLocalName.Span,
                 parameterOrLocalName.Value,
@@ -30109,7 +30801,8 @@ public sealed partial class Checker
                 isTopLevel: false,
                 isCompletionVisible: false,
                 includeHoverText: includeHoverText,
-                symbolKindOverride: declaration is null ? CompletionItemKind.Parameter : null);
+                symbolKindOverride: declaration is null ? CompletionItemKind.Parameter : null,
+                suppressHoverText: suppressHoverText);
         }
 
         flow.Assigned[simple] = true;

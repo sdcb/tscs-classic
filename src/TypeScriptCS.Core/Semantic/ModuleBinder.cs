@@ -5711,6 +5711,38 @@ internal sealed partial class ModuleBinder
         return null;
     }
 
+    internal static bool IsNonIdentityPublicExportAlias(ModuleBinder? module, string exportName)
+    {
+        if (module is null)
+        {
+            return false;
+        }
+
+        foreach (var statement in module.Module.Syntax.Statements)
+        {
+            if (statement is not ExportDeclarationSyntax { ModuleSpecifier: null } export)
+            {
+                continue;
+            }
+
+            foreach (var specifier in export.NamedExports)
+            {
+                var exportedName = GetModuleExportName(specifier.ExportedName);
+                if (!string.Equals(exportedName, exportName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(GetModuleExportName(specifier.LocalName), exportedName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private bool ShouldUseGlobalFallbackForImportedType(ModuleBinder? targetBinder, string importedName, string localName)
     {
         if (targetBinder is null || Context.Libraries?.TryGetValue(localName, out _) != true)

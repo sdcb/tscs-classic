@@ -24,6 +24,7 @@ internal sealed class SemanticQueryRecorder
     private readonly Dictionary<string, MutableFileFacts> _files = new(PathComparer);
     private readonly Dictionary<object, int> _symbolIds = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<MemberSymbolKey, int> _memberIds = [];
+    private readonly HashSet<int> _unsupportedSymbolIds = [];
     private int _nextSymbolId;
     private bool _hasUnsupportedAliasSyntax;
 
@@ -40,7 +41,10 @@ internal sealed class SemanticQueryRecorder
         bool isCompletionVisible,
         bool includeHoverText = true,
         TypeSymbol? typeDefinitionSymbol = null,
-        object? definitionTargetSymbol = null)
+        object? definitionTargetSymbol = null,
+        string? hoverTextOverride = null,
+        bool suppressHoverText = false,
+        bool markUnsupported = false)
     {
         if (type is ErrorType || span.Length <= 0)
         {
@@ -54,17 +58,30 @@ internal sealed class SemanticQueryRecorder
         }
 
         string? plainText = null;
-        if (includeHoverText)
+        if (includeHoverText && !suppressHoverText)
         {
-            var typeDisplay = TypeRelations.FormatTypeForDiagnostic(type);
-            if (string.IsNullOrWhiteSpace(typeDisplay))
+            if (hoverTextOverride is not null)
             {
-                return;
+                plainText = hoverTextOverride;
             }
+            else
+            {
+                var typeDisplay = TypeRelations.FormatTypeForDiagnostic(type);
+                if (string.IsNullOrWhiteSpace(typeDisplay))
+                {
+                    return;
+                }
 
-            plainText = isFunction
-                ? $"function {displayName}: {typeDisplay}"
-                : $"{displayName}: {typeDisplay}";
+                // Never expose a machine-dependent absolute module id in hover text.
+                // Unknown namespace displays remain indexed for navigation but fail closed
+                // for hover rather than leaking the host path.
+                if (!ContainsAbsoluteModuleDisplay(typeDisplay))
+                {
+                    plainText = isFunction
+                        ? $"function {displayName}: {typeDisplay}"
+                        : $"{displayName}: {typeDisplay}";
+                }
+            }
         }
 
         var normalizedPath = Path.GetFullPath(path);
@@ -72,6 +89,11 @@ internal sealed class SemanticQueryRecorder
         {
             var file = GetOrAddFileLocked(normalizedPath, source);
             var symbolId = GetOrAddValueSymbolIdLocked(symbol);
+            if (markUnsupported)
+            {
+                _unsupportedSymbolIds.Add(symbolId);
+            }
+
             var typeDefinitionId = typeDefinitionSymbol is null
                 ? (int?)null
                 : GetOrAddTypeSymbolIdLocked(typeDefinitionSymbol);
@@ -102,7 +124,8 @@ internal sealed class SemanticQueryRecorder
         bool isTopLevel,
         bool isCompletionVisible,
         TypeSymbol? typeDefinitionSymbol = null,
-        object? definitionTargetSymbol = null)
+        object? definitionTargetSymbol = null,
+        bool markUnsupported = false)
     {
         if (span.Length <= 0)
         {
@@ -120,6 +143,11 @@ internal sealed class SemanticQueryRecorder
         {
             var file = GetOrAddFileLocked(normalizedPath, source);
             var symbolId = GetOrAddTypeSymbolIdLocked(symbol);
+            if (markUnsupported)
+            {
+                _unsupportedSymbolIds.Add(symbolId);
+            }
+
             var typeDefinitionId = typeDefinitionSymbol is null
                 ? (int?)null
                 : GetOrAddTypeSymbolIdLocked(typeDefinitionSymbol);
@@ -148,7 +176,8 @@ internal sealed class SemanticQueryRecorder
         TypeSymbol ownerSymbol,
         TsType type,
         SemanticQueryFactKind kind,
-        CompletionItemKind symbolKind)
+        CompletionItemKind symbolKind,
+        bool markUnsupported = false)
     {
         if (type is ErrorType || span.Length <= 0)
         {
@@ -165,7 +194,7 @@ internal sealed class SemanticQueryRecorder
         if (kind == SemanticQueryFactKind.Reference)
         {
             var typeDisplay = TypeRelations.FormatTypeForDiagnostic(type);
-            if (!string.IsNullOrWhiteSpace(typeDisplay))
+            if (!string.IsNullOrWhiteSpace(typeDisplay) && !ContainsAbsoluteModuleDisplay(typeDisplay))
             {
                 plainText = $"{memberName}: {typeDisplay}";
             }
@@ -180,6 +209,11 @@ internal sealed class SemanticQueryRecorder
             {
                 symbolId = ++_nextSymbolId;
                 _memberIds.Add(key, symbolId);
+            }
+
+            if (markUnsupported)
+            {
+                _unsupportedSymbolIds.Add(symbolId);
             }
 
             var ownerId = GetOrAddTypeSymbolIdLocked(ownerSymbol);
@@ -197,6 +231,67 @@ internal sealed class SemanticQueryRecorder
                     TypeDefinitionSymbolId: null,
                     IsTopLevel: false,
                     IsCompletionVisible: false));
+        }
+    }
+
+    internal void RecordUnsupportedOccurrence(
+        SourceText source,
+        TextSpan span,
+        string displayName,
+        CompletionItemKind symbolKind,
+        SemanticQueryFactKind kind = SemanticQueryFactKind.Declaration)
+    {
+        if (span.Length <= 0)
+        {
+            return;
+        }
+
+        var path = source.FilePath;
+        if (string.IsNullOrEmpty(path) || path.StartsWith("<bundled>/", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var normalizedPath = Path.GetFullPath(path);
+        lock (_gate)
+        {
+            var file = GetOrAddFileLocked(normalizedPath, source);
+            var symbolId = ++_nextSymbolId;
+            _unsupportedSymbolIds.Add(symbolId);
+            StoreFactLocked(
+                file,
+                new MutableFact(
+                    span,
+                    symbolId,
+                    displayName,
+                    PlainText: null,
+                    kind,
+                    symbolKind,
+                    DefinitionTargetSymbolId: null,
+                    MemberOwnerSymbolId: null,
+                    TypeDefinitionSymbolId: null,
+                    IsTopLevel: false,
+                    IsCompletionVisible: false));
+        }
+    }
+
+    internal void MarkMemberUnsupported(TypeSymbol ownerSymbol, string memberName)
+    {
+        if (string.IsNullOrEmpty(memberName))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            var key = new MemberSymbolKey(ownerSymbol, memberName);
+            if (!_memberIds.TryGetValue(key, out var symbolId))
+            {
+                symbolId = ++_nextSymbolId;
+                _memberIds.Add(key, symbolId);
+            }
+
+            _unsupportedSymbolIds.Add(symbolId);
         }
     }
 
@@ -234,11 +329,15 @@ internal sealed class SemanticQueryRecorder
                 files.Add(pair.Key, new SemanticQueryFile(pair.Key, pair.Value.Source, facts));
             }
 
-            var index = new SemanticQueryIndex(files, _hasUnsupportedAliasSyntax);
+            var index = new SemanticQueryIndex(
+                files,
+                _hasUnsupportedAliasSyntax,
+                new HashSet<int>(_unsupportedSymbolIds));
             // The ordinal map and symbol objects are compilation-scoped scratch state. The
             // immutable index retains only ordinals, spans, SourceText, and copied strings.
             _symbolIds.Clear();
             _memberIds.Clear();
+            _unsupportedSymbolIds.Clear();
             _files.Clear();
             _nextSymbolId = 0;
             _hasUnsupportedAliasSyntax = false;
@@ -347,6 +446,41 @@ internal sealed class SemanticQueryRecorder
         _ => CompletionItemKind.TypeParameter,
     };
 
+    internal static bool ContainsAbsoluteModuleDisplay(string display)
+    {
+        const string prefix = "typeof import(\"";
+        var searchStart = 0;
+        while (searchStart < display.Length)
+        {
+            var start = display.IndexOf(prefix, searchStart, StringComparison.Ordinal);
+            if (start < 0)
+            {
+                return false;
+            }
+
+            var moduleIdStart = start + prefix.Length;
+            var end = display.IndexOf('"', moduleIdStart);
+            if (end < 0)
+            {
+                return true;
+            }
+
+            var moduleId = display[moduleIdStart..end];
+            if (moduleId.Length > 0 &&
+                (Path.IsPathRooted(moduleId) ||
+                 moduleId[0] == '/' ||
+                 moduleId[0] == '\\' ||
+                 (moduleId.Length >= 2 && moduleId[1] == ':' && char.IsLetter(moduleId[0]))))
+            {
+                return true;
+            }
+
+            searchStart = end + 1;
+        }
+
+        return false;
+    }
+
     private sealed class MutableFileFacts(SourceText source)
     {
         public SourceText Source { get; } = source;
@@ -386,16 +520,21 @@ internal sealed class SemanticQueryIndex
     private readonly IReadOnlyDictionary<string, SemanticQueryFile> _files;
     private readonly IReadOnlyDictionary<int, IndexedFact[]> _symbolFacts;
     private readonly IReadOnlyDictionary<int, SemanticQueryFact[]> _memberDeclarationsByOwner;
+    private readonly HashSet<int> _unsupportedSymbolIds;
     private readonly int _factCount;
     private readonly int _symbolCount;
     private readonly bool _hasUnsupportedAliasSyntax;
 
     internal SemanticQueryIndex(
         Dictionary<string, SemanticQueryFile> files,
-        bool hasUnsupportedAliasSyntax)
+        bool hasUnsupportedAliasSyntax,
+        IReadOnlySet<int>? unsupportedSymbolIds = null)
     {
         _files = files;
         _hasUnsupportedAliasSyntax = hasUnsupportedAliasSyntax;
+        _unsupportedSymbolIds = unsupportedSymbolIds is null
+            ? []
+            : new HashSet<int>(unsupportedSymbolIds);
         var allFacts = new List<IndexedFact>();
         foreach (var pair in files)
         {
@@ -543,6 +682,13 @@ internal sealed class SemanticQueryIndex
             return new ReferencesResult([], [gap!]);
         }
 
+        if (_unsupportedSymbolIds.Contains(located.Fact.SymbolId))
+        {
+            return new ReferencesResult(
+                [],
+                [new QueryGap(QueryGapKind.UnsupportedConstruct, "References are disabled for an export alias or overridden member whose complete symbol graph is not indexed.")]);
+        }
+
         var facts = GetFacts(located.Fact.SymbolId, cancellationToken);
         var locations = new List<QueryLocation>(facts.Length);
         var seen = new HashSet<(string FilePath, QueryRange Range)>();
@@ -581,6 +727,13 @@ internal sealed class SemanticQueryIndex
         if (!TryLocate(request.FilePath, request.Line, request.Character, out var located, out var gap))
         {
             return new RenameResult([], [gap!]);
+        }
+
+        if (_unsupportedSymbolIds.Contains(located.Fact.SymbolId))
+        {
+            return new RenameResult(
+                [],
+                [new QueryGap(QueryGapKind.UnsupportedConstruct, "Rename is disabled for an export alias or overridden member whose complete symbol graph is not indexed.")]);
         }
 
         if (!IsValidIdentifier(request.NewName))
