@@ -94,6 +94,16 @@ public sealed class HarnessSafetyTests
         Assert.False(memoryFailure.RuntimeBudgetExceeded);
     }
 
+    [Fact]
+    public void FastProcessExitBeforeMemoryAttachOnlyFailsOnUnsupportedHost()
+    {
+        var windows = OperatingSystem.IsWindows();
+        Assert.False(TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(true, jobAttached: true, processAlreadyExited: false));
+        Assert.False(TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(false, jobAttached: false, processAlreadyExited: true));
+        Assert.True(TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(true, jobAttached: false, processAlreadyExited: false));
+        Assert.Equal(!windows, TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(true, jobAttached: false, processAlreadyExited: true));
+    }
+
     [Theory]
     [InlineData("oom")]
     [InlineData("oom-lingering-child")]

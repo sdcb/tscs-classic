@@ -365,6 +365,19 @@ internal static class Program
         };
     }
 
+    internal static bool ShouldFailMemoryLimitAttach(
+        bool hasMemoryLimits,
+        bool jobAttached,
+        bool processAlreadyExited)
+    {
+        // A very short process (for example the version workload) can exit between
+        // Process.Start and AssignProcessToJobObject. On Windows that is a completed
+        // run, not an unavailable Job Object. Non-Windows still fails closed for any
+        // requested non-zero memory limit.
+        return hasMemoryLimits && !jobAttached &&
+            (!OperatingSystem.IsWindows() || !processAlreadyExited);
+    }
+
     private static async Task<ProcessExecutionResult> RunProcessAsync(
         ProcessStartInfo startInfo,
         HarnessOptions options,
@@ -389,7 +402,7 @@ internal static class Program
         using ProcessTreeJob? job = options.HasMemoryLimits
             ? ProcessTreeJob.TryAttach(process, options.ProcessMemoryLimitBytes, options.JobMemoryLimitBytes)
             : ProcessTreeJob.TryAttach(process);
-        if (options.HasMemoryLimits && job is null)
+        if (ShouldFailMemoryLimitAttach(options.HasMemoryLimits, job is not null, process.HasExited))
         {
             TerminateProcessTree(process, null, 124);
             await WaitForExitBoundedAsync(process).ConfigureAwait(false);
