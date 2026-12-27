@@ -13,7 +13,7 @@ namespace TypeScriptCS.Tests;
 public sealed class LspProtocolRegressionTests
 {
     [Fact]
-    public async Task BackgroundQueryTransportFailureIsObservedWithoutUnobservedTaskException()
+    public void BackgroundQueryTransportFailureIsObservedWithoutUnobservedTaskException()
     {
         var marker = "simulated transport write failure " + Guid.NewGuid().ToString("N");
         var unobserved = 0;
@@ -30,37 +30,13 @@ public sealed class LspProtocolRegressionTests
         TaskScheduler.UnobservedTaskException += OnUnobserved;
         try
         {
-            using var project = new TemporaryLspProject();
-            var input = new BlockingInputStream(BuildFrames(project).SelectMany(static frame => frame).ToArray());
-            var output = new ThrowOnQueryOutput(queryId: 2, marker);
-            var transport = new JsonRpcTransport(input, output);
-            var server = new LspServer(transport);
-            var runTask = server.RunAsync();
+            var observation = RunBackgroundQueryFailureScenario(marker);
+            ForceGcWithFinalizers(2);
 
-            var deadline = DateTime.UtcNow.AddSeconds(20);
-            while (output.ThrowCount < 2)
-            {
-                Assert.False(runTask.IsCompleted, "LSP server exited before the query transport failure was injected.");
-                if (DateTime.UtcNow >= deadline)
-                {
-                    throw new TimeoutException("Timed out waiting for the query response transport failure.");
-                }
-
-                await Task.Delay(10);
-            }
-
-            await Task.Delay(100);
-            input.ReleaseEof();
-            var exitCode = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
-            for (var pass = 0; pass < 4; pass++)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                await Task.Delay(25);
-            }
-
-            Assert.Equal(1, exitCode);
-            Assert.True(output.ThrowCount >= 2, $"Expected both response write attempts to fail, got {output.ThrowCount}.");
+            Assert.Equal(1, observation.ExitCode);
+            Assert.True(
+                observation.ThrowCount >= 2,
+                $"Expected both response write attempts to fail, got {observation.ThrowCount}.");
             Assert.Equal(0, Volatile.Read(ref unobserved));
         }
         finally
@@ -70,7 +46,7 @@ public sealed class LspProtocolRegressionTests
     }
 
     [Fact]
-    public async Task CleanupWorkerAggregationFaultIsObservedWithoutUnobservedTaskException()
+    public void CleanupWorkerAggregationFaultIsObservedWithoutUnobservedTaskException()
     {
         var marker = "simulated cleanup worker aggregation failure " + Guid.NewGuid().ToString("N");
         var unobserved = 0;
@@ -85,64 +61,18 @@ public sealed class LspProtocolRegressionTests
         }
 
         TaskScheduler.UnobservedTaskException += OnUnobserved;
-        CancellationTokenSource? cancellation = null;
-        CancellationTokenSource? secondCancellation = null;
-        TaskCompletionSource<object>? pendingWorker = null;
         try
         {
-            var input = new BlockingInputStream(Array.Empty<byte>());
-            var server = new LspServer(new JsonRpcTransport(input, Stream.Null));
-            var serverType = typeof(LspServer);
-            var stateType = serverType.GetNestedType("QueryRequestState", BindingFlags.NonPublic)
-                ?? throw new MissingMemberException(nameof(LspServer), "QueryRequestState");
-            var state = Activator.CreateInstance(stateType, nonPublic: true)
-                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
-            cancellation = new CancellationTokenSource();
-            SetProperty(stateType, state, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
-            SetProperty(stateType, state, "FilePath", "synthetic-cleanup-worker");
-            SetProperty(stateType, state, "Cancellation", cancellation);
+            var observation = RunCleanupWorkerAggregationScenario(marker);
+            ForceGcWithFinalizers(6);
 
-            var faultedWorker = new TaskCompletionSource<object>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            SetProperty(stateType, state, "Task", faultedWorker.Task);
-
-            var queryRequests = (IDictionary)GetField(serverType, "_queryRequests").GetValue(server)!;
-            queryRequests.Add("77", state);
-
-            secondCancellation = new CancellationTokenSource();
-            pendingWorker = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var secondState = Activator.CreateInstance(stateType, nonPublic: true)
-                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
-            SetProperty(stateType, secondState, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
-            SetProperty(stateType, secondState, "FilePath", "synthetic-pending-cleanup-worker");
-            SetProperty(stateType, secondState, "Cancellation", secondCancellation);
-            SetProperty(stateType, secondState, "Task", pendingWorker.Task);
-            queryRequests.Add("78", secondState);
-
-            var runTask = server.RunAsync();
-            input.ReleaseEof();
-            await Task.Delay(200);
-            faultedWorker.TrySetException(new InvalidOperationException(marker));
-            _ = faultedWorker.Task.Exception; // Observe the child; cleanup's WhenAll wrapper must be observed too.
-            var exitCode = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
-            pendingWorker.TrySetResult(new object());
-
-            await Task.Delay(2300);
-            for (var pass = 0; pass < 6; pass++)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                await Task.Delay(25);
-            }
-
-            Assert.Equal(1, exitCode);
+            Assert.Equal(1, observation.ExitCode);
+            Assert.IsType<InvalidOperationException>(observation.CleanupFault);
+            Assert.Equal(marker, observation.CleanupFault.Message);
             Assert.Equal(0, Volatile.Read(ref unobserved));
         }
         finally
         {
-            pendingWorker?.TrySetResult(new object());
-            cancellation?.Dispose();
-            secondCancellation?.Dispose();
             TaskScheduler.UnobservedTaskException -= OnUnobserved;
         }
     }
@@ -209,20 +139,18 @@ public sealed class LspProtocolRegressionTests
             var startQueryRequest = GetMethod(serverType, "StartQueryRequest");
             var kind = Enum.Parse(startQueryRequest.GetParameters()[2].ParameterType, "Hover");
             startQueryRequest.Invoke(server, [JsonValue.Create(90001), parameters, kind]);
+            var replacement = queryRequests[RequestKey]!;
+            var replacementTask = (Task?)GetProperty(stateType, "Task").GetValue(replacement)
+                ?? throw new InvalidOperationException("Expected a task for the replacement query state.");
 
             Assert.Equal(0, output.CountResponseFrames(90001));
             Assert.True(cancellation.IsCancellationRequested);
-            Assert.NotSame(previous, queryRequests[RequestKey]);
+            Assert.NotSame(previous, replacement);
 
             session.Stop();
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (queryRequests.Count != 0)
-            {
-                Assert.True(DateTime.UtcNow < deadline, "Superseding query state was not released after session stop.");
-                await Task.Delay(10);
-            }
-
+            await replacementTask.WaitAsync(TimeSpan.FromSeconds(5));
             await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(queryRequests.Count == 0, "Expected the superseding query state to be released.");
             Assert.Equal(1, output.CountResponseFrames(90001));
             cancellation.Dispose();
         }
@@ -295,6 +223,132 @@ public sealed class LspProtocolRegressionTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BackgroundQueryObservation RunBackgroundQueryFailureScenario(string marker)
+    {
+        using var project = new TemporaryLspProject(minimalScript: true);
+        var input = new BlockingInputStream(
+            BuildFrames(project, project.Source, queryCharacter: 8).SelectMany(static frame => frame).ToArray());
+        var output = new ThrowOnQueryOutput(queryId: 2, marker);
+        var queryFaultObserved = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new LspServer(
+            new JsonRpcTransport(input, output),
+            cleanupTimeProvider: null,
+            taskFaultObserver: exception => queryFaultObserved.TrySetResult(exception));
+        Task<int>? runTask = null;
+        try
+        {
+            runTask = server.RunAsync();
+            output.WaitForSecondWriteAttempt().WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            var fault = queryFaultObserved.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            Assert.Equal(marker, fault.Message);
+
+            var queryRequests = (IDictionary)GetField(typeof(LspServer), "_queryRequests").GetValue(server)!;
+            Assert.True(queryRequests.Count == 0, "Expected the faulted query request to retire before EOF cleanup.");
+
+            input.ReleaseEof();
+            var exitCode = runTask.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            return new BackgroundQueryObservation(exitCode, output.ThrowCount);
+        }
+        finally
+        {
+            if (runTask is not null && !runTask.IsCompleted)
+            {
+                input.ReleaseEof();
+                try
+                {
+                    runTask.Wait(TimeSpan.FromSeconds(10));
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CleanupAggregationObservation RunCleanupWorkerAggregationScenario(string marker)
+    {
+        var input = new BlockingInputStream([]);
+        var cleanupClock = new ManualTimeProvider();
+        var cleanupFaultObserved = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new LspServer(
+            new JsonRpcTransport(input, Stream.Null),
+            cleanupClock,
+            exception => cleanupFaultObserved.TrySetResult(exception));
+        var serverType = typeof(LspServer);
+        var stateType = serverType.GetNestedType("QueryRequestState", BindingFlags.NonPublic)
+            ?? throw new MissingMemberException(nameof(LspServer), "QueryRequestState");
+        var cancellation = new CancellationTokenSource();
+        var secondCancellation = new CancellationTokenSource();
+        var faultedWorker = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingWorker = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<int>? runTask = null;
+        try
+        {
+            var state = Activator.CreateInstance(stateType, nonPublic: true)
+                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
+            SetProperty(stateType, state, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
+            SetProperty(stateType, state, "FilePath", "synthetic-cleanup-worker");
+            SetProperty(stateType, state, "Cancellation", cancellation);
+            SetProperty(stateType, state, "Task", faultedWorker.Task);
+
+            var queryRequests = (IDictionary)GetField(serverType, "_queryRequests").GetValue(server)!;
+            queryRequests.Add("77", state);
+
+            var secondState = Activator.CreateInstance(stateType, nonPublic: true)
+                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
+            SetProperty(stateType, secondState, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
+            SetProperty(stateType, secondState, "FilePath", "synthetic-pending-cleanup-worker");
+            SetProperty(stateType, secondState, "Cancellation", secondCancellation);
+            SetProperty(stateType, secondState, "Task", pendingWorker.Task);
+            queryRequests.Add("78", secondState);
+
+            runTask = server.RunAsync();
+            input.ReleaseEof();
+            cleanupClock.WaitForTimerAsync().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+            faultedWorker.TrySetException(new InvalidOperationException(marker));
+            _ = faultedWorker.Task.Exception; // Observe the child; cleanup's WhenAll wrapper must be observed too.
+            cleanupClock.Advance(TimeSpan.FromSeconds(2));
+            var exitCode = runTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Assert.True(queryRequests.Count == 0, "Expected cleanup to clear query state when the grace timer fires.");
+
+            pendingWorker.TrySetResult(new object());
+            var cleanupFault = cleanupFaultObserved.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            return new CleanupAggregationObservation(exitCode, cleanupFault);
+        }
+        finally
+        {
+            pendingWorker.TrySetResult(new object());
+            cleanupClock.Advance(TimeSpan.FromSeconds(2));
+            if (runTask is not null && !runTask.IsCompleted)
+            {
+                input.ReleaseEof();
+                try
+                {
+                    runTask.Wait(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                }
+            }
+
+            cancellation.Dispose();
+            secondCancellation.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ForceGcWithFinalizers(int passes)
+    {
+        for (var pass = 0; pass < passes; pass++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static RetentionObservation RunRetainedHostScenario(bool gracefulExit)
     {
         using var project = new TemporaryLspProject();
@@ -307,10 +361,7 @@ public sealed class LspProtocolRegressionTests
         var runTask = server.RunAsync();
         try
         {
-            WaitUntil(
-                () => output.CountResponseFrames(2) > 0,
-                TimeSpan.FromSeconds(30),
-                runTask);
+            output.WaitForResponseAsync(2, runTask, TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
 
             var captured = CaptureRetainedEntries(server);
             if (gracefulExit)
@@ -407,7 +458,11 @@ public sealed class LspProtocolRegressionTests
             SetProperty(stateType, queryState, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
             SetProperty(stateType, queryState, "FilePath", project.SourcePath);
             SetProperty(stateType, queryState, "Cancellation", cancellation);
-            var pendingTask = Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token);
+            var pendingSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var pendingCancellation = cancellation.Token.Register(
+                static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(CancellationToken.None),
+                pendingSignal);
+            var pendingTask = pendingSignal.Task;
             SetProperty(stateType, queryState, "Task", pendingTask);
             var queryRequests = (IDictionary)GetField(serverType, "_queryRequests").GetValue(server)!;
             queryRequests.Add("90001", queryState);
@@ -424,6 +479,7 @@ public sealed class LspProtocolRegressionTests
 
             var sendQueryResponse = GetMethod(serverType, "SendQueryResponse");
             sendQueryResponse.Invoke(server, ["90001", queryState, JsonValue.Create(90001), null, false]);
+            pendingCancellation.Dispose();
             cancellation.Dispose();
             cancellationDisposed = true;
 
@@ -516,26 +572,6 @@ public sealed class LspProtocolRegressionTests
             GetField(serverType, "_lifecycleState").GetValue(server)?.ToString());
     }
 
-    private static void WaitUntil(Func<bool> condition, TimeSpan timeout, Task runTask)
-    {
-        var deadline = DateTime.UtcNow + timeout;
-        while (!condition())
-        {
-            if (runTask.IsCompleted)
-            {
-                runTask.GetAwaiter().GetResult();
-                throw new InvalidOperationException("LSP server exited before producing the expected query response.");
-            }
-
-            if (DateTime.UtcNow >= deadline)
-            {
-                throw new TimeoutException("Timed out waiting for the LSP server query response.");
-            }
-
-            Thread.Sleep(10);
-        }
-    }
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool CollectAll(WeakReference[] references)
     {
@@ -574,7 +610,10 @@ public sealed class LspProtocolRegressionTests
     private static IEnumerable<byte[]> BuildFrames(TemporaryLspProject project) =>
         BuildFrames(project, project.Source);
 
-    private static IEnumerable<byte[]> BuildFrames(TemporaryLspProject project, string documentText)
+    private static IEnumerable<byte[]> BuildFrames(
+        TemporaryLspProject project,
+        string documentText,
+        int queryCharacter = 15)
     {
         var sourceUri = new Uri(project.SourcePath).AbsoluteUri;
         var messages = new[]
@@ -615,7 +654,7 @@ public sealed class LspProtocolRegressionTests
                 @params = new
                 {
                     textDocument = new { uri = sourceUri },
-                    position = new { line = 0, character = 15 },
+                    position = new { line = 0, character = queryCharacter },
                 },
             }),
         };
@@ -655,7 +694,7 @@ public sealed class LspProtocolRegressionTests
 
     private sealed class TemporaryLspProject : IDisposable
     {
-        public TemporaryLspProject()
+        public TemporaryLspProject(bool minimalScript = false)
         {
             Root = Path.Combine(
                 Path.GetTempPath(),
@@ -663,10 +702,14 @@ public sealed class LspProtocolRegressionTests
             var sourceDirectory = Path.Combine(Root, "src");
             Directory.CreateDirectory(sourceDirectory);
             SourcePath = Path.Combine(sourceDirectory, "a.ts");
+            Source = minimalScript ? "const value = 1;\nvalue;\n" : "export const value = 1;\nvalue;\n";
             var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            var config = minimalScript
+                ? """{"compilerOptions":{"strict":true,"noEmit":true,"lib":[],"types":[]},"include":["src/**/*.ts"]}"""
+                : """{"compilerOptions":{"strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}""";
             File.WriteAllText(
                 Path.Combine(Root, "tsconfig.json"),
-                """{"compilerOptions":{"strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}""",
+                config,
                 utf8NoBom);
             File.WriteAllText(SourcePath, Source, utf8NoBom);
         }
@@ -675,7 +718,7 @@ public sealed class LspProtocolRegressionTests
 
         public string SourcePath { get; }
 
-        public string Source => "export const value = 1;\nvalue;\n";
+        public string Source { get; }
 
         public void Dispose()
         {
@@ -812,6 +855,7 @@ public sealed class LspProtocolRegressionTests
     {
         private readonly string _targetId;
         private readonly string _marker;
+        private readonly TaskCompletionSource _secondWriteAttempt = CreateSignal();
         private int _throwCount;
 
         public ThrowOnQueryOutput(int queryId, string marker)
@@ -821,6 +865,8 @@ public sealed class LspProtocolRegressionTests
         }
 
         public int ThrowCount => Volatile.Read(ref _throwCount);
+
+        public Task WaitForSecondWriteAttempt() => _secondWriteAttempt.Task;
 
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -840,7 +886,12 @@ public sealed class LspProtocolRegressionTests
                 if (payload.Contains(_targetId, StringComparison.Ordinal) &&
                     !payload.Contains("\"method\"", StringComparison.Ordinal))
                 {
-                    Interlocked.Increment(ref _throwCount);
+                    var attempt = Interlocked.Increment(ref _throwCount);
+                    if (attempt == 2)
+                    {
+                        _secondWriteAttempt.TrySetResult();
+                    }
+
                     throw new IOException(_marker);
                 }
             }
@@ -855,22 +906,48 @@ public sealed class LspProtocolRegressionTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
         public override void SetLength(long value) => throw new NotSupportedException();
+
+        private static TaskCompletionSource CreateSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class RecordingOutput : Stream
     {
         private readonly object _gate = new();
         private readonly List<JsonNode> _messages = [];
+        private TaskCompletionSource _messageWritten = CreateSignal();
 
         public int CountResponseFrames(int id)
         {
             lock (_gate)
             {
-                return _messages.Count(message =>
-                    message["id"] is JsonValue idNode &&
-                    idNode.TryGetValue<int>(out var responseId) &&
-                    responseId == id &&
-                    message["method"] is null);
+                return CountResponseFramesLocked(id);
+            }
+        }
+
+        public async Task WaitForResponseAsync(int id, Task runTask, TimeSpan timeout)
+        {
+            while (true)
+            {
+                Task messageWritten;
+                lock (_gate)
+                {
+                    if (CountResponseFramesLocked(id) > 0)
+                    {
+                        return;
+                    }
+
+                    messageWritten = _messageWritten.Task;
+                }
+
+                var completed = await Task.WhenAny(messageWritten, runTask)
+                    .WaitAsync(timeout)
+                    .ConfigureAwait(false);
+                if (ReferenceEquals(completed, runTask))
+                {
+                    await runTask.ConfigureAwait(false);
+                    throw new InvalidOperationException("LSP server exited before producing the expected query response.");
+                }
             }
         }
 
@@ -907,6 +984,9 @@ public sealed class LspProtocolRegressionTests
             lock (_gate)
             {
                 _messages.Add(message);
+                var signal = _messageWritten;
+                _messageWritten = CreateSignal();
+                signal.TrySetResult();
             }
         }
 
@@ -919,7 +999,138 @@ public sealed class LspProtocolRegressionTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
         public override void SetLength(long value) => throw new NotSupportedException();
+
+        private int CountResponseFramesLocked(int id) =>
+            _messages.Count(message =>
+                message["id"] is JsonValue idNode &&
+                idNode.TryGetValue<int>(out var responseId) &&
+                responseId == id &&
+                message["method"] is null);
+
+        private static TaskCompletionSource CreateSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private readonly object _gate = new();
+        private readonly TaskCompletionSource _timerCreated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DateTimeOffset _utcNow = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        private ManualTimer? _timer;
+
+        public Task WaitForTimerAsync() => _timerCreated.Task;
+
+        public void Advance(TimeSpan delta)
+        {
+            TimerCallback? callback = null;
+            object? state = null;
+            lock (_gate)
+            {
+                _utcNow += delta;
+                if (_timer is { Disposed: false, Fired: false } timer && timer.DueAt <= _utcNow)
+                {
+                    timer.Fired = true;
+                    callback = timer.Callback;
+                    state = timer.State;
+                }
+            }
+
+            callback?.Invoke(state);
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_gate)
+            {
+                return _utcNow;
+            }
+        }
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            ArgumentNullException.ThrowIfNull(callback);
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            lock (_gate)
+            {
+                _timer = timer;
+                _timerCreated.TrySetResult();
+            }
+
+            return timer;
+        }
+
+        private void ChangeTimer(ManualTimer timer, TimeSpan dueTime, TimeSpan period)
+        {
+            if (period != Timeout.InfiniteTimeSpan)
+            {
+                throw new NotSupportedException("ManualTimeProvider supports one-shot timers only.");
+            }
+
+            lock (_gate)
+            {
+                if (!timer.Disposed)
+                {
+                    timer.DueAt = dueTime == Timeout.InfiniteTimeSpan
+                        ? DateTimeOffset.MaxValue
+                        : _utcNow + dueTime;
+                    timer.Fired = false;
+                }
+            }
+        }
+
+        private void DisposeTimer(ManualTimer timer)
+        {
+            lock (_gate)
+            {
+                timer.Disposed = true;
+            }
+        }
+
+        private sealed class ManualTimer : ITimer
+        {
+            private readonly ManualTimeProvider _owner;
+
+            public ManualTimer(ManualTimeProvider owner, TimerCallback callback, object? state)
+            {
+                _owner = owner;
+                Callback = callback;
+                State = state;
+            }
+
+            public TimerCallback Callback { get; }
+
+            public object? State { get; }
+
+            public DateTimeOffset DueAt { get; set; }
+
+            public bool Disposed { get; set; }
+
+            public bool Fired { get; set; }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                _owner.ChangeTimer(this, dueTime, period);
+                return !Disposed;
+            }
+
+            public void Dispose() => _owner.DisposeTimer(this);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return default;
+            }
+        }
+    }
+
+    private sealed record BackgroundQueryObservation(int ExitCode, int ThrowCount);
+
+    private sealed record CleanupAggregationObservation(int ExitCode, Exception CleanupFault);
 
     private sealed record CapturedRetention(
         WeakReference Session,

@@ -7,6 +7,7 @@ namespace TypeScriptCS.Lsp;
 
 internal sealed class LspServer
 {
+    private static readonly TimeSpan CleanupGracePeriod = TimeSpan.FromSeconds(2);
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
@@ -15,6 +16,8 @@ internal sealed class LspServer
         : StringComparison.Ordinal;
 
     private readonly JsonRpcTransport _transport;
+    private readonly TimeProvider? _cleanupTimeProvider;
+    private readonly Action<Exception>? _taskFaultObserver;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
     private readonly object _queryGate = new();
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
@@ -29,6 +32,16 @@ internal sealed class LspServer
     public LspServer(JsonRpcTransport transport)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+    }
+
+    internal LspServer(
+        JsonRpcTransport transport,
+        TimeProvider? cleanupTimeProvider,
+        Action<Exception>? taskFaultObserver)
+    {
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _cleanupTimeProvider = cleanupTimeProvider;
+        _taskFaultObserver = taskFaultObserver;
     }
 
     public async Task<int> RunAsync()
@@ -74,8 +87,12 @@ internal sealed class LspServer
                 if (workers.Length > 0)
                 {
                     var allWorkers = Task.WhenAll(workers);
-                    ObserveCleanupWorkerFault(allWorkers);
-                    await Task.WhenAny(allWorkers, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                    ObserveCleanupWorkerFault(allWorkers, _taskFaultObserver);
+                    var cleanupTimeProvider = _cleanupTimeProvider;
+                    var graceDelay = cleanupTimeProvider is null
+                        ? Task.Delay(CleanupGracePeriod)
+                        : Task.Delay(CleanupGracePeriod, cleanupTimeProvider);
+                    await Task.WhenAny(allWorkers, graceDelay).ConfigureAwait(false);
                 }
 
                 _transport.Flush();
@@ -788,44 +805,71 @@ internal sealed class LspServer
         // synchronously. Dispatch through Task.Run so the stdio loop can keep
         // reading $/cancelRequest, didChange, didClose, and shutdown messages.
         var task = Task.Run(() => RunQueryRequestAsync(key, id, state, session, frontier, request));
-        ObserveQueryTaskFault(task, kind);
+        ObserveQueryTaskFault(task, kind, _taskFaultObserver);
         lock (_queryGate)
         {
             state.Task = task;
         }
     }
 
-    private static void ObserveQueryTaskFault(Task task, QueryRequestKind kind)
+    private static void ObserveQueryTaskFault(
+        Task task,
+        QueryRequestKind kind,
+        Action<Exception>? observer)
     {
-        _ = task.ContinueWith(
-            static (completed, state) =>
-            {
-                var exception = completed.Exception;
-                if (exception is null)
-                {
-                    return;
-                }
+        if (observer is null)
+        {
+            _ = task.ContinueWith(
+                static (Task completed, object? state) =>
+                    ObserveQueryTaskFaultCore(completed, (QueryRequestKind)state!, observer: null),
+                kind,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return;
+        }
 
-                try
-                {
-                    Log($"{state} query task faulted: {exception.GetBaseException().Message}");
-                }
-                catch
-                {
-                    // Fault observation must never create a new unobserved task failure.
-                }
+        _ = task.ContinueWith(
+            static (Task completed, object? state) =>
+            {
+                var faultState = (QueryFaultObserverState)state!;
+                ObserveQueryTaskFaultCore(completed, faultState.Kind, faultState.Observer);
             },
-            kind,
+            new QueryFaultObserverState(kind, observer),
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
     }
 
-    private static void ObserveCleanupWorkerFault(Task task)
+    private static void ObserveQueryTaskFaultCore(
+        Task completed,
+        QueryRequestKind kind,
+        Action<Exception>? observer)
+    {
+        var exception = completed.Exception;
+        if (exception is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var baseException = exception.GetBaseException();
+            Log($"{kind} query task faulted: {baseException.Message}");
+            observer?.Invoke(baseException);
+        }
+        catch
+        {
+            // Fault observation must never create a new unobserved task failure.
+        }
+    }
+
+    private static void ObserveCleanupWorkerFault(Task task, Action<Exception>? observer)
     {
         _ = task.ContinueWith(
-            static completed =>
+            static (Task completed, object? state) =>
             {
+                var observer = (Action<Exception>?)state;
                 var exception = completed.Exception;
                 if (exception is null)
                 {
@@ -834,13 +878,16 @@ internal sealed class LspServer
 
                 try
                 {
-                    Log($"LSP cleanup worker task faulted: {exception.GetBaseException().Message}");
+                    var baseException = exception.GetBaseException();
+                    Log($"LSP cleanup worker task faulted: {baseException.Message}");
+                    observer?.Invoke(baseException);
                 }
                 catch
                 {
                     // Fault observation must never create a new unobserved task failure.
                 }
             },
+            observer,
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
@@ -1384,6 +1431,10 @@ internal sealed class LspServer
         int Character,
         bool IncludeDeclaration,
         string? NewName);
+
+    private sealed record QueryFaultObserverState(
+        QueryRequestKind Kind,
+        Action<Exception> Observer);
 
     private sealed class QueryRequestState
     {
