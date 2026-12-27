@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using TypeScriptCS.Compilation;
@@ -118,7 +116,7 @@ internal static class Program
                     }
                 }
 
-                var attemptVersion = changeEvents.MarkHandled();
+                var handled = changeEvents.MarkHandled();
                 ProjectSnapshot? nextSnapshot = null;
                 CompilationResult? nextResult = null;
                 while (true)
@@ -126,6 +124,8 @@ internal static class Program
                     cancellation.Token.ThrowIfCancellationRequested();
                     try
                     {
+                        // RefreshAsync always rebuilds the complete snapshot, including when
+                        // handled.RequiresFullRebuild latches a watcher overflow.
                         nextSnapshot = await currentSnapshot.RefreshAsync(
                             cancellationToken: cancellation.Token).ConfigureAwait(false);
                         nextResult = await CompileAndPrintAsync(
@@ -149,7 +149,7 @@ internal static class Program
                 publishedSnapshots++;
                 watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
                 previousSnapshot.Dispose();
-                handledVersion = attemptVersion;
+                handledVersion = handled.Version;
                 steadyExitCode = CompilerExitCodes.FromResult(
                     nextResult!,
                     currentSnapshot.Project.Options,
@@ -284,56 +284,59 @@ internal static class Program
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+    private readonly record struct WatchBatch(long Version, bool RequiresFullRebuild);
+
     private sealed class WatchEventQueue : IDisposable
     {
-        private readonly ConcurrentQueue<string> _changes = new();
-        private readonly SemaphoreSlim _signal = new(0);
+        private readonly object _gate = new();
+        private TaskCompletionSource<bool>? _waiter;
         private long _version;
-        private int _disposed;
+        private bool _requiresFullRebuild;
+        private bool _disposed;
 
-        public long Version => Interlocked.Read(ref _version);
-
-        public void Enqueue(string reason)
+        public long Version
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            get
             {
-                return;
-            }
-
-            _changes.Enqueue(reason);
-            Interlocked.Increment(ref _version);
-            try
-            {
-                _signal.Release();
-            }
-            catch (Exception exception) when (exception is SemaphoreFullException or ObjectDisposedException)
-            {
+                lock (_gate)
+                {
+                    return _version;
+                }
             }
         }
 
-        public long MarkHandled()
+        // A burst collapses to one pending dirty state and at most one waiter wake-up while
+        // the monotonic version still advances for every notification. Paths and event kinds
+        // are intentionally not retained: every accepted batch refreshes the complete
+        // ProjectSnapshot. Overflow latches a full rebuild so a bounded/coalesced notification
+        // can never be downgraded to a partial refresh.
+        public void Enqueue(bool requiresFullRebuild = false)
         {
-            var version = Version;
-            while (_changes.TryDequeue(out _))
+            TaskCompletionSource<bool>? waiter;
+            lock (_gate)
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _version++;
+                _requiresFullRebuild |= requiresFullRebuild;
+                waiter = _waiter;
+                _waiter = null;
             }
 
-            while (true)
-            {
-                try
-                {
-                    if (!_signal.Wait(0))
-                    {
-                        break;
-                    }
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-            }
+            waiter?.TrySetResult(true);
+        }
 
-            return version;
+        public WatchBatch MarkHandled()
+        {
+            lock (_gate)
+            {
+                var batch = new WatchBatch(_version, _requiresFullRebuild);
+                _requiresFullRebuild = false;
+                return batch;
+            }
         }
 
         public async Task<bool> WaitForChangeAsync(
@@ -341,55 +344,69 @@ internal static class Program
             int timeoutMs,
             CancellationToken cancellationToken)
         {
-            if (Version != handledVersion)
+            TaskCompletionSource<bool> waiter;
+            lock (_gate)
             {
-                return true;
-            }
-
-            if (timeoutMs <= 0)
-            {
-                while (Version == handledVersion)
-                {
-                    await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                return true;
-            }
-
-            var stopwatch = Stopwatch.StartNew();
-            while (true)
-            {
-                if (Version != handledVersion)
+                if (_version != handledVersion)
                 {
                     return true;
                 }
 
-                var remaining = timeoutMs - stopwatch.ElapsedMilliseconds;
-                if (remaining <= 0)
+                if (_disposed)
                 {
-                    return Version != handledVersion;
+                    return false;
                 }
 
-                var waitMs = (int)Math.Min(remaining, int.MaxValue);
-                if (!await _signal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false))
+                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiter = waiter;
+            }
+
+            try
+            {
+                if (timeoutMs <= 0)
                 {
-                    return Version != handledVersion;
+                    return await waiter.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return await waiter.Task
+                    .WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                lock (_gate)
+                {
+                    return _version != handledVersion;
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_waiter, waiter))
+                    {
+                        _waiter = null;
+                    }
                 }
             }
         }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            TaskCompletionSource<bool>? waiter;
+            lock (_gate)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                waiter = _waiter;
+                _waiter = null;
             }
 
-            while (_changes.TryDequeue(out _))
-            {
-            }
-
-            _signal.Dispose();
+            waiter?.TrySetResult(false);
         }
     }
 
@@ -534,13 +551,13 @@ internal static class Program
                     // file creation/deletion/rename emits its own event.
                     if (File.Exists(eventArgs.FullPath))
                     {
-                        _events.Enqueue($"changed:{eventArgs.FullPath}");
+                        _events.Enqueue();
                     }
                 };
-                watcher.Created += (_, eventArgs) => _events.Enqueue($"created:{eventArgs.FullPath}");
-                watcher.Deleted += (_, eventArgs) => _events.Enqueue($"deleted:{eventArgs.FullPath}");
-                watcher.Renamed += (_, eventArgs) => _events.Enqueue($"renamed:{eventArgs.OldFullPath}->{eventArgs.FullPath}");
-                watcher.Error += (_, _) => _events.Enqueue("overflow");
+                watcher.Created += (_, _) => _events.Enqueue();
+                watcher.Deleted += (_, _) => _events.Enqueue();
+                watcher.Renamed += (_, _) => _events.Enqueue();
+                watcher.Error += (_, _) => _events.Enqueue(requiresFullRebuild: true);
                 watcher.EnableRaisingEvents = true;
                 return watcher;
             }
