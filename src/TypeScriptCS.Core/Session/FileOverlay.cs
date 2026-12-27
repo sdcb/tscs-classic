@@ -90,10 +90,14 @@ public sealed class FileOverlay
             throw new ArgumentException("Overlay path must not be empty.", nameof(path));
         }
 
-        var candidate = BaseDirectory is not null && !Path.IsPathRooted(path)
-            ? Path.Combine(BaseDirectory, path)
-            : path;
-        return Path.GetFullPath(candidate);
+        if (BaseDirectory is not null)
+        {
+            return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(BaseDirectory, path));
+        }
+
+        return Path.IsPathRooted(path)
+            ? Path.GetFullPath(path)
+            : path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
     }
 }
 
@@ -256,7 +260,9 @@ public sealed class OverlayFileSystem : IFileSystem
 
     private static bool IsUnderDirectory(string filePath, string fullDirectory)
     {
-        var prefix = fullDirectory + Path.DirectorySeparatorChar;
+        var prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
         return filePath.StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
 }

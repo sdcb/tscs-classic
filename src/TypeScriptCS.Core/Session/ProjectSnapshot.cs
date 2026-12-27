@@ -18,6 +18,7 @@ public sealed class ProjectSnapshot : IDisposable
     private readonly SnapshotFileSystem _baseFileSystem;
     private readonly IFileSystem _effectiveFileSystem;
     private readonly IReadOnlyDictionary<string, ProjectSnapshotFile> _files;
+    private readonly CompilerProject _project;
     private int _disposed;
 
     private ProjectSnapshot(
@@ -33,7 +34,7 @@ public sealed class ProjectSnapshot : IDisposable
     {
         ProjectPath = projectPath;
         ProjectDirectory = projectDirectory;
-        Project = project;
+        _project = SnapshotProjectCloner.Clone(project);
         Overlay = overlay;
         _effectiveFileSystem = effectiveFileSystem;
         _baseFileSystem = baseFileSystem;
@@ -46,7 +47,7 @@ public sealed class ProjectSnapshot : IDisposable
 
     public string ProjectDirectory { get; }
 
-    public CompilerProject Project { get; }
+    public CompilerProject Project => SnapshotProjectCloner.Clone(_project);
 
     public FileOverlay Overlay { get; }
 
@@ -128,7 +129,7 @@ public sealed class ProjectSnapshot : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 using (CompilationFileSystem.Use(_effectiveFileSystem, cancellationToken))
                 {
-                    var result = Compiler.CompileProject(Project, emit);
+                    var result = Compiler.CompileProject(_project, emit);
                     cancellationToken.ThrowIfCancellationRequested();
                     return result;
                 }
