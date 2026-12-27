@@ -131,6 +131,7 @@ public sealed partial class Checker
     private readonly SourceModule? _module;
     private readonly ModuleLinkContext? _linkContext;
     private readonly BundledLibraryLoader? _libraries;
+    private readonly SemanticQueryRecorder? _queryRecorder;
     private TsType _currentReturnType = PrimitiveType.Any;
     private TsType? _currentAsyncReturnType;
     private TsType? _currentAsyncReturnExpressionContext;
@@ -264,6 +265,7 @@ public sealed partial class Checker
         _diagnostics = diagnostics;
         _preBindDiagnosticCount = diagnostics.Count;
         _libraries = libraries;
+        _queryRecorder = null;
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
@@ -287,6 +289,7 @@ public sealed partial class Checker
         _module = module;
         _linkContext = linkContext;
         _libraries = libraries;
+        _queryRecorder = linkContext.QueryRecorder;
         _types = module.Types;
         _values = module.Values;
         _resolver = new TypeResolver(
@@ -484,6 +487,8 @@ public sealed partial class Checker
             {
                 runtimeExportSpecifiers = _module.Binder.GetRuntimeValueExportSpecifiers();
             }
+
+            RecordTopLevelDeclarations();
 
             _checkedSemanticModel = new SemanticModel(
                 _sourceFile,
@@ -6953,6 +6958,11 @@ public sealed partial class Checker
             symbol.Type = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
                 ? PrimitiveType.Any
                 : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
+            if (declaration.Name is IdentifierNameSyntax localDeclarationName)
+            {
+                RecordQueryValue(localDeclarationName.Span, localDeclarationName.Value, symbol, symbol.Type);
+            }
+
             RecordNarrowingConditionAlias(symbol, declaration.Initializer, symbol.IsConst);
             if (CanUseEvolvingArrayType(symbol, declaration, modifiers))
             {
@@ -7652,7 +7662,9 @@ public sealed partial class Checker
                 return new ArrayType(PrimitiveType.Any);
             }
 
-            return ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
+            var resolvedType = ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
+            RecordQueryValue(identifier.Span, identifier.Value, symbol, resolvedType);
+            return resolvedType;
         }
 
         switch (identifier.Value)
@@ -7723,6 +7735,59 @@ public sealed partial class Checker
         }
 
         return ErrorType.Instance;
+    }
+
+    private void RecordTopLevelDeclarations()
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        foreach (var symbol in _values.Values)
+        {
+            foreach (var declaration in symbol.FunctionDeclarations)
+            {
+                RecordQueryValue(declaration.Name.Span, declaration.Name.Value, symbol, symbol.Type);
+            }
+
+            if (symbol.VariableDeclaration?.Name is IdentifierNameSyntax variableName)
+            {
+                RecordQueryValue(variableName.Span, variableName.Value, symbol, symbol.Type);
+            }
+        }
+    }
+
+    private void RecordQueryValue(TextSpan span, string displayName, ValueSymbol symbol, TsType type)
+    {
+        if (_queryRecorder is null || type is ErrorType)
+        {
+            return;
+        }
+
+        var canonicalSymbol = ResolveCanonicalQuerySymbol(symbol);
+        var isFunction = canonicalSymbol.IsFunction || canonicalSymbol.FunctionDeclarations.Count > 0;
+        _queryRecorder.RecordValue(
+            _sourceFile.Source,
+            span,
+            displayName,
+            canonicalSymbol,
+            type,
+            isFunction);
+    }
+
+    private ValueSymbol ResolveCanonicalQuerySymbol(ValueSymbol symbol)
+    {
+        if (symbol is ImportedValueSymbol imported && _linkContext is not null)
+        {
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Status == ValueResolutionStatus.Found && resolution.Symbol is not null)
+            {
+                return resolution.Symbol;
+            }
+        }
+
+        return symbol;
     }
 
     private int GetCannotFindNameDiagnosticCode(string name)

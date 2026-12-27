@@ -42,7 +42,13 @@ internal sealed class ModuleGraph
 
     public IReadOnlyList<SourceModule> Modules => Context.Modules;
 
-    public static ModuleGraph Build(CompilerProject project, ModuleResolver resolver)
+    public static ModuleGraph Build(CompilerProject project, ModuleResolver resolver) =>
+        Build(project, resolver, queryRecorder: null);
+
+    internal static ModuleGraph Build(
+        CompilerProject project,
+        ModuleResolver resolver,
+        SemanticQueryRecorder? queryRecorder)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var expectedModuleCount = Math.Max(16, project.SourceFiles.Count * 2);
@@ -156,7 +162,7 @@ internal sealed class ModuleGraph
             ReferencedLibraries.AddOrUpdate(syntheticModule, Array.Empty<LibraryReferenceDirective>());
         }
 
-        return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
+        return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options, queryRecorder));
     }
 
     private static SourceModule ParseModule(

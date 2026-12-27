@@ -127,9 +127,24 @@ public sealed partial class Compiler
         CompilerProject project,
         out IReadOnlyList<string> modulePaths)
     {
-        var result = CompileProjectCore(project, emit: true, writeEmit: false, out _, out var graph);
+        var result = CompileProjectCore(
+            project,
+            emit: true,
+            writeEmit: false,
+            out _,
+            out var graph,
+            queryRecorder: null);
         modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
         return result;
+    }
+
+    internal static CompilationResult CompileProject(
+        CompilerProject project,
+        bool emit,
+        bool writeEmit,
+        SemanticQueryRecorder recorder)
+    {
+        return CompileProject(project, emit, writeEmit, out _, recorder);
     }
 
     public static CompilationResult CompileProject(
@@ -144,9 +159,17 @@ public sealed partial class Compiler
         CompilerProject project,
         bool emit,
         bool writeEmit,
-        out CompilationPhaseTimings timings)
+        out CompilationPhaseTimings timings) =>
+        CompileProject(project, emit, writeEmit, out timings, queryRecorder: null);
+
+    private static CompilationResult CompileProject(
+        CompilerProject project,
+        bool emit,
+        bool writeEmit,
+        out CompilationPhaseTimings timings,
+        SemanticQueryRecorder? queryRecorder)
     {
-        return CompileProjectCore(project, emit, writeEmit, out timings, out _);
+        return CompileProjectCore(project, emit, writeEmit, out timings, out _, queryRecorder);
     }
 
     private static CompilationResult CompileProjectCore(
@@ -154,7 +177,8 @@ public sealed partial class Compiler
         bool emit,
         bool writeEmit,
         out CompilationPhaseTimings timings,
-        out ModuleGraph moduleGraph)
+        out ModuleGraph moduleGraph,
+        SemanticQueryRecorder? queryRecorder)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -184,7 +208,7 @@ public sealed partial class Compiler
         // CompilerProject.Options' raw omitted state intact.
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
-        var graph = ModuleGraph.Build(project, moduleResolver);
+        var graph = ModuleGraph.Build(project, moduleResolver, queryRecorder);
         moduleGraph = graph;
         var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
         var deferredParseGrammarDiagnostics =
@@ -339,7 +363,8 @@ public sealed partial class Compiler
             hasMissingCoreGlobals,
             hasBlockingSyntaxErrors,
             allProjectDiagnostics.Count,
-            deferredParseGrammarDiagnostics.Count > 0);
+            deferredParseGrammarDiagnostics.Count > 0,
+            allowsParallelChecking: queryRecorder is null);
         var requiresTypedPropertyDescriptor = false;
         foreach (var module in graph.Modules)
         {
@@ -1470,13 +1495,15 @@ public sealed partial class Compiler
         bool hasMissingCoreGlobals,
         bool hasBlockingSyntaxErrors,
         int projectDiagnosticCount,
-        bool hasDeferredParseGrammarDiagnostics)
+        bool hasDeferredParseGrammarDiagnostics,
+        bool allowsParallelChecking)
     {
         var results = new Dictionary<
             SourceModule,
             (SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(
             ReferenceEqualityComparer.Instance);
-        if (hasBlockingProgramErrors ||
+        if (!allowsParallelChecking ||
+            hasBlockingProgramErrors ||
             project.Options.NoCheck ||
             hasDeferredParseGrammarDiagnostics ||
             hasMissingCoreGlobals ||

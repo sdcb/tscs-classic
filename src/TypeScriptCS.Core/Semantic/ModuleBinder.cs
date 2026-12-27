@@ -483,10 +483,14 @@ internal sealed class ModuleLinkContext
     [ThreadStatic]
     private static Stack<HashSet<ExportLookupKey>>? t_activeExportLookups;
 
-    public ModuleLinkContext(IEnumerable<SourceModule> modules, CompilerOptions options)
+    public ModuleLinkContext(
+        IEnumerable<SourceModule> modules,
+        CompilerOptions options,
+        SemanticQueryRecorder? queryRecorder = null)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         Options = options;
+        QueryRecorder = queryRecorder;
         var moduleList = modules as IReadOnlyList<SourceModule>;
         var initialCapacity = moduleList?.Count ?? 0;
         _modules = new Dictionary<string, SourceModule>(initialCapacity, comparer);
@@ -533,6 +537,8 @@ internal sealed class ModuleLinkContext
     }
 
     public CompilerOptions Options { get; }
+
+    internal SemanticQueryRecorder? QueryRecorder { get; }
 
     public BundledLibraryLoader? Libraries { get; private set; }
 
