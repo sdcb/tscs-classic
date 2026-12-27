@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using TypeScriptCS.Compilation;
@@ -8,6 +9,63 @@ namespace TypeScriptCS.Session;
 public sealed record ProjectSnapshotFile(string Path, long Length, string ContentVersion, bool IsOverlay);
 
 /// <summary>
+/// Records a file-system query that was not captured while the snapshot was built and therefore
+/// had to fall back to the physical file system.
+/// </summary>
+public sealed record SnapshotFileSystemQuery(string Operation, string Path);
+
+/// <summary>
+/// Read-only view of the immutable file observations held by a snapshot file-system chain.
+/// <see cref="NotCapturedQueries"/> contains distinct operation/path pairs; the count includes
+/// every physical fallback, including repeated queries for the same pair.
+/// </summary>
+public sealed record SnapshotFileSystemDiagnostics(
+    int CapturedFileCount,
+    int CapturedFileExistsCount,
+    int CapturedDirectoryExistsCount,
+    int CapturedFileEnumerationCount,
+    int CapturedDirectoryEnumerationCount,
+    long NotCapturedQueryCount,
+    IReadOnlyList<SnapshotFileSystemQuery> NotCapturedQueries);
+
+/// <summary>
+/// Read-only lifecycle and capture diagnostics for a <see cref="ProjectSnapshot"/>.
+/// </summary>
+public sealed record ProjectSnapshotDiagnostics(
+    long Generation,
+    bool IsDisposeRequested,
+    bool IsDisposed,
+    int ActiveLeaseCount,
+    int ModuleCount,
+    int FileCount,
+    SnapshotFileSystemDiagnostics FileSystem);
+
+/// <summary>
+/// Keeps a <see cref="ProjectSnapshot"/> alive until the caller releases the lease. Lease
+/// disposal is idempotent and may be performed concurrently.
+/// </summary>
+public sealed class ProjectSnapshotLease : IDisposable
+{
+    private ProjectSnapshot? _snapshot;
+
+    internal ProjectSnapshotLease(ProjectSnapshot snapshot)
+    {
+        _snapshot = snapshot;
+    }
+
+    public ProjectSnapshot Snapshot =>
+        Volatile.Read(ref _snapshot) ?? throw new ObjectDisposedException(nameof(ProjectSnapshotLease));
+
+    public bool IsDisposed => Volatile.Read(ref _snapshot) is null;
+
+    public void Dispose()
+    {
+        var snapshot = Interlocked.Exchange(ref _snapshot, null);
+        snapshot?.ReleaseLease();
+    }
+}
+
+/// <summary>
 /// Immutable compilation snapshot: captured project configuration, source/dependency bytes,
 /// overlay state, resolved module path list and a frozen file system view. Compiling a snapshot
 /// performs a full rebuild under the captured inputs without cross-call mutable caches.
@@ -15,10 +73,13 @@ public sealed record ProjectSnapshotFile(string Path, long Length, string Conten
 /// </summary>
 public sealed class ProjectSnapshot : IDisposable
 {
+    private readonly object _lifecycleGate = new();
     private readonly SnapshotFileSystem _baseFileSystem;
     private readonly IFileSystem _effectiveFileSystem;
     private readonly IReadOnlyDictionary<string, ProjectSnapshotFile> _files;
     private readonly CompilerProject _project;
+    private int _activeLeases;
+    private bool _disposeRequested;
     private int _disposed;
 
     private ProjectSnapshot(
@@ -59,7 +120,68 @@ public sealed class ProjectSnapshot : IDisposable
 
     public IFileSystem FileSystem => _effectiveFileSystem;
 
+    /// <summary>
+    /// True once disposal has completed. If leases are active, <see cref="Dispose"/> only marks
+    /// disposal as requested and finalization waits until the last lease is released.
+    /// </summary>
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public bool IsDisposeRequested
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _disposeRequested;
+            }
+        }
+    }
+
+    public int ActiveLeaseCount
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _activeLeases;
+            }
+        }
+    }
+
+    public SnapshotFileSystemDiagnostics FileSystemDiagnostics => _baseFileSystem.GetDiagnostics();
+
+    public ProjectSnapshotDiagnostics GetDiagnostics()
+    {
+        lock (_lifecycleGate)
+        {
+            return new ProjectSnapshotDiagnostics(
+                Generation,
+                _disposeRequested,
+                _disposed != 0,
+                _activeLeases,
+                ModulePaths.Count,
+                _files.Count,
+                _baseFileSystem.GetDiagnostics());
+        }
+    }
+
+    /// <summary>
+    /// Acquire a lease that prevents disposal from completing until the returned lease is
+    /// disposed. New leases are rejected once disposal has been requested.
+    /// </summary>
+    public ProjectSnapshotLease AcquireLease()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_disposed != 0 || _disposeRequested)
+            {
+                throw new ObjectDisposedException(nameof(ProjectSnapshot));
+            }
+
+            _activeLeases++;
+            return new ProjectSnapshotLease(this);
+        }
+    }
 
     public static ProjectSnapshot Create(string projectPath, FileOverlay? overlay = null)
         => CreateAsync(projectPath, overlay, CancellationToken.None).GetAwaiter().GetResult();
@@ -80,26 +202,39 @@ public sealed class ProjectSnapshot : IDisposable
     /// Derive a new snapshot from the same immutable captured base and a replacement overlay
     /// (null or empty means the untouched captured base). This snapshot is not modified.
     /// </summary>
-    public ProjectSnapshot Update(FileOverlay? overlay = null)
+    public ProjectSnapshot Update(FileOverlay? overlay = null) => Update(overlay, CancellationToken.None);
+
+    /// <summary>
+    /// Derive a new snapshot while recording any additional physical reads needed by the new
+    /// overlay into a new immutable layer above the previous captured base.
+    /// </summary>
+    public ProjectSnapshot Update(FileOverlay? overlay, CancellationToken cancellationToken)
     {
-        ThrowIfDisposed();
+        using var operationLease = RetainForOperation();
+        cancellationToken.ThrowIfCancellationRequested();
+
         var nextOverlay = overlay ?? FileOverlay.Empty;
         var resolved = nextOverlay.Resolve(ProjectDirectory);
-        var effective = new OverlayFileSystem(_baseFileSystem, resolved);
-        using (CompilationFileSystem.Use(effective))
+        var recording = new RecordingFileSystem(PhysicalFileSystem.Instance, _baseFileSystem, cancellationToken);
+        var captureFileSystem = new OverlayFileSystem(recording, resolved);
+        using (CompilationFileSystem.Use(captureFileSystem, cancellationToken))
         {
             var project = ProjectLoader.Load(ProjectPath);
             var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
             _ = CompilerOptionValidator.Validate(project);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var baseFileSystem = recording.CreateSnapshot(_baseFileSystem);
+            var effective = new OverlayFileSystem(baseFileSystem, resolved);
             var modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
-            var files = BuildFileTable(_baseFileSystem, resolved);
+            var files = BuildFileTable(baseFileSystem, resolved);
             return new ProjectSnapshot(
                 ProjectPath,
                 project.Directory,
                 project,
                 nextOverlay,
                 effective,
-                _baseFileSystem,
+                baseFileSystem,
                 modulePaths,
                 files,
                 Generation + 1);
@@ -114,27 +249,59 @@ public sealed class ProjectSnapshot : IDisposable
     /// </summary>
     public Task<ProjectSnapshot> RefreshAsync(FileOverlay? overlay = null, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return Task.Run(
-            () => CreateCore(ProjectPath, ProjectDirectory, overlay ?? FileOverlay.Empty, Generation + 1, cancellationToken),
-            cancellationToken);
+        var operationLease = RetainForOperation();
+        try
+        {
+            return Task.Run(
+                () =>
+                {
+                    try
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return CreateCore(ProjectPath, ProjectDirectory, overlay ?? FileOverlay.Empty, Generation + 1, cancellationToken);
+                    }
+                    finally
+                    {
+                        operationLease.Dispose();
+                    }
+                });
+        }
+        catch
+        {
+            operationLease.Dispose();
+            throw;
+        }
     }
 
     public Task<CompilationResult> CompileAsync(bool emit = false, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return Task.Run(
-            () =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                using (CompilationFileSystem.Use(_effectiveFileSystem, cancellationToken))
+        var operationLease = RetainForOperation();
+        try
+        {
+            return Task.Run(
+                () =>
                 {
-                    var result = Compiler.CompileProject(_project, emit);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return result;
-                }
-            },
-            cancellationToken);
+                    try
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        using (CompilationFileSystem.Use(_effectiveFileSystem, cancellationToken))
+                        {
+                            var result = Compiler.CompileProject(_project, emit);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return result;
+                        }
+                    }
+                    finally
+                    {
+                        operationLease.Dispose();
+                    }
+                });
+        }
+        catch
+        {
+            operationLease.Dispose();
+            throw;
+        }
     }
 
     public Task<CompilationResult> CompileSnapshotAsync(
@@ -142,7 +309,6 @@ public sealed class ProjectSnapshot : IDisposable
         bool emit = false,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         var target = overlay is null ? this : Update(overlay);
         return target.CompileAsync(emit, cancellationToken);
@@ -153,7 +319,19 @@ public sealed class ProjectSnapshot : IDisposable
 
     public void Dispose()
     {
-        Interlocked.Exchange(ref _disposed, 1);
+        lock (_lifecycleGate)
+        {
+            if (_disposed != 0 || _disposeRequested)
+            {
+                return;
+            }
+
+            _disposeRequested = true;
+            if (_activeLeases == 0)
+            {
+                CompleteDisposeLocked();
+            }
+        }
     }
 
     private static ProjectSnapshot CreateCore(
@@ -165,7 +343,7 @@ public sealed class ProjectSnapshot : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(baseDirectory);
-        var recording = new RecordingFileSystem(PhysicalFileSystem.Instance, cancellationToken);
+        var recording = new RecordingFileSystem(PhysicalFileSystem.Instance, capturedBase: null, cancellationToken);
         var overlayFileSystem = new OverlayFileSystem(recording, resolved);
         using (CompilationFileSystem.Use(overlayFileSystem, cancellationToken))
         {
@@ -197,7 +375,7 @@ public sealed class ProjectSnapshot : IDisposable
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var files = new Dictionary<string, ProjectSnapshotFile>(comparer);
-        foreach (var pair in baseFileSystem.CapturedFiles)
+        foreach (var pair in baseFileSystem.EnumerateCapturedFiles())
         {
             if (overlayEntries.TryGetValue(pair.Key, out var overlaid) && overlaid is null)
             {
@@ -224,11 +402,42 @@ public sealed class ProjectSnapshot : IDisposable
     private static string ComputeVersion(byte[] bytes) =>
         "sha256:" + Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    private void ThrowIfDisposed()
+    private ProjectSnapshotLease RetainForOperation()
     {
-        if (IsDisposed)
+        lock (_lifecycleGate)
         {
-            throw new ObjectDisposedException(nameof(ProjectSnapshot));
+            if (_disposed != 0)
+            {
+                throw new ObjectDisposedException(nameof(ProjectSnapshot));
+            }
+
+            _activeLeases++;
+            return new ProjectSnapshotLease(this);
+        }
+    }
+
+    internal void ReleaseLease()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_activeLeases <= 0)
+            {
+                return;
+            }
+
+            _activeLeases--;
+            if (_activeLeases == 0 && _disposeRequested)
+            {
+                CompleteDisposeLocked();
+            }
+        }
+    }
+
+    private void CompleteDisposeLocked()
+    {
+        if (_disposed == 0)
+        {
+            Volatile.Write(ref _disposed, 1);
         }
     }
 }
@@ -237,7 +446,9 @@ internal sealed class RecordingFileSystem : IFileSystem
 {
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-    private readonly IFileSystem _inner;
+    private readonly object _gate = new();
+    private readonly IFileSystem _fallback;
+    private readonly SnapshotFileSystem? _capturedBase;
     private readonly CancellationToken _cancellationToken;
     private readonly Dictionary<string, bool> _fileExists = new(PathComparer);
     private readonly Dictionary<string, bool> _directoryExists = new(PathComparer);
@@ -245,9 +456,13 @@ internal sealed class RecordingFileSystem : IFileSystem
     private readonly Dictionary<string, string[]> _enumeratedFiles = new(PathComparer);
     private readonly Dictionary<string, string[]> _enumeratedDirectories = new(PathComparer);
 
-    public RecordingFileSystem(IFileSystem inner, CancellationToken cancellationToken = default)
+    public RecordingFileSystem(
+        IFileSystem fallback,
+        SnapshotFileSystem? capturedBase = null,
+        CancellationToken cancellationToken = default)
     {
-        _inner = inner;
+        _fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+        _capturedBase = capturedBase;
         _cancellationToken = cancellationToken;
     }
 
@@ -255,151 +470,489 @@ internal sealed class RecordingFileSystem : IFileSystem
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var key = Path.GetFullPath(path);
-        if (_files.ContainsKey(key))
+        lock (_gate)
         {
-            return true;
-        }
+            if (_files.ContainsKey(key))
+            {
+                return true;
+            }
 
-        if (_fileExists.TryGetValue(key, out var exists))
-        {
+            if (_fileExists.TryGetValue(key, out var exists))
+            {
+                return exists;
+            }
+
+            if (_capturedBase?.TryGetCapturedFileExists(key, out exists) == true)
+            {
+                return exists;
+            }
+
+            exists = _fallback.FileExists(key);
+            _cancellationToken.ThrowIfCancellationRequested();
+            _fileExists[key] = exists;
             return exists;
         }
-
-        exists = _inner.FileExists(path);
-        _fileExists[key] = exists;
-        return exists;
     }
 
     public bool DirectoryExists(string path)
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        if (_directoryExists.TryGetValue(key, out var exists))
+        lock (_gate)
         {
+            if (_directoryExists.TryGetValue(key, out var exists))
+            {
+                return exists;
+            }
+
+            if (_capturedBase?.TryGetCapturedDirectoryExists(key, out exists) == true)
+            {
+                return exists;
+            }
+
+            exists = _fallback.DirectoryExists(key);
+            _cancellationToken.ThrowIfCancellationRequested();
+            _directoryExists[key] = exists;
             return exists;
         }
-
-        exists = _inner.DirectoryExists(path);
-        _directoryExists[key] = exists;
-        return exists;
     }
 
     public byte[] ReadAllBytes(string path)
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var key = Path.GetFullPath(path);
-        var bytes = _inner.ReadAllBytes(path);
-        _files[key] = bytes.ToArray();
-        _fileExists[key] = true;
-        return bytes;
+        lock (_gate)
+        {
+            if (_files.TryGetValue(key, out var cached))
+            {
+                return (byte[])cached.Clone();
+            }
+
+            if (_fileExists.TryGetValue(key, out var exists) && !exists)
+            {
+                throw MissingFile(key);
+            }
+
+            if (_capturedBase?.TryGetCapturedFileBytes(key, out var baseBytes, out var baseMissing) == true)
+            {
+                if (baseMissing)
+                {
+                    _fileExists[key] = false;
+                    throw MissingFile(key);
+                }
+
+                return (byte[])baseBytes!.Clone();
+            }
+
+            try
+            {
+                var bytes = _fallback.ReadAllBytes(key);
+                _cancellationToken.ThrowIfCancellationRequested();
+                _files[key] = bytes.ToArray();
+                _fileExists[key] = true;
+                return bytes;
+            }
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                _fileExists[key] = false;
+                throw;
+            }
+        }
     }
 
     public IEnumerable<string> EnumerateFiles(string directory)
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        if (_enumeratedFiles.TryGetValue(key, out var cached))
+        lock (_gate)
         {
-            return cached;
-        }
+            if (_enumeratedFiles.TryGetValue(key, out var cached))
+            {
+                return (string[])cached.Clone();
+            }
 
-        var result = _inner.EnumerateFiles(directory).Select(Path.GetFullPath).ToArray();
-        _enumeratedFiles[key] = result;
-        return result;
+            if (_directoryExists.TryGetValue(key, out var exists) && !exists)
+            {
+                throw MissingDirectory(key);
+            }
+
+            if (_capturedBase?.TryGetCapturedFileEnumeration(key, out var baseFiles, out var baseMissing) == true)
+            {
+                if (baseMissing)
+                {
+                    _directoryExists[key] = false;
+                    throw MissingDirectory(key);
+                }
+
+                return (string[])baseFiles!.Clone();
+            }
+
+            try
+            {
+                var result = _fallback.EnumerateFiles(key).Select(Path.GetFullPath).ToArray();
+                _cancellationToken.ThrowIfCancellationRequested();
+                _enumeratedFiles[key] = result;
+                _directoryExists[key] = true;
+                return (string[])result.Clone();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                _directoryExists[key] = false;
+                throw;
+            }
+        }
     }
 
     public IEnumerable<string> EnumerateDirectories(string directory)
     {
         _cancellationToken.ThrowIfCancellationRequested();
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        if (_enumeratedDirectories.TryGetValue(key, out var cached))
+        lock (_gate)
         {
-            return cached;
-        }
+            if (_enumeratedDirectories.TryGetValue(key, out var cached))
+            {
+                return (string[])cached.Clone();
+            }
 
-        var result = _inner.EnumerateDirectories(directory).Select(Path.GetFullPath).ToArray();
-        _enumeratedDirectories[key] = result;
-        return result;
+            if (_directoryExists.TryGetValue(key, out var exists) && !exists)
+            {
+                throw MissingDirectory(key);
+            }
+
+            if (_capturedBase?.TryGetCapturedDirectoryEnumeration(key, out var baseDirectories, out var baseMissing) == true)
+            {
+                if (baseMissing)
+                {
+                    _directoryExists[key] = false;
+                    throw MissingDirectory(key);
+                }
+
+                return (string[])baseDirectories!.Clone();
+            }
+
+            try
+            {
+                var result = _fallback.EnumerateDirectories(key).Select(Path.GetFullPath).ToArray();
+                _cancellationToken.ThrowIfCancellationRequested();
+                _enumeratedDirectories[key] = result;
+                _directoryExists[key] = true;
+                return (string[])result.Clone();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                _directoryExists[key] = false;
+                throw;
+            }
+        }
     }
 
-    public SnapshotFileSystem CreateSnapshot() =>
-        new(_files, _fileExists, _directoryExists, _enumeratedFiles, _enumeratedDirectories);
+    public SnapshotFileSystem CreateSnapshot(SnapshotFileSystem? previous = null)
+    {
+        _cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return new SnapshotFileSystem(
+                _files,
+                _fileExists,
+                _directoryExists,
+                _enumeratedFiles,
+                _enumeratedDirectories,
+                previous);
+        }
+    }
+
+    private static FileNotFoundException MissingFile(string path) =>
+        new($"The file was not present in the captured snapshot: '{path}'.", path);
+
+    private static DirectoryNotFoundException MissingDirectory(string path) =>
+        new($"The directory was not present in the captured snapshot: '{path}'.");
 }
 
 /// <summary>
-/// Immutable replay of all file queries observed while building a snapshot. Uncached queries
-/// fall back to the physical file system so newly reachable inputs remain readable; project
-/// configuration and all root/module inputs observed during capture are replayed from memory.
+/// Immutable replay of all file queries observed while building a snapshot. Layers are resolved
+/// in order: this layer's recorded observations, the previous captured snapshot, and finally the
+/// physical file system. Physical fallback is tracked explicitly as a not-captured query so
+/// callers can detect inputs that escaped snapshot capture.
 /// </summary>
 public sealed class SnapshotFileSystem : IFileSystem
 {
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly SnapshotFileSystem? _previous;
     private readonly IReadOnlyDictionary<string, byte[]> _files;
     private readonly IReadOnlyDictionary<string, bool> _fileExists;
     private readonly IReadOnlyDictionary<string, bool> _directoryExists;
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedFiles;
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedDirectories;
+    private readonly ConcurrentDictionary<string, SnapshotFileSystemQuery> _notCapturedQueries =
+        new(StringComparer.Ordinal);
+    private long _notCapturedQueryCount;
 
     internal SnapshotFileSystem(
         Dictionary<string, byte[]> files,
         Dictionary<string, bool> fileExists,
         Dictionary<string, bool> directoryExists,
         Dictionary<string, string[]> enumeratedFiles,
-        Dictionary<string, string[]> enumeratedDirectories)
+        Dictionary<string, string[]> enumeratedDirectories,
+        SnapshotFileSystem? previous = null)
     {
-        _files = new ReadOnlyDictionary<string, byte[]>(new Dictionary<string, byte[]>(files, PathComparer));
+        _previous = previous;
+        _files = new ReadOnlyDictionary<string, byte[]>(
+            files.ToDictionary(static pair => pair.Key, static pair => pair.Value.ToArray(), PathComparer));
         _fileExists = new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(fileExists, PathComparer));
         _directoryExists = new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(directoryExists, PathComparer));
-        _enumeratedFiles = new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(enumeratedFiles, PathComparer));
-        _enumeratedDirectories = new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(enumeratedDirectories, PathComparer));
+        _enumeratedFiles = new ReadOnlyDictionary<string, string[]>(
+            enumeratedFiles.ToDictionary(
+                static pair => pair.Key,
+                static pair => (string[])pair.Value.Clone(),
+                PathComparer));
+        _enumeratedDirectories = new ReadOnlyDictionary<string, string[]>(
+            enumeratedDirectories.ToDictionary(
+                static pair => pair.Key,
+                static pair => (string[])pair.Value.Clone(),
+                PathComparer));
     }
 
-    internal IReadOnlyDictionary<string, byte[]> CapturedFiles => _files;
+    public int CapturedFileCount => GetDiagnostics().CapturedFileCount;
 
-    public int CapturedFileCount => _files.Count;
-
-    public bool FileExists(string path)
+    public SnapshotFileSystemDiagnostics GetDiagnostics()
     {
-        var key = Path.GetFullPath(path);
+        var capturedFiles = new HashSet<string>(PathComparer);
+        var capturedFileExists = new HashSet<string>(PathComparer);
+        var capturedDirectoryExists = new HashSet<string>(PathComparer);
+        var capturedFileEnumerations = new HashSet<string>(PathComparer);
+        var capturedDirectoryEnumerations = new HashSet<string>(PathComparer);
+        var queries = new Dictionary<string, SnapshotFileSystemQuery>(StringComparer.Ordinal);
+        long notCapturedQueryCount = 0;
+
+        for (var layer = this; layer is not null; layer = layer._previous)
+        {
+            capturedFiles.UnionWith(layer._files.Keys);
+            capturedFileExists.UnionWith(layer._fileExists.Keys);
+            capturedDirectoryExists.UnionWith(layer._directoryExists.Keys);
+            capturedFileEnumerations.UnionWith(layer._enumeratedFiles.Keys);
+            capturedDirectoryEnumerations.UnionWith(layer._enumeratedDirectories.Keys);
+            notCapturedQueryCount += Interlocked.Read(ref layer._notCapturedQueryCount);
+            foreach (var pair in layer._notCapturedQueries)
+            {
+                queries.TryAdd(pair.Key, pair.Value);
+            }
+        }
+
+        var orderedQueries = queries.Values
+            .OrderBy(static query => query.Operation, StringComparer.Ordinal)
+            .ThenBy(static query => query.Path, StringComparer.Ordinal)
+            .ToArray();
+        return new SnapshotFileSystemDiagnostics(
+            capturedFiles.Count,
+            capturedFileExists.Count,
+            capturedDirectoryExists.Count,
+            capturedFileEnumerations.Count,
+            capturedDirectoryEnumerations.Count,
+            notCapturedQueryCount,
+            Array.AsReadOnly(orderedQueries));
+    }
+
+    internal IEnumerable<KeyValuePair<string, byte[]>> EnumerateCapturedFiles()
+    {
+        if (_previous is not null)
+        {
+            foreach (var pair in _previous.EnumerateCapturedFiles())
+            {
+                yield return pair;
+            }
+        }
+
+        foreach (var pair in _files)
+        {
+            yield return pair;
+        }
+    }
+
+    internal bool TryGetCapturedFileExists(string key, out bool exists)
+    {
         if (_files.ContainsKey(key))
+        {
+            exists = true;
+            return true;
+        }
+
+        if (_fileExists.TryGetValue(key, out exists))
         {
             return true;
         }
 
-        return _fileExists.TryGetValue(key, out var exists) ? exists : PhysicalFileSystem.Instance.FileExists(path);
+        return _previous?.TryGetCapturedFileExists(key, out exists) == true;
+    }
+
+    internal bool TryGetCapturedDirectoryExists(string key, out bool exists)
+    {
+        if (_directoryExists.TryGetValue(key, out exists))
+        {
+            return true;
+        }
+
+        return _previous?.TryGetCapturedDirectoryExists(key, out exists) == true;
+    }
+
+    internal bool TryGetCapturedFileBytes(string key, out byte[]? bytes, out bool knownMissing)
+    {
+        if (_files.TryGetValue(key, out bytes))
+        {
+            knownMissing = false;
+            return true;
+        }
+
+        if (_fileExists.TryGetValue(key, out var exists) && !exists)
+        {
+            bytes = null;
+            knownMissing = true;
+            return true;
+        }
+
+        if (_previous is not null)
+        {
+            return _previous.TryGetCapturedFileBytes(key, out bytes, out knownMissing);
+        }
+
+        bytes = null;
+        knownMissing = false;
+        return false;
+    }
+
+    internal bool TryGetCapturedFileEnumeration(string key, out string[]? files, out bool knownMissing)
+    {
+        if (_enumeratedFiles.TryGetValue(key, out files))
+        {
+            knownMissing = false;
+            return true;
+        }
+
+        if (_directoryExists.TryGetValue(key, out var exists) && !exists)
+        {
+            files = null;
+            knownMissing = true;
+            return true;
+        }
+
+        if (_previous is not null)
+        {
+            return _previous.TryGetCapturedFileEnumeration(key, out files, out knownMissing);
+        }
+
+        files = null;
+        knownMissing = false;
+        return false;
+    }
+
+    internal bool TryGetCapturedDirectoryEnumeration(string key, out string[]? directories, out bool knownMissing)
+    {
+        if (_enumeratedDirectories.TryGetValue(key, out directories))
+        {
+            knownMissing = false;
+            return true;
+        }
+
+        if (_directoryExists.TryGetValue(key, out var exists) && !exists)
+        {
+            directories = null;
+            knownMissing = true;
+            return true;
+        }
+
+        if (_previous is not null)
+        {
+            return _previous.TryGetCapturedDirectoryEnumeration(key, out directories, out knownMissing);
+        }
+
+        directories = null;
+        knownMissing = false;
+        return false;
+    }
+
+    public bool FileExists(string path)
+    {
+        var key = Path.GetFullPath(path);
+        if (TryGetCapturedFileExists(key, out var exists))
+        {
+            return exists;
+        }
+
+        RecordNotCaptured(nameof(FileExists), key);
+        return PhysicalFileSystem.Instance.FileExists(key);
     }
 
     public bool DirectoryExists(string path)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        return _directoryExists.TryGetValue(key, out var exists) ? exists : PhysicalFileSystem.Instance.DirectoryExists(path);
+        if (TryGetCapturedDirectoryExists(key, out var exists))
+        {
+            return exists;
+        }
+
+        RecordNotCaptured(nameof(DirectoryExists), key);
+        return PhysicalFileSystem.Instance.DirectoryExists(key);
     }
 
     public byte[] ReadAllBytes(string path)
     {
         var key = Path.GetFullPath(path);
-        if (_files.TryGetValue(key, out var bytes))
+        if (TryGetCapturedFileBytes(key, out var bytes, out var knownMissing))
         {
-            return (byte[])bytes.Clone();
+            if (knownMissing)
+            {
+                throw new FileNotFoundException($"The file was not present in the captured snapshot: '{key}'.", key);
+            }
+
+            return (byte[])bytes!.Clone();
         }
 
-        return PhysicalFileSystem.Instance.ReadAllBytes(path);
+        RecordNotCaptured(nameof(ReadAllBytes), key);
+        return PhysicalFileSystem.Instance.ReadAllBytes(key);
     }
 
     public IEnumerable<string> EnumerateFiles(string directory)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        return _enumeratedFiles.TryGetValue(key, out var files)
-            ? (string[])files.Clone()
-            : PhysicalFileSystem.Instance.EnumerateFiles(directory);
+        if (TryGetCapturedFileEnumeration(key, out var files, out var knownMissing))
+        {
+            if (knownMissing)
+            {
+                throw new DirectoryNotFoundException($"The directory was not present in the captured snapshot: '{key}'.");
+            }
+
+            return (string[])files!.Clone();
+        }
+
+        RecordNotCaptured(nameof(EnumerateFiles), key);
+        return PhysicalFileSystem.Instance.EnumerateFiles(key).Select(Path.GetFullPath).ToArray();
     }
 
     public IEnumerable<string> EnumerateDirectories(string directory)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        return _enumeratedDirectories.TryGetValue(key, out var directories)
-            ? (string[])directories.Clone()
-            : PhysicalFileSystem.Instance.EnumerateDirectories(directory);
+        if (TryGetCapturedDirectoryEnumeration(key, out var directories, out var knownMissing))
+        {
+            if (knownMissing)
+            {
+                throw new DirectoryNotFoundException($"The directory was not present in the captured snapshot: '{key}'.");
+            }
+
+            return (string[])directories!.Clone();
+        }
+
+        RecordNotCaptured(nameof(EnumerateDirectories), key);
+        return PhysicalFileSystem.Instance.EnumerateDirectories(key).Select(Path.GetFullPath).ToArray();
+    }
+
+    private void RecordNotCaptured(string operation, string path)
+    {
+        Interlocked.Increment(ref _notCapturedQueryCount);
+        _notCapturedQueries.TryAdd(
+            operation + "\0" + path,
+            new SnapshotFileSystemQuery(operation, path));
     }
 }
