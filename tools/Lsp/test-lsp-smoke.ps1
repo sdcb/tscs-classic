@@ -496,9 +496,11 @@ function Initialize-LspSession {
     $encoding = Get-JsonProperty $capabilities 'positionEncoding' 'utf-16'
     Assert-True ($encoding -eq 'utf-16') 'positionEncoding must be utf-16.'
     Assert-True ((Get-JsonProperty $capabilities 'hoverProvider' $false) -eq $true) 'hoverProvider must be true.'
-    Assert-True ($null -eq (Get-JsonProperty $capabilities 'definitionProvider')) 'definitionProvider must not be advertised.'
-    Assert-True ($null -eq (Get-JsonProperty $capabilities 'referencesProvider')) 'referencesProvider must not be advertised.'
-    Assert-True ($null -eq (Get-JsonProperty $capabilities 'completionProvider')) 'completionProvider must not be advertised.'
+    Assert-True ((Get-JsonProperty $capabilities 'definitionProvider' $false) -eq $true) 'definitionProvider must be true.'
+    Assert-True ((Get-JsonProperty $capabilities 'typeDefinitionProvider' $false) -eq $true) 'typeDefinitionProvider must be true.'
+    Assert-True ((Get-JsonProperty $capabilities 'referencesProvider' $false) -eq $true) 'referencesProvider must be true.'
+    Assert-True ((Get-JsonProperty $capabilities 'renameProvider' $false) -eq $true) 'renameProvider must be true.'
+    Assert-True ($null -eq (Get-JsonProperty $capabilities 'completionProvider')) 'completionProvider must not be advertised while completion is experimental.'
 
     Send-LspNotification -Method 'initialized' -Parameters ([ordered]@{})
 }
@@ -921,6 +923,200 @@ function Invoke-HoverRegressions {
     Write-Host 'PASS: hover protocol, document-frontier, invalid/closed, cancel and shutdown regressions.'
 }
 
+function Invoke-CoreQueryRegressions {
+    param(
+        [Parameter(Mandatory)][string]$DllPath,
+        [Parameter(Mandatory)][string]$ParentDirectory
+    )
+
+    $projectDirectory = Join-Path $ParentDirectory 'reg-core-query'
+    $sourceDirectory = Join-Path $projectDirectory 'src'
+    [void][System.IO.Directory]::CreateDirectory($sourceDirectory)
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $tsconfigPath = Join-Path $projectDirectory 'tsconfig.json'
+    $modelPath = Join-Path $sourceDirectory 'model.ts'
+    $mainPath = Join-Path $sourceDirectory 'main.ts'
+    $modelSource = @'
+export interface User { id: number; }
+export const userCount: number = 2;
+export function loadUser(user: User): User { return user; }
+'@
+    $mainSource = @'
+import { User, userCount, loadUser } from "./model";
+/*😀*/ const current: User = loadUser({ id: userCount });
+current;
+loadUser;
+user
+function hidden() {
+    const localOnly = 1;
+    lo
+}
+'@
+    [System.IO.File]::WriteAllText(
+        $tsconfigPath,
+        '{"compilerOptions":{"strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}',
+        $utf8NoBom)
+    [System.IO.File]::WriteAllText($modelPath, $modelSource, $utf8NoBom)
+    [System.IO.File]::WriteAllText($mainPath, $mainSource, $utf8NoBom)
+    $originalModel = [System.IO.File]::ReadAllText($modelPath)
+    $originalMain = [System.IO.File]::ReadAllText($mainPath)
+    $rootUri = ConvertTo-FileUri $projectDirectory
+    $modelUri = ConvertTo-FileUri $modelPath
+    $mainUri = ConvertTo-FileUri $mainPath
+    $lines = $mainSource -split "`n"
+    $modelLines = $modelSource -split "`n"
+    $countUse = @{ line = 1; character = $lines[1].IndexOf('userCount') + 2 }
+    $currentUse = @{ line = 2; character = $lines[2].IndexOf('current') + 1 }
+    $typeReference = @{ line = 1; character = $lines[1].IndexOf('User ') + 1 }
+
+    function New-PositionParameters {
+        param([string]$Uri, [hashtable]$Position)
+        return [ordered]@{
+            textDocument = [ordered]@{ uri = $Uri }
+            position = [ordered]@{ line = $Position.line; character = $Position.character }
+        }
+    }
+
+    function Assert-LocationRange {
+        param([object]$Location, [string]$Uri, [int]$Line, [int]$Character, [int]$Length, [string]$Context)
+        Assert-True ((Get-JsonProperty $Location 'uri') -eq $Uri) "$Context URI mismatch."
+        $range = Get-JsonProperty $Location 'range'
+        $start = Get-JsonProperty $range 'start'
+        $end = Get-JsonProperty $range 'end'
+        Assert-True ((Get-JsonProperty $start 'line' -1) -eq $Line) "$Context start line mismatch."
+        Assert-True ((Get-JsonProperty $start 'character' -1) -eq $Character) "$Context start character mismatch."
+        Assert-True ((Get-JsonProperty $end 'line' -1) -eq $Line) "$Context end line mismatch."
+        Assert-True ((Get-JsonProperty $end 'character' -1) -eq $Character + $Length) "$Context end character mismatch."
+    }
+
+    try {
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'core-query'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{
+                uri = $mainUri
+                languageId = 'typescript'
+                version = 1
+                text = $mainSource
+            }
+        })
+        [void](Wait-PublishDiagnostics -Uri $mainUri -ExpectedVersion 1)
+
+        $definition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters (New-PositionParameters $mainUri $countUse)
+        $definitionLocations = @(Get-JsonProperty $definition 'result' @())
+        Assert-True ($definitionLocations.Count -eq 1) 'definition must return one model location.'
+        Assert-LocationRange $definitionLocations[0] $modelUri 1 ($modelLines[1].IndexOf('userCount')) 9 'userCount definition'
+
+        $typeDefinition = Invoke-LspRequest -Method 'textDocument/typeDefinition' -Parameters (New-PositionParameters $mainUri $currentUse)
+        $typeLocations = @(Get-JsonProperty $typeDefinition 'result' @())
+        Assert-True ($typeLocations.Count -eq 1) 'typeDefinition must return one interface location.'
+        Assert-LocationRange $typeLocations[0] $modelUri 0 ($modelLines[0].IndexOf('User')) 4 'current typeDefinition'
+
+        $typeReferenceDefinition = Invoke-LspRequest -Method 'textDocument/typeDefinition' -Parameters (New-PositionParameters $mainUri $typeReference)
+        $typeReferenceLocations = @(Get-JsonProperty $typeReferenceDefinition 'result' @())
+        Assert-True ($typeReferenceLocations.Count -eq 1) 'typeDefinition on a type reference must return the interface.'
+        Assert-LocationRange $typeReferenceLocations[0] $modelUri 0 ($modelLines[0].IndexOf('User')) 4 'type reference typeDefinition'
+
+        $referencesWithoutDeclaration = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+            context = [ordered]@{ includeDeclaration = $false }
+        }
+        $referenceResult = Invoke-LspRequest -Method 'textDocument/references' -Parameters $referencesWithoutDeclaration
+        $referenceLocations = @(Get-JsonProperty $referenceResult 'result' @())
+        Assert-True ($referenceLocations.Count -eq 2) "references(includeDeclaration=false) must return 2 locations, got $($referenceLocations.Count)."
+
+        $referencesWithoutDeclaration['context']['includeDeclaration'] = $true
+        $referenceWithDeclarationResult = Invoke-LspRequest -Method 'textDocument/references' -Parameters $referencesWithoutDeclaration
+        $referenceWithDeclaration = @(Get-JsonProperty $referenceWithDeclarationResult 'result' @())
+        Assert-True ($referenceWithDeclaration.Count -eq 3) "references(includeDeclaration=true) must return 3 locations, got $($referenceWithDeclaration.Count)."
+
+        $renameParameters = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+            newName = 'totalUsers'
+        }
+        $rename = Invoke-LspRequest -Method 'textDocument/rename' -Parameters $renameParameters
+        $renameResult = Get-JsonProperty $rename 'result'
+        $changes = Get-JsonProperty $renameResult 'changes'
+        Assert-True ($null -ne $changes) 'rename must return WorkspaceEdit.changes.'
+        $changeProperties = @($changes.PSObject.Properties)
+        Assert-True ($changeProperties.Count -eq 2) "rename must touch two files, got $($changeProperties.Count)."
+        $editCount = 0
+        foreach ($property in $changeProperties) {
+            $editCount += @($property.Value).Count
+            foreach ($edit in @($property.Value)) {
+                Assert-True ((Get-JsonProperty $edit 'newText') -eq 'totalUsers') 'rename edit newText mismatch.'
+            }
+        }
+        Assert-True ($editCount -eq 3) "rename must return 3 edits, got $editCount."
+        Assert-True ([System.IO.File]::ReadAllText($modelPath) -eq $originalModel) 'rename must not write model.ts to disk.'
+        Assert-True ([System.IO.File]::ReadAllText($mainPath) -eq $originalMain) 'rename must not write main.ts to disk.'
+
+        $disabledCompletion = Invoke-LspRequest -Method 'textDocument/completion' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = 4; character = 4 }
+        })
+        Assert-LspError $disabledCompletion -32601 'disabled completion method'
+
+        $invalidDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = 999; character = 0 }
+        })
+        Assert-True ($null -eq (Get-JsonProperty $invalidDefinition 'result')) 'invalid definition position must return null.'
+        Complete-LspSession
+        Stop-LspServer
+
+        $filler = (0..299 | ForEach-Object { 'const queryFiller{0}: number = {0};' -f $_ }) -join "`n"
+        $slowSource = $mainSource + "`n" + $filler + "`n"
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'core-query-cancel'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri; languageId = 'typescript'; version = 1; text = $mainSource }
+        })
+        [void](Wait-PublishDiagnostics -Uri $mainUri -ExpectedVersion 1)
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri; version = 2 }
+            contentChanges = @([ordered]@{ text = $slowSource })
+        })
+        $cancelId = Send-LspRequest -Method 'textDocument/references' -Parameters $referencesWithoutDeclaration
+        Send-LspNotification -Method '$/cancelRequest' -Parameters ([ordered]@{ id = $cancelId })
+        $cancelResponse = Wait-LspResponse -Id $cancelId
+        Assert-LspError $cancelResponse -32800 'cancelled references request'
+        $afterCancelDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters (New-PositionParameters $mainUri $countUse)
+        Assert-True (@(Get-JsonProperty $afterCancelDefinition 'result' @()).Count -eq 1) 'definition must work after cancelled query.'
+        Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+        })
+        $closedDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters (New-PositionParameters $mainUri $countUse)
+        Assert-True ($null -eq (Get-JsonProperty $closedDefinition 'result')) 'closed document definition must return null.'
+
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri; languageId = 'typescript'; version = 3; text = $mainSource }
+        })
+        [void](Wait-PublishDiagnostics -Uri $mainUri -ExpectedVersion 3)
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri; version = 4 }
+            contentChanges = @([ordered]@{ text = $slowSource })
+        })
+        $pendingReferenceId = Send-LspRequest -Method 'textDocument/references' -Parameters $referencesWithoutDeclaration
+        $shutdownId = Send-LspRequest -Method 'shutdown' -Parameters $null
+        $shutdownResponse = Wait-LspResponse -Id $shutdownId
+        Assert-True ($null -eq (Get-JsonProperty $shutdownResponse 'result')) 'shutdown during query must return null result.'
+        $lateQuery = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and (Get-JsonProperty $_ 'id') -eq $pendingReferenceId
+        })
+        Assert-True ($lateQuery.Count -eq 0) 'query response must be suppressed after shutdown.'
+        [void](Send-LspExitAndWait -ExpectedExitCode 0)
+        Stop-LspServer
+    }
+    finally {
+        Stop-LspServer
+    }
+
+    Write-Host 'PASS: Core query definition/typeDefinition/references/rename, disabled completion, and cancellation regressions.'
+}
+
 $scriptDirectory = $PSScriptRoot
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDirectory '../..'))
 $projectPath = Join-Path $scriptDirectory 'TypeScriptCS.Lsp.csproj'
@@ -1097,6 +1293,7 @@ try {
 
         Invoke-DiskCloseRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-HoverRegressions -DllPath $ServerDll -ParentDirectory $tempProject
+        Invoke-CoreQueryRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-LifecycleRegressions -DllPath $ServerDll
         Invoke-AbruptTerminationRegressions -DllPath $ServerDll
 

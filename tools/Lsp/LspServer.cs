@@ -16,8 +16,8 @@ internal sealed class LspServer
 
     private readonly JsonRpcTransport _transport;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
-    private readonly object _hoverGate = new();
-    private readonly Dictionary<string, HoverRequestState> _hoverRequests = new(StringComparer.Ordinal);
+    private readonly object _queryGate = new();
+    private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
     private readonly Dictionary<string, ProjectSession> _activeSessions = new(PathComparer);
     private readonly Dictionary<string, string> _documentUris = new(PathComparer);
@@ -53,12 +53,12 @@ internal sealed class LspServer
         }
         finally
         {
-            Task[] hoverTasks;
-            lock (_hoverGate)
+            Task[] queryTasks;
+            lock (_queryGate)
             {
                 _closing = true;
-                CancelAllHoverRequestsLocked();
-                hoverTasks = _hoverRequests.Values
+                CancelAllQueryRequestsLocked();
+                queryTasks = _queryRequests.Values
                     .Select(static state => state.Task)
                     .Where(static task => task is not null)
                     .Select(static task => task!)
@@ -67,7 +67,7 @@ internal sealed class LspServer
 
             CancelAllSessions();
             var workers = _allSessions.Select(static session => session.Completion)
-                .Concat(hoverTasks)
+                .Concat(queryTasks)
                 .ToArray();
             if (workers.Length > 0)
             {
@@ -180,10 +180,10 @@ internal sealed class LspServer
                 return MessageDisposition.Continue;
 
             case "shutdown":
-                lock (_hoverGate)
+                lock (_queryGate)
                 {
                     _lifecycleState = LifecycleState.ShutdownRequested;
-                    CancelAllHoverRequestsLocked();
+                    CancelAllQueryRequestsLocked();
                 }
 
                 CancelAllSessions();
@@ -201,7 +201,7 @@ internal sealed class LspServer
                 if (message["params"] is JsonObject cancelParameters &&
                     cancelParameters.TryGetPropertyValue("id", out var cancelId))
                 {
-                    CancelHoverRequest(cancelId);
+                    CancelQueryRequest(cancelId);
                 }
 
                 if (hasId)
@@ -214,7 +214,39 @@ internal sealed class LspServer
             case "textDocument/hover":
                 if (hasId)
                 {
-                    StartHoverRequest(id, message["params"]);
+                    StartQueryRequest(id, message["params"], QueryRequestKind.Hover);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/definition":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.Definition);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/typeDefinition":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.TypeDefinition);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/references":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.References);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/rename":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.Rename);
                 }
 
                 return MessageDisposition.Continue;
@@ -284,6 +316,10 @@ internal sealed class LspServer
                 ["textDocumentSync"] = 1,
                 ["positionEncoding"] = "utf-16",
                 ["hoverProvider"] = true,
+                ["definitionProvider"] = true,
+                ["typeDefinitionProvider"] = true,
+                ["referencesProvider"] = true,
+                ["renameProvider"] = true,
                 ["workspace"] = new JsonObject
                 {
                     ["workspaceFolders"] = new JsonObject
@@ -425,7 +461,7 @@ internal sealed class LspServer
         }
 
         var session = document.Session;
-        CancelHoverRequestsForPath(filePath);
+        CancelQueryRequestsForPath(filePath);
         session.OpenPaths.Remove(filePath);
         session.CancelPending();
         ScheduleCompilation(
@@ -685,24 +721,25 @@ internal sealed class LspServer
         });
     }
 
-    private void StartHoverRequest(JsonNode? id, JsonNode? parametersNode)
+    private void StartQueryRequest(JsonNode? id, JsonNode? parametersNode, QueryRequestKind kind)
     {
-        if (!TryParseHover(parametersNode, out var request, out var filePath) ||
-            !_documents.TryGetValue(filePath, out var document))
+        if (!TryParseQuery(parametersNode, kind, out var request) ||
+            !_documents.TryGetValue(request.FilePath, out var document))
         {
             RespondResult(id, null);
             return;
         }
 
         var key = GetRequestKey(id);
-        var state = new HoverRequestState
+        var state = new QueryRequestState
         {
-            FilePath = filePath,
+            Kind = kind,
+            FilePath = request.FilePath,
             Cancellation = new CancellationTokenSource(),
         };
         var frontier = document.Session.LatestSequence;
 
-        lock (_hoverGate)
+        lock (_queryGate)
         {
             if (_closing || _lifecycleState != LifecycleState.Initialized)
             {
@@ -710,29 +747,32 @@ internal sealed class LspServer
                 return;
             }
 
-            if (_hoverRequests.TryGetValue(key, out var previous))
+            if (_queryRequests.TryGetValue(key, out var previous))
             {
                 previous.ReturnNullOnCancellation = true;
                 CancelNoThrow(previous.Cancellation);
             }
 
-            _hoverRequests[key] = state;
+            _queryRequests[key] = state;
         }
 
-        var task = RunHoverRequestAsync(key, id, state, document.Session, frontier, request);
-        lock (_hoverGate)
+        // A cached analysis makes every await inside the query path complete
+        // synchronously. Dispatch through Task.Run so the stdio loop can keep
+        // reading $/cancelRequest, didChange, didClose, and shutdown messages.
+        var task = Task.Run(() => RunQueryRequestAsync(key, id, state, document.Session, frontier, request));
+        lock (_queryGate)
         {
             state.Task = task;
         }
     }
 
-    private async Task RunHoverRequestAsync(
+    private async Task RunQueryRequestAsync(
         string key,
         JsonNode? id,
-        HoverRequestState state,
+        QueryRequestState state,
         ProjectSession session,
         long frontier,
-        HoverRequest request)
+        ParsedQuery request)
     {
         try
         {
@@ -740,42 +780,65 @@ internal sealed class LspServer
                 .ConfigureAwait(false);
             if (lease is null)
             {
-                SendHoverResponse(key, state, id, result: null, cancelled: false);
+                SendQueryResponse(key, state, id, result: null, cancelled: false);
                 return;
             }
 
             using (lease)
             {
-                var hover = await lease.HoverAsync(request, state.Cancellation.Token)
-                    .ConfigureAwait(false);
-                SendHoverResponse(
-                    key,
-                    state,
-                    id,
-                    hover is null ? null : ToHoverResponse(hover),
-                    cancelled: false);
+                JsonNode? result = state.Kind switch
+                {
+                    QueryRequestKind.Hover => await lease.HoverAsync(
+                        new HoverRequest(request.FilePath, request.Line, request.Character),
+                        state.Cancellation.Token).ConfigureAwait(false) is { } hover
+                            ? ToHoverResponse(hover)
+                            : null,
+                    QueryRequestKind.Definition => ToDefinitionResponse(await lease.DefinitionAsync(
+                        new DefinitionRequest(request.FilePath, request.Line, request.Character),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.TypeDefinition => ToTypeDefinitionResponse(await lease.TypeDefinitionAsync(
+                        new TypeDefinitionRequest(request.FilePath, request.Line, request.Character),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.References => ToReferencesResponse(await lease.ReferencesAsync(
+                        new ReferencesRequest(
+                            request.FilePath,
+                            request.Line,
+                            request.Character,
+                            request.IncludeDeclaration),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.Rename => ToRenameResponse(await lease.RenameAsync(
+                        new RenameRequest(
+                            request.FilePath,
+                            request.Line,
+                            request.Character,
+                            request.NewName ?? string.Empty),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    _ => null,
+                };
+                state.Cancellation.Token.ThrowIfCancellationRequested();
+                SendQueryResponse(key, state, id, result, cancelled: false);
             }
         }
         catch (OperationCanceledException)
         {
-            SendHoverResponse(key, state, id, result: null, cancelled: true);
+            SendQueryResponse(key, state, id, result: null, cancelled: true);
         }
         catch (ObjectDisposedException)
         {
-            SendHoverResponse(key, state, id, result: null, cancelled: false);
+            SendQueryResponse(key, state, id, result: null, cancelled: false);
         }
         catch (Exception exception)
         {
-            Log($"Hover request failed: {exception.Message}");
-            SendHoverResponse(key, state, id, result: null, cancelled: false);
+            Log($"{state.Kind} request failed: {exception.Message}");
+            SendQueryResponse(key, state, id, result: null, cancelled: false);
         }
         finally
         {
-            lock (_hoverGate)
+            lock (_queryGate)
             {
-                if (_hoverRequests.TryGetValue(key, out var current) && ReferenceEquals(current, state))
+                if (_queryRequests.TryGetValue(key, out var current) && ReferenceEquals(current, state))
                 {
-                    _hoverRequests.Remove(key);
+                    _queryRequests.Remove(key);
                 }
 
                 state.Cancellation.Dispose();
@@ -783,18 +846,18 @@ internal sealed class LspServer
         }
     }
 
-    private void SendHoverResponse(
+    private void SendQueryResponse(
         string key,
-        HoverRequestState state,
+        QueryRequestState state,
         JsonNode? id,
         JsonNode? result,
         bool cancelled)
     {
-        lock (_hoverGate)
+        lock (_queryGate)
         {
             if (_closing ||
                 _lifecycleState != LifecycleState.Initialized ||
-                !_hoverRequests.TryGetValue(key, out var current) ||
+                !_queryRequests.TryGetValue(key, out var current) ||
                 !ReferenceEquals(current, state))
             {
                 return;
@@ -811,12 +874,12 @@ internal sealed class LspServer
         }
     }
 
-    private void CancelHoverRequest(JsonNode? id)
+    private void CancelQueryRequest(JsonNode? id)
     {
         var key = GetRequestKey(id);
-        lock (_hoverGate)
+        lock (_queryGate)
         {
-            if (_hoverRequests.TryGetValue(key, out var state))
+            if (_queryRequests.TryGetValue(key, out var state))
             {
                 state.ReturnNullOnCancellation = false;
                 CancelNoThrow(state.Cancellation);
@@ -824,11 +887,11 @@ internal sealed class LspServer
         }
     }
 
-    private void CancelHoverRequestsForPath(string filePath)
+    private void CancelQueryRequestsForPath(string filePath)
     {
-        lock (_hoverGate)
+        lock (_queryGate)
         {
-            foreach (var state in _hoverRequests.Values)
+            foreach (var state in _queryRequests.Values)
             {
                 if (PathComparer.Equals(state.FilePath, filePath))
                 {
@@ -839,9 +902,9 @@ internal sealed class LspServer
         }
     }
 
-    private void CancelAllHoverRequestsLocked()
+    private void CancelAllQueryRequestsLocked()
     {
-        foreach (var state in _hoverRequests.Values)
+        foreach (var state in _queryRequests.Values)
         {
             CancelNoThrow(state.Cancellation);
         }
@@ -858,31 +921,122 @@ internal sealed class LspServer
         }
         catch (AggregateException exception)
         {
-            Log($"Hover cancellation callback failed: {exception.Message}");
+            Log($"Query cancellation callback failed: {exception.Message}");
         }
     }
 
-    private static bool TryParseHover(
+    private static bool TryParseQuery(
         JsonNode? parametersNode,
-        out HoverRequest request,
-        out string filePath)
+        QueryRequestKind kind,
+        out ParsedQuery request)
     {
         request = null!;
-        filePath = string.Empty;
         if (parametersNode is not JsonObject parameters ||
             parameters["textDocument"] is not JsonObject textDocument ||
             !TryGetString(textDocument["uri"], out var uri) ||
             parameters["position"] is not JsonObject position ||
             !TryGetInt(position["line"], out var line) ||
             !TryGetInt(position["character"], out var character) ||
-            !FileUri.TryGetFilePath(uri, out filePath))
+            !FileUri.TryGetFilePath(uri, out var filePath))
         {
             return false;
         }
 
-        request = new HoverRequest(filePath, line, character);
+        var includeDeclaration = false;
+        if (kind == QueryRequestKind.References &&
+            parameters["context"] is JsonObject context &&
+            context["includeDeclaration"] is JsonValue includeDeclarationNode &&
+            includeDeclarationNode.TryGetValue<bool>(out var includeDeclarationValue))
+        {
+            includeDeclaration = includeDeclarationValue;
+        }
+
+        string? newName = null;
+        if (kind == QueryRequestKind.Rename)
+        {
+            if (!TryGetString(parameters["newName"], out newName))
+            {
+                return false;
+            }
+        }
+
+        request = new ParsedQuery(filePath, line, character, includeDeclaration, newName);
         return true;
     }
+
+    private JsonNode? ToDefinitionResponse(DefinitionResult result, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return result.Locations.Count == 0 ? null : ToLocationArray(result.Locations, cancellationToken);
+    }
+
+    private JsonNode? ToTypeDefinitionResponse(TypeDefinitionResult result, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return result.Locations.Count == 0 ? null : ToLocationArray(result.Locations, cancellationToken);
+    }
+
+    private JsonNode ToReferencesResponse(ReferencesResult result, CancellationToken cancellationToken) =>
+        ToLocationArray(result.Locations, cancellationToken);
+
+    private JsonNode? ToRenameResponse(RenameResult result, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.Edits.Count == 0)
+        {
+            return null;
+        }
+
+        var changes = new JsonObject();
+        foreach (var group in result.Edits.GroupBy(
+                     static edit => edit.FilePath,
+                     PathComparer))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var uri = ResolveDocumentUri(group.Key);
+            var edits = new JsonArray();
+            foreach (var edit in group)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                edits.Add(new JsonObject
+                {
+                    ["range"] = ToRange(edit.Range),
+                    ["newText"] = edit.NewText,
+                });
+            }
+
+            changes[uri] = edits;
+        }
+
+        return new JsonObject { ["changes"] = changes };
+    }
+
+    private JsonArray ToLocationArray(
+        IReadOnlyList<QueryLocation> locations,
+        CancellationToken cancellationToken)
+    {
+        var array = new JsonArray();
+        for (var index = 0; index < locations.Count; index++)
+        {
+            if ((index & 255) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var location = locations[index];
+            array.Add(new JsonObject
+            {
+                ["uri"] = ResolveDocumentUri(location.FilePath),
+                ["range"] = ToRange(location.Range),
+            });
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return array;
+    }
+
+    private string ResolveDocumentUri(string filePath) =>
+        _documentUris.TryGetValue(filePath, out var uri) ? uri : FileUri.FromPath(filePath);
 
     private static JsonObject ToHoverResponse(HoverResult hover) => new()
     {
@@ -903,6 +1057,20 @@ internal sealed class LspServer
                 ["line"] = hover.Range.EndLine,
                 ["character"] = hover.Range.EndCharacter,
             },
+        },
+    };
+
+    private static JsonObject ToRange(QueryRange range) => new()
+    {
+        ["start"] = new JsonObject
+        {
+            ["line"] = range.StartLine,
+            ["character"] = range.StartCharacter,
+        },
+        ["end"] = new JsonObject
+        {
+            ["line"] = range.EndLine,
+            ["character"] = range.EndCharacter,
         },
     };
 
@@ -1089,6 +1257,15 @@ internal sealed class LspServer
         ShutdownRequested,
     }
 
+    private enum QueryRequestKind
+    {
+        Hover,
+        Definition,
+        TypeDefinition,
+        References,
+        Rename,
+    }
+
     private sealed class OpenDocument
     {
         public required string FilePath { get; init; }
@@ -1098,8 +1275,16 @@ internal sealed class LspServer
         public required ProjectSession Session { get; init; }
     }
 
-    private sealed class HoverRequestState
+    private sealed record ParsedQuery(
+        string FilePath,
+        int Line,
+        int Character,
+        bool IncludeDeclaration,
+        string? NewName);
+
+    private sealed class QueryRequestState
     {
+        public required QueryRequestKind Kind { get; init; }
         public required string FilePath { get; init; }
         public required CancellationTokenSource Cancellation { get; init; }
         public Task? Task { get; set; }

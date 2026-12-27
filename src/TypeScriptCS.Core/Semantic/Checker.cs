@@ -2,6 +2,7 @@ using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Project;
+using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 using TypeScriptCS.StringUtil;
@@ -269,6 +270,7 @@ public sealed partial class Checker
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
+        _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = sourceFile;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
@@ -300,6 +302,7 @@ public sealed partial class Checker
             ResolveValueForTypeQuery,
             libraries,
             module.UmdNamespaceTargets);
+        _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = module.Syntax;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
@@ -6960,7 +6963,14 @@ public sealed partial class Checker
                 : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
             if (declaration.Name is IdentifierNameSyntax localDeclarationName)
             {
-                RecordQueryValue(localDeclarationName.Span, localDeclarationName.Value, symbol, symbol.Type);
+                RecordQueryValue(
+                    localDeclarationName.Span,
+                    localDeclarationName.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: false,
+                    isCompletionVisible: false);
             }
 
             RecordNarrowingConditionAlias(symbol, declaration.Initializer, symbol.IsConst);
@@ -7663,7 +7673,14 @@ public sealed partial class Checker
             }
 
             var resolvedType = ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
-            RecordQueryValue(identifier.Span, identifier.Value, symbol, resolvedType);
+            RecordQueryValue(
+                identifier.Span,
+                identifier.Value,
+                symbol,
+                resolvedType,
+                SemanticQueryFactKind.Reference,
+                isTopLevel: false,
+                isCompletionVisible: false);
             return resolvedType;
         }
 
@@ -7744,21 +7761,359 @@ public sealed partial class Checker
             return;
         }
 
-        foreach (var symbol in _values.Values)
+        RecordTopLevelTypeDeclarations();
+        RecordTopLevelMemberDeclarations();
+        RecordTopLevelValueDeclarations();
+        RecordImportExportOccurrences();
+    }
+
+    private void RecordTopLevelMemberDeclarations()
+    {
+        if (_queryRecorder is null)
         {
-            foreach (var declaration in symbol.FunctionDeclarations)
+            return;
+        }
+
+        foreach (var symbol in _types.Values)
+        {
+            if (symbol is not (ClassSymbol or InterfaceSymbol) ||
+                TypeRelations.Materialize(symbol.Type) is not ObjectType objectType)
             {
-                RecordQueryValue(declaration.Name.Span, declaration.Name.Value, symbol, symbol.Type);
+                continue;
             }
 
-            if (symbol.VariableDeclaration?.Name is IdentifierNameSyntax variableName)
+            foreach (var property in objectType.Properties)
             {
-                RecordQueryValue(variableName.Span, variableName.Value, symbol, symbol.Type);
+                if (property.NameSpan is not { Length: > 0 } nameSpan ||
+                    property.Declaration is null ||
+                    !ReferenceEquals(property.Declaration.Source, _sourceFile.Source))
+                {
+                    continue;
+                }
+
+                _queryRecorder.RecordMember(
+                    _sourceFile.Source,
+                    nameSpan,
+                    property.Name,
+                    symbol,
+                    property.Type,
+                    SemanticQueryFactKind.Declaration,
+                    property.IsMethod || TypeRelations.Materialize(property.Type) is FunctionType
+                        ? CompletionItemKind.Method
+                        : CompletionItemKind.Property);
             }
         }
     }
 
-    private void RecordQueryValue(TextSpan span, string displayName, ValueSymbol symbol, TsType type)
+    private void RecordTopLevelTypeDeclarations()
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        foreach (var symbol in _types.Values)
+        {
+            switch (symbol)
+            {
+                case InterfaceSymbol interfaceSymbol:
+                    foreach (var item in interfaceSymbol.AllDeclarations)
+                    {
+                        RecordQueryTypeDeclaration(item.Declaration.Name.Span, item.Declaration.Name.Value, interfaceSymbol);
+                    }
+
+                    break;
+                case ClassSymbol classSymbol when classSymbol.Declaration.Name is { } className:
+                    RecordQueryTypeDeclaration(className.Span, className.Value, classSymbol);
+                    break;
+                case TypeAliasSymbol typeAliasSymbol:
+                    RecordQueryTypeDeclaration(
+                        typeAliasSymbol.Declaration.Name.Span,
+                        typeAliasSymbol.Declaration.Name.Value,
+                        typeAliasSymbol);
+                    break;
+                case EnumSymbol enumSymbol:
+                    foreach (var declaration in enumSymbol.AllDeclarations)
+                    {
+                        RecordQueryTypeDeclaration(declaration.Name.Span, declaration.Name.Value, enumSymbol);
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private void RecordQueryTypeDeclaration(TextSpan span, string displayName, TypeSymbol symbol)
+    {
+        _queryRecorder?.RecordType(
+            _sourceFile.Source,
+            span,
+            displayName,
+            symbol,
+            SemanticQueryFactKind.Declaration,
+            isTopLevel: true,
+            isCompletionVisible: true,
+            typeDefinitionSymbol: symbol);
+    }
+
+    private void RecordTopLevelValueDeclarations()
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        foreach (var symbol in _values.Values)
+        {
+            if (symbol is ImportedValueSymbol)
+            {
+                continue;
+            }
+
+            foreach (var declaration in symbol.FunctionDeclarations)
+            {
+                RecordQueryValue(
+                    declaration.Name.Span,
+                    declaration.Name.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: true,
+                    isCompletionVisible: true);
+            }
+
+            if (symbol.VariableDeclaration?.Name is IdentifierNameSyntax variableName)
+            {
+                RecordQueryValue(
+                    variableName.Span,
+                    variableName.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: true,
+                    isCompletionVisible: true);
+            }
+
+            if (symbol.ClassDeclaration?.Name is { } className)
+            {
+                RecordQueryValue(
+                    className.Span,
+                    className.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: true,
+                    isCompletionVisible: true,
+                    symbolKindOverride: CompletionItemKind.Class);
+            }
+
+            foreach (var enumDeclaration in symbol.EnumDeclarations)
+            {
+                RecordQueryValue(
+                    enumDeclaration.Name.Span,
+                    enumDeclaration.Name.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: true,
+                    isCompletionVisible: true,
+                    symbolKindOverride: CompletionItemKind.Enum);
+            }
+
+            if (symbol is NamespaceValueSymbol && symbol.Span.Length > 0)
+            {
+                RecordQueryValue(
+                    symbol.Span,
+                    symbol.Name,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: true,
+                    isCompletionVisible: true,
+                    symbolKindOverride: CompletionItemKind.Namespace);
+            }
+        }
+    }
+
+    private void RecordImportExportOccurrences()
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        foreach (var statement in _sourceFile.Statements)
+        {
+            switch (statement)
+            {
+                case ImportDeclarationSyntax import:
+                    if (import.NamespaceImport is not null)
+                    {
+                        // Namespace-import member resolution is not represented in the
+                        // minimal member index yet. Fail closed rather than returning
+                        // partial references/rename edits for `ns.member`.
+                        _queryRecorder.MarkUnsupportedAliasSyntax();
+                    }
+
+                    if (import.DefaultImport is { } defaultImport)
+                    {
+                        RecordQueryOccurrence(
+                            defaultImport.Span,
+                            defaultImport.Value,
+                            defaultImport.Value,
+                            isTypeOnly: import.IsTypeOnly,
+                            includeCompletion: true);
+                    }
+
+                    foreach (var specifier in import.NamedImports)
+                    {
+                        var localName = specifier.LocalName;
+                        RecordQueryOccurrence(
+                            localName.Span,
+                            localName.Value,
+                            localName.Value,
+                            isTypeOnly: import.IsTypeOnly || specifier.IsTypeOnly,
+                            includeCompletion: true);
+                    }
+
+                    break;
+
+                case ImportEqualsDeclarationSyntax importEquals when
+                    importEquals.ModuleReference is ExternalModuleReferenceSyntax:
+                    RecordQueryOccurrence(
+                        importEquals.Name.Span,
+                        importEquals.Name.Value,
+                        importEquals.Name.Value,
+                        isTypeOnly: false,
+                        includeCompletion: true);
+                    break;
+
+                case ImportEqualsDeclarationSyntax:
+                    _queryRecorder.MarkUnsupportedAliasSyntax();
+                    break;
+
+                case ExportDeclarationSyntax export when export.ModuleSpecifier is not null:
+                    _queryRecorder.MarkUnsupportedAliasSyntax();
+                    break;
+
+                case ExportDeclarationSyntax export:
+                    foreach (var specifier in export.NamedExports)
+                    {
+                        if (specifier.LocalName is not IdentifierNameSyntax localName)
+                        {
+                            continue;
+                        }
+
+                        RecordQueryOccurrence(
+                            localName.Span,
+                            localName.Value,
+                            localName.Value,
+                            isTypeOnly: export.IsTypeOnly || specifier.IsTypeOnly,
+                            includeCompletion: false,
+                            kind: SemanticQueryFactKind.Reference);
+                        // `export { local as publicAlias }` gives the exported alias its
+                        // own public identity. Do not attach the alias token to the local
+                        // symbol: local references/rename must leave `publicAlias` intact.
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private void RecordQueryOccurrence(
+        TextSpan span,
+        string displayName,
+        string lookupName,
+        bool isTypeOnly,
+        bool includeCompletion,
+        SemanticQueryFactKind kind = SemanticQueryFactKind.ImportOccurrence)
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        TypeSymbol? typeSymbol = null;
+        TypeSymbol? typeIdentitySymbol = null;
+        if (_types.TryGetValue(lookupName, out var rawType) &&
+            rawType is not ErrorTypeSymbol &&
+            rawType is not AnyTypeSymbol)
+        {
+            typeSymbol = ResolveCanonicalQueryTypeSymbol(rawType);
+            typeIdentitySymbol = rawType is ImportedTypeSymbol importedType &&
+                !string.Equals(importedType.Name, importedType.ExportName, StringComparison.Ordinal)
+                ? importedType
+                : typeSymbol;
+        }
+
+        ValueSymbol? valueSymbol = null;
+        var preferType = isTypeOnly;
+        if (!isTypeOnly && _values.TryGetValue(lookupName, out var rawValue))
+        {
+            if (rawValue is ImportedValueSymbol imported && _linkContext is not null)
+            {
+                var resolution = _linkContext.ResolveImportedValue(imported);
+                if ((resolution.Status == ValueResolutionStatus.Found ||
+                     resolution.Status == ValueResolutionStatus.SyntheticDefault) &&
+                    resolution.Symbol is not null)
+                {
+                    valueSymbol = rawValue;
+                }
+                else if (typeSymbol is not null)
+                {
+                    preferType = true;
+                }
+            }
+            else
+            {
+                valueSymbol = ResolveCanonicalQuerySymbol(rawValue);
+            }
+        }
+
+        if (!preferType && valueSymbol is not null && valueSymbol.Type is not ErrorType)
+        {
+            RecordQueryValue(
+                span,
+                displayName,
+                valueSymbol,
+                valueSymbol.Type,
+                kind,
+                isTopLevel: true,
+                isCompletionVisible: includeCompletion,
+                includeHoverText: false,
+                typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(
+                    ResolveCanonicalQuerySymbol(valueSymbol).Type,
+                    ResolveCanonicalQuerySymbol(valueSymbol)));
+            return;
+        }
+
+        if (typeSymbol is not null)
+        {
+            _queryRecorder.RecordType(
+                _sourceFile.Source,
+                span,
+                displayName,
+                typeIdentitySymbol ?? typeSymbol,
+                kind,
+                isTopLevel: true,
+                isCompletionVisible: includeCompletion,
+                typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(typeSymbol),
+                definitionTargetSymbol: ReferenceEquals(typeIdentitySymbol, typeSymbol) ? null : typeSymbol);
+        }
+    }
+
+    private void RecordQueryValue(
+        TextSpan span,
+        string displayName,
+        ValueSymbol symbol,
+        TsType type,
+        SemanticQueryFactKind kind,
+        bool isTopLevel,
+        bool isCompletionVisible,
+        bool includeHoverText = true,
+        CompletionItemKind? symbolKindOverride = null,
+        TypeSymbol? typeSymbolOverride = null)
     {
         if (_queryRecorder is null || type is ErrorType)
         {
@@ -7766,14 +8121,32 @@ public sealed partial class Checker
         }
 
         var canonicalSymbol = ResolveCanonicalQuerySymbol(symbol);
+        var distinctAlias = symbol is ImportedValueSymbol imported &&
+            !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+        var identitySymbol = distinctAlias ? symbol : canonicalSymbol;
+        var definitionTargetSymbol = distinctAlias && !ReferenceEquals(canonicalSymbol, symbol)
+            ? canonicalSymbol
+            : null;
+        var effectiveType = type is ErrorType ? canonicalSymbol.Type : type;
         var isFunction = canonicalSymbol.IsFunction || canonicalSymbol.FunctionDeclarations.Count > 0;
+        var symbolKind = symbolKindOverride ??
+            SemanticQueryRecorder.GetValueSymbolKind(canonicalSymbol, isFunction);
+        var typeDefinitionSymbol = typeSymbolOverride ??
+            ResolveQueryTypeDefinitionSymbol(effectiveType, canonicalSymbol);
         _queryRecorder.RecordValue(
             _sourceFile.Source,
             span,
             displayName,
-            canonicalSymbol,
-            type,
-            isFunction);
+            identitySymbol,
+            effectiveType,
+            isFunction,
+            kind,
+            symbolKind,
+            isTopLevel,
+            isCompletionVisible,
+            includeHoverText,
+            typeDefinitionSymbol,
+            definitionTargetSymbol);
     }
 
     private ValueSymbol ResolveCanonicalQuerySymbol(ValueSymbol symbol)
@@ -7789,6 +8162,49 @@ public sealed partial class Checker
 
         return symbol;
     }
+
+    private TypeSymbol ResolveCanonicalQueryTypeSymbol(TypeSymbol symbol)
+    {
+        var visited = new HashSet<ImportedTypeSymbol>(ReferenceEqualityComparer.Instance);
+        while (symbol is ImportedTypeSymbol imported && visited.Add(imported))
+        {
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found ||
+                result.Binding?.TypeSymbol is not { } target ||
+                ReferenceEquals(target, symbol))
+            {
+                break;
+            }
+
+            symbol = target;
+        }
+
+        return symbol;
+    }
+
+    private TypeSymbol? ResolveQueryTypeDefinitionSymbol(TsType type, ValueSymbol? valueSymbol = null)
+    {
+        TypeSymbol? target = type switch
+        {
+            TypeAliasReference aliasReference => aliasReference.Alias,
+            NamedObjectReference { Target.GenericSymbol: { } targetSymbol } => targetSymbol,
+            ObjectType { GenericSymbol: { } targetSymbol } => targetSymbol,
+            EnumType enumType when _types.TryGetValue(enumType.Name, out var enumSymbol) => enumSymbol,
+            _ => null,
+        };
+
+        target ??= valueSymbol?.DeclarationTypeSymbol;
+        if (target is null)
+        {
+            return null;
+        }
+
+        target = ResolveCanonicalQueryTypeSymbol(target);
+        return target is ErrorTypeSymbol or AnyTypeSymbol ? null : target;
+    }
+
+    private TypeSymbol? ResolveQueryTypeDefinitionSymbol(TypeSymbol typeSymbol) =>
+        typeSymbol is ErrorTypeSymbol or AnyTypeSymbol ? null : ResolveCanonicalQueryTypeSymbol(typeSymbol);
 
     private int GetCannotFindNameDiagnosticCode(string name)
     {
@@ -17938,6 +18354,7 @@ public sealed partial class Checker
                 resolveValueType: null,
                 libraries: _libraries,
                 umdNamespaceTargets: _module?.UmdNamespaceTargets);
+            resolver.QueryRecorder = _queryRecorder;
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
@@ -24142,7 +24559,9 @@ public sealed partial class Checker
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null && flowPath.Property is not null;
         if (hasFlowPath && _flow.Paths.TryGetValue(flowPath, out var narrowedPathType))
         {
-            return NarrowUnionByDescendantFlowPaths(narrowedPathType, flowPath);
+            var narrowedMemberType = NarrowUnionByDescendantFlowPaths(narrowedPathType, flowPath);
+            RecordQueryMemberAccess(access, expressionType, narrowedMemberType);
+            return narrowedMemberType;
         }
 
         if (expressionType is ModuleNamespaceType namespaceType)
@@ -24186,7 +24605,49 @@ public sealed partial class Checker
             }
         }
 
+        RecordQueryMemberAccess(access, expressionType, propertyType);
         return propertyType;
+    }
+
+    private void RecordQueryMemberAccess(
+        PropertyAccessExpressionSyntax access,
+        TsType receiverType,
+        TsType memberType)
+    {
+        if (_queryRecorder is null || memberType is ErrorType)
+        {
+            return;
+        }
+
+        var owner = ResolveQueryMemberOwner(receiverType);
+        if (owner is null)
+        {
+            return;
+        }
+
+        var isMethod = TypeRelations.Materialize(memberType) is FunctionType;
+        _queryRecorder.RecordMember(
+            _sourceFile.Source,
+            access.Name.Span,
+            access.Name.Value,
+            owner,
+            memberType,
+            SemanticQueryFactKind.Reference,
+            isMethod ? CompletionItemKind.Method : CompletionItemKind.Property);
+    }
+
+    private static TypeSymbol? ResolveQueryMemberOwner(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType { GenericSymbol: TypeSymbol owner } when owner is ClassSymbol or InterfaceSymbol => owner,
+            NamedObjectReference { Target.GenericSymbol: TypeSymbol namedOwner }
+                when namedOwner is ClassSymbol or InterfaceSymbol => namedOwner,
+            TypeParameterType { Constraint: { } constraint } => ResolveQueryMemberOwner(constraint),
+            TypeParameterType { ActualConstraint: { } constraint } => ResolveQueryMemberOwner(constraint),
+            _ => null,
+        };
     }
 
     private TsType NarrowUnionByDescendantFlowPaths(TsType rawType, FlowPath path)
@@ -27156,6 +27617,20 @@ public sealed partial class Checker
             UnwrapParentheses(argument) is ObjectLiteralExpressionSyntax);
         if (TryResolveClassSymbol(expression.Expression, out var classSymbol))
         {
+            if (_queryRecorder is not null &&
+                UnwrapParentheses(expression.Expression) is IdentifierExpressionSyntax constructorIdentifier)
+            {
+                _queryRecorder.RecordType(
+                    _sourceFile.Source,
+                    constructorIdentifier.Span,
+                    constructorIdentifier.Value,
+                    classSymbol,
+                    SemanticQueryFactKind.Reference,
+                    isTopLevel: false,
+                    isCompletionVisible: false,
+                    typeDefinitionSymbol: classSymbol);
+            }
+
             var declaration = classSymbol.Declaration;
             if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
             {
@@ -27938,6 +28413,8 @@ public sealed partial class Checker
                     access.Expression,
                     includeIndexSignatureUndefined);
             }
+
+            RecordQueryMemberAccess(access, baseType, targetType);
 
             RecordPrivatePropertyRead(
                 baseType,
@@ -29601,6 +30078,20 @@ public sealed partial class Checker
                 HasExplicitTypeAnnotation = hasExplicitTypeAnnotation,
             };
             scope[name.Value] = simple;
+        }
+
+        if (name is IdentifierNameSyntax parameterOrLocalName)
+        {
+            RecordQueryValue(
+                parameterOrLocalName.Span,
+                parameterOrLocalName.Value,
+                simple,
+                simple.Type,
+                SemanticQueryFactKind.Declaration,
+                isTopLevel: false,
+                isCompletionVisible: false,
+                includeHoverText: false,
+                symbolKindOverride: declaration is null ? CompletionItemKind.Parameter : null);
         }
 
         flow.Assigned[simple] = true;

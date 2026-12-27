@@ -17,6 +17,87 @@ public readonly record struct HoverRange(
 /// <summary>Plain-text hover output copied out of one snapshot-bound analysis.</summary>
 public sealed record HoverResult(HoverRange Range, string PlainText);
 
+/// <summary>A zero-based UTF-16 position used by Core query requests.</summary>
+public sealed record DefinitionRequest(string FilePath, int Line, int Character);
+
+public sealed record TypeDefinitionRequest(string FilePath, int Line, int Character);
+
+public sealed record ReferencesRequest(string FilePath, int Line, int Character, bool IncludeDeclaration = false);
+
+public sealed record RenameRequest(string FilePath, int Line, int Character, string NewName);
+
+public sealed record CompletionRequest(string FilePath, int Line, int Character);
+
+/// <summary>A half-open UTF-16 range in a source file.</summary>
+public readonly record struct QueryRange(
+    int StartLine,
+    int StartCharacter,
+    int EndLine,
+    int EndCharacter);
+
+/// <summary>An immutable absolute file path and UTF-16 range.</summary>
+public sealed record QueryLocation(string FilePath, QueryRange Range);
+
+public enum QueryGapKind
+{
+    InvalidPosition,
+    NoSymbol,
+    DeclarationUnavailable,
+    TypeDefinitionUnavailable,
+    InvalidNewName,
+    UnsupportedConstruct,
+    LocalScopeUnsupported,
+}
+
+/// <summary>Explicit record of a construct or scope the minimal query index does not cover.</summary>
+public sealed record QueryGap(QueryGapKind Kind, string Message);
+
+public sealed record DefinitionResult(
+    IReadOnlyList<QueryLocation> Locations,
+    IReadOnlyList<QueryGap> Gaps);
+
+public sealed record TypeDefinitionResult(
+    IReadOnlyList<QueryLocation> Locations,
+    IReadOnlyList<QueryGap> Gaps);
+
+public sealed record ReferencesResult(
+    IReadOnlyList<QueryLocation> Locations,
+    IReadOnlyList<QueryGap> Gaps);
+
+/// <summary>A workspace edit proposal in UTF-16 coordinates. Core never writes it to disk.</summary>
+public sealed record RenameEdit(string FilePath, QueryRange Range, string NewText);
+
+public sealed record RenameResult(
+    IReadOnlyList<RenameEdit> Edits,
+    IReadOnlyList<QueryGap> Gaps);
+
+public enum CompletionItemKind
+{
+    Variable,
+    Function,
+    Parameter,
+    Method,
+    Property,
+    Class,
+    Interface,
+    TypeAlias,
+    Enum,
+    Namespace,
+    Constant,
+    TypeParameter,
+}
+
+public sealed record CompletionItem(
+    string Label,
+    QueryRange Range,
+    string NewText,
+    CompletionItemKind Kind,
+    string? Detail);
+
+public sealed record CompletionResult(
+    IReadOnlyList<CompletionItem> Items,
+    IReadOnlyList<QueryGap> Gaps);
+
 /// <summary>Read-only lifecycle and serialization diagnostics for a <see cref="ProjectAnalysis"/>.</summary>
 public sealed record ProjectAnalysisDiagnostics(
     long Generation,
@@ -26,7 +107,9 @@ public sealed record ProjectAnalysisDiagnostics(
     int ActiveQueryCount,
     int PeakConcurrentQueryCount,
     long CompletedQueryCount,
-    int IndexedHoverCount);
+    int IndexedHoverCount,
+    int IndexedSymbolCount,
+    long GapCount);
 
 /// <summary>
 /// Immutable query view of one project snapshot. Creation performs one query-enabled full
@@ -40,7 +123,7 @@ public sealed class ProjectAnalysis : IDisposable
     private readonly object _lifecycleGate = new();
     private readonly SemaphoreSlim _queryGate = new(initialCount: 1, maxCount: 1);
     private readonly ProjectSnapshotLease _snapshotLease;
-    private readonly CompilationResult _compilation;
+    private readonly int _fileCount;
     private readonly SemanticQueryIndex _index;
     private readonly IReadOnlyList<Diagnostic> _diagnostics;
     private int _activeLeases;
@@ -48,25 +131,27 @@ public sealed class ProjectAnalysis : IDisposable
     private int _activeQueries;
     private int _peakConcurrentQueries;
     private long _completedQueries;
+    private long _gapCount;
     private bool _disposeRequested;
     private bool _snapshotLeaseReleased;
 
     private ProjectAnalysis(
         ProjectSnapshotLease snapshotLease,
         long generation,
-        CompilationResult compilation,
+        int fileCount,
+        IReadOnlyList<Diagnostic> diagnostics,
         SemanticQueryIndex index)
     {
         _snapshotLease = snapshotLease;
         Generation = generation;
-        _compilation = compilation;
-        _diagnostics = Array.AsReadOnly(compilation.Diagnostics.ToArray());
+        _fileCount = fileCount;
+        _diagnostics = diagnostics;
         _index = index;
     }
 
     public long Generation { get; }
 
-    public int FileCount => _compilation.Files.Count;
+    public int FileCount => _fileCount;
 
     /// <summary>Diagnostics copied from the single query-enabled compilation of this snapshot.</summary>
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics;
@@ -119,7 +204,9 @@ public sealed class ProjectAnalysis : IDisposable
                 _activeQueries,
                 _peakConcurrentQueries,
                 _completedQueries,
-                _index.FactCount);
+                _index.HoverFactCount,
+                _index.SymbolCount,
+                _gapCount);
         }
     }
 
@@ -177,18 +264,54 @@ public sealed class ProjectAnalysis : IDisposable
         HoverRequest request,
         CancellationToken cancellationToken)
     {
-        try
-        {
-            return await HoverSerializedAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            lock (_lifecycleGate)
-            {
-                _activeOperations--;
-                ReleaseSnapshotLeaseIfSafeLocked();
-            }
-        }
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryHover(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<DefinitionResult> DefinitionForLeaseAsync(
+        DefinitionRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryDefinition(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<TypeDefinitionResult> TypeDefinitionForLeaseAsync(
+        TypeDefinitionRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryTypeDefinition(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<ReferencesResult> ReferencesForLeaseAsync(
+        ReferencesRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryReferences(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<RenameResult> RenameForLeaseAsync(
+        RenameRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryRename(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<CompletionResult> CompletionForLeaseAsync(
+        CompletionRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryCompletion(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal void ReleaseLease()
@@ -204,8 +327,26 @@ public sealed class ProjectAnalysis : IDisposable
         }
     }
 
-    private async Task<HoverResult?> HoverSerializedAsync(
-        HoverRequest request,
+    private async Task<T> RunLeaseOperationAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await operation(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                _activeOperations--;
+                ReleaseSnapshotLeaseIfSafeLocked();
+            }
+        }
+    }
+
+    private async Task<T> RunSerializedAsync<T>(
+        Func<CancellationToken, T> query,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -228,7 +369,9 @@ public sealed class ProjectAnalysis : IDisposable
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return _index.QueryHover(request, cancellationToken);
+                var result = query(cancellationToken);
+                RecordGaps(result);
+                return result;
             }
             finally
             {
@@ -244,6 +387,37 @@ public sealed class ProjectAnalysis : IDisposable
             if (enteredGate)
             {
                 _queryGate.Release();
+            }
+        }
+    }
+
+    private void RecordGaps<T>(T result)
+    {
+        IEnumerable<QueryGap>? gaps = result switch
+        {
+            DefinitionResult definition => definition.Gaps,
+            TypeDefinitionResult typeDefinition => typeDefinition.Gaps,
+            ReferencesResult references => references.Gaps,
+            RenameResult rename => rename.Gaps,
+            CompletionResult completion => completion.Gaps,
+            _ => null,
+        };
+        if (gaps is null)
+        {
+            return;
+        }
+
+        var count = 0;
+        foreach (var _ in gaps)
+        {
+            count++;
+        }
+
+        if (count > 0)
+        {
+            lock (_lifecycleGate)
+            {
+                _gapCount += count;
             }
         }
     }
@@ -268,7 +442,7 @@ public sealed class ProjectAnalysis : IDisposable
     {
         try
         {
-            var (compilation, index, generation) = await Task.Run(
+            var (fileCount, diagnostics, index, generation) = await Task.Run(
                 () =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -284,12 +458,16 @@ public sealed class ProjectAnalysis : IDisposable
                         // Observe cancellation at the compile boundary so an OCE can never
                         // escape from halfway through a lazy checker/type-graph mutation.
                         cancellationToken.ThrowIfCancellationRequested();
-                        return (result, recorder.BuildIndex(), snapshot.Generation);
+                        // Copy all observable facts out of this compilation before returning
+                        // from the worker so neither the analysis nor its completed Task can
+                        // retain the full syntax/checker graph.
+                        var diagnostics = Array.AsReadOnly(result.Diagnostics.ToArray());
+                        return (result.Files.Count, (IReadOnlyList<Diagnostic>)diagnostics, recorder.BuildIndex(), snapshot.Generation);
                     }
                 }).ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
-            return new ProjectAnalysis(snapshotLease, generation, compilation, index);
+            return new ProjectAnalysis(snapshotLease, generation, fileCount, diagnostics, index);
         }
         catch
         {
@@ -333,6 +511,63 @@ public sealed class ProjectAnalysisLease : IDisposable
         }
 
         return analysis.HoverForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<DefinitionResult> DefinitionAsync(
+        DefinitionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.DefinitionForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<TypeDefinitionResult> TypeDefinitionAsync(
+        TypeDefinitionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.TypeDefinitionForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<ReferencesResult> ReferencesAsync(
+        ReferencesRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.ReferencesForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<RenameResult> RenameAsync(
+        RenameRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.RenameForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<CompletionResult> CompletionAsync(
+        CompletionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.CompletionForLeaseAsync(request, cancellationToken);
+    }
+
+    private ProjectAnalysis BeginOperation()
+    {
+        var analysis = Volatile.Read(ref _analysis) ??
+            throw new ObjectDisposedException(nameof(ProjectAnalysisLease));
+        if (!analysis.TryBeginLeaseOperation(this))
+        {
+            throw new ObjectDisposedException(nameof(ProjectAnalysisLease));
+        }
+
+        return analysis;
     }
 
     public void Dispose()

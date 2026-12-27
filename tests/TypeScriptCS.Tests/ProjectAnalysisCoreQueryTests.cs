@@ -1,0 +1,628 @@
+using System.Reflection;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
+
+namespace TypeScriptCS.Tests;
+
+public sealed class ProjectAnalysisCoreQueryTests
+{
+    private const string ModelSource = """
+        export interface User { id: number; }
+        export const userCount: number = 2;
+        export function loadUser(user: User): User { return user; }
+        """;
+
+    private const string MainSource = """
+        import { User, userCount, loadUser } from "./model";
+        /*😀*/ const current: User = loadUser({ id: userCount });
+        current;
+        loadUser;
+        user
+        function hidden() {
+            const localOnly = 1;
+            lo
+        }
+        """;
+
+    [Fact]
+    public async Task DefinitionReferencesAndRenameUseCanonicalCrossFileSymbolsAndUtf16Ranges()
+    {
+        using var workspace = CreateWorkspace("core-def-ref-rename", ModelSource, MainSource);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var originalModel = File.ReadAllText(modelPath);
+        var originalMain = File.ReadAllText(mainPath);
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var countUse = PositionOf(MainSource, "userCount", occurrence: 1);
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, countUse.Line, countUse.Character + 2));
+        var countDeclaration = PositionOf(ModelSource, "userCount");
+        var countLocation = Assert.Single(definition.Locations);
+        Assert.Empty(definition.Gaps);
+        Assert.Equal(Path.GetFullPath(modelPath), countLocation.FilePath);
+        Assert.Equal(
+            new QueryRange(countDeclaration.Line, countDeclaration.Character, countDeclaration.Line, countDeclaration.Character + 9),
+            countLocation.Range);
+
+        var referencesWithoutDeclaration = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, countUse.Line, countUse.Character, IncludeDeclaration: false));
+        Assert.Empty(referencesWithoutDeclaration.Gaps);
+        Assert.Equal(2, referencesWithoutDeclaration.Locations.Count);
+        Assert.All(
+            referencesWithoutDeclaration.Locations,
+            location => Assert.Equal(Path.GetFullPath(mainPath), location.FilePath));
+
+        var referencesWithDeclaration = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, countUse.Line, countUse.Character, IncludeDeclaration: true));
+        Assert.Equal(3, referencesWithDeclaration.Locations.Count);
+        Assert.Contains(
+            referencesWithDeclaration.Locations,
+            location => location.FilePath == Path.GetFullPath(modelPath) &&
+                        location.Range == RangeOf(ModelSource, "userCount"));
+
+        var functionUse = PositionOf(MainSource, "loadUser", occurrence: 1);
+        var functionDefinition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, functionUse.Line, functionUse.Character + 1));
+        Assert.Equal(Path.GetFullPath(modelPath), Assert.Single(functionDefinition.Locations).FilePath);
+        Assert.Equal(RangeOf(ModelSource, "loadUser"), functionDefinition.Locations[0].Range);
+        var functionReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, functionUse.Line, functionUse.Character + 1, IncludeDeclaration: true));
+        Assert.Equal(4, functionReferences.Locations.Count);
+        Assert.Equal(
+            3,
+            functionReferences.Locations.Count(location => location.FilePath == Path.GetFullPath(mainPath)));
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(mainPath, countUse.Line, countUse.Character + 1, "totalUsers"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(3, rename.Edits.Count);
+        Assert.All(rename.Edits, edit => Assert.Equal("totalUsers", edit.NewText));
+        Assert.Contains(rename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath) && edit.Range == RangeOf(ModelSource, "userCount"));
+        Assert.Equal(2, rename.Edits.Count(edit => edit.FilePath == Path.GetFullPath(mainPath)));
+        Assert.Equal(originalModel, File.ReadAllText(modelPath));
+        Assert.Equal(originalMain, File.ReadAllText(mainPath));
+
+        var badName = await lease.RenameAsync(
+            new RenameRequest(mainPath, countUse.Line, countUse.Character, "not valid"));
+        Assert.Empty(badName.Edits);
+        Assert.Contains(badName.Gaps, gap => gap.Kind == QueryGapKind.InvalidNewName);
+        var keywordName = await lease.RenameAsync(
+            new RenameRequest(mainPath, countUse.Line, countUse.Character, "class"));
+        Assert.Empty(keywordName.Edits);
+        Assert.Contains(keywordName.Gaps, gap => gap.Kind == QueryGapKind.InvalidNewName);
+        Assert.True(analysis.GetDiagnostics().GapCount > 0);
+    }
+
+    [Fact]
+    public async Task TypeDefinitionResolvesRecordedClassInterfaceAndTypeReferenceTargets()
+    {
+        using var workspace = CreateWorkspace("core-type-definition", ModelSource, MainSource);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var currentUse = PositionOf(MainSource, "current", occurrence: 1);
+        var fromValue = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(mainPath, currentUse.Line, currentUse.Character + 1));
+        Assert.Empty(fromValue.Gaps);
+        var userDeclaration = Assert.Single(fromValue.Locations);
+        Assert.Equal(Path.GetFullPath(modelPath), userDeclaration.FilePath);
+        Assert.Equal(RangeOf(ModelSource, "User"), userDeclaration.Range);
+
+        var userReference = PositionOf(MainSource, "User", occurrence: 2);
+        var fromTypeReference = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(mainPath, userReference.Line, userReference.Character + 1));
+        Assert.Equal(userDeclaration, Assert.Single(fromTypeReference.Locations));
+
+        var userReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, userReference.Line, userReference.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(userReferences.Gaps);
+        Assert.Equal(5, userReferences.Locations.Count);
+        Assert.Equal(3, userReferences.Locations.Count(location => location.FilePath == Path.GetFullPath(modelPath)));
+
+        var localName = PositionOf(MainSource, "localOnly");
+        var localDefinition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, localName.Line, localName.Character + 2));
+        Assert.Equal(RangeOf(MainSource, "localOnly"), Assert.Single(localDefinition.Locations).Range);
+
+        var functionUse = PositionOf(MainSource, "loadUser", occurrence: 1);
+        var unsupportedTypeDefinition = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(mainPath, functionUse.Line, functionUse.Character + 1));
+        Assert.Empty(unsupportedTypeDefinition.Locations);
+        Assert.Contains(
+            unsupportedTypeDefinition.Gaps,
+            gap => gap.Kind == QueryGapKind.TypeDefinitionUnavailable);
+
+        var invalid = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(mainPath, 999, 0));
+        Assert.Empty(invalid.Locations);
+        Assert.Contains(invalid.Gaps, gap => gap.Kind == QueryGapKind.InvalidPosition);
+    }
+
+    [Fact]
+    public async Task ClassValueAndTypeOccurrencesShareOneCanonicalSymbolOrdinal()
+    {
+        const string source = """
+            export class Widget { value = 1; }
+            const instance: Widget = new Widget();
+            instance;
+            """;
+        using var workspace = new TemporaryWorkspace("core-class-ordinal");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var constructorUse = PositionOf(source, "Widget", occurrence: 2);
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(path, constructorUse.Line, constructorUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Equal(3, references.Locations.Count);
+        Assert.Equal(RangeOf(source, "Widget"), references.Locations[0].Range);
+
+        var typeUse = PositionOf(source, "Widget", occurrence: 1);
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(path, typeUse.Line, typeUse.Character + 1));
+        Assert.Equal(RangeOf(source, "Widget"), Assert.Single(definition.Locations).Range);
+
+        var instanceUse = PositionOf(source, "instance", occurrence: 1);
+        var typeDefinition = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(path, instanceUse.Line, instanceUse.Character + 1));
+        Assert.Equal(RangeOf(source, "Widget"), Assert.Single(typeDefinition.Locations).Range);
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(path, typeUse.Line, typeUse.Character + 1, "Control"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(3, rename.Edits.Count);
+        Assert.Equal(source, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task AliasedImportUsesLocalIdentityForReferencesAndRenameButCanonicalDefinitionTarget()
+    {
+        using var workspace = new TemporaryWorkspace("core-import-alias");
+        workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
+        const string model = "export const shared: number = 1;\n";
+        const string main = "import { shared as aliasedShared } from \"./model\";\naliasedShared;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", main);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var aliasUse = PositionOf(main, "aliasedShared", occurrence: 1);
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, aliasUse.Line, aliasUse.Character + 1));
+        var target = Assert.Single(definition.Locations);
+        Assert.Equal(Path.GetFullPath(modelPath), target.FilePath);
+        Assert.Equal(RangeOf(model, "shared"), target.Range);
+
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, aliasUse.Line, aliasUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Collection(
+            references.Locations,
+            location => AssertLocation(location, mainPath, main, "aliasedShared", occurrence: 0),
+            location => AssertLocation(location, mainPath, main, "aliasedShared", occurrence: 1));
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(mainPath, aliasUse.Line, aliasUse.Character + 1, "renamedAlias"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(2, rename.Edits.Count);
+        Assert.All(rename.Edits, edit => Assert.Equal(Path.GetFullPath(mainPath), edit.FilePath));
+        Assert.Equal(model, File.ReadAllText(modelPath));
+        Assert.Equal(main, File.ReadAllText(mainPath));
+    }
+
+    [Fact]
+    public async Task MemberQueriesUseOwnerAndMemberOrdinalForDefinitionReferencesRenameAndCompletion()
+    {
+        const string source = """
+            class Counter {
+                count: number = 0;
+                increment(step: number): number {
+                    this.count += step;
+                    return this.count;
+                }
+            }
+            const counter = new Counter();
+            counter.increment(2);
+            const first = counter.count;
+            const second = counter.count;
+            """;
+        using var workspace = new TemporaryWorkspace("core-member");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var firstDot = PositionOf(source, ".count", occurrence: 0);
+        var firstRead = firstDot with { Character = firstDot.Character + 1 };
+        var declaration = PositionOf(source, "count", occurrence: 0);
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(path, firstRead.Line, firstRead.Character + 1));
+        Assert.Equal(
+            new QueryRange(declaration.Line, declaration.Character, declaration.Line, declaration.Character + 5),
+            Assert.Single(definition.Locations).Range);
+
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(path, firstRead.Line, firstRead.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Equal(5, references.Locations.Count);
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(path, firstRead.Line, firstRead.Character + 1, "total"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(5, rename.Edits.Count);
+        Assert.All(rename.Edits, edit => Assert.Equal("total", edit.NewText));
+        Assert.Equal(source, File.ReadAllText(path));
+
+        var completion = await lease.CompletionAsync(
+            new CompletionRequest(path, firstRead.Line, firstRead.Character));
+        Assert.Equal(new[] { "count", "increment" }, completion.Items.Select(static item => item.Label).ToArray());
+        Assert.Equal(
+            new[] { CompletionItemKind.Property, CompletionItemKind.Method },
+            completion.Items.Select(static item => item.Kind).ToArray());
+        Assert.Equal(new QueryRange(firstRead.Line, firstRead.Character, firstRead.Line, firstRead.Character + 5), completion.Items[0].Range);
+    }
+
+    [Fact]
+    public async Task ExportAliasKeepsPublicNameOutOfLocalReferencesAndRename()
+    {
+        const string source = """
+            const foo = 1;
+            export { foo as bar };
+            foo;
+            """;
+        using var workspace = new TemporaryWorkspace("core-export-alias");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var use = PositionOf(source, "foo", occurrence: 2);
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(path, use.Line, use.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Equal(3, references.Locations.Count);
+        Assert.Equal(RangeOf(source, "foo", occurrence: 0), references.Locations[0].Range);
+        Assert.Equal(RangeOf(source, "foo", occurrence: 1), references.Locations[1].Range);
+        Assert.Equal(RangeOf(source, "foo", occurrence: 2), references.Locations[2].Range);
+        Assert.DoesNotContain(references.Locations, location => location.Range == RangeOf(source, "bar"));
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(path, use.Line, use.Character + 1, "renamedFoo"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(3, rename.Edits.Count);
+        Assert.DoesNotContain(rename.Edits, edit => edit.Range == RangeOf(source, "bar"));
+        Assert.Equal(source, File.ReadAllText(path));
+
+        var barPosition = PositionOf(source, "bar");
+        var barReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(path, barPosition.Line, barPosition.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(barReferences.Locations);
+        Assert.Contains(barReferences.Gaps, gap => gap.Kind == QueryGapKind.NoSymbol);
+        var barRename = await lease.RenameAsync(
+            new RenameRequest(path, barPosition.Line, barPosition.Character + 1, "renamedBar"));
+        Assert.Empty(barRename.Edits);
+        Assert.Contains(barRename.Gaps, gap => gap.Kind == QueryGapKind.NoSymbol);
+    }
+
+    [Fact]
+    public async Task NamespaceImportFailsClosedWithExplicitUnsupportedGap()
+    {
+        using var workspace = new TemporaryWorkspace("core-namespace-gap");
+        workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
+        const string model = "export const shared: number = 1;\n";
+        const string main = "import * as ns from \"./model\";\nns.shared;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", main);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var memberUse = PositionOf(main, "shared");
+        var nsUse = PositionOf(main, "ns", occurrence: 1);
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, memberUse.Line, memberUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Locations);
+        Assert.Contains(references.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(mainPath, nsUse.Line, nsUse.Character + 1, "renamedNs"));
+        Assert.Empty(rename.Edits);
+        Assert.Contains(rename.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, memberUse.Line, memberUse.Character + 1));
+        Assert.Empty(definition.Locations);
+        Assert.NotEmpty(definition.Gaps);
+        Assert.True(analysis.GetDiagnostics().GapCount > 0);
+    }
+
+    [Fact]
+    public async Task RunningReferencesScanObservesCancellationAndSubsequentDefinitionRecovers()
+    {
+        var source = new System.Text.StringBuilder("const value: number = 0;\n");
+        for (var index = 0; index < 40_000; index++)
+        {
+            source.Append("value;\n");
+        }
+
+        using var workspace = new TemporaryWorkspace("core-running-cancel");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source.ToString());
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        using var cancellation = new CancellationTokenSource();
+
+        var query = Task.Run(() => lease.ReferencesAsync(
+            new ReferencesRequest(path, Line: 1, Character: 1, IncludeDeclaration: false),
+            cancellation.Token));
+        var entered = SpinWait.SpinUntil(
+            () => analysis.GetDiagnostics().ActiveQueryCount > 0 || query.IsCompleted,
+            TimeSpan.FromSeconds(10));
+        Assert.True(entered, "reference scan did not enter the serialized query gate.");
+        Assert.False(query.IsCompleted, "40k reference scan completed before cancellation could be injected.");
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+
+        var diagnostics = analysis.GetDiagnostics();
+        Assert.Equal(0, diagnostics.ActiveQueryCount);
+        Assert.Equal(1, diagnostics.PeakConcurrentQueryCount);
+        var definition = await lease.DefinitionAsync(new DefinitionRequest(path, Line: 1, Character: 1));
+        Assert.Single(definition.Locations);
+        Assert.Equal(new QueryRange(0, 6, 0, 11), definition.Locations[0].Range);
+    }
+
+    [Fact]
+    public async Task CompletionReturnsOnlyKnownTopLevelDeclarationsAndRecordsScopeGap()
+    {
+        using var workspace = CreateWorkspace("core-completion", ModelSource, MainSource);
+        var mainPath = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var importedPrefix = PositionOf(MainSource, "user\n") with
+        {
+            Character = PositionOf(MainSource, "user\n").Character + 4,
+        };
+        var imported = await lease.CompletionAsync(
+            new CompletionRequest(mainPath, importedPrefix.Line, importedPrefix.Character));
+        var importedItem = Assert.Single(imported.Items);
+        Assert.Equal("userCount", importedItem.Label);
+        Assert.Equal(CompletionItemKind.Constant, importedItem.Kind);
+        Assert.Equal(new QueryRange(importedPrefix.Line, 0, importedPrefix.Line, 4), importedItem.Range);
+        Assert.Contains(imported.Gaps, gap => gap.Kind == QueryGapKind.LocalScopeUnsupported);
+
+        var localPrefix = PositionOf(MainSource, "lo", occurrence: 3) with
+        {
+            Character = PositionOf(MainSource, "lo", occurrence: 3).Character + 2,
+        };
+        var local = await lease.CompletionAsync(
+            new CompletionRequest(mainPath, localPrefix.Line, localPrefix.Character));
+        Assert.DoesNotContain(local.Items, item => item.Label == "localOnly");
+        Assert.Contains(local.Items, item => item.Label == "loadUser");
+        Assert.Contains(local.Gaps, gap => gap.Kind == QueryGapKind.LocalScopeUnsupported);
+        Assert.True(analysis.GetDiagnostics().GapCount >= 2);
+    }
+
+    [Fact]
+    public async Task ReExportAliasSyntaxFailsClosedForReferencesAndRename()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-gap");
+        workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/barrel.ts", "src/main.ts"));
+        const string model = "export const value: number = 1;\n";
+        const string barrel = "export { value } from \"./model\";\n";
+        const string main = "import { value } from \"./barrel\";\nvalue;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/main.ts", main);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var use = PositionOf(main, "value", occurrence: 1);
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        var definition = await lease.DefinitionAsync(new DefinitionRequest(mainPath, use.Line, use.Character + 1));
+        Assert.Empty(definition.Gaps);
+        Assert.Equal(Path.GetFullPath(modelPath), Assert.Single(definition.Locations).FilePath);
+
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, use.Line, use.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Locations);
+        Assert.Contains(references.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(mainPath, use.Line, use.Character + 1, "renamed"));
+        Assert.Empty(rename.Edits);
+        Assert.Contains(rename.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+    }
+
+    [Fact]
+    public async Task QueryLeasesRemainGenerationLocalAndSerializeAllQueryKinds()
+    {
+        using var workspace = new TemporaryWorkspace("core-generation");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        const string oldSource = "export const value: number = 1;\nvalue;\n";
+        const string newSource = "export const value: string = 'next';\nvalue;\n";
+        workspace.Write("src/main.ts", oldSource);
+        var path = workspace.PathOf("src/main.ts");
+        using var oldSnapshot = ProjectSnapshot.Create(workspace.Root);
+        var overlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", newSource);
+        using var newSnapshot = oldSnapshot.Update(overlay);
+        using var oldAnalysis = await ProjectAnalysis.CreateAsync(oldSnapshot);
+        using var newAnalysis = await ProjectAnalysis.CreateAsync(newSnapshot);
+        using var oldLease = oldAnalysis.AcquireLease();
+        using var newLease = newAnalysis.AcquireLease();
+
+        var oldUse = PositionOf(oldSource, "value", occurrence: 1);
+        var newUse = PositionOf(newSource, "value", occurrence: 1);
+        File.WriteAllText(path, "export const value: boolean = false;\nvalue;\n");
+
+        var oldDefinition = await oldLease.DefinitionAsync(new DefinitionRequest(path, oldUse.Line, oldUse.Character));
+        var newDefinition = await newLease.DefinitionAsync(new DefinitionRequest(path, newUse.Line, newUse.Character));
+        Assert.Equal(RangeOf(oldSource, "value"), Assert.Single(oldDefinition.Locations).Range);
+        Assert.Equal(RangeOf(newSource, "value"), Assert.Single(newDefinition.Locations).Range);
+
+        var gateField = typeof(ProjectAnalysis).GetField(
+            "_queryGate",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var gate = Assert.IsType<SemaphoreSlim>(gateField!.GetValue(oldAnalysis));
+        Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(5)));
+        var gateHeld = true;
+        try
+        {
+            var blocked = oldLease.DefinitionAsync(new DefinitionRequest(path, oldUse.Line, oldUse.Character));
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = oldLease.CompletionAsync(
+                new CompletionRequest(path, newUse.Line, newUse.Character),
+                cancellation.Token);
+            Assert.False(blocked.IsCompleted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+            gate.Release();
+            gateHeld = false;
+            Assert.Equal(RangeOf(oldSource, "value"), Assert.Single((await blocked).Locations).Range);
+            var newDefinitionAfterGate = await newLease.DefinitionAsync(
+                new DefinitionRequest(path, newUse.Line, newUse.Character));
+            Assert.Equal(RangeOf(newSource, "value"), Assert.Single(newDefinitionAfterGate.Locations).Range);
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                gate.Release();
+            }
+        }
+
+        Assert.Equal(1, oldAnalysis.GetDiagnostics().PeakConcurrentQueryCount);
+        Assert.Equal(0, oldAnalysis.GetDiagnostics().ActiveQueryCount);
+        Assert.Equal(2, oldAnalysis.GetDiagnostics().CompletedQueryCount);
+    }
+
+    private static TemporaryWorkspace CreateWorkspace(string label, string model, string main)
+    {
+        var workspace = new TemporaryWorkspace(label);
+        workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", main);
+        return workspace;
+    }
+
+    private static string CreateConfig(params string[] files) => $$"""
+        {
+          "compilerOptions": {
+            "target": "es2022",
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "lib": ["es2022"],
+            "types": [],
+            "strict": true,
+            "noEmit": true
+          },
+          "files": [{{string.Join(",", files.Select(static file => $"\"{file}\""))}}]
+        }
+        """;
+
+    private static (int Line, int Character) PositionOf(string source, string value, int occurrence = 0)
+    {
+        var index = -1;
+        for (var current = 0; current <= occurrence; current++)
+        {
+            index = source.IndexOf(value, index + 1, StringComparison.Ordinal);
+            Assert.True(index >= 0, $"Could not find occurrence {occurrence} of '{value}'.");
+        }
+
+        var line = 0;
+        var lineStart = 0;
+        for (var position = 0; position < index; position++)
+        {
+            if (source[position] == '\n')
+            {
+                line++;
+                lineStart = position + 1;
+            }
+        }
+
+        return (line, index - lineStart);
+    }
+
+    private static QueryRange RangeOf(string source, string value, int occurrence = 0)
+    {
+        var position = PositionOf(source, value, occurrence);
+        return new QueryRange(position.Line, position.Character, position.Line, position.Character + value.Length);
+    }
+
+    private static void AssertLocation(
+        QueryLocation location,
+        string expectedPath,
+        string source,
+        string value,
+        int occurrence)
+    {
+        Assert.Equal(Path.GetFullPath(expectedPath), location.FilePath);
+        Assert.Equal(RangeOf(source, value, occurrence), location.Range);
+    }
+
+    private sealed class TemporaryWorkspace : IDisposable
+    {
+        public TemporaryWorkspace(string label)
+        {
+            Root = Path.Combine(
+                Path.GetTempPath(),
+                "typescriptcs-core-query",
+                label + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Root);
+        }
+
+        public string Root { get; }
+
+        public string PathOf(string relativePath) =>
+            Path.Combine(Root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+
+        public void Write(string relativePath, string content)
+        {
+            var path = PathOf(relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (Directory.Exists(Root))
+                {
+                    Directory.Delete(Root, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+}

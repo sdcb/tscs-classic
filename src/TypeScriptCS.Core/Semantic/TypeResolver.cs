@@ -3003,6 +3003,7 @@ public sealed class TypeResolver
     private readonly UnionOrIntersectionPropertyResolver _defaultUnionOrIntersectionPropertyResolver = new();
     private bool _reportedUnusedRenamedBindings;
     private TextSpan? _currentTypeReferenceSpan;
+    private TextSpan? _currentTypeReferenceNameSpan;
     private int _diagnosticSuppressionDepth;
     private int _conditionalBranchDiagnosticDepth;
     private int _conditionalExtendsDepth;
@@ -3044,6 +3045,8 @@ public sealed class TypeResolver
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
     internal SourceFileSyntax? SourceFile { get; set; }
+
+    internal SemanticQueryRecorder? QueryRecorder { get; set; }
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
@@ -10680,7 +10683,11 @@ public sealed class TypeResolver
     private TsType ResolveTypeReference(TypeReferenceSyntax reference, IReadOnlyDictionary<string, TsType> environment)
     {
         var previousSpan = _currentTypeReferenceSpan;
+        var previousNameSpan = _currentTypeReferenceNameSpan;
         _currentTypeReferenceSpan ??= reference.Span;
+        _currentTypeReferenceNameSpan = reference.TypeName is IdentifierNameSyntax identifier
+            ? identifier.Span
+            : null;
         try
         {
             return ResolveTypeReferenceCore(reference, environment);
@@ -10688,6 +10695,7 @@ public sealed class TypeResolver
         finally
         {
             _currentTypeReferenceSpan = previousSpan;
+            _currentTypeReferenceNameSpan = previousNameSpan;
         }
     }
 
@@ -10876,6 +10884,7 @@ public sealed class TypeResolver
         SyntaxNode? constraintCheckNode = null,
         bool useCurrentEnvironmentForNonGenericAlias = false)
     {
+        var originalSymbol = symbol;
         var unwrapped = UnwrapImportedType(symbol, referenceSpan);
         if (unwrapped is null)
         {
@@ -10883,6 +10892,26 @@ public sealed class TypeResolver
         }
 
         symbol = unwrapped;
+        if (QueryRecorder is not null &&
+            _currentTypeReferenceSpan == referenceSpan &&
+            _currentTypeReferenceNameSpan is { } referenceNameSpan)
+        {
+            var aliasIdentity = originalSymbol is ImportedTypeSymbol imported &&
+                !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal)
+                ? originalSymbol
+                : symbol;
+            QueryRecorder.RecordType(
+                _source,
+                referenceNameSpan,
+                symbol.Name,
+                aliasIdentity,
+                SemanticQueryFactKind.Reference,
+                isTopLevel: false,
+                isCompletionVisible: false,
+                typeDefinitionSymbol: symbol,
+                definitionTargetSymbol: ReferenceEquals(aliasIdentity, symbol) ? null : symbol);
+        }
+
         var typeParameters = symbol switch
         {
             InterfaceSymbol scannedInterface => scannedInterface.EffectiveTypeParameters,
