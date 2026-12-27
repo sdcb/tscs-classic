@@ -1,0 +1,177 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Semantic;
+
+/// <summary>
+/// Owns the semantic identity caches for one compilation program. Syntax nodes, source
+/// texts, and symbols may be shared across programs by future incremental sessions, so
+/// these reference-keyed tables must never be process-global. Standalone checkers,
+/// resolvers, and library loaders receive their own context unless they belong to a
+/// <see cref="ModuleLinkContext"/> program.
+/// </summary>
+internal sealed class SemanticProgramContext
+{
+    [ThreadStatic]
+    private static SemanticProgramContext? t_current;
+
+    private readonly ConditionalWeakTable<TypeSyntax, TypeResolver> _declarationTypeResolvers = new();
+    private readonly ConditionalWeakTable<SyntaxNode, ClassSymbol> _declaringClassByMember = new();
+    private readonly ConditionalWeakTable<ClassSymbol, object> _registeredClassSymbols = new();
+    private readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> _classesBySource = new();
+    private readonly ConditionalWeakTable<TypeSymbol, TypeRelations.GenericVarianceCacheEntry> _genericVarianceCaches = new();
+
+    internal static SemanticProgramContext? Current => t_current;
+
+    internal static Scope Enter(SemanticProgramContext? context)
+    {
+        if (context is null || ReferenceEquals(t_current, context))
+        {
+            return default;
+        }
+
+        var previous = t_current;
+        t_current = context;
+        return new Scope(previous);
+    }
+
+    internal readonly struct Scope : IDisposable
+    {
+        private readonly SemanticProgramContext? _previous;
+        private readonly bool _restore;
+
+        internal Scope(SemanticProgramContext? previous)
+        {
+            _previous = previous;
+            _restore = true;
+        }
+
+        public void Dispose()
+        {
+            if (_restore)
+            {
+                t_current = _previous;
+            }
+        }
+    }
+
+    internal void RegisterDeclarationTypeResolver(TypeSyntax type, TypeResolver resolver) =>
+        _declarationTypeResolvers.AddOrUpdate(type, resolver);
+
+    internal bool TryGetDeclarationTypeResolver(
+        TypeSyntax type,
+        [NotNullWhen(true)] out TypeResolver? resolver) =>
+        _declarationTypeResolvers.TryGetValue(type, out resolver);
+
+    internal void RegisterClassSymbol(ClassSymbol symbol)
+    {
+        if (_registeredClassSymbols.TryGetValue(symbol, out _))
+        {
+            return;
+        }
+
+        var registration = new object();
+        if (!ReferenceEquals(_registeredClassSymbols.GetValue(symbol, _ => registration), registration))
+        {
+            return;
+        }
+
+        var declaration = symbol.Declaration;
+        foreach (var member in declaration.Members)
+        {
+            _declaringClassByMember.AddOrUpdate(member, symbol);
+            if (member is ConstructorDeclarationSyntax constructor)
+            {
+                foreach (var parameter in constructor.Parameters)
+                {
+                    _declaringClassByMember.AddOrUpdate(parameter, symbol);
+                }
+            }
+        }
+
+        var sourceClasses = _classesBySource.GetValue(
+            declaration.Source,
+            static _ => new ClassSymbolsBySource());
+        lock (sourceClasses)
+        {
+            if (!sourceClasses.ByName.TryGetValue(symbol.Name, out var symbols))
+            {
+                symbols = [];
+                sourceClasses.ByName[symbol.Name] = symbols;
+            }
+
+            var alreadyRegistered = false;
+            for (var i = symbols.Count - 1; i >= 0; i--)
+            {
+                if (!symbols[i].TryGetTarget(out var existing))
+                {
+                    symbols.RemoveAt(i);
+                    continue;
+                }
+
+                if (ReferenceEquals(existing, symbol))
+                {
+                    alreadyRegistered = true;
+                }
+            }
+
+            if (!alreadyRegistered)
+            {
+                symbols.Add(new WeakReference<ClassSymbol>(symbol));
+            }
+        }
+    }
+
+    internal bool TryGetDeclaringClass(
+        SyntaxNode member,
+        [NotNullWhen(true)] out ClassSymbol? declaringClass) =>
+        _declaringClassByMember.TryGetValue(member, out declaringClass);
+
+    internal ClassSymbol? ResolveClassSymbolByName(SourceText source, string name)
+    {
+        if (!_classesBySource.TryGetValue(source, out var sourceClasses))
+        {
+            return null;
+        }
+
+        lock (sourceClasses)
+        {
+            if (!sourceClasses.ByName.TryGetValue(name, out var symbols))
+            {
+                return null;
+            }
+
+            ClassSymbol? match = null;
+            for (var i = symbols.Count - 1; i >= 0; i--)
+            {
+                if (!symbols[i].TryGetTarget(out var symbol))
+                {
+                    symbols.RemoveAt(i);
+                    continue;
+                }
+
+                if (match is not null)
+                {
+                    return null;
+                }
+
+                match = symbol;
+            }
+
+            return match;
+        }
+    }
+
+    internal TypeRelations.GenericVarianceCacheEntry GetGenericVarianceCacheEntry(TypeSymbol symbol) =>
+        _genericVarianceCaches.GetValue(
+            symbol,
+            static _ => new TypeRelations.GenericVarianceCacheEntry());
+
+    private sealed class ClassSymbolsBySource
+    {
+        public Dictionary<string, List<WeakReference<ClassSymbol>>> ByName { get; } =
+            new(StringComparer.Ordinal);
+    }
+}

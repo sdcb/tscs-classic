@@ -14,9 +14,31 @@ namespace TypeScriptCS.Semantic;
 /// global that is not otherwise bound. This keeps projects that do not touch the library surface
 /// on the fast path while still allowing selected declarations to participate in checking.
 /// </summary>
-internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyList<string>? additionalLibs = null)
+internal sealed class BundledLibraryLoader(
+    CompilerOptions options,
+    IReadOnlyList<string>? additionalLibs = null,
+    SemanticProgramContext? programContext = null)
 {
     private readonly IReadOnlyList<string> _additionalLibs = additionalLibs ?? [];
+    private SemanticProgramContext _programContext = programContext ?? new SemanticProgramContext();
+
+    internal SemanticProgramContext ProgramContext => _programContext;
+
+    internal void AdoptProgramContext(SemanticProgramContext programContext)
+    {
+        if (ReferenceEquals(_programContext, programContext))
+        {
+            return;
+        }
+
+        if (_loaded.Count != 0)
+        {
+            throw new InvalidOperationException(
+                "A bundled library loader cannot change semantic program context after loading checkers.");
+        }
+
+        _programContext = programContext;
+    }
 
     private static readonly FrozenDictionary<string, string> ReferenceLibraryMap = BuildReferenceLibraryMap();
     private static readonly FrozenSet<string> ReferenceLibraryFileNames =

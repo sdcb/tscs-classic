@@ -1526,6 +1526,8 @@ public sealed class ObjectType : TsType
     public IReadOnlyList<ConstructorType> ConstructSignatures =>
         GetOrCache(ref _constructSignatures, _constructSignatureResolver);
 
+    internal IReadOnlyList<ConstructorType>? CachedConstructSignatures => _constructSignatures;
+
     public IReadOnlyList<FunctionType> CallSignatures =>
         GetOrCache(ref _callSignatures, _callSignatureResolver);
 
@@ -2780,8 +2782,6 @@ public static class TypeRelations
     [ThreadStatic]
     private static bool t_strictNullChecks;
 
-    private static readonly ConditionalWeakTable<SemanticDiagnosticContext, StrongBox<bool>> StrictFunctionTypesByContext = new();
-
     [ThreadStatic]
     private static int t_targetIntersectionRelationDepth;
 
@@ -2832,13 +2832,13 @@ public static class TypeRelations
             return;
         }
 
-        StrictFunctionTypesByContext.GetValue(context, static _ => new StrongBox<bool>()).Value = value;
+        context.StrictFunctionTypes = value;
         t_lastStrictFunctionTypesContext = context;
         t_lastStrictFunctionTypes = value;
     }
 
-    // The per-context value remains in StrictFunctionTypesByContext while that context is
-    // alive; only the one-entry thread-static memo can pin an exited semantic context.
+    // The per-check value lives on SemanticDiagnosticContext; only the one-entry thread-static
+    // memo can pin an exited semantic context.
     internal static void ResetStrictFunctionTypesThreadCache()
     {
         t_lastStrictFunctionTypesContext = null;
@@ -2860,14 +2860,9 @@ public static class TypeRelations
                 return t_lastStrictFunctionTypes;
             }
 
-            if (!StrictFunctionTypesByContext.TryGetValue(context, out var value))
-            {
-                return true;
-            }
-
             t_lastStrictFunctionTypesContext = context;
-            t_lastStrictFunctionTypes = value.Value;
-            return value.Value;
+            t_lastStrictFunctionTypes = context.StrictFunctionTypes;
+            return context.StrictFunctionTypes;
         }
     }
 
@@ -2895,24 +2890,13 @@ public static class TypeRelations
     [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
-    private sealed class ClassSymbolsBySource
-    {
-        public Dictionary<string, List<WeakReference<ClassSymbol>>> ByName { get; } =
-            new(StringComparer.Ordinal);
-    }
-
-    private static readonly ConditionalWeakTable<SyntaxNode, ClassSymbol> DeclaringClassByMember = new();
-    private static readonly ConditionalWeakTable<ClassSymbol, object> RegisteredClassSymbols = new();
-    private static readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> ClassesBySource = new();
-    private static readonly ConditionalWeakTable<TypeSymbol, GenericVarianceCacheEntry> GenericVarianceCaches = new();
-
-    private sealed class GenericVarianceCacheEntry
+    internal sealed class GenericVarianceCacheEntry
     {
         public readonly object Gate = new();
         public VarianceCacheValue?[]? Variances;
     }
 
-    private readonly record struct VarianceCacheValue(bool Succeeded, InferredVariance Variance);
+    internal readonly record struct VarianceCacheValue(bool Succeeded, InferredVariance Variance);
 
     [ThreadStatic]
     private static HashSet<TypeSymbol>? t_activeDeclarationVarianceSymbols;
@@ -8760,7 +8744,7 @@ public static class TypeRelations
         }
 
         return GetSingleDeclaredBaseClassName(classSymbol.Declaration) is { } baseName &&
-            ResolveClassSymbolByName(classSymbol.Declaration.Source, baseName) is { } baseClass &&
+            ResolveClassSymbolByName(classSymbol, baseName) is { } baseClass &&
             baseClass.Type is ObjectType baseObjectType
                 ? baseObjectType
                 : null;
@@ -8974,64 +8958,8 @@ public static class TypeRelations
             SameMemberDeclaration(sourceProperty, mappedProperty);
     }
 
-    internal static void RegisterClassSymbol(ClassSymbol symbol)
-    {
-        if (RegisteredClassSymbols.TryGetValue(symbol, out _))
-        {
-            return;
-        }
-
-        var registration = new object();
-        if (!ReferenceEquals(RegisteredClassSymbols.GetValue(symbol, _ => registration), registration))
-        {
-            return;
-        }
-
-        var declaration = symbol.Declaration;
-        foreach (var member in declaration.Members)
-        {
-            DeclaringClassByMember.AddOrUpdate(member, symbol);
-            if (member is ConstructorDeclarationSyntax constructor)
-            {
-                foreach (var parameter in constructor.Parameters)
-                {
-                    DeclaringClassByMember.AddOrUpdate(parameter, symbol);
-                }
-            }
-        }
-
-        var sourceClasses = ClassesBySource.GetValue(
-            declaration.Source,
-            static _ => new ClassSymbolsBySource());
-        lock (sourceClasses)
-        {
-            if (!sourceClasses.ByName.TryGetValue(symbol.Name, out var symbols))
-            {
-                symbols = [];
-                sourceClasses.ByName[symbol.Name] = symbols;
-            }
-
-            var alreadyRegistered = false;
-            for (var i = symbols.Count - 1; i >= 0; i--)
-            {
-                if (!symbols[i].TryGetTarget(out var existing))
-                {
-                    symbols.RemoveAt(i);
-                    continue;
-                }
-
-                if (ReferenceEquals(existing, symbol))
-                {
-                    alreadyRegistered = true;
-                }
-            }
-
-            if (!alreadyRegistered)
-            {
-                symbols.Add(new WeakReference<ClassSymbol>(symbol));
-            }
-        }
-    }
+    internal static void RegisterClassSymbol(ClassSymbol symbol) =>
+        symbol.Resolver.ProgramContext.RegisterClassSymbol(symbol);
 
     private static bool IsValidProtectedOverride(
         ObjectType source,
@@ -9088,12 +9016,19 @@ public static class TypeRelations
         return false;
     }
 
-    internal static ClassSymbol? GetDeclaringClassSymbol(ObjectType objectType, TsProperty property)
+    internal static ClassSymbol? GetDeclaringClassSymbol(
+        SemanticProgramContext? programContext,
+        ObjectType objectType,
+        TsProperty property)
     {
-        if (property.Declaration is not null &&
-            DeclaringClassByMember.TryGetValue(property.Declaration, out var declaringClass))
+        if (property.Declaration is not null)
         {
-            return declaringClass;
+            var context = programContext ?? GetProgramContext(objectType) ?? SemanticProgramContext.Current;
+            if (context is not null &&
+                context.TryGetDeclaringClass(property.Declaration, out var declaringClass))
+            {
+                return declaringClass;
+            }
         }
 
         return objectType.GenericSymbol is ClassSymbol classSymbol &&
@@ -9101,6 +9036,40 @@ public static class TypeRelations
             IsMemberDeclarationOfClass(classSymbol.Declaration, property.Declaration)
                 ? classSymbol
                 : null;
+    }
+
+    internal static ClassSymbol? GetDeclaringClassSymbol(ObjectType objectType, TsProperty property) =>
+        GetDeclaringClassSymbol(programContext: null, objectType, property);
+
+    private static SemanticProgramContext? GetProgramContext(TypeSymbol? symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.Resolver.ProgramContext,
+        ClassSymbol classSymbol => classSymbol.Resolver.ProgramContext,
+        TypeAliasSymbol aliasSymbol => aliasSymbol.Resolver.ProgramContext,
+        _ => null,
+    };
+
+    private static SemanticProgramContext? GetProgramContext(ObjectType objectType)
+    {
+        if (GetProgramContext(objectType.GenericSymbol) is { } direct)
+        {
+            return direct;
+        }
+
+        if (objectType.IsClassConstructorValue &&
+            objectType.CachedConstructSignatures is { } constructSignatures)
+        {
+            for (var i = 0; i < constructSignatures.Count; i++)
+            {
+                if (constructSignatures[i].InstanceType is ObjectType instanceType &&
+                    GetProgramContext(instanceType.GenericSymbol) is { } instanceContext)
+                {
+                    return instanceContext;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static string GetDeclaringClassDisplayName(ObjectType objectType, TsProperty? property)
@@ -9133,6 +9102,13 @@ public static class TypeRelations
         ClassSymbol targetClass,
         HashSet<ClassSymbol> active)
     {
+        if (!ReferenceEquals(
+                sourceClass.Resolver.ProgramContext,
+                targetClass.Resolver.ProgramContext))
+        {
+            return false;
+        }
+
         if (ReferenceEquals(sourceClass, targetClass))
         {
             return true;
@@ -9157,7 +9133,7 @@ public static class TypeRelations
                     continue;
                 }
 
-                if (ResolveClassSymbolByName(sourceClass.Declaration.Source, name) is { } baseClass)
+                if (ResolveClassSymbolByName(sourceClass, name) is { } baseClass)
                 {
                     if (IsClassDerivedFrom(baseClass, targetClass, active))
                     {
@@ -9177,40 +9153,10 @@ public static class TypeRelations
         return false;
     }
 
-    private static ClassSymbol? ResolveClassSymbolByName(SourceText source, string name)
-    {
-        if (!ClassesBySource.TryGetValue(source, out var sourceClasses))
-        {
-            return null;
-        }
-
-        lock (sourceClasses)
-        {
-            if (!sourceClasses.ByName.TryGetValue(name, out var symbols))
-            {
-                return null;
-            }
-
-            ClassSymbol? match = null;
-            for (var i = symbols.Count - 1; i >= 0; i--)
-            {
-                if (!symbols[i].TryGetTarget(out var symbol))
-                {
-                    symbols.RemoveAt(i);
-                    continue;
-                }
-
-                if (match is not null)
-                {
-                    return null;
-                }
-
-                match = symbol;
-            }
-
-            return match;
-        }
-    }
+    private static ClassSymbol? ResolveClassSymbolByName(ClassSymbol sourceClass, string name) =>
+        sourceClass.Resolver.ProgramContext.ResolveClassSymbolByName(
+            sourceClass.Declaration.Source,
+            name);
 
     private static string? GetSingleDeclaredBaseClassName(ClassDeclarationSyntax declaration)
     {
@@ -10136,7 +10082,7 @@ public static class TypeRelations
             2322);
     }
 
-    private enum InferredVariance : byte
+    internal enum InferredVariance : byte
     {
         Invariant = 0,
         Covariant = 1,
@@ -10264,17 +10210,19 @@ public static class TypeRelations
         GenericVarianceCacheEntry? cacheEntry = null;
         if (cacheSymbol is not null)
         {
-            cacheEntry = GenericVarianceCaches.GetValue(
-                cacheSymbol,
-                static _ => new GenericVarianceCacheEntry());
-            lock (cacheEntry.Gate)
+            var programContext = SemanticProgramContext.Current ?? GetProgramContext(cacheSymbol);
+            cacheEntry = programContext?.GetGenericVarianceCacheEntry(cacheSymbol);
+            if (cacheEntry is not null)
             {
-                if (cacheEntry.Variances is { } cachedVariances &&
-                    argumentIndex < cachedVariances.Length &&
-                    cachedVariances[argumentIndex] is { } cachedVariance)
+                lock (cacheEntry.Gate)
                 {
-                    variance = cachedVariance.Variance;
-                    return cachedVariance.Succeeded;
+                    if (cacheEntry.Variances is { } cachedVariances &&
+                        argumentIndex < cachedVariances.Length &&
+                        cachedVariances[argumentIndex] is { } cachedVariance)
+                    {
+                        variance = cachedVariance.Variance;
+                        return cachedVariance.Succeeded;
+                    }
                 }
             }
 

@@ -2891,7 +2891,6 @@ public sealed class TypeResolver
     internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
 
     private static readonly IReadOnlyDictionary<string, TsType> EmptyEnvironment = ImmutableDictionary<string, TsType>.Empty;
-    private static readonly ConditionalWeakTable<TypeSyntax, TypeResolver> DeclarationTypeResolvers = new();
     private static readonly UnionType PropertyKeyType = new(
         [PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
     // Provenance: pinned typescript-go internal/checker/checker.go typeofType / flow.go
@@ -2915,6 +2914,7 @@ public sealed class TypeResolver
     private readonly Func<ValueSymbol, TsType>? _resolveValueType;
     private readonly BundledLibraryLoader? _libraries;
     private readonly IReadOnlyDictionary<string, ModuleBinder>? _umdNamespaceTargets;
+    private readonly SemanticProgramContext _programContext;
     private readonly Dictionary<InterfaceDeclarationSyntax, HashSet<string>> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
@@ -3048,6 +3048,8 @@ public sealed class TypeResolver
 
     internal SemanticQueryRecorder? QueryRecorder { get; set; }
 
+    internal SemanticProgramContext ProgramContext => _programContext;
+
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
     internal Func<TsType, IReadOnlyList<TsType>, TextSpan, TsType>? TypeQueryInstantiator { get; set; }
@@ -3100,7 +3102,7 @@ public sealed class TypeResolver
 
     internal void RegisterDeclarationTypeResolver(TypeSyntax type)
     {
-        DeclarationTypeResolvers.AddOrUpdate(type, this);
+        _programContext.RegisterDeclarationTypeResolver(type, this);
     }
 
     public TypeResolver(
@@ -3119,7 +3121,8 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, ValueSymbol> values,
         Func<ValueSymbol, TsType>? resolveValueType,
         BundledLibraryLoader? libraries,
-        IReadOnlyDictionary<string, ModuleBinder>? umdNamespaceTargets = null)
+        IReadOnlyDictionary<string, ModuleBinder>? umdNamespaceTargets = null,
+        SemanticProgramContext? programContext = null)
     {
         _source = source;
         _diagnostics = diagnostics;
@@ -3128,12 +3131,26 @@ public sealed class TypeResolver
         _resolveValueType = resolveValueType;
         _libraries = libraries;
         _umdNamespaceTargets = umdNamespaceTargets;
+        _programContext = programContext ?? new SemanticProgramContext();
     }
 
     public TsType ResolveType(TypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)
     {
+        if (ReferenceEquals(SemanticProgramContext.Current, _programContext))
+        {
+            return ResolveTypeInProgramContext(type, environment);
+        }
+
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
+        return ResolveTypeInProgramContext(type, environment);
+    }
+
+    private TsType ResolveTypeInProgramContext(
+        TypeSyntax type,
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-        if (DeclarationTypeResolvers.TryGetValue(type, out var declaringResolver) &&
+        if (_programContext.TryGetDeclarationTypeResolver(type, out var declaringResolver) &&
             !ReferenceEquals(declaringResolver, this) &&
             (RouteDiagnosticsBySource || declaringResolver.RouteDiagnosticsBySource) &&
             !HasActiveNamespaceBlockScope())
@@ -6382,6 +6399,7 @@ public sealed class TypeResolver
 
     internal TsType ResolveTypeAlias(TypeAliasDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         if (TryResolveStringMappingIntrinsic(declaration, environment, out var stringMappingResult))
         {
             return stringMappingResult;
@@ -6700,6 +6718,7 @@ public sealed class TypeResolver
 
     internal ResolvedObjectMembers ResolveInterfaceMembers(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         var isGeneric = declaration.TypeParameters.Count > 0;
         string? argumentsKey = null;
         HashSet<string>? activeArguments = null;
@@ -7302,6 +7321,7 @@ public sealed class TypeResolver
 
     internal ResolvedObjectMembers ResolveClassMembers(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         EnsureClassStaticMemberCache(declaration);
         if (!_resolvingClasses.Add(declaration))
         {
@@ -7327,6 +7347,7 @@ public sealed class TypeResolver
 
     private ResolvedObjectMembers ResolveClassMembersCore(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
+            using var programContextScope = SemanticProgramContext.Enter(_programContext);
             List<TsProperty>? properties = null;
             List<IndexSignatureType>? indexSignatures = null;
             List<FunctionType>? callSignatures = null;
@@ -7778,6 +7799,7 @@ public sealed class TypeResolver
         ClassDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> environment)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         var signatures = new List<IndexSignatureType>();
         foreach (var member in declaration.Members)
         {
@@ -10412,6 +10434,7 @@ public sealed class TypeResolver
 
     public TsType? ResolveClassArrayElementType(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         EnsureClassStaticMemberCache(declaration);
         var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
         return ResolveClassArrayElementTypeCore(declaration, environment);
@@ -10419,6 +10442,7 @@ public sealed class TypeResolver
 
     internal TsType? ResolveInterfaceArrayElementType(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         foreach (var extended in declaration.Extends)
         {
             if (extended is not TypeReferenceSyntax reference ||

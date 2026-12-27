@@ -45,6 +45,8 @@ public sealed class SemanticModel
     /// models or verbatimModuleSyntax, where emit keeps syntactically non-type-only exports).
     /// </summary>
     internal IReadOnlySet<ExportSpecifierSyntax>? RuntimeExportSpecifiers { get; }
+
+    internal SemanticProgramContext? ProgramContext { get; init; }
 }
 
 internal sealed class NonNullReturnFunctionMetadata(IEnumerable<object> parameterIdentities)
@@ -129,6 +131,7 @@ public sealed partial class Checker
     private readonly HashSet<Dictionary<string, ValueSymbol>> _functionBodyValueScopes =
         new(ReferenceEqualityComparer.Instance);
     private readonly TypeResolver _resolver;
+    private readonly SemanticProgramContext _programContext;
     private readonly SourceModule? _module;
     private readonly ModuleLinkContext? _linkContext;
     private readonly BundledLibraryLoader? _libraries;
@@ -271,11 +274,19 @@ public sealed partial class Checker
         _sourceFile = sourceFile;
         _diagnostics = diagnostics;
         _preBindDiagnosticCount = diagnostics.Count;
+        _programContext = libraries?.ProgramContext ?? new SemanticProgramContext();
         _libraries = libraries;
         _queryRecorder = null;
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
-        _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
+        _resolver = new TypeResolver(
+            sourceFile.Source,
+            diagnostics,
+            _types,
+            _values,
+            resolveValueType: null,
+            libraries,
+            programContext: _programContext);
         _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = sourceFile;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
@@ -294,6 +305,7 @@ public sealed partial class Checker
         _sourceFile = module.Syntax;
         _diagnostics = module.Diagnostics;
         _preBindDiagnosticCount = module.Diagnostics.Count;
+        _programContext = linkContext.ProgramContext;
         _module = module;
         _linkContext = linkContext;
         _libraries = libraries;
@@ -307,7 +319,8 @@ public sealed partial class Checker
             _values,
             ResolveValueForTypeQuery,
             libraries,
-            module.UmdNamespaceTargets);
+            module.UmdNamespaceTargets,
+            _programContext);
         _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = module.Syntax;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
@@ -324,8 +337,11 @@ public sealed partial class Checker
 
     internal TypeResolver Resolver => _resolver;
 
+    internal SemanticProgramContext ProgramContext => _programContext;
+
     internal void EnsureProgramGlobalScope()
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         // Module linking resolves global declaration annotations before any Checker.Check
         // enters its option scope. Install the same relation options here so conditional,
         // intersection, and signature types are not cached under library-loader defaults.
@@ -444,12 +460,16 @@ public sealed partial class Checker
                 _types,
                 _values,
                 _diagnostics,
-                _module?.Imports);
+                _module?.Imports)
+            {
+                ProgramContext = _programContext,
+            };
             return _checkedSemanticModel;
         }
 
         var previousFlowState = CaptureFlowThreadState();
         _isChecking = true;
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
@@ -509,7 +529,10 @@ public sealed partial class Checker
                 _values,
                 _diagnostics,
                 _module?.Imports,
-                runtimeExportSpecifiers);
+                runtimeExportSpecifiers)
+            {
+                ProgramContext = _programContext,
+            };
             return _checkedSemanticModel;
         }
         finally
@@ -19059,7 +19082,8 @@ public sealed partial class Checker
                 _values,
                 resolveValueType: null,
                 libraries: _libraries,
-                umdNamespaceTargets: _module?.UmdNamespaceTargets);
+                umdNamespaceTargets: _module?.UmdNamespaceTargets,
+                programContext: _programContext);
             resolver.QueryRecorder = _queryRecorder;
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;

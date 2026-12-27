@@ -286,7 +286,7 @@ public sealed partial class Compiler
         var referenceLibraryDiagnostics = options.NoLib
             ? new List<PendingReferenceTypeDiagnostic>()
             : CollectReferenceLibraryDiagnostics(graph.Modules);
-        var libraries = new BundledLibraryLoader(options, referencedLibraries);
+        var libraries = new BundledLibraryLoader(options, referencedLibraries, graph.Context.ProgramContext);
         var resolveLibrariesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
         var parseDiagnostics = graph.Modules.ToDictionary(
@@ -469,7 +469,10 @@ public sealed partial class Compiler
                 }
 
                 module.Diagnostics.SortAndDeduplicate();
-                var parseOnlySemantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+                var parseOnlySemantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports)
+                {
+                    ProgramContext = graph.Context.ProgramContext,
+                };
                 checkedModules.Add((module, parseOnlySemantics, module.Diagnostics));
                 continue;
             }
@@ -490,7 +493,10 @@ public sealed partial class Compiler
                         module.Types,
                         module.Values,
                         module.Diagnostics,
-                        module.Imports);
+                        module.Imports)
+                    {
+                        ProgramContext = graph.Context.ProgramContext,
+                    };
                     checkedModules.Add((module, parseOnlySemantics, module.Diagnostics));
                     continue;
                 }
@@ -521,20 +527,29 @@ public sealed partial class Compiler
                 // parser and program-level triple-slash diagnostics captured before binding.
                 module.Diagnostics.Truncate(preBindDiagnosticCounts[module]);
 
-                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports)
+                {
+                    ProgramContext = graph.Context.ProgramContext,
+                };
             }
             else if (options.SkipLibCheck && module.IsDeclarationFile)
             {
                 // Declaration symbols and their lazy resolvers remain available to consumers,
                 // while eager checking of large ambient declarations is skipped.
-                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports)
+                {
+                    ProgramContext = graph.Context.ProgramContext,
+                };
             }
             else if (hasMissingCoreGlobals)
             {
                 // Provenance: tsgo stops semantic checking when a required core global type
                 // cannot be resolved; preserve parser diagnostics only.
                 module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
-                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports)
+                {
+                    ProgramContext = graph.Context.ProgramContext,
+                };
             }
             else
             {
@@ -2445,6 +2460,7 @@ public sealed partial class Compiler
         OutputDirectoryCache outputDirectories,
         bool ensureOutputDirectories = false)
     {
+        using var programContextScope = SemanticProgramContext.Enter(file.Semantics.ProgramContext);
         var artifacts = new List<EmitArtifact>(2);
         if (file.IsDeclarationFile || project.TypeDirectiveFiles.Contains(file.Source.FilePath))
         {

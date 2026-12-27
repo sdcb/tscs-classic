@@ -540,6 +540,8 @@ internal sealed class ModuleLinkContext
 
     internal SemanticQueryRecorder? QueryRecorder { get; }
 
+    internal SemanticProgramContext ProgramContext { get; } = new();
+
     public BundledLibraryLoader? Libraries { get; private set; }
 
     public SourceModule? GetModule(string filePath) => _modules.GetValueOrDefault(filePath);
@@ -581,6 +583,8 @@ internal sealed class ModuleLinkContext
 
     public void BindModules(BundledLibraryLoader? libraries)
     {
+        using var programContextScope = SemanticProgramContext.Enter(ProgramContext);
+        libraries?.AdoptProgramContext(ProgramContext);
         Libraries = libraries;
         var resolver = new ModuleResolver(Options);
         var binders = new List<ModuleBinder>(_orderedModules.Count);

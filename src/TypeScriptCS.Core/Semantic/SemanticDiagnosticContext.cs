@@ -27,6 +27,8 @@ internal sealed class SemanticDiagnosticContext
 
     public DiagnosticBag Diagnostics { get; }
 
+    public bool StrictFunctionTypes { get; set; } = true;
+
     public static SemanticDiagnosticContext? Push(SourceText source, DiagnosticBag diagnostics)
     {
         var previous = t_current;

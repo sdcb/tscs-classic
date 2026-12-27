@@ -11,6 +11,7 @@ public sealed partial class JavaScriptEmitter
     private bool _standardDecoratorsTransform;
     private int _legacyDefaultCounter;
     private IReadOnlyDictionary<string, TypeSymbol>? _semanticTypes;
+    private SemanticProgramContext? _programContext;
 
     private void PrepareDecoratorFeatures(SourceFileSyntax sourceFile)
     {
@@ -882,6 +883,7 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryWriteEnumDecoratorMetadataType(TypeReferenceSyntax reference)
     {
+        using var programContextScope = SemanticProgramContext.Enter(_programContext);
         if (_semanticTypes is null ||
             reference.TypeName is not IdentifierNameSyntax identifier ||
             !_semanticTypes.TryGetValue(identifier.Value, out var symbol))

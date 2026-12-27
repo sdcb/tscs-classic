@@ -522,7 +522,7 @@ public sealed partial class Checker
         var receiverObject = receiverType as ObjectType;
         var declaringClass = receiverObject is null
             ? null
-            : TypeRelations.GetDeclaringClassSymbol(receiverObject, property);
+            : TypeRelations.GetDeclaringClassSymbol(_programContext, receiverObject, property);
         var declaringBody = declaringClass?.Declaration ??
             (property.Declaration is { } declaration ? FindPrivateIdentifierDeclaringClassBody(declaration) : null);
         var declaringName = declaringClass?.Name ??
@@ -637,7 +637,7 @@ public sealed partial class Checker
         var receiverObject = TypeRelations.Materialize(rawSource) as ObjectType;
         var declaringClass = receiverObject is null
             ? null
-            : TypeRelations.GetDeclaringClassSymbol(receiverObject, property);
+            : TypeRelations.GetDeclaringClassSymbol(_programContext, receiverObject, property);
         var declaringBody = declaringClass?.Declaration ??
             (property.Declaration is { } declaration
                 ? FindPrivateIdentifierDeclaringClassBody(declaration)

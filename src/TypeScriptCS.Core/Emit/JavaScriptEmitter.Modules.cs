@@ -113,6 +113,7 @@ public sealed partial class JavaScriptEmitter
         ArgumentNullException.ThrowIfNull(semantics);
         _runtimeExportSpecifiers = semantics.RuntimeExportSpecifiers;
         _semanticTypes = semantics.Types;
+        _programContext = semantics.ProgramContext;
         // Provenance: pinned typescript-go's checker leaves the runtime export set null under
         // verbatimModuleSyntax (and when a source is unlinked, parse-only, or JavaScript).
         // Compilation mirrors verbatimModuleSyntax (via isolatedModules) into
