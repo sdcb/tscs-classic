@@ -475,7 +475,8 @@ recorded in the final full-gates section above.
   `1c3fd91` −0.07% geomean is within noise and is not claimed as an improvement.
 - **Performance disposition: HOLD.** There is no waived unexplained >2% regression: versus `74cf97b`, overall
   +2.41%, declarations +2.49%, and huge-file **+9.26%** (forward +5.50%, reverse folded +13.16%, consistent
-  slower both directions); versus `d6`, declarations +3.87% and huge-file +2.14%; versus `1c3fd91`, declarations
+  slower both directions); versus `d6`, version +2.94% (small high-noise workload), declarations +3.87%
+  (direction-conflicted: forward +9.89%, reverse folded −1.81%), and huge-file +2.14%; versus `1c3fd91`, declarations
   +3.18% with opposing forward/reverse direction and high noise. The run passes integrity/identity gates, but
   its measurements are too noisy for a performance pass and contain a consistent huge-file regression against
   `74cf97b`; the candidate remains a correctness/hardening checkpoint with performance hold, not a clean
