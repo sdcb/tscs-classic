@@ -172,16 +172,23 @@ public sealed class ProcessTreeJobTests
         var processLimit = (triggerProcessLimit ? 128 : 512) * MiB;
         var jobLimit = (triggerProcessLimit ? 512 : 128) * MiB;
         using var process = StartMemoryAllocator();
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string>? stdoutTask = null;
         var stderrTask = process.StandardError.ReadToEndAsync();
         ProcessTreeJob? job = null;
         try
         {
+            var ready = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("READY", ready);
+            stdoutTask = process.StandardOutput.ReadToEndAsync();
+
             job = ProcessTreeJob.TryAttach(process, processLimit, jobLimit);
             Assert.NotNull(job);
             Assert.Equal(processLimit, job!.ProcessMemoryLimitBytes);
             Assert.Equal(jobLimit, job.JobMemoryLimitBytes);
             Assert.True(job.HasMemoryLimits);
+
+            process.StandardInput.WriteLine("GO");
+            process.StandardInput.Close();
 
             var deadline = Stopwatch.StartNew();
             while (deadline.Elapsed < TimeSpan.FromSeconds(10))
@@ -201,7 +208,15 @@ public sealed class ProcessTreeJobTests
             }
 
             job.PollLimitNotifications();
-            Assert.True(job.HasMemoryLimitExceeded, $"Expected a memory-limit notification for processLimit={processLimit}, jobLimit={jobLimit}.");
+            var exitCode = process.HasExited ? process.ExitCode.ToString() : "running";
+            var stdoutText = stdoutTask.IsCompletedSuccessfully ? await stdoutTask : "<pending>";
+            var stderrText = stderrTask.IsCompletedSuccessfully ? await stderrTask : "<pending>";
+            Assert.True(
+                job.HasMemoryLimitExceeded,
+                $"Expected a memory-limit notification for processLimit={processLimit}, jobLimit={jobLimit}; " +
+                $"exitCode={exitCode}, peakProcess={job.PeakProcessMemoryUsedBytes}, peakJob={job.PeakJobMemoryUsedBytes}, " +
+                $"processExceeded={job.ProcessMemoryLimitExceeded}, jobExceeded={job.JobMemoryLimitExceeded}, " +
+                $"inferred={job.MemoryLimitFailureInferred}, stdout={Truncate(stdoutText)}, stderr={Truncate(stderrText)}.");
             Assert.Equal(triggerProcessLimit, job.ProcessMemoryLimitExceeded);
             Assert.Equal(!triggerProcessLimit, job.JobMemoryLimitExceeded);
             if (!process.HasExited)
@@ -215,7 +230,8 @@ public sealed class ProcessTreeJobTests
         {
             job?.Dispose();
             CleanupProcess(process);
-            await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(TimeSpan.FromSeconds(5)));
+            var pending = stdoutTask is null ? (Task)stderrTask : Task.WhenAll(stdoutTask, stderrTask);
+            await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5)));
         }
     }
 
@@ -279,9 +295,21 @@ public sealed class ProcessTreeJobTests
 
     private static Process StartMemoryAllocator()
     {
-        const string script = "$b = New-Object byte[] 268435456; for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; Start-Sleep -Seconds 30";
+        const string script = "[Console]::WriteLine('READY'); [Console]::Out.Flush(); [void][Console]::ReadLine(); $chunks = [Collections.Generic.List[byte[]]]::new(); for ($offset = 0; $offset -lt 256; $offset += 4) { $b = [byte[]]::new(4 * 1024 * 1024); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; $chunks.Add($b) }; Start-Sleep -Seconds 30";
         var startInfo = CreatePowerShellStartInfo(script, redirectOutput: true);
+        startInfo.RedirectStandardInput = true;
         return Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start Windows PowerShell memory probe.");
+    }
+
+    private static string Truncate(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return "<empty>";
+        }
+
+        const int maxLength = 400;
+        return value.Length <= maxLength ? value : value[..maxLength] + "...";
     }
 
     private static async Task<TreeProcess> StartParentChildTreeAsync(bool attachJob = false)
