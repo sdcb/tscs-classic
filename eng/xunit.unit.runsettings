@@ -6,6 +6,7 @@
   <xUnit>
     <ParallelizeAssembly>false</ParallelizeAssembly>
     <ParallelizeTestCollections>true</ParallelizeTestCollections>
-    <!-- MaxParallelThreads is intentionally omitted: xUnit defaults to the logical CPU count. -->
+    <!-- Cap collection parallelism to limit CPU/GC contention under BelowNormal priority while keeping Unit and Full well inside their wall-time budgets. -->
+    <MaxParallelThreads>8</MaxParallelThreads>
   </xUnit>
 </RunSettings>
