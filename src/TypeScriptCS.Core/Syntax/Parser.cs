@@ -30,7 +30,8 @@ public sealed class Parser
     private List<PendingReservedAwaitIdentifier>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
-    private ScannerState _bufferedNextState;
+    private ScannerLeanState _bufferedNextState;
+    private ScannerCommentState? _bufferedNextCommentState;
     private readonly bool _isNoCheck;
     private readonly bool _experimentalDecorators;
     private List<ImportTypeSyntax>? _importTypes;
@@ -2372,7 +2373,7 @@ public sealed class Parser
             }
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             var idKind = SyntaxKind.Unknown;
@@ -2423,7 +2424,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -2964,7 +2965,7 @@ public sealed class Parser
             return false;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             NextToken();
@@ -2986,7 +2987,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -3018,7 +3019,7 @@ public sealed class Parser
             return false;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             NextToken();
@@ -3049,7 +3050,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -4701,7 +4702,7 @@ public sealed class Parser
 
     private bool LooksLikeFunctionType(int offset)
     {
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             for (var i = 0; i < offset; i++)
@@ -4741,7 +4742,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -5569,7 +5570,7 @@ public sealed class Parser
                 next.PrecedingLineBreak;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             var idToken = false;
@@ -5597,7 +5598,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -5757,7 +5758,7 @@ public sealed class Parser
 
             if (PeekKind(1) == SyntaxKind.OpenParenToken)
             {
-                var state = CaptureState();
+                var state = CaptureState(out var commentState);
                 bool looksLikeArrow;
                 try
                 {
@@ -5766,7 +5767,7 @@ public sealed class Parser
                 }
                 finally
                 {
-                    RestoreState(state);
+                    RestoreState(state, commentState);
                 }
 
                 if (looksLikeArrow)
@@ -5786,7 +5787,7 @@ public sealed class Parser
 
             if (PeekKind(1) == SyntaxKind.LessThanToken)
             {
-                var state = CaptureState();
+                var state = CaptureState(out var commentState);
                 bool looksLikeGenericArrow;
                 try
                 {
@@ -5795,7 +5796,7 @@ public sealed class Parser
                 }
                 finally
                 {
-                    RestoreState(state);
+                    RestoreState(state, commentState);
                 }
 
                 if (looksLikeGenericArrow)
@@ -5883,7 +5884,7 @@ public sealed class Parser
             return false;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             var depth = 0;
@@ -5910,13 +5911,13 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
     private bool LooksLikeArrowFunction()
     {
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         var depth = 0;
         var previousKind = SyntaxKind.OpenParenToken;
         try
@@ -6007,7 +6008,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -6018,7 +6019,7 @@ public sealed class Parser
             return;
         }
 
-        var initialState = CaptureState();
+        var initialState = CaptureState(out var initialStateCommentState);
         var openCount = 0;
         var followedByCloseParen = Array.Empty<bool>();
         var initialGroupClosed = false;
@@ -6095,7 +6096,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(initialState);
+            RestoreState(initialState, initialStateCommentState);
         }
 
         for (var index = 1; index <= openCount; index++)
@@ -8450,7 +8451,8 @@ public sealed class Parser
         if (_hasBufferedNext)
         {
             _hasBufferedNext = false;
-            _scanner.RestoreState(_bufferedNextState);
+            _scanner.RestoreLeanState(_bufferedNextState, _bufferedNextCommentState);
+            _bufferedNextCommentState = null;
             _current = _bufferedNext;
             return;
         }
@@ -8474,11 +8476,14 @@ public sealed class Parser
             return _bufferedNext;
         }
 
-        var state = CaptureState();
+        var savedState = _scanner.CaptureLeanState();
+        var savedCommentState = _scanner.CaptureCommentState();
+        _diagnostics.BeginSpeculative();
         var canBuffer = offset == 1;
         var buffered = false;
         var bufferedToken = default(Token);
-        var bufferedState = default(ScannerState);
+        var bufferedState = default(ScannerLeanState);
+        ScannerCommentState? bufferedCommentState = null;
         try
         {
             var reportsBefore = _diagnostics.ReportCount;
@@ -8497,19 +8502,22 @@ public sealed class Parser
             {
                 buffered = true;
                 bufferedToken = result;
-                bufferedState = _scanner.CaptureState();
+                bufferedState = _scanner.CaptureLeanState();
+                bufferedCommentState = _scanner.CaptureCommentState();
             }
 
             return result;
         }
         finally
         {
-            RestoreStateCore(state);
+            _scanner.RestoreLeanState(savedState, savedCommentState);
+            _diagnostics.EndSpeculative();
             if (buffered)
             {
                 _hasBufferedNext = true;
                 _bufferedNext = bufferedToken;
                 _bufferedNextState = bufferedState;
+                _bufferedNextCommentState = bufferedCommentState;
             }
         }
     }
@@ -8684,7 +8692,7 @@ public sealed class Parser
             return false;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         try
         {
             NextToken();
@@ -8692,7 +8700,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -8726,7 +8734,7 @@ public sealed class Parser
             return false;
         }
 
-        var state = CaptureState();
+        var state = CaptureState(out var commentState);
         var reportsBefore = _diagnostics.ReportCount;
         try
         {
@@ -8782,7 +8790,7 @@ public sealed class Parser
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(state, commentState);
         }
     }
 
@@ -8820,23 +8828,25 @@ public sealed class Parser
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private ParserState CaptureState()
+    private ParserState CaptureState(out ScannerCommentState? commentState)
     {
         _diagnostics.BeginSpeculative();
-        return new(_scanner.CaptureState(), _current, _lastEnd, _importTypes?.Count ?? 0);
+        commentState = _scanner.CaptureCommentState();
+        return new(_scanner.CaptureLeanState(), _current, _lastEnd, _importTypes?.Count ?? 0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void RestoreState(ParserState state)
+    private void RestoreState(ParserState state, ScannerCommentState? commentState)
     {
         _hasBufferedNext = false;
-        RestoreStateCore(state);
+        _bufferedNextCommentState = null;
+        RestoreStateCore(state, commentState);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void RestoreStateCore(ParserState state)
+    private void RestoreStateCore(ParserState state, ScannerCommentState? commentState)
     {
-        _scanner.RestoreState(state.ScannerState);
+        _scanner.RestoreLeanState(state.ScannerState, commentState);
         _current = state.Current;
         _lastEnd = state.LastEnd;
         TrimImportTypes(state.ImportTypeCount);
@@ -8922,7 +8932,7 @@ public sealed class Parser
         _ => -1,
     };
 
-    private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd, int ImportTypeCount);
+    private readonly record struct ParserState(ScannerLeanState ScannerState, Token Current, int LastEnd, int ImportTypeCount);
 
     private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
 

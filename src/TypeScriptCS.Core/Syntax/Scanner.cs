@@ -280,6 +280,38 @@ public sealed class Scanner
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ScannerLeanState CaptureLeanState() => new(_position, Token);
+
+    internal ScannerCommentState? CaptureCommentState() =>
+        _commentDirectives is { Count: > 0 }
+            ? new ScannerCommentState(
+                _commentDirectives.ToArray(),
+                _commentDirectiveStarts is { Count: > 0 } ? _commentDirectiveStarts.ToArray() : null)
+            : null;
+
+    internal void RestoreLeanState(ScannerLeanState state, ScannerCommentState? commentState)
+    {
+        _position = state.Position;
+        Token = state.Token;
+        if (commentState is null)
+        {
+            _commentDirectives = null;
+            _commentDirectiveStarts = null;
+        }
+        else
+        {
+            var directives = commentState.CommentDirectives;
+            var starts = commentState.CommentDirectiveStarts;
+            _commentDirectives = directives is null
+                ? []
+                : [.. directives];
+            _commentDirectiveStarts = starts is null
+                ? []
+                : [.. starts];
+        }
+    }
+
     // Mirrors internal/scanner/scanner.go ReScanGreaterThanToken against the pinned
     // typescript-go scanner. A lone '>' is rescanned into its compound operator form.
     public SyntaxKind ReScanGreaterThanToken()
@@ -2526,5 +2558,11 @@ public sealed class Scanner
 public readonly record struct ScannerState(
     int Position,
     Token Token,
+    CommentDirective[]? CommentDirectives,
+    int[]? CommentDirectiveStarts);
+
+internal readonly record struct ScannerLeanState(int Position, Token Token);
+
+internal sealed record ScannerCommentState(
     CommentDirective[]? CommentDirectives,
     int[]? CommentDirectiveStarts);
