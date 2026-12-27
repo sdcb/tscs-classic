@@ -12405,9 +12405,14 @@ public static class TypeRelations
             if (restPosition < tuple.ElementTypes.Count)
             {
                 var element = tuple.ElementTypes[restPosition];
-                return restPosition == restIndex && element is ArrayType restElement
+                var elementType = restPosition == restIndex && element is ArrayType restElement
                     ? restElement.ElementType
                     : element;
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // tryGetTypeAtPosition reads tuple rest positions through indexed access.
+                return tuple.IsOptionalElement(restPosition)
+                    ? AddOptionalityForRelation(elementType)
+                    : elementType;
             }
 
             return restIndex >= 0 && tuple.ElementTypes[restIndex] is ArrayType variableRest
@@ -12425,13 +12430,17 @@ public static class TypeRelations
         // strictNullChecks an optional non-rest parameter relates as T | undefined after
         // generic substitution, while ParameterType.Type keeps the declared type for
         // control-flow narrowing and call diagnostics.
-        if (!parameter.IsOptional || parameter.IsRest || !StrictNullChecks)
+        if (!parameter.IsOptional || parameter.IsRest)
         {
             return parameter.Type;
         }
 
-        var type = parameter.Type;
-        if (type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
+        return AddOptionalityForRelation(parameter.Type);
+    }
+
+    private static TsType AddOptionalityForRelation(TsType type)
+    {
+        if (!StrictNullChecks || type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
             ContainsUndefinedForRelation(type))
         {
             return type;

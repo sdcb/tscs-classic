@@ -3060,7 +3060,19 @@ public sealed partial class Checker
             return new TupleType([]);
         }
 
-        var remaining = tuple.ElementTypes.Skip(restOffset).ToArray();
+        var remaining = new TsType[tuple.ElementTypes.Count - restOffset];
+        for (var i = 0; i < remaining.Length; i++)
+        {
+            var tupleIndex = restOffset + i;
+            var elementType = tuple.ElementTypes[tupleIndex];
+            if (tuple.IsOptionalElement(tupleIndex) && !tuple.IsRestElement(tupleIndex))
+            {
+                elementType = AddOptionalParameterType(elementType);
+            }
+
+            remaining[i] = elementType;
+        }
+
         if (remaining.Length == 1 &&
             tuple.IsRestElement(restOffset) &&
             remaining[0] is ArrayType restElement)
@@ -3388,7 +3400,7 @@ public sealed partial class Checker
         var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
         if (position < nonRestCount)
         {
-            return parameters[position].Type;
+            return GetInferenceParameterType(parameters[position]);
         }
 
         if (!hasRest)
@@ -3403,9 +3415,14 @@ public sealed partial class Checker
             if (restPosition < tuple.ElementTypes.Count)
             {
                 var element = tuple.ElementTypes[restPosition];
-                return element is ArrayType restElement
+                var elementType = element is ArrayType restElement
                     ? restElement.ElementType
                     : element;
+                // Provenance: pinned typescript-go relater.go tryGetTypeAtPosition uses tuple indexed
+                // access, which includes undefined for optional tuple elements.
+                return tuple.IsOptionalElement(restPosition) && !tuple.IsRestElement(restPosition)
+                    ? AddOptionalParameterType(elementType)
+                    : elementType;
             }
 
             var restIndex = FindTupleRestIndex(tuple);

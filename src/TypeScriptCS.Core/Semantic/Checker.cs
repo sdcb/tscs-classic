@@ -18524,13 +18524,17 @@ public sealed partial class Checker
     // control-flow narrowing and call diagnostics.
     private static TsType GetInferenceParameterType(ParameterType parameter)
     {
-        if (!parameter.IsOptional || parameter.IsRest || !TypeRelations.StrictNullChecks)
+        if (!parameter.IsOptional || parameter.IsRest)
         {
             return parameter.Type;
         }
 
-        var type = parameter.Type;
-        if (type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
+        return AddOptionalParameterType(parameter.Type);
+    }
+
+    private static TsType AddOptionalParameterType(TsType type)
+    {
+        if (!TypeRelations.StrictNullChecks || type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
             ContainsUndefinedInUnion(type))
         {
             return type;

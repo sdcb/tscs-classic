@@ -7353,6 +7353,7 @@ public sealed class TypeResolver
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
             HashSet<string>? ownPropertyNames = null;
+            var hasProvisionalHeritage = false;
             void RecordOwnProperty(string name)
             {
                 (ownPropertyNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
@@ -7389,6 +7390,11 @@ public sealed class TypeResolver
             void AddObjectHeritage(ObjectType baseType, bool combineDuplicateProperties)
             {
                 var baseProperties = baseType.Properties;
+                if (ReferenceEquals(baseProperties, ProvisionalTypeList<TsProperty>.Instance))
+                {
+                    hasProvisionalHeritage = true;
+                    return;
+                }
                 if (baseProperties.Count > 0 && properties is null)
                 {
                     properties = new List<TsProperty>(baseProperties.Count + declaration.Members.Count);
@@ -7488,6 +7494,14 @@ public sealed class TypeResolver
                         AddArrayHeritageMembers(arrayType, properties);
                     }
                 }
+            }
+
+            if (hasProvisionalHeritage)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // resolveObjectTypeMembers marks structured types unresolved while resolving inherited
+                // members. Return provisional here so an incomplete class member table is never cached.
+                return ResolvedObjectMembers.Provisional;
             }
 
             IReadOnlyDictionary<PropertyDeclarationSyntax, TsType>? inferredInstanceProperties = null;
