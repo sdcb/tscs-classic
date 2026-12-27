@@ -1120,19 +1120,11 @@ public static partial class ProjectLoader
             string? actual = null;
             if (CompilationFileSystem.DirectoryExists(candidate))
             {
-                actual = CompilationFileSystem.EnumerateDirectories(current).FirstOrDefault(child =>
-                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
-                        segment.AsSpan(),
-                        Path.GetFileName(child.AsSpan()),
-                        ignoreCase: true));
+                actual = CompilationFileSystem.FindDirectory(current, segment);
             }
             else if (CompilationFileSystem.FileExists(candidate))
             {
-                actual = CompilationFileSystem.EnumerateFiles(current).FirstOrDefault(child =>
-                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
-                        segment.AsSpan(),
-                        Path.GetFileName(child.AsSpan()),
-                        ignoreCase: true));
+                actual = CompilationFileSystem.FindFile(current, segment);
             }
 
             current = actual ?? candidate;

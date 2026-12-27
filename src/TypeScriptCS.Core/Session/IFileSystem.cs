@@ -12,6 +12,41 @@ public interface IFileSystem
     byte[] ReadAllBytes(string path);
     IEnumerable<string> EnumerateFiles(string directory);
     IEnumerable<string> EnumerateDirectories(string directory);
+
+    /// <summary>
+    /// Returns the first direct child file of <paramref name="directory"/> whose name matches
+    /// <paramref name="searchPattern"/>, or <c>null</c> when no child matches. The default
+    /// implementation keeps overlays, snapshots and recordings on their existing full-enumeration
+    /// semantics by filtering <see cref="EnumerateFiles"/> with case-insensitive simple matching;
+    /// physical storage overrides it with a filtered platform enumeration that stops at the first
+    /// match.
+    /// </summary>
+    string? FindFile(string directory, string searchPattern) =>
+        FindFirstMatch(EnumerateFiles(directory), searchPattern);
+
+    /// <summary>
+    /// Returns the first direct child directory of <paramref name="directory"/> whose name matches
+    /// <paramref name="searchPattern"/>, or <c>null</c> when no child matches.
+    /// </summary>
+    string? FindDirectory(string directory, string searchPattern) =>
+        FindFirstMatch(EnumerateDirectories(directory), searchPattern);
+
+    private static string? FindFirstMatch(IEnumerable<string> children, string searchPattern)
+    {
+        ArgumentNullException.ThrowIfNull(searchPattern);
+        foreach (var child in children)
+        {
+            if (System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
+                    searchPattern.AsSpan(),
+                    Path.GetFileName(child.AsSpan()),
+                    ignoreCase: true))
+            {
+                return child;
+            }
+        }
+
+        return null;
+    }
 }
 
 public sealed class PhysicalFileSystem : IFileSystem
@@ -31,6 +66,12 @@ public sealed class PhysicalFileSystem : IFileSystem
     public IEnumerable<string> EnumerateFiles(string directory) => Directory.EnumerateFiles(directory);
 
     public IEnumerable<string> EnumerateDirectories(string directory) => Directory.EnumerateDirectories(directory);
+
+    public string? FindFile(string directory, string searchPattern) =>
+        Directory.EnumerateFiles(directory, searchPattern).FirstOrDefault();
+
+    public string? FindDirectory(string directory, string searchPattern) =>
+        Directory.EnumerateDirectories(directory, searchPattern).FirstOrDefault();
 }
 
 /// <summary>
@@ -94,6 +135,18 @@ public static class CompilationFileSystem
     {
         CancellationToken.ThrowIfCancellationRequested();
         return Current.EnumerateDirectories(directory).ToArray();
+    }
+
+    public static string? FindFile(string directory, string searchPattern)
+    {
+        CancellationToken.ThrowIfCancellationRequested();
+        return Current.FindFile(directory, searchPattern);
+    }
+
+    public static string? FindDirectory(string directory, string searchPattern)
+    {
+        CancellationToken.ThrowIfCancellationRequested();
+        return Current.FindDirectory(directory, searchPattern);
     }
 
     public sealed class Scope : IDisposable
