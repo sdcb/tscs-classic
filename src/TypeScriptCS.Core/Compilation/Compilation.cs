@@ -127,9 +127,17 @@ public sealed partial class Compiler
         CompilerProject project,
         out IReadOnlyList<string> modulePaths)
     {
+        return CompileProjectForSnapshot(project, captureEmitInputs: true, out modulePaths);
+    }
+
+    internal static CompilationResult CompileProjectForSnapshot(
+        CompilerProject project,
+        bool captureEmitInputs,
+        out IReadOnlyList<string> modulePaths)
+    {
         var result = CompileProjectCore(
             project,
-            emit: true,
+            emit: captureEmitInputs,
             writeEmit: false,
             out _,
             out var graph,

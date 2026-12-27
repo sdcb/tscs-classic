@@ -41,6 +41,41 @@ public sealed record ProjectSnapshotDiagnostics(
     SnapshotFileSystemDiagnostics FileSystem);
 
 /// <summary>
+/// Selects which closed-world inputs a <see cref="ProjectSnapshot"/> records during creation.
+/// </summary>
+public enum ProjectSnapshotCaptureMode
+{
+    /// <summary>
+    /// Records both check inputs and the A-1 declaration/JavaScript emit input preflight. Snapshots
+    /// in this default mode support both check and emit compilation.
+    /// </summary>
+    FullEmitInputs,
+
+    /// <summary>
+    /// Records only inputs observed by check compilation and skips emit generation entirely.
+    /// Emit compilation is rejected for snapshots captured in this mode.
+    /// </summary>
+    DiagnosticsOnly,
+}
+
+/// <summary>
+/// A snapshot and the single check result produced while capturing it. The snapshot does not
+/// retain the result; callers own the snapshot lifetime and consume the result for this call.
+/// </summary>
+public sealed class ProjectSnapshotCompilation
+{
+    internal ProjectSnapshotCompilation(ProjectSnapshot snapshot, CompilationResult result)
+    {
+        Snapshot = snapshot;
+        Result = result;
+    }
+
+    public ProjectSnapshot Snapshot { get; }
+
+    public CompilationResult Result { get; }
+}
+
+/// <summary>
 /// Keeps a <see cref="ProjectSnapshot"/> alive until the caller releases the lease. Lease
 /// disposal is idempotent and may be performed concurrently.
 /// </summary>
@@ -78,6 +113,7 @@ public sealed class ProjectSnapshot : IDisposable
     private readonly IFileSystem _effectiveFileSystem;
     private readonly IReadOnlyDictionary<string, ProjectSnapshotFile> _files;
     private readonly CompilerProject _project;
+    private readonly ProjectSnapshotCaptureMode _captureMode;
     private int _activeLeases;
     private bool _disposeRequested;
     private int _disposed;
@@ -91,7 +127,8 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotFileSystem baseFileSystem,
         IReadOnlyList<string> modulePaths,
         IReadOnlyDictionary<string, ProjectSnapshotFile> files,
-        long generation)
+        long generation,
+        ProjectSnapshotCaptureMode captureMode)
     {
         ProjectPath = projectPath;
         ProjectDirectory = projectDirectory;
@@ -102,6 +139,7 @@ public sealed class ProjectSnapshot : IDisposable
         ModulePaths = Array.AsReadOnly(modulePaths.ToArray());
         _files = files;
         Generation = generation;
+        _captureMode = captureMode;
     }
 
     public string ProjectPath { get; }
@@ -113,6 +151,8 @@ public sealed class ProjectSnapshot : IDisposable
     public FileOverlay Overlay { get; }
 
     public long Generation { get; }
+
+    public ProjectSnapshotCaptureMode CaptureMode => _captureMode;
 
     public IReadOnlyList<string> ModulePaths { get; }
 
@@ -198,7 +238,47 @@ public sealed class ProjectSnapshot : IDisposable
             effectiveOverlay.Resolve(fullPath).ContainsKey(expectedConfig)
             ? fullPath
             : Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory;
-        return Task.Run(() => CreateCore(fullPath, baseDirectory, effectiveOverlay, generation: 0, cancellationToken), cancellationToken);
+        return Task.Run(
+            () => CreateCapturedCore(
+                fullPath,
+                baseDirectory,
+                effectiveOverlay,
+                generation: 0,
+                cancellationToken,
+                ProjectSnapshotCaptureMode.FullEmitInputs).Snapshot,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Create a diagnostics-only snapshot and return the single check result evaluated while its
+    /// closed-world inputs were captured. Emit compilation is rejected for the returned snapshot.
+    /// </summary>
+    public static ProjectSnapshotCompilation CreateForDiagnostics(
+        string projectPath,
+        FileOverlay? overlay = null)
+        => CreateForDiagnosticsAsync(projectPath, overlay, CancellationToken.None).GetAwaiter().GetResult();
+
+    public static Task<ProjectSnapshotCompilation> CreateForDiagnosticsAsync(
+        string projectPath,
+        FileOverlay? overlay = null,
+        CancellationToken cancellationToken = default)
+    {
+        var fullPath = Path.GetFullPath(projectPath);
+        var effectiveOverlay = overlay ?? FileOverlay.Empty;
+        var expectedConfig = Path.Combine(fullPath, "tsconfig.json");
+        var baseDirectory = Directory.Exists(fullPath) ||
+            effectiveOverlay.Resolve(fullPath).ContainsKey(expectedConfig)
+            ? fullPath
+            : Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory;
+        return Task.Run(
+            () => CreateCapturedCore(
+                fullPath,
+                baseDirectory,
+                effectiveOverlay,
+                generation: 0,
+                cancellationToken,
+                ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation(),
+            cancellationToken);
     }
 
     /// <summary>
@@ -212,6 +292,24 @@ public sealed class ProjectSnapshot : IDisposable
     /// overlay into a new immutable layer above the previous captured base.
     /// </summary>
     public ProjectSnapshot Update(FileOverlay? overlay, CancellationToken cancellationToken)
+        => UpdateCore(overlay, cancellationToken, _captureMode).Snapshot;
+
+    /// <summary>
+    /// Derive a diagnostics-only snapshot and return the check result evaluated during capture.
+    /// The base snapshot is not modified and the result is not retained by the new snapshot.
+    /// </summary>
+    public ProjectSnapshotCompilation UpdateForDiagnostics(FileOverlay? overlay = null)
+        => UpdateForDiagnostics(overlay, CancellationToken.None);
+
+    public ProjectSnapshotCompilation UpdateForDiagnostics(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken)
+        => UpdateCore(overlay, cancellationToken, ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation();
+
+    private CapturedSnapshot UpdateCore(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        ProjectSnapshotCaptureMode captureMode)
     {
         using var operationLease = RetainForOperation();
         cancellationToken.ThrowIfCancellationRequested();
@@ -223,15 +321,18 @@ public sealed class ProjectSnapshot : IDisposable
         using (CompilationFileSystem.Use(captureFileSystem, cancellationToken))
         {
             var project = ProjectLoader.Load(ProjectPath);
-            // Preflight emit while recording so declaration-only and emit-only file-system
-            // probes enter the snapshot; dry-run mode skips all output directory/file writes.
-            _ = Compiler.CompileProjectForSnapshot(project, out var modulePaths);
+            // Full snapshots preflight emit while recording so declaration-only and emit-only
+            // file-system probes enter the snapshot; diagnostics-only snapshots stop at check.
+            var compilation = Compiler.CompileProjectForSnapshot(
+                project,
+                captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
+                out var modulePaths);
             cancellationToken.ThrowIfCancellationRequested();
 
             var baseFileSystem = recording.CreateSnapshot(_baseFileSystem);
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
             var files = BuildFileTable(baseFileSystem, resolved);
-            return new ProjectSnapshot(
+            var snapshot = new ProjectSnapshot(
                 ProjectPath,
                 project.Directory,
                 project,
@@ -240,7 +341,11 @@ public sealed class ProjectSnapshot : IDisposable
                 baseFileSystem,
                 modulePaths,
                 files,
-                Generation + 1);
+                Generation + 1,
+                captureMode);
+            return new CapturedSnapshot(
+                snapshot,
+                captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? compilation : null);
         }
     }
 
@@ -251,6 +356,30 @@ public sealed class ProjectSnapshot : IDisposable
     /// captured content; this is the entry used by watch workflows after disk edits.
     /// </summary>
     public Task<ProjectSnapshot> RefreshAsync(FileOverlay? overlay = null, CancellationToken cancellationToken = default)
+        => CompleteRefreshAsync(RefreshCapturedAsync(overlay, cancellationToken, _captureMode));
+
+    /// <summary>
+    /// Re-read the project from disk into a diagnostics-only snapshot and return the check result
+    /// evaluated while capturing it. Existing snapshots keep their captured content.
+    /// </summary>
+    public ProjectSnapshotCompilation RefreshForDiagnostics(FileOverlay? overlay = null)
+        => RefreshForDiagnosticsAsync(overlay, CancellationToken.None).GetAwaiter().GetResult();
+
+    public async Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
+        FileOverlay? overlay = null,
+        CancellationToken cancellationToken = default)
+    {
+        var captured = await RefreshCapturedAsync(
+            overlay,
+            cancellationToken,
+            ProjectSnapshotCaptureMode.DiagnosticsOnly).ConfigureAwait(false);
+        return captured.ToCompilation();
+    }
+
+    private Task<CapturedSnapshot> RefreshCapturedAsync(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        ProjectSnapshotCaptureMode captureMode)
     {
         var operationLease = RetainForOperation();
         try
@@ -261,7 +390,13 @@ public sealed class ProjectSnapshot : IDisposable
                     try
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        return CreateCore(ProjectPath, ProjectDirectory, overlay ?? FileOverlay.Empty, Generation + 1, cancellationToken);
+                        return CreateCapturedCore(
+                            ProjectPath,
+                            ProjectDirectory,
+                            overlay ?? FileOverlay.Empty,
+                            Generation + 1,
+                            cancellationToken,
+                            captureMode);
                     }
                     finally
                     {
@@ -276,11 +411,20 @@ public sealed class ProjectSnapshot : IDisposable
         }
     }
 
+    private static async Task<ProjectSnapshot> CompleteRefreshAsync(Task<CapturedSnapshot> refresh) =>
+        (await refresh.ConfigureAwait(false)).Snapshot;
+
     public Task<CompilationResult> CompileAsync(bool emit = false, CancellationToken cancellationToken = default)
     {
         var operationLease = RetainForOperation();
         try
         {
+            if (emit && _captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly)
+            {
+                throw new InvalidOperationException(
+                    "Diagnostics-only snapshots capture check inputs only and cannot emit; create a default full snapshot instead.");
+            }
+
             return Task.Run(
                 () =>
                 {
@@ -313,6 +457,21 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (emit && _captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly)
+        {
+            using var operationLease = RetainForOperation();
+            throw new InvalidOperationException(
+                "Diagnostics-only snapshots capture check inputs only and cannot emit; create a default full snapshot instead.");
+        }
+
+        if (!emit && overlay is not null && _captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly)
+        {
+            var captured = UpdateCore(overlay, cancellationToken, ProjectSnapshotCaptureMode.DiagnosticsOnly);
+            var compilation = captured.ToCompilation();
+            captured.Snapshot.Dispose();
+            return Task.FromResult(compilation.Result);
+        }
+
         var target = overlay is null ? this : Update(overlay, cancellationToken);
         return target.CompileAsync(emit, cancellationToken);
     }
@@ -337,12 +496,13 @@ public sealed class ProjectSnapshot : IDisposable
         }
     }
 
-    private static ProjectSnapshot CreateCore(
+    private static CapturedSnapshot CreateCapturedCore(
         string projectPath,
         string baseDirectory,
         FileOverlay overlay,
         long generation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProjectSnapshotCaptureMode captureMode)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(baseDirectory);
@@ -351,15 +511,18 @@ public sealed class ProjectSnapshot : IDisposable
         using (CompilationFileSystem.Use(overlayFileSystem, cancellationToken))
         {
             var project = ProjectLoader.Load(projectPath);
-            // Preflight emit while recording so declaration-only and emit-only file-system
-            // probes enter the snapshot; dry-run mode skips all output directory/file writes.
-            _ = Compiler.CompileProjectForSnapshot(project, out var modulePaths);
+            // Full snapshots preflight emit while recording so declaration-only and emit-only
+            // file-system probes enter the snapshot; diagnostics-only snapshots stop at check.
+            var compilation = Compiler.CompileProjectForSnapshot(
+                project,
+                captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
+                out var modulePaths);
             cancellationToken.ThrowIfCancellationRequested();
             var baseFileSystem = recording.CreateSnapshot();
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
             var files = BuildFileTable(baseFileSystem, resolved);
             var configPath = string.IsNullOrEmpty(project.ConfigPath) ? projectPath : project.ConfigPath;
-            return new ProjectSnapshot(
+            var snapshot = new ProjectSnapshot(
                 configPath,
                 project.Directory,
                 project,
@@ -368,8 +531,20 @@ public sealed class ProjectSnapshot : IDisposable
                 baseFileSystem,
                 modulePaths,
                 files,
-                generation);
+                generation,
+                captureMode);
+            return new CapturedSnapshot(
+                snapshot,
+                captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? compilation : null);
         }
+    }
+
+    private readonly record struct CapturedSnapshot(ProjectSnapshot Snapshot, CompilationResult? DiagnosticsResult)
+    {
+        public ProjectSnapshotCompilation ToCompilation() =>
+            new(
+                Snapshot,
+                DiagnosticsResult ?? throw new InvalidOperationException("Diagnostics-only capture did not produce a check result."));
     }
 
     private static IReadOnlyDictionary<string, ProjectSnapshotFile> BuildFileTable(

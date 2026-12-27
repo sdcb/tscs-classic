@@ -76,16 +76,18 @@ internal static class Program
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
-            currentSnapshot = await ProjectSnapshot.CreateAsync(
+            var initialCompilation = await ProjectSnapshot.CreateForDiagnosticsAsync(
                 projectArgument,
                 cancellationToken: cancellation.Token).ConfigureAwait(false);
+            currentSnapshot = initialCompilation.Snapshot;
+            cancellation.Token.ThrowIfCancellationRequested();
             watchers.Reconcile(currentSnapshot.ProjectDirectory, currentSnapshot.Files.Keys);
 
-            var initialResult = await CompileAndPrintAsync(
+            var initialResult = PrintCompilationResult(
                 currentSnapshot,
+                initialCompilation.Result,
                 generation: 1,
-                reason: "initial",
-                cancellation.Token).ConfigureAwait(false);
+                reason: "initial");
             publishedSnapshots = 1;
 
             if (maxEvents == 0)
@@ -124,16 +126,25 @@ internal static class Program
                     cancellation.Token.ThrowIfCancellationRequested();
                     try
                     {
-                        // RefreshAsync always rebuilds the complete snapshot, including when
-                        // handled.RequiresFullRebuild latches a watcher overflow.
-                        nextSnapshot = await currentSnapshot.RefreshAsync(
+                        // RefreshForDiagnosticsAsync always rebuilds the complete snapshot,
+                        // including when handled.RequiresFullRebuild latches a watcher overflow.
+                        var nextCompilation = await currentSnapshot.RefreshForDiagnosticsAsync(
                             cancellationToken: cancellation.Token).ConfigureAwait(false);
-                        nextResult = await CompileAndPrintAsync(
+                        nextSnapshot = nextCompilation.Snapshot;
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        nextResult = PrintCompilationResult(
                             nextSnapshot,
+                            nextCompilation.Result,
                             publishedSnapshots + 1,
-                            "change",
-                            cancellation.Token).ConfigureAwait(false);
+                            "change");
                         break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        nextSnapshot?.Dispose();
+                        nextSnapshot = null;
+                        nextResult = null;
+                        throw;
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
@@ -185,13 +196,12 @@ internal static class Program
         }
     }
 
-    private static async Task<CompilationResult> CompileAndPrintAsync(
+    private static CompilationResult PrintCompilationResult(
         ProjectSnapshot snapshot,
+        CompilationResult result,
         long generation,
-        string reason,
-        CancellationToken cancellationToken)
+        string reason)
     {
-        var result = await snapshot.CompileAsync(emit: false, cancellationToken).ConfigureAwait(false);
         var diagnostics = result.Diagnostics
             .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
             .ThenBy(static diagnostic => diagnostic.Span.Start)

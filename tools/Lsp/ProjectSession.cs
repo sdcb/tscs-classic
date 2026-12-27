@@ -358,17 +358,26 @@ internal sealed class ProjectSession
                     return;
                 }
 
-                newSnapshot = _snapshot is null || request.ForceCreate
-                    ? await ProjectSnapshot.CreateAsync(ProjectPath, request.Overlay, cts.Token).ConfigureAwait(false)
-                    : _snapshot.Update(request.Overlay, cts.Token);
+                ProjectSnapshotCompilation compilation;
+                if (_snapshot is null || request.ForceCreate)
+                {
+                    compilation = await ProjectSnapshot.CreateForDiagnosticsAsync(
+                        ProjectPath,
+                        request.Overlay,
+                        cts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    compilation = _snapshot.UpdateForDiagnostics(request.Overlay, cts.Token);
+                }
+
+                newSnapshot = compilation.Snapshot;
                 cts.Token.ThrowIfCancellationRequested();
                 if (!IsCurrent(request, cts))
                 {
                     return;
                 }
 
-                var result = await newSnapshot.CompileAsync(emit: false, cts.Token).ConfigureAwait(false);
-                cts.Token.ThrowIfCancellationRequested();
                 lock (_gate)
                 {
                     if (!IsCurrentLocked(request, cts))
@@ -376,7 +385,7 @@ internal sealed class ProjectSession
                         return;
                     }
 
-                    _onCompiled(this, request, result, newSnapshot);
+                    _onCompiled(this, request, compilation.Result, newSnapshot);
                     var previous = _snapshot;
                     var previousAnalysis = _analysis;
                     _snapshot = newSnapshot;
