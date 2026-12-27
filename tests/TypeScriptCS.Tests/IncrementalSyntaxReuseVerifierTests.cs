@@ -484,24 +484,24 @@ public sealed class IncrementalSyntaxReuseVerifierTests
         fileSystem.SetFile(b, Encoding.UTF8.GetBytes("export const b = 2;\n"));
         using var cache = new SourceSyntaxCache();
 
-        cache.BeginGeneration();
+        var seedGeneration = cache.BeginGeneration();
         Assert.False(ParseWithCache(cache, fileSystem, a).Hit);
         Assert.False(ParseWithCache(cache, fileSystem, b).Hit);
-        cache.EndGeneration();
+        cache.EndGeneration(seedGeneration);
         Assert.Equal(2, cache.EntryCount);
 
-        cache.BeginGeneration();
+        var outerGeneration = cache.BeginGeneration();
         Assert.True(ParseWithCache(cache, fileSystem, a).Hit);
 
-        cache.BeginGeneration();
+        var innerGeneration = cache.BeginGeneration();
         Assert.True(ParseWithCache(cache, fileSystem, b).Hit);
-        cache.EndGeneration();
+        cache.EndGeneration(innerGeneration);
 
         var outerStillActive = ParseWithCache(cache, fileSystem, a);
         Assert.True(
             outerStillActive.Hit,
             "An inner EndGeneration pruned an entry touched by another still-active generation.");
-        cache.EndGeneration();
+        cache.EndGeneration(outerGeneration);
         Assert.Equal(2, cache.EntryCount);
     }
 

@@ -17,7 +17,9 @@ internal sealed class SourceSyntaxCache : IDisposable
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
-    private long _generation;
+    private readonly HashSet<long> _activeGenerations = new();
+    private readonly HashSet<long> _completedSincePrune = new();
+    private long _nextGeneration;
     private int _hits;
     private int _misses;
     private bool _disposed;
@@ -43,39 +45,46 @@ internal sealed class SourceSyntaxCache : IDisposable
         {
             lock (_gate)
             {
-                return new SourceSyntaxCacheStats(_hits, _misses, _entries.Count, _generation);
+                return new SourceSyntaxCacheStats(_hits, _misses, _entries.Count, _nextGeneration);
             }
         }
     }
 
-    internal void BeginGeneration()
+    internal long BeginGeneration()
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _generation++;
+            var generation = ++_nextGeneration;
+            _activeGenerations.Add(generation);
+            return generation;
         }
     }
 
     /// <summary>
-    /// Retains only entries touched or inserted in the current generation. At most one previous
-    /// generation can be referenced by the cache owner; stale entries are dropped when the
-    /// generation completes.
+    /// Ends one generation scope. Inner scopes never prune entries while another generation is
+    /// still active; when the outermost active scope ends, only entries touched or inserted by
+    /// one of the generations completed since the previous prune are retained.
     /// </summary>
-    internal void EndGeneration()
+    internal void EndGeneration(long generation)
     {
         lock (_gate)
         {
-            if (_disposed || _entries.Count == 0)
+            if (_disposed || !_activeGenerations.Remove(generation))
             {
                 return;
             }
 
-            var current = _generation;
+            _completedSincePrune.Add(generation);
+            if (_activeGenerations.Count != 0)
+            {
+                return;
+            }
+
             List<string>? stale = null;
             foreach (var pair in _entries)
             {
-                if (pair.Value.LastUsedGeneration != current)
+                if (!_completedSincePrune.Contains(pair.Value.LastUsedGeneration))
                 {
                     (stale ??= []).Add(pair.Key);
                 }
@@ -88,6 +97,8 @@ internal sealed class SourceSyntaxCache : IDisposable
                     _entries.Remove(key);
                 }
             }
+
+            _completedSincePrune.Clear();
         }
     }
 
@@ -102,6 +113,11 @@ internal sealed class SourceSyntaxCache : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(filePath);
         ArgumentNullException.ThrowIfNull(diagnostics);
 
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+
         // Read before taking the lock: a hit must still prove that the current virtual file
         // raw bytes match the cached entry exactly (including BOM / UTF-16 decode inputs).
         var rawBytes = CompilationFileSystem.ReadAllBytes(filePath);
@@ -113,7 +129,7 @@ internal sealed class SourceSyntaxCache : IDisposable
                 cached.ExperimentalDecorators == experimentalDecorators &&
                 cached.RawBytes.AsSpan().SequenceEqual(rawBytes))
             {
-                cached.LastUsedGeneration = _generation;
+                cached.LastUsedGeneration = _nextGeneration;
                 diagnostics.AppendRange(cached.ParseDiagnostics);
                 source = cached.Source;
                 syntax = cached.Syntax;
@@ -128,6 +144,7 @@ internal sealed class SourceSyntaxCache : IDisposable
         var ownedRawBytes = rawBytes.ToArray();
         var decodedBytes = SourceTextDecoder.DecodeOwnedBytes(ownedRawBytes);
         source = SourceText.FromOwnedDecodedBytes(decodedBytes, filePath);
+        var diagnosticStart = diagnostics.Count;
         if (isJson)
         {
             JsonModuleParser.Parse(source, diagnostics);
@@ -139,7 +156,13 @@ internal sealed class SourceSyntaxCache : IDisposable
             syntax = Compiler.ParseSourceFileRobust(source, diagnostics, experimentalDecorators);
         }
 
-        var parseDiagnostics = diagnostics.Diagnostics.ToArray();
+        var addedDiagnosticCount = diagnostics.Count - diagnosticStart;
+        var parseDiagnostics = new Diagnostic[addedDiagnosticCount];
+        for (var index = 0; index < addedDiagnosticCount; index++)
+        {
+            parseDiagnostics[index] = diagnostics.Diagnostics[diagnosticStart + index];
+        }
+
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -150,7 +173,7 @@ internal sealed class SourceSyntaxCache : IDisposable
                 ownedRawBytes,
                 isJson,
                 experimentalDecorators,
-                _generation);
+                _nextGeneration);
         }
 
         Interlocked.Increment(ref _misses);
@@ -168,6 +191,8 @@ internal sealed class SourceSyntaxCache : IDisposable
 
             _disposed = true;
             _entries.Clear();
+            _activeGenerations.Clear();
+            _completedSincePrune.Clear();
         }
     }
 
@@ -203,7 +228,7 @@ internal sealed class SyntaxReuseSession : IDisposable
 
     internal ProjectSnapshot CreateSnapshot(string projectPath, FileOverlay? overlay = null)
     {
-        _cache.BeginGeneration();
+        var generation = _cache.BeginGeneration();
         try
         {
             using (CompilationFileSystem.UseSyntaxCache(_cache))
@@ -213,13 +238,13 @@ internal sealed class SyntaxReuseSession : IDisposable
         }
         finally
         {
-            _cache.EndGeneration();
+            _cache.EndGeneration(generation);
         }
     }
 
     internal ProjectSnapshot UpdateSnapshot(ProjectSnapshot previous, FileOverlay? overlay = null)
     {
-        _cache.BeginGeneration();
+        var generation = _cache.BeginGeneration();
         try
         {
             using (CompilationFileSystem.UseSyntaxCache(_cache))
@@ -229,13 +254,13 @@ internal sealed class SyntaxReuseSession : IDisposable
         }
         finally
         {
-            _cache.EndGeneration();
+            _cache.EndGeneration(generation);
         }
     }
 
     internal CompilationResult CompileSnapshot(ProjectSnapshot snapshot, bool emit = false)
     {
-        _cache.BeginGeneration();
+        var generation = _cache.BeginGeneration();
         try
         {
             using (CompilationFileSystem.UseSyntaxCache(_cache))
@@ -245,7 +270,7 @@ internal sealed class SyntaxReuseSession : IDisposable
         }
         finally
         {
-            _cache.EndGeneration();
+            _cache.EndGeneration(generation);
         }
     }
 
@@ -254,7 +279,7 @@ internal sealed class SyntaxReuseSession : IDisposable
         bool emit = false,
         CancellationToken cancellationToken = default)
     {
-        _cache.BeginGeneration();
+        var generation = _cache.BeginGeneration();
         try
         {
             using (CompilationFileSystem.UseSyntaxCache(_cache))
@@ -264,7 +289,7 @@ internal sealed class SyntaxReuseSession : IDisposable
         }
         finally
         {
-            _cache.EndGeneration();
+            _cache.EndGeneration(generation);
         }
     }
 
