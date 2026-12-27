@@ -527,3 +527,127 @@ Entry gates for E (build/project references/content mappers/API transport):
 - D2 is either still hard-off with the three weak tables/design carry-over intact, or its per-program context, T1–T13/P0 shared-AST concurrency/GC tests, and cold/warm diagnostic, exit-code, module-path, and emit-byte equivalence are green before enabling any incremental switch.
 - Resource/platform boundaries are documented and exercised where claimed; Hono, robustness, output capture, LSP request bounds, Job attach, and non-Windows scope have owners and gates.
 - The `tscs-watch` friend disposition is recorded, public API docs/DTO cleanup is tracked, and standard four-workload performance stays separate from zod's dedicated A/B design.
+
+## Post-c9 hardening addendum — final freeze `17d4666-a1` (2026-12-27 evening)
+
+After the historical `c9a0d26-a1` freeze, the evening continuation landed nine small product/tooling commits and
+re-ran the complete local gates and a fresh detached 3800X A/B against the new source. The old `c9a0d26-a1` AOT,
+gate counts and A/B table remain historical evidence only and are not reused as evidence for `17d4666`.
+
+### Accepted changes
+
+- `f994cd9` — clear retained LSP host state after shutdown/EOF, publish copy-on-write document URI maps, and bind
+  in-flight queries to the immutable session rather than mutable `OpenDocument`; concurrent cleanup/retention
+  tests passed.
+- `20421f2` — Watch smoke starts children with explicit `UseShellExecute=false`, `CreateNoWindow=true`, redirected
+  dual-stream file pumps, and ProcessTreeJob.
+- `bb529d2` — preserve public `ScannerState`/`CaptureState`/`RestoreState` while moving parser speculative
+  snapshots to an internal lean scanner state plus a separate comment snapshot. Independent verification:
+  325 exported types unchanged, 342/342 targeted tests, and identical medium/declarations/huge-file/parser-corpus
+  outputs versus baseline.
+- `2f45b6a` — restore filtered platform path-casing enumeration through source-compatible default interface
+  methods `IFileSystem.FindFile/FindDirectory`; physical storage uses the two-argument filtered enumeration overload
+  followed by `FirstOrDefault` instead of materializing all siblings. Independent: 270/270 target tests, 8/8 probes,
+  and combined post-c9 integration at 617/617 plus LSP 8/8, Watch smoke and zero residual.
+- `0110b49`/`c4136e1` — replace per-initializer `List<bool>` provisional-dependency frames with
+  `depth`/`markedDepth` counters and skip the empty finalizer loop. Independent 195/195 extended tests plus
+  output/WorkMetrics parity; three permanent regression tests and independent red/green controls (5/5).
+- `fe774da` — restore eight process environment variables modified by `eng/vscode-check.ps1` on all exits.
+- `4d41d1c`/`17d4666` — harden LSP cleanup and smoke/Watch process edges: observe `Task.WhenAll` wrapper faults,
+  use one absolute per-message deadline and strict bounded `Content-Length`, drain post-exit stdout and reject
+  trailing/invalid/post-exit id frames, replace blocking broken-pipe `Peek/ReadLine` with a bounded asynchronous
+  reader, use a single `IsCompleted` observation for Watch pumps, observe pump faults, and surface false returns
+  from `Stop-ProcessTreeBounded`. Independent verification reproduced each issue on `4d41d1c` (baseline red) and
+  passed `17d4666`: LSP protocol 6/6, Watch target tests 16/16, normal LSP smoke 5 rounds of 8/8, Watch smoke PASS,
+  fake-server matrix 12/12, hang/partial 10s rejection with zero residual, and stop-false injection 2/2.
+
+The final read-only audits on `4d41d1c` reported no P0/P1 and closed the tool P2s in `17d4666`. Two Core contract
+P2 notes remain carry-over: `Find*` uses platform matching in `PhysicalFileSystem` and `MatchesSimpleExpression`
+in the default/overlay/snapshot implementations for non-literal wildcard patterns/non-Windows casing; and missing
+directories can throw in physical/snapshot versus returning null via overlay. Current loader call sites pass literal
+segments behind existence guards, so these do not affect the normal compilation path.
+
+### Rejected candidates and carried-over gaps
+
+- JSDoc trivia v1/v2 and Core completion member v1/v2/v3 were not merged. Independent v2 JSDoc scored 59/71 versus
+  baseline 50/71 (eight new regressions and four remaining sibling-tail misassociations). Completion v3 fixed its
+  two original examples and passed 110/110 acceptance probes, but still hid top-level completion in 30 of 48 valid
+  ordinary TS/TSX syntax cases and scanned the full prefix without cancellation. These remain carry-over.
+- C oracle on `fe774da`: 184 matrix + 18 JSX queries re-ran in a fresh clone; 202/202 actual/summary outputs and
+  JSX stdout matched the durable archive byte-for-byte with 0 unexpected protocol errors, 0 disk changes, 0 path
+  leaks and 0 residual. LSP completion stays unadvertised and returns `-32601`.
+- D2 same-process reuse remains hard-off; `LargeStackExecution` stays; H2/zod candidates stay parked; Hono memory
+  root cause remains unresolved; older unbounded post-root drains (M-02) and the pre-attach Job window (M-04)
+  remain documented carry-over.
+
+### Final freeze `17d4666-a1` and local gates
+
+Product freeze commit `17d466611561b300e39408b0b1fbc5068ec9eb08`; manifest
+`artifacts/goal-20261227-0900/freeze/17d4666-a1/final-freeze-manifest.json`, SHA-256
+`6D60C23B65239AF16BF98C318404FFC0F597479978D92C2000E5C76E4B49BCD4`. The manifest records `passed=false`
+only for the expected strict retained failures in `candidate-gates` and `real-gates`; there was no fatal,
+timeout or infrastructure failure.
+
+- Identity: `HEAD == origin/main == ExpectedHead`, initial/final worktree clean, all five tag object/peeled OIDs
+  stable, protected-path diff from `fed541f1` empty.
+- Clean Release: 9 projects, 0 warnings / 0 errors. Fresh Native AOT `tscs.exe`: **17,254,912 bytes**, SHA-256
+  `21047CEE6FA1F306558A54634437338DAA963988D31266445FF6025A43BEED99`, PE32+ AMD64 subsystem **3** (Windows CUI),
+  `OutputType=Exe`, `--version` = `Version 0.4.0`.
+- Four fresh Harness pins: exe `921729B04C3B14C0D4940FF46E3817BCBB077C65BA9D32EF29A46B287842C293`, dll
+  `C4D4629014BC92472949C9326374B27EDB6337A7BC212125FF20EB48A6E9F673`, deps
+  `4595BCFFDE282B958DF2033DC155FCFACA83B17546B869DDDC8B283BE4F1543A`, runtimeconfig
+  `7BAAA10DC21F2A7CF009E76DE09F1A2F706CDFB2139AF15629791D7D2CB7FD4F`.
+- Serial full xUnit: **3,594/3,594 passed, 0 failed, 0 skipped** (3m10s, one testhost, 30s blame-hang timeout).
+  All 17 provenance scripts matched before/after; initial/final residual scans had 0 matches and manifest
+  `residualProcesses=[]`.
+- Curated: 206 executed: **179 pass / 27 retained fail / 3 skip**; gate PASS with 111 fixed, 0 regressions,
+  0 new skips, 0 missing cases and 0 runner-integrity failures. Held-out v1–v9: 613 executed:
+  **569 pass / 44 retained fail / 127 skip**, 0 regressions/new skips/new executions. Robustness 16 seeds:
+  **432/432**, 864 normal exits, 0 abnormal. VSCode **5/5** raw and diagnostic-multiset exact. LINQPad **6/6**
+  under 120s/2048/4096 MiB with external state restored. Real projects retain **10 pass / 26 fail** across 36
+  rows: `20261223` 3/1 (zod), r3–r6 7/25; Hono exits `-1073740791` with `memoryLimitExceeded=true` and
+  `timedOut=false`. Final-source LSP smoke 8/8, Watch `WATCH_SMOKE_PASS`, Conformance selfcheck 36/36.
+
+### Fresh 3800X detached A/B
+
+Fresh root `C:\Users\Administrator\tscs-perf\wave1227-ab-17d4666-a1`; runner PID 14708 started `20:18:13`
+and reached `state=complete` at `20:21:07 +08`, start load 1%. All 8 reports used 7 warmups, 15 samples, four
+workloads and the 120000/1800000/2048/4096 budget tuple; all candidate/baseline/4 Harness pins matched, the
+runner PID exited, schema-v2 residual checks had 10 phases all zero, and the external residual scan was zero.
+Strong local verification returned `AB_OUTER_VERIFY_PASS reports=8 baselines=4` and
+`AB_OUTER_FREEZE_PASS harnesses=4 root=1 machine=1 residual=0`; `analyze-ab.ps1 -RequireComplete` exited 0
+with `Schema errors: 0`.
+
+| Baseline | version | medium | declarations | huge-file | Overall geomean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1c3fd91` | 1.0118 | 0.9356 (mixed) | 0.9994 (mixed) | 0.9938 | **0.9847 (−1.53%)** |
+| `d6e723b` | 1.0035 (mixed) | 1.0231 (slower both) | 1.0109 (mixed) | 0.9887 (mixed) | **1.0065 (+0.65%)** |
+| `74cf97b` | 0.9979 (mixed) | 1.0663 (mixed) | 1.0129 (mixed) | **1.0641 (slower both)** | **1.0349 (+3.49%)** |
+| `v0.4.0` | 0.9989 (mixed) | 1.0011 (mixed) | 1.0093 (mixed) | 1.0052 (mixed) | **1.0036 (+0.36%)** |
+
+NoiseControl p95 maxima per baseline are 159.06% (1c3fd91), 183.46% (d6), 132.94% (74) and 135.68% (v0.4.0);
+medium p95 spans 22.67–35.04%. **Performance disposition remains HOLD:** the consistent `74cf97b` huge-file
+regression is +6.41% (forward +7.68%, reverse folded +5.15%), overall vs `74cf97b` is +3.49%, `d6` medium is
++2.31% consistent-slower, and noise is high. The −1.53% vs `1c3fd91` is mixed and not a performance pass.
+
+### GitHub Actions and night-review entry priorities
+
+GitHub Actions is a formal gate. Run
+[`52098100089`](https://github.com/sdcb/tscs/actions/runs/52098100089) for `17d4666` is **red**:
+`native-aot` success, `test (windows-latest)` success (3,594/3,594, 2m03s), `packages` success,
+`test (ubuntu-latest)` failure at **3,593/3,594** on
+`SessionBoundaryBugProbes.SnapshotFileSystem_IsClosed_DoesNotAdmitPhysicalFileCreatedAfterCapture`
+(`DirectoryNotFoundException`, introduced by `eb3e7d3`). This is an open formal-gate failure and is the first
+priority of the 21:00–08:40 review. Determine whether the probe encoded Windows enumeration as a cross-platform
+contract or whether snapshot capture has a real Linux gap; fix the real contract without skipping by OS, relaxing
+assertions or changing exception text. Also make the Windows cancellation test deterministic instead of
+`Task.Delay(20)`, and diagnose
+`InvokeHiddenProcessClassifiesPowerShellChunkAllocationOutOfMemory`'s captured-branch exit 1 using orchestrator
+stdout/stderr rather than labelling it flaky. CI is not green merely because the local full suite is green.
+
+Test and CI changes that do not touch product code still require the full suite, an all-green CI run for the
+resulting HEAD, and proof that the product tree equals frozen `17d4666`; any product-code change invalidates the
+freeze and requires a fresh freeze plus affected gates/A-B. Unit-test review should use TRX per-item timing to remove
+timing sleeps, duplicate project/fixture builds and unnecessary process launches; do not delete, skip or weaken
+tests. Any parallelization/sharding requires isolation proof, identical before/after passing sets and repeated
+stability runs. Fast smoke remains a development inner loop only.
