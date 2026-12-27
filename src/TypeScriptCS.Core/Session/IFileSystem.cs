@@ -90,6 +90,7 @@ public static class CompilationFileSystem
 {
     private static readonly AsyncLocal<AmbientState?> State = new();
     private static readonly AsyncLocal<int> PathCasingProbeDepth = new();
+    private static readonly AsyncLocal<Compilation.SourceSyntaxCache?> SyntaxCacheState = new();
 
     internal static bool IsPathCasingProbe => PathCasingProbeDepth.Value > 0;
 
@@ -103,6 +104,16 @@ public static class CompilationFileSystem
     public static IFileSystem Current => State.Value?.FileSystem ?? PhysicalFileSystem.Instance;
 
     public static CancellationToken CancellationToken => State.Value?.CancellationToken ?? CancellationToken.None;
+
+    internal static Compilation.SourceSyntaxCache? CurrentSyntaxCache => SyntaxCacheState.Value;
+
+    internal static SyntaxCacheScope UseSyntaxCache(Compilation.SourceSyntaxCache cache)
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        var previous = SyntaxCacheState.Value;
+        SyntaxCacheState.Value = cache;
+        return new SyntaxCacheScope(previous);
+    }
 
     public static Scope Use(IFileSystem fileSystem, CancellationToken cancellationToken = default) =>
         Use(fileSystem, cancellationToken, State.Value?.CheckpointObserver);
@@ -211,6 +222,22 @@ public static class CompilationFileSystem
         public PathCasingProbeScope(int previous) => _previous = previous;
 
         public void Dispose() => PathCasingProbeDepth.Value = _previous;
+    }
+
+    internal sealed class SyntaxCacheScope : IDisposable
+    {
+        private readonly Compilation.SourceSyntaxCache? _previous;
+        private int _disposed;
+
+        internal SyntaxCacheScope(Compilation.SourceSyntaxCache? previous) => _previous = previous;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                SyntaxCacheState.Value = _previous;
+            }
+        }
     }
 
     internal sealed record AmbientState(

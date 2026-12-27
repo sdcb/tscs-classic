@@ -175,7 +175,11 @@ internal sealed class ModuleGraph
         var diagnostics = new DiagnosticBag();
         SourceText source;
         SourceFileSyntax syntax;
-        if (isJson)
+        if (CompilationFileSystem.CurrentSyntaxCache is { } syntaxCache)
+        {
+            syntaxCache.TryParseModule(filePath, isJson, experimentalDecorators, diagnostics, out source, out syntax);
+        }
+        else if (isJson)
         {
             source = SourceText.FromFile(filePath, filePath);
             JsonModuleParser.Parse(source, diagnostics);

@@ -42,6 +42,9 @@ public sealed class SourceText
     internal static SourceText FromFile(string filePath, string normalizedPath) =>
         new(normalizedPath, SourceTextDecoder.DecodeOwnedBytes(CompilationFileSystem.ReadAllBytes(filePath)));
 
+    internal static SourceText FromOwnedDecodedBytes(byte[] decodedBytes, string normalizedPath) =>
+        new(normalizedPath, decodedBytes);
+
     /// <summary>
     /// Encodes a caller-provided host string directly as UTF-8. This does not apply the VFS
     /// BOM-decoding rules; use <see cref="FromFile"/> for bytes read from disk.
