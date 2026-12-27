@@ -449,16 +449,21 @@ function Invoke-ProcessCapture {
         }
     }
 
-    $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+    $job = $null
+    $cleanupAttempted = $false
     try {
+        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $timedOut = $false
         $timeoutMs = [Math]::Max(1, [int]($TimeoutSeconds * 1000))
-        if (-not $process.WaitForExit($timeoutMs)) {
+        $exited = $false
+        try { $exited = $process.WaitForExit($timeoutMs) } catch { }
+        if (-not $exited) {
             $timedOut = $true
-            try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
-            try { $process.WaitForExit() } catch { }
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
+            $cleanupAttempted = $true
         }
 
         $stopwatch.Stop()
@@ -481,9 +486,14 @@ function Invoke-ProcessCapture {
             }
         }
 
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        $exitCode = $process.ExitCode
+        $stdout = Wait-ProcessOutputBounded -Task $stdoutTask -TimeoutMs 5000
+        $stderr = Wait-ProcessOutputBounded -Task $stderrTask -TimeoutMs 5000
+        $exitCode = -1
+        try {
+            if ($process.HasExited) { $exitCode = $process.ExitCode }
+        }
+        catch {
+        }
         return [ordered]@{
             started = $true
             error = $null
@@ -497,15 +507,14 @@ function Invoke-ProcessCapture {
         }
     }
     finally {
-        if ($null -ne $job) { $job.Dispose() }
-        try {
-            if (-not $process.HasExited) {
-                try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
-                try { $process.WaitForExit() } catch { }
-            }
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
         }
-        catch { }
-        $process.Dispose()
+        elseif ($null -ne $job) {
+            try { $job.Dispose() } catch { }
+        }
+        try { $process.Dispose() } catch { }
     }
 }
 

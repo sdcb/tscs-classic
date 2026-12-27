@@ -12,6 +12,9 @@ param(
     [string]$GateBaseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave6-baseline.json'),
     [string]$Filter = '',
     [int]$TimeoutMs = 15000,
+    # Generous outer bound for full curated/held-out gates; override for longer exploratory runs.
+    [ValidateRange(1, 86400)]
+    [int]$RunnerTimeoutSeconds = 7200,
     [switch]$NoBuild,
     [switch]$FailOnFailure,
     [switch]$Gate
@@ -19,6 +22,7 @@ param(
 
 # Exit codes: 0 success/gate pass; 1 gate violation or -FailOnFailure; 2 usage, setup, build, or baseline error; 3 unexpected runner failure.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'process-tree-job.ps1')
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
@@ -62,21 +66,26 @@ try {
     }
 
     if (-not $NoBuild) {
-        dotnet build $toolProject -c Release --nologo
-        if ($LASTEXITCODE -ne 0) { throw 'Conformance runner build failed.' }
+        $toolBuildTimeout = [Math]::Min($RunnerTimeoutSeconds, 600)
+        $toolBuild = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @(
+            'build', $toolProject, '-c', 'Release', '--nologo'
+        ) -WorkingDirectory $repoRoot -TimeoutSeconds $toolBuildTimeout
+        if ($toolBuild.timedOut) { throw "Conformance runner build timed out after $toolBuildTimeout seconds." }
+        if ($toolBuild.exitCode -ne 0) { throw 'Conformance runner build failed.' }
     }
     elseif (-not (Test-Path -LiteralPath $toolExe -PathType Leaf)) {
         throw "Conformance runner executable not built: $toolExe"
     }
 
     if ($Mode -eq 'selfcheck') {
-        Push-Location $repoRoot
-        try {
-            & $toolExe selfcheck
-            $exitCode = $LASTEXITCODE
+        $selfcheckTimeout = [Math]::Min($RunnerTimeoutSeconds, 300)
+        $selfcheck = Invoke-HiddenProcess -FilePath $toolExe -Arguments @('selfcheck') -WorkingDirectory $repoRoot -TimeoutSeconds $selfcheckTimeout
+        if ($selfcheck.timedOut) {
+            [Console]::Error.WriteLine("error: conformance selfcheck timed out after $selfcheckTimeout seconds.")
+            $exitCode = 3
         }
-        finally {
-            Pop-Location
+        else {
+            $exitCode = [int]$selfcheck.exitCode
         }
     }
     else {
@@ -149,8 +158,13 @@ try {
                     }
                 }
                 else {
-                    dotnet build (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj') -c Release --nologo
-                    if ($LASTEXITCODE -ne 0) { throw 'Release CLI candidate build failed.' }
+                    $candidateBuildTimeout = [Math]::Min($RunnerTimeoutSeconds, 600)
+                    $candidateBuild = Invoke-HiddenProcess -FilePath 'dotnet' -Arguments @(
+                        'build', (Join-Path $repoRoot 'src\TypeScriptCS.Cli\TypeScriptCS.Cli.csproj'),
+                        '-c', 'Release', '--nologo'
+                    ) -WorkingDirectory $repoRoot -TimeoutSeconds $candidateBuildTimeout
+                    if ($candidateBuild.timedOut) { throw "Release CLI candidate build timed out after $candidateBuildTimeout seconds." }
+                    if ($candidateBuild.exitCode -ne 0) { throw 'Release CLI candidate build failed.' }
                 }
             }
             elseif (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
@@ -188,13 +202,13 @@ try {
             }
         }
 
-        Push-Location $repoRoot
-        try {
-            & $toolExe @arguments
-            $exitCode = $LASTEXITCODE
+        $runner = Invoke-HiddenProcess -FilePath $toolExe -Arguments $arguments.ToArray() -WorkingDirectory $repoRoot -TimeoutSeconds $RunnerTimeoutSeconds
+        if ($runner.timedOut) {
+            [Console]::Error.WriteLine("error: conformance runner timed out after $RunnerTimeoutSeconds seconds.")
+            $exitCode = 3
         }
-        finally {
-            Pop-Location
+        else {
+            $exitCode = [int]$runner.exitCode
         }
     }
 }

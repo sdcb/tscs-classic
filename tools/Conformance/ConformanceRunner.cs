@@ -37,6 +37,8 @@ internal sealed class ConformanceRunner
     private static readonly Regex ReferencePathRegex = new(
         @"reference\s+path",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly TimeSpan ProcessShutdownTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ProcessOutputDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly ConformanceRunOptions _options;
     private readonly LoadedManifest _manifest;
@@ -1261,6 +1263,7 @@ internal sealed class ConformanceRunner
         startInfo.Environment["COMPlus_gcServer"] = "0";
         var stopwatch = Stopwatch.StartNew();
         Process? process = null;
+        ProcessTreeJob? job = null;
         try
         {
             process = Process.Start(startInfo);
@@ -1268,7 +1271,7 @@ internal sealed class ConformanceRunner
             {
                 return RawProcessResult.Failed("process failed to start");
             }
-            using var job = ProcessTreeJob.TryAttach(process);
+            job = ProcessTreeJob.TryAttach(process);
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             var stderrTask = process.StandardError.ReadToEndAsync();
@@ -1281,6 +1284,8 @@ internal sealed class ConformanceRunner
             catch (OperationCanceledException)
             {
                 timedOut = true;
+                job?.Dispose();
+                job = null;
                 try
                 {
                     process.Kill(entireProcessTree: true);
@@ -1290,9 +1295,14 @@ internal sealed class ConformanceRunner
                     // The process may already have exited between cancellation and the kill.
                 }
 
+                using var shutdown = new CancellationTokenSource(ProcessShutdownTimeout);
                 try
                 {
-                    await process.WaitForExitAsync();
+                    await process.WaitForExitAsync(shutdown.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Cleanup remains bounded; finally retries the tree kill and disposes the process.
                 }
                 catch (InvalidOperationException)
                 {
@@ -1300,8 +1310,9 @@ internal sealed class ConformanceRunner
                 }
             }
 
-            var stdout = await stdoutTask;
-            var stderr = await stderrTask;
+            var output = await ReadProcessOutputBoundedAsync(stdoutTask, stderrTask, ProcessOutputDrainTimeout);
+            var stdout = output.StandardOutput;
+            var stderr = output.StandardError;
             stopwatch.Stop();
             int? exitCode = null;
             if (!timedOut)
@@ -1332,9 +1343,49 @@ internal sealed class ConformanceRunner
         }
         finally
         {
+            job?.Dispose();
             ProcessTreeJob.KillIfRunning(process);
             process?.Dispose();
         }
+    }
+
+    private static async Task<(string StandardOutput, string StandardError)> ReadProcessOutputBoundedAsync(
+        Task<string> stdoutTask,
+        Task<string> stderrTask,
+        TimeSpan timeout)
+    {
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(timeout);
+        }
+        catch (TimeoutException)
+        {
+            ObserveFault(stdoutTask);
+            ObserveFault(stderrTask);
+            return (
+                stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty,
+                stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty);
+        }
+
+        return (stdoutTask.Result, stderrTask.Result);
+    }
+
+    private static void ObserveFault(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static completed =>
+            {
+                _ = completed.Exception;
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private ProcessInfo BuildProcessInfo(
