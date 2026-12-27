@@ -26,6 +26,69 @@ using System.Threading;
 
 namespace TypeScriptCS.Eng
 {
+    public sealed class ProcessTreeJobAttachResult
+    {
+        private ProcessTreeJobAttachResult(
+            ProcessTreeJob job,
+            string stage,
+            int errorCode,
+            bool processAlreadyExited,
+            string exceptionType,
+            string exceptionMessage,
+            int hResult)
+        {
+            Job = job;
+            Stage = stage;
+            ErrorCode = errorCode;
+            ProcessAlreadyExited = processAlreadyExited;
+            ExceptionType = exceptionType ?? string.Empty;
+            ExceptionMessage = exceptionMessage ?? string.Empty;
+            HResult = hResult;
+        }
+
+        public ProcessTreeJob Job { get; private set; }
+
+        public string Stage { get; private set; }
+
+        public int ErrorCode { get; private set; }
+
+        public bool ProcessAlreadyExited { get; private set; }
+
+        public string ExceptionType { get; private set; }
+
+        public string ExceptionMessage { get; private set; }
+
+        public int HResult { get; private set; }
+
+        public bool Succeeded
+        {
+            get { return Job != null; }
+        }
+
+        internal static ProcessTreeJobAttachResult Success(ProcessTreeJob job)
+        {
+            return new ProcessTreeJobAttachResult(job, "attached", 0, false, string.Empty, string.Empty, 0);
+        }
+
+        internal static ProcessTreeJobAttachResult Failure(
+            string stage,
+            int errorCode,
+            bool processAlreadyExited,
+            string exceptionType,
+            string exceptionMessage,
+            int hResult)
+        {
+            return new ProcessTreeJobAttachResult(
+                null,
+                stage,
+                errorCode,
+                processAlreadyExited,
+                exceptionType,
+                exceptionMessage,
+                hResult);
+        }
+    }
+
     public sealed class ProcessTreeJob : IDisposable
     {
         private const int JobObjectAssociateCompletionPortInformationClass = 7;
@@ -41,6 +104,12 @@ namespace TypeScriptCS.Eng
         private bool processMemoryLimitExceeded;
         private bool jobMemoryLimitExceeded;
         private bool inferredMemoryLimitExceeded;
+        private bool processMemoryLimitNotificationObserved;
+        private bool jobMemoryLimitNotificationObserved;
+        private int completionMessageCount;
+        private int lastCompletionMessageId;
+        private int completionPortLastPollErrorCode;
+        private int peakQueryErrorCode;
 
         private ProcessTreeJob(
             IntPtr handle,
@@ -93,12 +162,58 @@ namespace TypeScriptCS.Eng
             get { return inferredMemoryLimitExceeded; }
         }
 
+        public bool ProcessMemoryLimitNotificationObserved
+        {
+            get { return processMemoryLimitNotificationObserved; }
+        }
+
+        public bool JobMemoryLimitNotificationObserved
+        {
+            get { return jobMemoryLimitNotificationObserved; }
+        }
+
+        public int CompletionMessageCount
+        {
+            get { return completionMessageCount; }
+        }
+
+        public int LastCompletionMessageId
+        {
+            get { return lastCompletionMessageId; }
+        }
+
+        public int CompletionPortLastPollErrorCode
+        {
+            get { return completionPortLastPollErrorCode; }
+        }
+
+        public int PeakQueryErrorCode
+        {
+            get { return peakQueryErrorCode; }
+        }
+
         public static ProcessTreeJob TryAttach(Process process)
         {
-            return TryAttach(process, DefaultProcessMemoryLimitBytes, DefaultJobMemoryLimitBytes);
+            return TryAttachDetailed(process).Job;
         }
 
         public static ProcessTreeJob TryAttach(
+            Process process,
+            long processMemoryLimitBytes,
+            long jobMemoryLimitBytes)
+        {
+            return TryAttachDetailed(process, processMemoryLimitBytes, jobMemoryLimitBytes).Job;
+        }
+
+        public static ProcessTreeJobAttachResult TryAttachDetailed(Process process)
+        {
+            return TryAttachDetailed(process, DefaultProcessMemoryLimitBytes, DefaultJobMemoryLimitBytes);
+        }
+
+        // Diagnostics-only wrapper around the legacy null-on-failure contract.
+        // Stage/error details identify whether an exit-before-attach, a Win32
+        // rejection, or a child failure prevented the requested memory limit.
+        public static ProcessTreeJobAttachResult TryAttachDetailed(
             Process process,
             long processMemoryLimitBytes,
             long jobMemoryLimitBytes)
@@ -119,15 +234,41 @@ namespace TypeScriptCS.Eng
                 throw new ArgumentOutOfRangeException("jobMemoryLimitBytes", "Memory limits exceed the native pointer width on this platform.");
             }
 
-            if (!OperatingSystem.IsWindows() || process == null || process.HasExited)
+            if (!OperatingSystem.IsWindows())
             {
-                return null;
+                return ProcessTreeJobAttachResult.Failure("precheck:non-windows", 0, false, string.Empty, string.Empty, 0);
+            }
+
+            if (process == null)
+            {
+                return ProcessTreeJobAttachResult.Failure("precheck:null-process", 0, false, string.Empty, string.Empty, 0);
+            }
+
+            bool processExited;
+            try
+            {
+                processExited = process.HasExited;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException || exception is Win32Exception)
+            {
+                return FailureFromException("precheck:process-exited-check", process, exception);
+            }
+
+            if (processExited)
+            {
+                return ProcessTreeJobAttachResult.Failure("precheck:process-exited", 0, true, string.Empty, string.Empty, 0);
             }
 
             IntPtr job = CreateJobObject(IntPtr.Zero, null);
             if (job == IntPtr.Zero)
             {
-                return null;
+                return ProcessTreeJobAttachResult.Failure(
+                    "CreateJobObject",
+                    Marshal.GetLastWin32Error(),
+                    TryGetProcessExited(process),
+                    string.Empty,
+                    string.Empty,
+                    0);
             }
 
             IntPtr limitCompletionPort = IntPtr.Zero;
@@ -139,7 +280,13 @@ namespace TypeScriptCS.Eng
                     limitCompletionPort = CreateIoCompletionPort(new IntPtr(-1), IntPtr.Zero, UIntPtr.Zero, 1);
                     if (limitCompletionPort == IntPtr.Zero)
                     {
-                        return null;
+                        return ProcessTreeJobAttachResult.Failure(
+                            "CreateIoCompletionPort",
+                            Marshal.GetLastWin32Error(),
+                            TryGetProcessExited(process),
+                            string.Empty,
+                            string.Empty,
+                            0);
                     }
                 }
 
@@ -158,9 +305,16 @@ namespace TypeScriptCS.Eng
                 }
 
                 info.BasicLimitInformation.LimitFlags = limitFlags;
-                if (!SetJobInformation(job, JobObjectExtendedLimitInformationClass, info))
+                int setLimitErrorCode;
+                if (!SetJobInformation(job, JobObjectExtendedLimitInformationClass, info, out setLimitErrorCode))
                 {
-                    return null;
+                    return ProcessTreeJobAttachResult.Failure(
+                        "SetJobInformation:ExtendedLimitInformation",
+                        setLimitErrorCode,
+                        TryGetProcessExited(process),
+                        string.Empty,
+                        string.Empty,
+                        0);
                 }
 
                 if (limitCompletionPort != IntPtr.Zero)
@@ -168,15 +322,59 @@ namespace TypeScriptCS.Eng
                     var association = new JobObjectAssociateCompletionPort();
                     association.CompletionKey = IntPtr.Zero;
                     association.CompletionPort = limitCompletionPort;
-                    if (!SetJobInformation(job, JobObjectAssociateCompletionPortInformationClass, association))
+                    int associateErrorCode;
+                    if (!SetJobInformation(job, JobObjectAssociateCompletionPortInformationClass, association, out associateErrorCode))
                     {
-                        return null;
+                        return ProcessTreeJobAttachResult.Failure(
+                            "SetJobInformation:AssociateCompletionPort",
+                            associateErrorCode,
+                            TryGetProcessExited(process),
+                            string.Empty,
+                            string.Empty,
+                            0);
                     }
                 }
 
-                if (process.HasExited || !AssignProcessToJobObject(job, process.Handle))
+                bool exitedBeforeAssign;
+                try
                 {
-                    return null;
+                    exitedBeforeAssign = process.HasExited;
+                }
+                catch (Exception exception) when (exception is InvalidOperationException || exception is Win32Exception)
+                {
+                    return FailureFromException("precheck-before-assign:process-exited-check", process, exception);
+                }
+
+                if (exitedBeforeAssign)
+                {
+                    return ProcessTreeJobAttachResult.Failure(
+                        "precheck-before-assign:process-exited",
+                        0,
+                        true,
+                        string.Empty,
+                        string.Empty,
+                        0);
+                }
+
+                IntPtr processHandle;
+                try
+                {
+                    processHandle = process.Handle;
+                }
+                catch (Exception exception) when (exception is InvalidOperationException || exception is Win32Exception)
+                {
+                    return FailureFromException("AssignProcessToJobObject:process-handle", process, exception);
+                }
+
+                if (!AssignProcessToJobObject(job, processHandle))
+                {
+                    return ProcessTreeJobAttachResult.Failure(
+                        "AssignProcessToJobObject",
+                        Marshal.GetLastWin32Error(),
+                        TryGetProcessExited(process),
+                        string.Empty,
+                        string.Empty,
+                        0);
                 }
 
                 var result = new ProcessTreeJob(
@@ -186,11 +384,11 @@ namespace TypeScriptCS.Eng
                     jobMemoryLimitBytes);
                 job = IntPtr.Zero;
                 limitCompletionPort = IntPtr.Zero;
-                return result;
+                return ProcessTreeJobAttachResult.Success(result);
             }
             catch (Exception exception) when (exception is InvalidOperationException || exception is Win32Exception)
             {
-                return null;
+                return FailureFromException("exception:attach", process, exception);
             }
             finally
             {
@@ -206,6 +404,39 @@ namespace TypeScriptCS.Eng
             }
         }
 
+        private static ProcessTreeJobAttachResult FailureFromException(
+            string stage,
+            Process process,
+            Exception exception)
+        {
+            Win32Exception win32Exception = exception as Win32Exception;
+            int errorCode = win32Exception != null ? win32Exception.NativeErrorCode : exception.HResult;
+            return ProcessTreeJobAttachResult.Failure(
+                stage,
+                errorCode,
+                TryGetProcessExited(process),
+                exception.GetType().Name,
+                exception.Message,
+                exception.HResult);
+        }
+
+        private static bool TryGetProcessExited(Process process)
+        {
+            if (process == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                return process.HasExited;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public bool PollLimitNotifications()
         {
             IntPtr port = completionPort;
@@ -218,27 +449,43 @@ namespace TypeScriptCS.Eng
                     IntPtr overlapped;
                     if (!GetQueuedCompletionStatus(port, out message, out completionKey, out overlapped, 0))
                     {
+                        completionPortLastPollErrorCode = Marshal.GetLastWin32Error();
                         break;
                     }
 
+                    completionPortLastPollErrorCode = 0;
+                    completionMessageCount++;
+                    lastCompletionMessageId = unchecked((int)message);
                     if (message == JobObjectMessageProcessMemoryLimit)
                     {
                         processMemoryLimitExceeded = true;
+                        processMemoryLimitNotificationObserved = true;
                     }
                     else if (message == JobObjectMessageJobMemoryLimit)
                     {
                         jobMemoryLimitExceeded = true;
+                        jobMemoryLimitNotificationObserved = true;
                     }
                 }
             }
 
             IntPtr jobHandle = handle;
-            if (!HasMemoryLimitExceeded && jobHandle != IntPtr.Zero && HasMemoryLimits)
+            // Always refresh peaks, including after a limit notification has
+            // latched, so failure diagnostics distinguish notification delivery
+            // from peak-counter evidence.
+            if (jobHandle != IntPtr.Zero && HasMemoryLimits)
             {
                 var info = new JobObjectExtendedLimitInformation();
                 uint length = (uint)Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation));
                 uint returnLength;
-                if (QueryExtendedLimitInformation(jobHandle, JobObjectExtendedLimitInformationClass, ref info, length, out returnLength))
+                bool queried = QueryExtendedLimitInformation(
+                    jobHandle,
+                    JobObjectExtendedLimitInformationClass,
+                    ref info,
+                    length,
+                    out returnLength);
+                peakQueryErrorCode = queried ? 0 : Marshal.GetLastWin32Error();
+                if (queried)
                 {
                     long peakProcess = checked((long)info.PeakProcessMemoryUsed.ToUInt64());
                     long peakJob = checked((long)info.PeakJobMemoryUsed.ToUInt64());
@@ -327,7 +574,7 @@ namespace TypeScriptCS.Eng
             }
         }
 
-        private static bool SetJobInformation(IntPtr job, int infoClass, object value)
+        private static bool SetJobInformation(IntPtr job, int infoClass, object value, out int errorCode)
         {
             int length = infoClass == JobObjectExtendedLimitInformationClass
                 ? Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation))
@@ -336,7 +583,9 @@ namespace TypeScriptCS.Eng
             try
             {
                 Marshal.StructureToPtr(value, pointer, false);
-                return SetInformationJobObject(job, infoClass, pointer, (uint)length);
+                bool succeeded = SetInformationJobObject(job, infoClass, pointer, (uint)length);
+                errorCode = succeeded ? 0 : Marshal.GetLastWin32Error();
+                return succeeded;
             }
             finally
             {
@@ -775,6 +1024,50 @@ function Wait-ProcessOutputBounded {
     }
 }
 
+function Get-ProcessTreeJobSnapshot {
+    param([AllowNull()]$Job = $null)
+
+    if ($null -eq $Job) {
+        return [ordered]@{
+            available = $false
+            hasMemoryLimits = $false
+            processMemoryLimitBytes = 0L
+            jobMemoryLimitBytes = 0L
+            peakProcessMemoryUsedBytes = 0L
+            peakJobMemoryUsedBytes = 0L
+            processMemoryLimitExceeded = $false
+            jobMemoryLimitExceeded = $false
+            memoryLimitFailureInferred = $false
+            memoryLimitExceeded = $false
+            processMemoryLimitNotificationObserved = $false
+            jobMemoryLimitNotificationObserved = $false
+            completionMessageCount = 0
+            lastCompletionMessageId = 0
+            completionPortLastPollErrorCode = 0
+            peakQueryErrorCode = 0
+        }
+    }
+
+    return [ordered]@{
+        available = $true
+        hasMemoryLimits = [bool]$Job.HasMemoryLimits
+        processMemoryLimitBytes = [int64]$Job.ProcessMemoryLimitBytes
+        jobMemoryLimitBytes = [int64]$Job.JobMemoryLimitBytes
+        peakProcessMemoryUsedBytes = [int64]$Job.PeakProcessMemoryUsedBytes
+        peakJobMemoryUsedBytes = [int64]$Job.PeakJobMemoryUsedBytes
+        processMemoryLimitExceeded = [bool]$Job.ProcessMemoryLimitExceeded
+        jobMemoryLimitExceeded = [bool]$Job.JobMemoryLimitExceeded
+        memoryLimitFailureInferred = [bool]$Job.MemoryLimitFailureInferred
+        memoryLimitExceeded = [bool]$Job.HasMemoryLimitExceeded
+        processMemoryLimitNotificationObserved = [bool]$Job.ProcessMemoryLimitNotificationObserved
+        jobMemoryLimitNotificationObserved = [bool]$Job.JobMemoryLimitNotificationObserved
+        completionMessageCount = [int]$Job.CompletionMessageCount
+        lastCompletionMessageId = [int]$Job.LastCompletionMessageId
+        completionPortLastPollErrorCode = [int]$Job.CompletionPortLastPollErrorCode
+        peakQueryErrorCode = [int]$Job.PeakQueryErrorCode
+    }
+}
+
 function Invoke-HiddenProcess {
     [CmdletBinding()]
     param(
@@ -864,65 +1157,130 @@ function Invoke-HiddenProcess {
     }
 
     $job = $null
+    $jobAttach = $null
+    $jobAttachStage = 'not-attempted'
+    $jobAttachErrorCode = 0
+    $jobAttachProcessAlreadyExited = $false
+    $jobAttachExceptionType = ''
+    $jobAttachExceptionMessage = ''
+    $jobAttachHResult = 0
+    $jobAttachSucceeded = $false
+    $stdoutTask = $null
+    $stderrTask = $null
     $stderrPump = $null
     $cleanupAttempted = $false
+    $attachFailureMessage = $null
+    $processExitedBeforeAttachCleanup = $false
+    $exitCodeBeforeAttachCleanup = -1
+    $exitCodeBeforeCleanup = -1
     try {
-        if ($hasProcessMemoryLimit -or $hasJobMemoryLimit) {
-            $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach(
-                $process,
-                $effectiveProcessMemoryLimit,
-                $effectiveJobMemoryLimit)
+        $jobState = Get-ProcessTreeJobSnapshot -Job $null
+        # Start draining inherited pipes immediately so an attach failure or an
+        # early child exit cannot hide buffered stdout/stderr from diagnostics.
+        if ($CaptureOutput) {
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
         }
-        else {
-            $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
-        }
-        if (($effectiveProcessMemoryLimit -gt 0 -or $effectiveJobMemoryLimit -gt 0) -and $null -eq $job) {
-            throw 'Failed to attach requested process-tree memory limit (Windows Job Object unavailable or rejected the request); failing closed.'
-        }
-
-        $stdoutTask = if ($CaptureOutput) { $process.StandardOutput.ReadToEndAsync() } else { $null }
-        $stderrTask = if ($CaptureOutput) { $process.StandardError.ReadToEndAsync() } else { $null }
         if ($tailErrorForClassification) {
             $stderrPump = [TypeScriptCS.Eng.BoundedErrorCapture]::new(65536)
             $stderrPump.Start($process.StandardError.BaseStream, $true)
+        }
+
+        try {
+            if ($hasProcessMemoryLimit -or $hasJobMemoryLimit) {
+                $jobAttach = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttachDetailed(
+                    $process,
+                    $effectiveProcessMemoryLimit,
+                    $effectiveJobMemoryLimit)
+            }
+            else {
+                $jobAttach = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttachDetailed($process)
+            }
+        }
+        catch {
+            $jobAttachStage = 'exception:TryAttachDetailed-call'
+            $jobAttachExceptionType = $_.Exception.GetType().Name
+            $jobAttachExceptionMessage = $_.Exception.Message
+            $jobAttachHResult = $_.Exception.HResult
+            try { $jobAttachProcessAlreadyExited = [bool]$process.HasExited } catch { }
+        }
+
+        if ($null -ne $jobAttach) {
+            $jobAttachStage = [string]$jobAttach.Stage
+            $jobAttachErrorCode = [int]$jobAttach.ErrorCode
+            $jobAttachProcessAlreadyExited = [bool]$jobAttach.ProcessAlreadyExited
+            $jobAttachExceptionType = [string]$jobAttach.ExceptionType
+            $jobAttachExceptionMessage = [string]$jobAttach.ExceptionMessage
+            $jobAttachHResult = [int]$jobAttach.HResult
+            $job = $jobAttach.Job
+            $jobAttachSucceeded = [bool]$jobAttach.Succeeded
+        }
+        elseif ($jobAttachStage -eq 'not-attempted') {
+            $jobAttachStage = 'TryAttachDetailed-returned-null'
+        }
+
+        if (($effectiveProcessMemoryLimit -gt 0 -or $effectiveJobMemoryLimit -gt 0) -and $null -eq $job) {
+            $attachFailureMessage = 'Failed to attach requested process-tree memory limit (Windows Job Object unavailable or rejected the request); failing closed.'
+            try { $processExitedBeforeAttachCleanup = [bool]$process.HasExited } catch { }
+            if ($processExitedBeforeAttachCleanup) {
+                try {
+                    if ($process.HasExited) {
+                        $exitCodeBeforeAttachCleanup = [int]$process.ExitCode
+                        $exitCodeBeforeCleanup = $exitCodeBeforeAttachCleanup
+                    }
+                }
+                catch { }
+            }
         }
 
         $timedOut = $false
         $memoryLimitExceeded = $false
         $exited = $false
         $memoryLimitsActive = $null -ne $job -and $job.HasMemoryLimits
-        if ($memoryLimitsActive) {
-            $waitStopwatch = [Diagnostics.Stopwatch]::StartNew()
-            $timeoutMs = [int64]$TimeoutSeconds * 1000L
-            while ($true) {
-                if ($job.PollLimitNotifications()) {
-                    $memoryLimitExceeded = $true
-                    break
+        if ($null -eq $attachFailureMessage) {
+            if ($memoryLimitsActive) {
+                $waitStopwatch = [Diagnostics.Stopwatch]::StartNew()
+                $timeoutMs = [int64]$TimeoutSeconds * 1000L
+                while ($true) {
+                    if ($job.PollLimitNotifications()) {
+                        $memoryLimitExceeded = $true
+                        break
+                    }
+
+                    try { $exited = $process.HasExited } catch { $exited = $true }
+                    if ($exited) { break }
+
+                    $remainingMs = $timeoutMs - $waitStopwatch.ElapsedMilliseconds
+                    if ($remainingMs -le 0) {
+                        $timedOut = $true
+                        break
+                    }
+
+                    Start-Sleep -Milliseconds ([int][Math]::Min(10L, $remainingMs))
                 }
-
-                try { $exited = $process.HasExited } catch { $exited = $true }
-                if ($exited) { break }
-
-                $remainingMs = $timeoutMs - $waitStopwatch.ElapsedMilliseconds
-                if ($remainingMs -le 0) {
+                $waitStopwatch.Stop()
+                [void]$job.PollLimitNotifications()
+                if ($job.HasMemoryLimitExceeded) { $memoryLimitExceeded = $true }
+            }
+            else {
+                try { $exited = $process.WaitForExit($TimeoutSeconds * 1000) } catch { }
+                if (-not $exited) {
                     $timedOut = $true
-                    break
                 }
-
-                Start-Sleep -Milliseconds ([int][Math]::Min(10L, $remainingMs))
-            }
-            $waitStopwatch.Stop()
-            [void]$job.PollLimitNotifications()
-            if ($job.HasMemoryLimitExceeded) { $memoryLimitExceeded = $true }
-        }
-        else {
-            try { $exited = $process.WaitForExit($TimeoutSeconds * 1000) } catch { }
-            if (-not $exited) {
-                $timedOut = $true
             }
         }
 
-        if ($timedOut -or $memoryLimitExceeded -or -not $exited) {
+        if ($null -ne $attachFailureMessage) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
+            $cleanupAttempted = $true
+        }
+        elseif ($timedOut -or $memoryLimitExceeded -or -not $exited) {
+            $jobState = Get-ProcessTreeJobSnapshot -Job $job
+            try {
+                if ($process.HasExited) { $exitCodeBeforeCleanup = [int]$process.ExitCode }
+            }
+            catch { }
             [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
             $job = $null
             $cleanupAttempted = $true
@@ -931,6 +1289,10 @@ function Invoke-HiddenProcess {
             # Root exited; terminate remaining descendants while keeping the job
             # handle alive so inherited stderr/stdout pipes reach EOF and the root's
             # buffered output is available for classification.
+            try {
+                if ($process.HasExited) { $exitCodeBeforeCleanup = [int]$process.ExitCode }
+            }
+            catch { }
             try { [void]$job.TerminateJobObject(1) } catch { }
         }
         $stopwatch.Stop()
@@ -953,6 +1315,9 @@ function Invoke-HiddenProcess {
             catch { }
         }
 
+        $stderrHasOutOfMemorySignature = $streamingOomSignature -or [TypeScriptCS.Eng.ProcessMemoryLimitDetector]::ContainsOutOfMemorySignature($stderrForClassification)
+        $stderrConfirmedOutOfMemory = [TypeScriptCS.Eng.ProcessMemoryLimitDetector]::IsConfirmedOutOfMemory($rawExitCode, $stderrForClassification)
+
         if (-not $cleanupAttempted -and -not $timedOut -and -not $memoryLimitExceeded -and $memoryLimitsActive -and $null -ne $job) {
             if ($job.ClassifyMemoryLimitFailure($rawExitCode, $stderrForClassification, $streamingOomSignature)) {
                 $memoryLimitExceeded = $true
@@ -960,24 +1325,64 @@ function Invoke-HiddenProcess {
         }
 
         if (-not $cleanupAttempted) {
+            $jobState = Get-ProcessTreeJobSnapshot -Job $job
             [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
             $job = $null
             $cleanupAttempted = $true
         }
 
+        $elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
         $exitCode = -1
         if (-not $timedOut -and -not $memoryLimitExceeded) {
             $exitCode = $rawExitCode
         }
 
-        return [ordered]@{
+        $diagnostics = [ordered]@{
             exitCode = $exitCode
             timedOut = $timedOut
-            elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            elapsedMs = $elapsedMs
             stdout = $stdout
             stderr = $stderr
             memoryLimitExceeded = $memoryLimitExceeded
+            classifiedExitCode = $exitCode
+            rawExitCode = $rawExitCode
+            processMemoryLimitExceeded = $jobState.processMemoryLimitExceeded
+            jobMemoryLimitExceeded = $jobState.jobMemoryLimitExceeded
+            memoryLimitFailureInferred = $jobState.memoryLimitFailureInferred
+            hasMemoryLimits = $jobState.hasMemoryLimits
+            processMemoryLimitBytes = $jobState.processMemoryLimitBytes
+            jobMemoryLimitBytes = $jobState.jobMemoryLimitBytes
+            peakProcessMemoryUsedBytes = $jobState.peakProcessMemoryUsedBytes
+            peakJobMemoryUsedBytes = $jobState.peakJobMemoryUsedBytes
+            processMemoryLimitNotificationObserved = $jobState.processMemoryLimitNotificationObserved
+            jobMemoryLimitNotificationObserved = $jobState.jobMemoryLimitNotificationObserved
+            completionMessageCount = $jobState.completionMessageCount
+            lastCompletionMessageId = $jobState.lastCompletionMessageId
+            completionPortLastPollErrorCode = $jobState.completionPortLastPollErrorCode
+            peakQueryErrorCode = $jobState.peakQueryErrorCode
+            jobAttachSucceeded = $jobAttachSucceeded
+            jobAttachStage = $jobAttachStage
+            jobAttachErrorCode = $jobAttachErrorCode
+            jobAttachProcessAlreadyExited = $jobAttachProcessAlreadyExited
+            jobAttachExceptionType = $jobAttachExceptionType
+            jobAttachExceptionMessage = $jobAttachExceptionMessage
+            jobAttachHResult = $jobAttachHResult
+            stderrHasOutOfMemorySignature = $stderrHasOutOfMemorySignature
+            stderrConfirmedOutOfMemory = $stderrConfirmedOutOfMemory
+            stderrClassificationCharCount = $stderrForClassification.Length
+            stdoutCaptured = [bool]$CaptureOutput
+            streamingOomSignatureObserved = [bool]$streamingOomSignature
+            processExitedBeforeAttachCleanup = $processExitedBeforeAttachCleanup
+            exitCodeBeforeAttachCleanup = $exitCodeBeforeAttachCleanup
+            exitCodeBeforeCleanup = $exitCodeBeforeCleanup
         }
+
+        if ($null -ne $attachFailureMessage) {
+            $diagnosticJson = $diagnostics | ConvertTo-Json -Compress -Depth 8
+            throw "$attachFailureMessage Diagnostics=$diagnosticJson"
+        }
+
+        return $diagnostics
     }
     finally {
         if (-not $cleanupAttempted) {
