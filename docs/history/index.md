@@ -6,11 +6,11 @@ to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
 - **Current remaining gaps:** [`feature-audit-status.md`](../research/feature-audit-status.md)
-- **Latest wave record:** [`Experiment 0021`](experiments/0021-full-repository-correctness-audit-wave.md)
+- **Latest wave record:** [`Experiment 0023`](experiments/0023-session-cd-lsp-watch-hardening.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
-separate files. Committed history consists of numbered experiment records, three wave logs,
+separate files. Committed history consists of numbered experiment records, six wave logs,
 architecture decisions, and research notes. Experiment numbers are chronological; all dates
 are Asia/Shanghai.
 
@@ -26,6 +26,7 @@ are Asia/Shanghai.
 | 6 | 2026-12-25 | Structural performance sprint and quiet-host four-tool comparison | [Experiment 0018](experiments/0018-tscs-structural-performance-sprint.md) | 2,122 tests; all frozen gates unchanged and passing; final `v0.3.0`→`73f5ca6` wall improved ~33% medium, ~39–41% declarations, ~41–42% huge-file on 3800X; final tscs beats Go default on all four gated workloads and reaches Rust default territory on medium/declarations |
 | 7 | 2026-12-25 | Correctness-first expansion against pinned oracle, held-out, robustness, VSCode and real-project batches | [Experiment 0019](experiments/0019-tscs-correctness-wave.md); [Experiment 0020](experiments/0020-tscs-incremental-watch-lsp.md); [Wave log](logs/20261225-correctness-goal.md) | 2,413 tests; curated 179/27/3 PASS with 0 candidate regressions; held-out v1–v8 484/38/113 with 0 candidate mismatches; robustness 432/432; VSCode subset 5/5 exact; r6 Vue 33 extras and Hono 90 s timeout remain exploratory |
 | 8 | 2026-12-25/26 | Full-repository first-wave correctness audit against frozen `74cf97b` | [Experiment 0021](experiments/0021-full-repository-correctness-audit-wave.md); [Wave log](logs/20261226-correctness-audit-goal.md); [Audit matrix](../research/feature-audit-status.md) | 136/136 files registered and 40 functional units mapped; broad targeted fixes and independent findings; full line-by-line audit remains incomplete and is tracked as the next wave |
+| 9 | 2026-12-27 | Session C+D, LSP query leases, snapshot diff, and resource hardening | [Experiment 0022](experiments/0022-project-snapshot-dry-run-emit-capture.md); [Experiment 0023](experiments/0023-session-cd-lsp-watch-hardening.md) | Capture graph/validate reuse and diagnostics-only LSP/Watch snapshots; snapshot-bound hover/definition/typeDefinition/references/rename with completion disabled; D1 shadow-only with D2 hard-off; Watch and process/Harness hardening; `v0.4.0` remains pre-release |
 
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented
@@ -65,8 +66,9 @@ partial audit coverage and declarations/huge-file performance hold in its releas
 | 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
 | 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | Historical | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
 | 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
-| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | **Latest** — final freeze verified; `v0.4.0` published as a preview milestone | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers, partial coverage and performance hold documented in `v0.4.0` preview notes |
+| 0021 | [Experiment 0021: full-repository correctness audit wave](experiments/0021-full-repository-correctness-audit-wave.md) | 2026-12-25/26 | Historical — final freeze verified; `v0.4.0` published as a preview milestone | Final AOT `a7508c5` (SHA-256 `9C771191…943B`): xUnit 2,902/2,902, curated 179/27/3 PASS, held-out v1–v9 574/39/127 with 0 candidate mismatches, robustness 432/432, VSCode 5/5, real projects 4/4; 3800X declarations 1.049×/1.039×, huge-file 1.041×/1.049×; 167-entry ledger, open blockers, partial coverage and performance hold documented in `v0.4.0` preview notes |
 | 0022 | [Experiment 0022: ProjectSnapshot dry-run emit capture](experiments/0022-project-snapshot-dry-run-emit-capture.md) | 2026-12-27 | Accepted A-1 fix record within the session-foundation wave | Snapshot Create/Update preflight captures emit-only `package.json`/module-resolution inputs through an internal `writeEmit:false` path without touching the disk; fixes NodeNext JSON declaration `payload:any` drift (`NotCapturedQueryCount` 6 → 0) with byte parity and targeted 98/98 tests; formal wave freeze and broad gates remain in progress |
+| 0023 | [Experiment 0023: Session C/D, LSP query leases, snapshot diff, and resource hardening](experiments/0023-session-cd-lsp-watch-hardening.md) | 2026-12-27 | **Latest** — final freeze verified at `c9a0d26119345ac8467a0dc9f6914ba8a45462ee`; AOT `7E948C8E…5830E4`, xUnit 3,578/3,578, strict wrappers retain zod/Hono failures; **performance HOLD** | Capture graph/validate 2→1 and diagnostics-only LSP/Watch `1/1/1/1+0` emit; snapshot-bound hover/definition/typeDefinition/references/rename over LSP with completion disabled; D1 shadow-only and D2 hard-off; Watch/Job/Harness hardening including the c9a0d26 fast-exit attach fix; detached 3800X A/B complete (8/8 reports, residual 0, outer/analyzer PASS): geomeans 0.9993/1.0198/1.0241/1.0086 vs `1c3fd91`/d6/`74cf97b`/v0.4.0 but >2% regressions and noise up to 178.44% leave performance hold; retained failures and carry-over recorded in Experiment 0023 |
 
 ## Wave logs
 
@@ -101,8 +103,8 @@ partial audit coverage and declarations/huge-file performance hold in its releas
 
 ## Recommended reading paths
 
-- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0021`](experiments/0021-full-repository-correctness-audit-wave.md)
+- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0023`](experiments/0023-session-cd-lsp-watch-hardening.md)
 - **Next-wave backlog:** [`feature-audit-status.md`](../research/feature-audit-status.md)
-- **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
+- **How the project evolved:** follow the timeline table in order, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
 - **AI agents / contributors:** read [`AGENTS.md`](../../AGENTS.md) first, then this index and the latest gap note before editing.
