@@ -16,12 +16,15 @@ internal sealed class LspServer
 
     private readonly JsonRpcTransport _transport;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
+    private readonly object _hoverGate = new();
+    private readonly Dictionary<string, HoverRequestState> _hoverRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
     private readonly Dictionary<string, ProjectSession> _activeSessions = new(PathComparer);
     private readonly Dictionary<string, string> _documentUris = new(PathComparer);
     private readonly List<ProjectSession> _allSessions = [];
     private readonly List<string> _workspaceRoots = [];
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
+    private bool _closing;
 
     public LspServer(JsonRpcTransport transport)
     {
@@ -50,8 +53,22 @@ internal sealed class LspServer
         }
         finally
         {
+            Task[] hoverTasks;
+            lock (_hoverGate)
+            {
+                _closing = true;
+                CancelAllHoverRequestsLocked();
+                hoverTasks = _hoverRequests.Values
+                    .Select(static state => state.Task)
+                    .Where(static task => task is not null)
+                    .Select(static task => task!)
+                    .ToArray();
+            }
+
             CancelAllSessions();
-            var workers = _allSessions.Select(static session => session.Completion).ToArray();
+            var workers = _allSessions.Select(static session => session.Completion)
+                .Concat(hoverTasks)
+                .ToArray();
             if (workers.Length > 0)
             {
                 var allWorkers = Task.WhenAll(workers);
@@ -163,7 +180,12 @@ internal sealed class LspServer
                 return MessageDisposition.Continue;
 
             case "shutdown":
-                _lifecycleState = LifecycleState.ShutdownRequested;
+                lock (_hoverGate)
+                {
+                    _lifecycleState = LifecycleState.ShutdownRequested;
+                    CancelAllHoverRequestsLocked();
+                }
+
                 CancelAllSessions();
                 if (hasId)
                 {
@@ -176,9 +198,23 @@ internal sealed class LspServer
                 return MessageDisposition.Exit;
 
             case "$/cancelRequest":
+                if (message["params"] is JsonObject cancelParameters &&
+                    cancelParameters.TryGetPropertyValue("id", out var cancelId))
+                {
+                    CancelHoverRequest(cancelId);
+                }
+
                 if (hasId)
                 {
                     RespondResult(id, null);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/hover":
+                if (hasId)
+                {
+                    StartHoverRequest(id, message["params"]);
                 }
 
                 return MessageDisposition.Continue;
@@ -247,6 +283,7 @@ internal sealed class LspServer
             {
                 ["textDocumentSync"] = 1,
                 ["positionEncoding"] = "utf-16",
+                ["hoverProvider"] = true,
                 ["workspace"] = new JsonObject
                 {
                     ["workspaceFolders"] = new JsonObject
@@ -388,6 +425,7 @@ internal sealed class LspServer
         }
 
         var session = document.Session;
+        CancelHoverRequestsForPath(filePath);
         session.OpenPaths.Remove(filePath);
         session.CancelPending();
         ScheduleCompilation(
@@ -647,6 +685,229 @@ internal sealed class LspServer
         });
     }
 
+    private void StartHoverRequest(JsonNode? id, JsonNode? parametersNode)
+    {
+        if (!TryParseHover(parametersNode, out var request, out var filePath) ||
+            !_documents.TryGetValue(filePath, out var document))
+        {
+            RespondResult(id, null);
+            return;
+        }
+
+        var key = GetRequestKey(id);
+        var state = new HoverRequestState
+        {
+            FilePath = filePath,
+            Cancellation = new CancellationTokenSource(),
+        };
+        var frontier = document.Session.LatestSequence;
+
+        lock (_hoverGate)
+        {
+            if (_closing || _lifecycleState != LifecycleState.Initialized)
+            {
+                state.Cancellation.Dispose();
+                return;
+            }
+
+            if (_hoverRequests.TryGetValue(key, out var previous))
+            {
+                previous.ReturnNullOnCancellation = true;
+                CancelNoThrow(previous.Cancellation);
+            }
+
+            _hoverRequests[key] = state;
+        }
+
+        var task = RunHoverRequestAsync(key, id, state, document.Session, frontier, request);
+        lock (_hoverGate)
+        {
+            state.Task = task;
+        }
+    }
+
+    private async Task RunHoverRequestAsync(
+        string key,
+        JsonNode? id,
+        HoverRequestState state,
+        ProjectSession session,
+        long frontier,
+        HoverRequest request)
+    {
+        try
+        {
+            var lease = await session.AcquireAnalysisAsync(frontier, state.Cancellation.Token)
+                .ConfigureAwait(false);
+            if (lease is null)
+            {
+                SendHoverResponse(key, state, id, result: null, cancelled: false);
+                return;
+            }
+
+            using (lease)
+            {
+                var hover = await lease.HoverAsync(request, state.Cancellation.Token)
+                    .ConfigureAwait(false);
+                SendHoverResponse(
+                    key,
+                    state,
+                    id,
+                    hover is null ? null : ToHoverResponse(hover),
+                    cancelled: false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            SendHoverResponse(key, state, id, result: null, cancelled: true);
+        }
+        catch (ObjectDisposedException)
+        {
+            SendHoverResponse(key, state, id, result: null, cancelled: false);
+        }
+        catch (Exception exception)
+        {
+            Log($"Hover request failed: {exception.Message}");
+            SendHoverResponse(key, state, id, result: null, cancelled: false);
+        }
+        finally
+        {
+            lock (_hoverGate)
+            {
+                if (_hoverRequests.TryGetValue(key, out var current) && ReferenceEquals(current, state))
+                {
+                    _hoverRequests.Remove(key);
+                }
+
+                state.Cancellation.Dispose();
+            }
+        }
+    }
+
+    private void SendHoverResponse(
+        string key,
+        HoverRequestState state,
+        JsonNode? id,
+        JsonNode? result,
+        bool cancelled)
+    {
+        lock (_hoverGate)
+        {
+            if (_closing ||
+                _lifecycleState != LifecycleState.Initialized ||
+                !_hoverRequests.TryGetValue(key, out var current) ||
+                !ReferenceEquals(current, state))
+            {
+                return;
+            }
+
+            if (cancelled && !state.ReturnNullOnCancellation)
+            {
+                SendError(id, -32800, "Request cancelled");
+            }
+            else
+            {
+                RespondResult(id, result);
+            }
+        }
+    }
+
+    private void CancelHoverRequest(JsonNode? id)
+    {
+        var key = GetRequestKey(id);
+        lock (_hoverGate)
+        {
+            if (_hoverRequests.TryGetValue(key, out var state))
+            {
+                state.ReturnNullOnCancellation = false;
+                CancelNoThrow(state.Cancellation);
+            }
+        }
+    }
+
+    private void CancelHoverRequestsForPath(string filePath)
+    {
+        lock (_hoverGate)
+        {
+            foreach (var state in _hoverRequests.Values)
+            {
+                if (PathComparer.Equals(state.FilePath, filePath))
+                {
+                    state.ReturnNullOnCancellation = true;
+                    CancelNoThrow(state.Cancellation);
+                }
+            }
+        }
+    }
+
+    private void CancelAllHoverRequestsLocked()
+    {
+        foreach (var state in _hoverRequests.Values)
+        {
+            CancelNoThrow(state.Cancellation);
+        }
+    }
+
+    private void CancelNoThrow(CancellationTokenSource cancellation)
+    {
+        try
+        {
+            cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (AggregateException exception)
+        {
+            Log($"Hover cancellation callback failed: {exception.Message}");
+        }
+    }
+
+    private static bool TryParseHover(
+        JsonNode? parametersNode,
+        out HoverRequest request,
+        out string filePath)
+    {
+        request = null!;
+        filePath = string.Empty;
+        if (parametersNode is not JsonObject parameters ||
+            parameters["textDocument"] is not JsonObject textDocument ||
+            !TryGetString(textDocument["uri"], out var uri) ||
+            parameters["position"] is not JsonObject position ||
+            !TryGetInt(position["line"], out var line) ||
+            !TryGetInt(position["character"], out var character) ||
+            !FileUri.TryGetFilePath(uri, out filePath))
+        {
+            return false;
+        }
+
+        request = new HoverRequest(filePath, line, character);
+        return true;
+    }
+
+    private static JsonObject ToHoverResponse(HoverResult hover) => new()
+    {
+        ["contents"] = new JsonObject
+        {
+            ["kind"] = "plaintext",
+            ["value"] = hover.PlainText,
+        },
+        ["range"] = new JsonObject
+        {
+            ["start"] = new JsonObject
+            {
+                ["line"] = hover.Range.StartLine,
+                ["character"] = hover.Range.StartCharacter,
+            },
+            ["end"] = new JsonObject
+            {
+                ["line"] = hover.Range.EndLine,
+                ["character"] = hover.Range.EndCharacter,
+            },
+        },
+    };
+
+    private static string GetRequestKey(JsonNode? id) => id?.ToJsonString() ?? "null";
+
     private string FindProjectPath(string filePath)
     {
         var boundary = FindContainingWorkspaceRoot(filePath);
@@ -835,5 +1096,13 @@ internal sealed class LspServer
         public required int Version { get; set; }
         public required string Text { get; set; }
         public required ProjectSession Session { get; init; }
+    }
+
+    private sealed class HoverRequestState
+    {
+        public required string FilePath { get; init; }
+        public required CancellationTokenSource Cancellation { get; init; }
+        public Task? Task { get; set; }
+        public bool ReturnNullOnCancellation { get; set; }
     }
 }

@@ -258,6 +258,55 @@ function Invoke-LspRequest {
     }
 }
 
+function Send-LspRequest {
+    param(
+        [Parameter(Mandatory)][string]$Method,
+        [object]$Parameters = $null
+    )
+
+    $script:Sequence++
+    $id = $script:Sequence
+    $message = [ordered]@{
+        jsonrpc = '2.0'
+        id = $id
+        method = $Method
+    }
+    if ($null -ne $Parameters) {
+        $message['params'] = $Parameters
+    }
+
+    Send-LspMessage -Message $message
+    return $id
+}
+
+function Wait-LspResponse {
+    param(
+        [Parameter(Mandatory)][int]$Id,
+        [int]$TimeoutMs = 30000
+    )
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ($true) {
+        $remaining = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remaining -le 0) {
+            throw "Timed out waiting for a response to request id $Id."
+        }
+
+        $incoming = Read-LspMessage -TimeoutMs $remaining
+        if ($null -eq $incoming) {
+            throw "Server exited before responding to request id $Id."
+        }
+
+        if ((Test-JsonProperty $incoming 'id') -and
+            (Get-JsonProperty $incoming 'id') -eq $Id -and
+            -not (Test-JsonProperty $incoming 'method')) {
+            return $incoming
+        }
+
+        $script:Notifications.Add($incoming)
+    }
+}
+
 function Wait-PublishDiagnostics {
     param(
         [Parameter(Mandatory)][string]$Uri,
@@ -446,6 +495,10 @@ function Initialize-LspSession {
 
     $encoding = Get-JsonProperty $capabilities 'positionEncoding' 'utf-16'
     Assert-True ($encoding -eq 'utf-16') 'positionEncoding must be utf-16.'
+    Assert-True ((Get-JsonProperty $capabilities 'hoverProvider' $false) -eq $true) 'hoverProvider must be true.'
+    Assert-True ($null -eq (Get-JsonProperty $capabilities 'definitionProvider')) 'definitionProvider must not be advertised.'
+    Assert-True ($null -eq (Get-JsonProperty $capabilities 'referencesProvider')) 'referencesProvider must not be advertised.'
+    Assert-True ($null -eq (Get-JsonProperty $capabilities 'completionProvider')) 'completionProvider must not be advertised.'
 
     Send-LspNotification -Method 'initialized' -Parameters ([ordered]@{})
 }
@@ -719,6 +772,155 @@ function Invoke-DiskCloseRegressions {
     Write-Host 'PASS: single-document and multi-document didClose disk-restoration regressions.'
 }
 
+function Invoke-HoverRegressions {
+    param(
+        [Parameter(Mandatory)][string]$DllPath,
+        [Parameter(Mandatory)][string]$ParentDirectory
+    )
+
+    $projectDirectory = Join-Path $ParentDirectory 'reg-hover'
+    $sourceDirectory = Join-Path $projectDirectory 'src'
+    [void][System.IO.Directory]::CreateDirectory($sourceDirectory)
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $tsconfigPath = Join-Path $projectDirectory 'tsconfig.json'
+    $sourcePath = Join-Path $sourceDirectory 'a.ts'
+    [System.IO.File]::WriteAllText(
+        $tsconfigPath,
+        '{"compilerOptions":{"strict":true,"noEmit":true,"lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}',
+        $utf8NoBom)
+    [System.IO.File]::WriteAllText($sourcePath, 'export const value: number = 1;', $utf8NoBom)
+
+    $emoji = [char]::ConvertFromUtf32(0x1F600)
+    $prefix = "/*$emoji*/ "
+    $valueStart = $prefix.Length + 'export const '.Length
+    $filler = (0..299 | ForEach-Object { 'const filler{0}: number = {0};' -f $_ }) -join "`n"
+    $numberSource = $prefix + 'export const value: number = 1;' + "`n" + $filler + "`n"
+    $stringSource = $prefix + 'export const value: string = "ok";' + "`n" + $filler + "`n"
+    $rootUri = ConvertTo-FileUri $projectDirectory
+    $sourceUri = ConvertTo-FileUri $sourcePath
+    $hoverParameters = [ordered]@{
+        textDocument = [ordered]@{ uri = $sourceUri }
+        position = [ordered]@{ line = 0; character = $valueStart + 1 }
+    }
+
+    function Assert-HoverResult {
+        param(
+            [Parameter(Mandatory)][object]$Response,
+            [Parameter(Mandatory)][string]$ExpectedText,
+            [Parameter(Mandatory)][string]$Context
+        )
+
+        Assert-True (Test-JsonProperty $Response 'result') "$Context must contain result."
+        $result = Get-JsonProperty $Response 'result'
+        Assert-True ($null -ne $result) "$Context must return a hover object."
+        $contents = Get-JsonProperty $result 'contents'
+        Assert-True ((Get-JsonProperty $contents 'kind') -eq 'plaintext') "$Context must return plaintext MarkupContent."
+        Assert-True ((Get-JsonProperty $contents 'value') -eq $ExpectedText) "$Context hover text mismatch."
+        $range = Get-JsonProperty $result 'range'
+        $start = Get-JsonProperty $range 'start'
+        $end = Get-JsonProperty $range 'end'
+        Assert-True ((Get-JsonProperty $start 'line' -1) -eq 0) "$Context range start line mismatch."
+        Assert-True ((Get-JsonProperty $start 'character' -1) -eq $valueStart) "$Context range start character mismatch."
+        Assert-True ((Get-JsonProperty $end 'line' -1) -eq 0) "$Context range end line mismatch."
+        Assert-True ((Get-JsonProperty $end 'character' -1) -eq $valueStart + 5) "$Context range end character mismatch."
+    }
+
+    function Assert-NullHoverResult {
+        param(
+            [Parameter(Mandatory)][object]$Response,
+            [Parameter(Mandatory)][string]$Context
+        )
+
+        Assert-True (Test-JsonProperty $Response 'result') "$Context must contain result."
+        Assert-True ($null -eq (Get-JsonProperty $Response 'result')) "$Context must return null."
+    }
+
+    try {
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'hover-frontier'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{
+                uri = $sourceUri
+                languageId = 'typescript'
+                version = 1
+                text = $numberSource
+            }
+        })
+
+        $numberHover = Invoke-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters
+        Assert-HoverResult $numberHover 'value: number' 'initial open hover'
+
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri; version = 2 }
+            contentChanges = @([ordered]@{ text = $stringSource })
+        })
+        $stringHover = Invoke-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters
+        Assert-HoverResult $stringHover 'value: string' 'post-didChange frontier hover'
+
+        $endPosition = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri }; position = [ordered]@{ line = 0; character = $valueStart + 5 } }
+        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $endPosition) 'exclusive range end hover'
+        $outOfRange = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri }; position = [ordered]@{ line = 999; character = 0 } }
+        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $outOfRange) 'out-of-range line hover'
+        $negative = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri }; position = [ordered]@{ line = 0; character = -1 } }
+        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $negative) 'negative character hover'
+        $malformed = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri } }
+        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $malformed) 'missing position hover'
+
+        [void](Wait-PublishDiagnostics -Uri $sourceUri -ExpectedVersion 2)
+        Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri }
+        })
+        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters) 'closed document hover'
+        Complete-LspSession
+        Stop-LspServer
+
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'hover-cancel'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri; languageId = 'typescript'; version = 1; text = $numberSource }
+        })
+        [void](Wait-PublishDiagnostics -Uri $sourceUri -ExpectedVersion 1)
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri; version = 3 }
+            contentChanges = @([ordered]@{ text = $stringSource })
+        })
+        $cancelId = Send-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters
+        Send-LspNotification -Method '$/cancelRequest' -Parameters ([ordered]@{ id = $cancelId })
+        $cancelResponse = Wait-LspResponse -Id $cancelId
+        Assert-LspError $cancelResponse -32800 'cancelled hover'
+        Send-LspNotification -Method '$/cancelRequest' -Parameters ([ordered]@{ id = 999999 })
+        $afterCancelHover = Invoke-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters
+        Assert-HoverResult $afterCancelHover 'value: string' 'hover after cancellation'
+        Complete-LspSession
+        Stop-LspServer
+
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'hover-shutdown'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri; languageId = 'typescript'; version = 1; text = $numberSource }
+        })
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $sourceUri; version = 2 }
+            contentChanges = @([ordered]@{ text = $stringSource })
+        })
+        $pendingHoverId = Send-LspRequest -Method 'textDocument/hover' -Parameters $hoverParameters
+        $shutdownId = Send-LspRequest -Method 'shutdown' -Parameters $null
+        $shutdownResponse = Wait-LspResponse -Id $shutdownId
+        Assert-True ($null -eq (Get-JsonProperty $shutdownResponse 'result')) 'shutdown during hover must return null result.'
+        $lateHover = @($script:Notifications | Where-Object {
+            (Test-JsonProperty $_ 'id') -and (Get-JsonProperty $_ 'id') -eq $pendingHoverId
+        })
+        Assert-True ($lateHover.Count -eq 0) 'hover response must be suppressed after shutdown.'
+        [void](Send-LspExitAndWait -ExpectedExitCode 0)
+        Stop-LspServer
+    }
+    finally {
+        Stop-LspServer
+    }
+
+    Write-Host 'PASS: hover protocol, document-frontier, invalid/closed, cancel and shutdown regressions.'
+}
+
 $scriptDirectory = $PSScriptRoot
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDirectory '../..'))
 $projectPath = Join-Path $scriptDirectory 'TypeScriptCS.Lsp.csproj'
@@ -894,6 +1096,7 @@ try {
         Stop-LspServer
 
         Invoke-DiskCloseRegressions -DllPath $ServerDll -ParentDirectory $tempProject
+        Invoke-HoverRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-LifecycleRegressions -DllPath $ServerDll
         Invoke-AbruptTerminationRegressions -DllPath $ServerDll
 

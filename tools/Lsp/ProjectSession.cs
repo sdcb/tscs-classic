@@ -26,11 +26,17 @@ internal sealed class ProjectSession
     private readonly Action<string> _log;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _analysisGate = new(1, 1);
     private readonly Task _worker;
     private CancellationTokenSource? _currentCts;
     private ProjectSnapshot? _snapshot;
+    private ProjectAnalysis? _analysis;
     private CompileRequest? _pending;
     private long _latestSequence;
+    private long _publishedSequence = -1;
+    private long _failedSequence = -1;
+    private long _analysisSequence = -1;
+    private TaskCompletionSource<bool> _publicationSignal = CreatePublicationSignal();
     private bool _stopping;
 
     public ProjectSession(
@@ -57,6 +63,156 @@ internal sealed class ProjectSession
     public HashSet<string> PublishedDiagnosticPaths { get; set; } = new(PathComparer);
 
     public Task Completion => _worker;
+
+    public long LatestSequence
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _latestSequence;
+            }
+        }
+    }
+
+    public async Task<ProjectAnalysisLease?> AcquireAnalysisAsync(
+        long minimumSequence,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Task? waitForPublication = null;
+            ProjectSnapshot? candidateSnapshot = null;
+            long candidateSequence = -1;
+
+            lock (_gate)
+            {
+                if (_stopping)
+                {
+                    return null;
+                }
+
+                if (_snapshot is null || _publishedSequence < minimumSequence)
+                {
+                    if (_failedSequence >= minimumSequence)
+                    {
+                        return null;
+                    }
+
+                    waitForPublication = _publicationSignal.Task;
+                }
+                else if (_analysis is not null && _analysisSequence == _publishedSequence)
+                {
+                    return _analysis.AcquireLease();
+                }
+                else
+                {
+                    candidateSnapshot = _snapshot;
+                    candidateSequence = _publishedSequence;
+                }
+            }
+
+            if (waitForPublication is not null)
+            {
+                await waitForPublication.WaitAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            ProjectSnapshotLease candidateSnapshotLease;
+            lock (_gate)
+            {
+                if (_stopping)
+                {
+                    return null;
+                }
+
+                if (_snapshot is null ||
+                    _publishedSequence < minimumSequence ||
+                    !ReferenceEquals(_snapshot, candidateSnapshot) ||
+                    _publishedSequence != candidateSequence)
+                {
+                    continue;
+                }
+
+                if (_analysis is not null && _analysisSequence == _publishedSequence)
+                {
+                    return _analysis.AcquireLease();
+                }
+
+                candidateSnapshotLease = candidateSnapshot.AcquireLease();
+            }
+
+            try
+            {
+                await _analysisGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    lock (_gate)
+                    {
+                        if (_stopping)
+                        {
+                            return null;
+                        }
+
+                        if (_analysis is not null &&
+                            _analysisSequence == candidateSequence &&
+                            ReferenceEquals(_snapshot, candidateSnapshot))
+                        {
+                            return _analysis.AcquireLease();
+                        }
+                    }
+
+                    await _compileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    ProjectAnalysis created;
+                    try
+                    {
+                        created = await ProjectAnalysis.CreateAsync(candidateSnapshot, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _compileGate.Release();
+                    }
+
+                    lock (_gate)
+                    {
+                        if (_stopping)
+                        {
+                            created.Dispose();
+                            return null;
+                        }
+
+                        var requestLease = created.AcquireLease();
+                        if (ReferenceEquals(_snapshot, candidateSnapshot) &&
+                            _publishedSequence == candidateSequence &&
+                            _analysis is null)
+                        {
+                            _analysis = created;
+                            _analysisSequence = candidateSequence;
+                        }
+                        else
+                        {
+                            // The request edge still pins this exact generation; the session no
+                            // longer owns it because a newer snapshot (or an existing cached
+                            // analysis) superseded it while it was being built.
+                            created.Dispose();
+                        }
+
+                        return requestLease;
+                    }
+                }
+                finally
+                {
+                    _analysisGate.Release();
+                }
+            }
+            finally
+            {
+                candidateSnapshotLease.Dispose();
+            }
+        }
+    }
 
     public void RequestCompile(
         FileOverlay overlay,
@@ -103,6 +259,7 @@ internal sealed class ProjectSession
             _latestSequence++;
             _pending = null;
             CancelCurrentNoThrow();
+            SignalPublicationLocked();
             _wake.Release();
         }
     }
@@ -169,8 +326,14 @@ internal sealed class ProjectSession
             lock (_gate)
             {
                 var snapshot = _snapshot;
+                var analysis = _analysis;
                 _snapshot = null;
+                _analysis = null;
+                _stopping = true;
+                _analysisSequence = -1;
+                SignalPublicationLocked();
                 snapshot?.Dispose();
+                analysis?.Dispose();
             }
         }
     }
@@ -215,9 +378,16 @@ internal sealed class ProjectSession
 
                     _onCompiled(this, request, result, newSnapshot);
                     var previous = _snapshot;
+                    var previousAnalysis = _analysis;
                     _snapshot = newSnapshot;
+                    _analysis = null;
+                    _analysisSequence = -1;
+                    _publishedSequence = request.Sequence;
+                    _failedSequence = -1;
+                    SignalPublicationLocked();
                     retained = true;
                     previous?.Dispose();
+                    previousAnalysis?.Dispose();
                 }
             }
             finally
@@ -246,6 +416,9 @@ internal sealed class ProjectSession
                         {
                             _log($"Failed to publish compilation failure: {callbackException}");
                         }
+
+                        _failedSequence = request.Sequence;
+                        SignalPublicationLocked();
                     }
                 }
             }
@@ -289,4 +462,14 @@ internal sealed class ProjectSession
             _log($"Cancellation callback failed: {exception.Message}");
         }
     }
+
+    private void SignalPublicationLocked()
+    {
+        var signal = _publicationSignal;
+        _publicationSignal = CreatePublicationSignal();
+        signal.TrySetResult(true);
+    }
+
+    private static TaskCompletionSource<bool> CreatePublicationSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
