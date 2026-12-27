@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 namespace TypeScriptCS.Tests;
 
 [Trait("Category", "Integration")]
+[Collection("ProcessSafety")]
 public sealed class PowerShellProcessGuardTests
 {
     private static readonly string[] RequiredDiagnosticFields =

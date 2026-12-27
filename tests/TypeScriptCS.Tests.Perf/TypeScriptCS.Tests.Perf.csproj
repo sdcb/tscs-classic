@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>tscs-perf-intersection</AssemblyName>
+    <RootNamespace>TypeScriptCS.Tests.Perf</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -679,6 +679,7 @@ public sealed class SessionBoundaryVerifierTests
         Assert.False(Directory.Exists(virtualProject));
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task CliOneShot_MatchesEmptyOverlaySnapshotAndRefresh()
     {

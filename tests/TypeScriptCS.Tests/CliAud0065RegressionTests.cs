@@ -139,6 +139,7 @@ public sealed class CliAud0065RegressionTests
         Assert.Equal(Path.GetFullPath("."), compilerOptions.DeclarationDir);
     }
 
+    [Trait("Category", "Integration")]
     [Theory]
     [InlineData("--version", "false")]
     [InlineData("--version", "null")]
@@ -164,6 +165,7 @@ public sealed class CliAud0065RegressionTests
         Assert.Equal(string.Empty, result.Stderr);
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task HelpOrVersionTrueStillExitsBeforeCompilation()
     {
@@ -182,6 +184,7 @@ public sealed class CliAud0065RegressionTests
         Assert.Equal(string.Empty, help.Stderr);
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task ExplicitNullClearsNoEmitOverrideAndRestoresEmission()
     {
@@ -223,6 +226,7 @@ public sealed class CliAud0065RegressionTests
         AssertFileSha256(workspace.PathOf("ok.js"), OkJavaScriptSha256);
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task ExplicitNullClearsStrictOverrideAndRestoresDiagnostic()
     {
@@ -265,6 +269,7 @@ public sealed class CliAud0065RegressionTests
         Assert.Equal(string.Empty, explicitFalse.Stdout);
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task EmptyDeclarationDirEmitsCurrentDirectoryInConfigAndDirectModes()
     {
@@ -333,6 +338,7 @@ public sealed class CliAud0065RegressionTests
         }
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task ExplicitNullAlsoClearsRepresentativeNonNullableOptions()
     {

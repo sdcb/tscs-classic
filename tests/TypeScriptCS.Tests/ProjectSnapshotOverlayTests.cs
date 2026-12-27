@@ -186,6 +186,7 @@ public sealed class ProjectSnapshotOverlayTests
         Assert.Equal(diskAfterExplicitMutation, CaptureDiskTree(workspace.Root));
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task OverlayCanAddMissingExplicitFileWithoutWritingToDisk()
     {
@@ -406,6 +407,7 @@ public sealed class ProjectSnapshotOverlayTests
         Assert.Equal(diskBefore, CaptureDiskTree(workspace.Root));
     }
 
+    [Trait("Category", "Integration")]
     [Theory]
     [InlineData("empty")]
     [InlineData("modify")]
@@ -461,6 +463,7 @@ public sealed class ProjectSnapshotOverlayTests
         Assert.Equal(expectedCodes, actualCodes);
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task EmitTrueOverlayMatchesCliOutputFilesAndBytes()
     {

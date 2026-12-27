@@ -4,6 +4,7 @@ using TypeScriptCS.Harness;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("ProcessSafety")]
 public sealed class HarnessSafetyTests
 {
     private static readonly string[] BaseArguments =
@@ -104,6 +105,7 @@ public sealed class HarnessSafetyTests
         Assert.Equal(!windows, TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(true, jobAttached: false, processAlreadyExited: true));
     }
 
+    [Trait("Category", "Integration")]
     [Theory]
     [InlineData("oom")]
     [InlineData("oom-lingering-child")]

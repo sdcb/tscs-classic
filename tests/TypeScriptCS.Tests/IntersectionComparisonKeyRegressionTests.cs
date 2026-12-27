@@ -1,53 +1,32 @@
-using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Reflection;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Semantic;
-using Xunit.Abstractions;
 
 namespace TypeScriptCS.Tests;
 
-public sealed class IntersectionComparisonKeyRegressionTests(ITestOutputHelper output)
+public sealed class IntersectionComparisonKeyRegressionTests
 {
-    private const int BenchmarkWarmupIterations = 512;
-    private const int BenchmarkIterations = 20_000;
-    private const int KeyBenchmarkWarmupIterations = 4_096;
-    private const int KeyBenchmarkIterations = 100_000;
-    private const int ColdKeyBenchmarkIterations = 2_000;
+    private const int SmallSampleIterations = 8;
 
     private static readonly Func<IntersectionType, object> CreateIntersectionComparisonKey = CompileIntersectionComparisonKey();
 
+    // Correctness-only regression; 512-warmup/20,000-call cost reporting moved to eng/intersection-perf.ps1.
     [Fact]
     public void RepeatedWideIntersectionRelationPreservesResultAndReportsCost()
     {
         var target = CreateWideAnonymousIntersection(16);
         var source = new ObjectType("Source", () => []);
+        var expected = TypeRelations.IsAssignableTo(source, target);
 
-        for (var i = 0; i < BenchmarkWarmupIterations; i++)
+        Assert.True(expected);
+        for (var i = 0; i < SmallSampleIterations; i++)
         {
-            Assert.True(TypeRelations.IsAssignableTo(source, target));
+            Assert.Equal(expected, TypeRelations.IsAssignableTo(source, target));
         }
-
-        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        var stopwatch = Stopwatch.StartNew();
-        var related = false;
-        for (var i = 0; i < BenchmarkIterations; i++)
-        {
-            related = TypeRelations.IsAssignableTo(source, target);
-        }
-
-        stopwatch.Stop();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
-
-        Assert.True(related);
-        output.WriteLine(
-            "intersection-relation-benchmark iterations={0} elapsed_ms={1:F3} allocated_bytes={2} bytes_per_call={3:F2}",
-            BenchmarkIterations,
-            stopwatch.Elapsed.TotalMilliseconds,
-            allocated,
-            (double)allocated / BenchmarkIterations);
     }
 
+    // Correctness-only regression; 4,096-warmup/100,000-call cost reporting moved to eng/intersection-perf.ps1.
     [Fact]
     public void RepeatedIntersectionComparisonKeyPreservesCanonicalEqualityAndReportsCost()
     {
@@ -55,62 +34,53 @@ public sealed class IntersectionComparisonKeyRegressionTests(ITestOutputHelper o
             .Select(static i => (TsType)new OpaqueType($"member_{i}"))
             .ToArray();
         var intersection = Assert.IsType<IntersectionType>(new IntersectionType(constituents));
+        var expected = CreateIntersectionComparisonKey(intersection);
+        Assert.NotNull(expected);
 
-        for (var i = 0; i < KeyBenchmarkWarmupIterations; i++)
+        for (var i = 0; i < SmallSampleIterations; i++)
         {
-            _ = CreateIntersectionComparisonKey(intersection);
+            var comparisonKey = CreateIntersectionComparisonKey(intersection);
+            Assert.NotNull(comparisonKey);
+            Assert.True(expected.Equals(comparisonKey));
+            Assert.Equal(expected.GetHashCode(), comparisonKey.GetHashCode());
         }
 
-        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        var stopwatch = Stopwatch.StartNew();
-        object? comparisonKey = null;
-        for (var i = 0; i < KeyBenchmarkIterations; i++)
-        {
-            comparisonKey = CreateIntersectionComparisonKey(intersection);
-        }
-
-        stopwatch.Stop();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
-
-        Assert.NotNull(comparisonKey);
-        output.WriteLine(
-            "intersection-comparison-key-benchmark iterations={0} elapsed_ms={1:F3} allocated_bytes={2} bytes_per_call={3:F2}",
-            KeyBenchmarkIterations,
-            stopwatch.Elapsed.TotalMilliseconds,
-            allocated,
-            (double)allocated / KeyBenchmarkIterations);
+        var reordered = Assert.IsType<IntersectionType>(new IntersectionType(constituents.Reverse().ToArray()));
+        var reorderedKey = CreateIntersectionComparisonKey(reordered);
+        Assert.NotNull(reorderedKey);
+        Assert.True(expected.Equals(reorderedKey));
+        Assert.Equal(expected.GetHashCode(), reorderedKey.GetHashCode());
     }
 
+    // Correctness-only regression; 2,000-intersection cold cost reporting moved to eng/intersection-perf.ps1.
     [Fact]
     public void ColdIntersectionComparisonKeyPreservesCanonicalEqualityAndReportsCost()
     {
-        var intersections = Enumerable.Range(0, ColdKeyBenchmarkIterations)
+        var intersections = Enumerable.Range(0, SmallSampleIterations)
             .Select(static _ => Assert.IsType<IntersectionType>(new IntersectionType(
                 Enumerable.Range(0, 16)
                     .Select(static i => (TsType)new OpaqueType($"member_{i}"))
                     .ToArray())))
             .ToArray();
-        _ = CreateIntersectionComparisonKey(intersections[0]);
+        var firstKey = CreateIntersectionComparisonKey(intersections[0]);
+        Assert.NotNull(firstKey);
 
-        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        var stopwatch = Stopwatch.StartNew();
         object? comparisonKey = null;
         for (var i = 1; i < intersections.Length; i++)
         {
             comparisonKey = CreateIntersectionComparisonKey(intersections[i]);
+            Assert.NotNull(comparisonKey);
+            var repeatedKey = CreateIntersectionComparisonKey(intersections[i]);
+            Assert.NotNull(repeatedKey);
+            Assert.True(comparisonKey.Equals(repeatedKey));
+            Assert.Equal(comparisonKey.GetHashCode(), repeatedKey.GetHashCode());
         }
 
-        stopwatch.Stop();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
-        var measuredIterations = intersections.Length - 1;
-
         Assert.NotNull(comparisonKey);
-        output.WriteLine(
-            "cold-intersection-comparison-key-benchmark iterations={0} elapsed_ms={1:F3} allocated_bytes={2} bytes_per_call={3:F2}",
-            measuredIterations,
-            stopwatch.Elapsed.TotalMilliseconds,
-            allocated,
-            (double)allocated / measuredIterations);
+        var replayKey = CreateIntersectionComparisonKey(intersections[^1]);
+        Assert.NotNull(replayKey);
+        Assert.True(comparisonKey.Equals(replayKey));
+        Assert.Equal(comparisonKey.GetHashCode(), replayKey.GetHashCode());
     }
 
     [Fact]

@@ -27,7 +27,11 @@ jobs:
           dotnet-version: 11.0.101
           cache: true
           cache-dependency-path: '**/*.csproj'
-      - run: dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s
+      - name: Build solution
+        run: dotnet build TypeScriptCS.slnx -c Release --nologo -m:1
+      - name: Test full suite (Unit + Integration)
+        shell: pwsh
+        run: ./eng/test-tiers.ps1 -Mode full -NoBuild
 
   native-aot:
     runs-on: windows-latest

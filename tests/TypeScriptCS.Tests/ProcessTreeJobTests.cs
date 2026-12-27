@@ -3,6 +3,7 @@ using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("ProcessSafety")]
 public sealed class ProcessTreeJobTests
 {
     private const long MiB = 1024L * 1024L;
@@ -21,6 +22,7 @@ public sealed class ProcessTreeJobTests
         Assert.Throws<ArgumentOutOfRangeException>(() => ProcessTreeJob.TryAttach(process, 0, -1));
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public void LegacyTryAttachUsesZeroDefaultsAndConfiguredDefaults()
     {
@@ -66,6 +68,7 @@ public sealed class ProcessTreeJobTests
         }
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public void UnlimitedProcessTreeJobDoesNotInferOutOfMemory()
     {
@@ -86,6 +89,7 @@ public sealed class ProcessTreeJobTests
         Assert.True(sleeper.WaitForExit(5000));
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public void ActiveLimitRequiresNonzeroExitAndExplicitOutOfMemoryText()
     {
@@ -107,6 +111,7 @@ public sealed class ProcessTreeJobTests
         Assert.True(sleeper.WaitForExit(5000));
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task TerminateJobObjectKillsParentAndChildWithoutResidue()
     {
@@ -131,6 +136,7 @@ public sealed class ProcessTreeJobTests
         }
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task KillIfRunningKillsParentAndChildWithoutResidue()
     {
@@ -152,6 +158,7 @@ public sealed class ProcessTreeJobTests
         }
     }
 
+    [Trait("Category", "Integration")]
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -212,6 +219,7 @@ public sealed class ProcessTreeJobTests
         }
     }
 
+    [Trait("Category", "Integration")]
     [Fact]
     public async Task ModernDotNetOutOfMemoryBelowPeakThresholdIsClassified()
     {
