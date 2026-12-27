@@ -29,7 +29,15 @@ if (string.Equals(mode, "oom-lingering-child", StringComparison.Ordinal))
     }
 
     using var child = Process.Start(childStartInfo) ?? throw new InvalidOperationException("Failed to start lingering child.");
-    Thread.Sleep(100);
+    if (!string.IsNullOrWhiteSpace(pidFile))
+    {
+        var deadline = Stopwatch.StartNew();
+        while (!File.Exists(pidFile) && deadline.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            Thread.Sleep(10);
+        }
+    }
+
     Console.Error.WriteLine("Unhandled exception. System.OutOfMemoryException: simulated lingering descendant");
     Console.Error.Flush();
     Environment.Exit(-532462766);
