@@ -223,16 +223,13 @@ public sealed class ProjectSnapshot : IDisposable
         using (CompilationFileSystem.Use(captureFileSystem, cancellationToken))
         {
             var project = ProjectLoader.Load(ProjectPath);
-            var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
-            _ = CompilerOptionValidator.Validate(project);
             // Preflight emit while recording so declaration-only and emit-only file-system
             // probes enter the snapshot; dry-run mode skips all output directory/file writes.
-            _ = Compiler.CompileProject(project, emit: true, writeEmit: false);
+            _ = Compiler.CompileProjectForSnapshot(project, out var modulePaths);
             cancellationToken.ThrowIfCancellationRequested();
 
             var baseFileSystem = recording.CreateSnapshot(_baseFileSystem);
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
-            var modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
             var files = BuildFileTable(baseFileSystem, resolved);
             return new ProjectSnapshot(
                 ProjectPath,
@@ -354,15 +351,12 @@ public sealed class ProjectSnapshot : IDisposable
         using (CompilationFileSystem.Use(overlayFileSystem, cancellationToken))
         {
             var project = ProjectLoader.Load(projectPath);
-            var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
-            _ = CompilerOptionValidator.Validate(project);
             // Preflight emit while recording so declaration-only and emit-only file-system
             // probes enter the snapshot; dry-run mode skips all output directory/file writes.
-            _ = Compiler.CompileProject(project, emit: true, writeEmit: false);
+            _ = Compiler.CompileProjectForSnapshot(project, out var modulePaths);
             cancellationToken.ThrowIfCancellationRequested();
             var baseFileSystem = recording.CreateSnapshot();
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
-            var modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
             var files = BuildFileTable(baseFileSystem, resolved);
             var configPath = string.IsNullOrEmpty(project.ConfigPath) ? projectPath : project.ConfigPath;
             return new ProjectSnapshot(

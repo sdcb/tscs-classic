@@ -123,6 +123,15 @@ public sealed partial class Compiler
         return CompileProject(project, emit, writeEmit, out _);
     }
 
+    internal static CompilationResult CompileProjectForSnapshot(
+        CompilerProject project,
+        out IReadOnlyList<string> modulePaths)
+    {
+        var result = CompileProjectCore(project, emit: true, writeEmit: false, out _, out var graph);
+        modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
+        return result;
+    }
+
     public static CompilationResult CompileProject(
         CompilerProject project,
         bool emit,
@@ -136,6 +145,16 @@ public sealed partial class Compiler
         bool emit,
         bool writeEmit,
         out CompilationPhaseTimings timings)
+    {
+        return CompileProjectCore(project, emit, writeEmit, out timings, out _);
+    }
+
+    private static CompilationResult CompileProjectCore(
+        CompilerProject project,
+        bool emit,
+        bool writeEmit,
+        out CompilationPhaseTimings timings,
+        out ModuleGraph moduleGraph)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -166,6 +185,7 @@ public sealed partial class Compiler
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
         var graph = ModuleGraph.Build(project, moduleResolver);
+        moduleGraph = graph;
         var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
         var deferredParseGrammarDiagnostics =
             new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
