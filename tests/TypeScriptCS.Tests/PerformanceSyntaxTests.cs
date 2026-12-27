@@ -4,6 +4,7 @@ using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("SerializedStress")]
 public sealed class PerformanceSyntaxTests
 {
     [Fact]

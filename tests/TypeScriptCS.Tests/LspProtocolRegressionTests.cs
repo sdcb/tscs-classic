@@ -10,6 +10,7 @@ using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("SerializedStress")]
 public sealed class LspProtocolRegressionTests
 {
     [Fact]

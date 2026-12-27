@@ -11,6 +11,7 @@ using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("SerializedStress")]
 public sealed class CheckerThreadStaticLifetimeTests
 {
     private const string ControlFlowSource = """

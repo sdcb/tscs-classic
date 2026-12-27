@@ -4,6 +4,7 @@ using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Tests;
 
+[Collection("SerializedStress")]
 public sealed class CompilationCancellationCheckpointTests
 {
     [Fact]
