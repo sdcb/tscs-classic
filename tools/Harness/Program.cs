@@ -16,6 +16,10 @@ internal static class Program
         @"^work modules=(?<modules>\d+) libraries=(?<libraries>\d+) statements=(?<statements>\d+) types=(?<types>\d+) values=(?<values>\d+) diagnostics=(?<diagnostics>\d+) emitted=(?<emitted>\d+)\r?$",
         RegexOptions.Multiline | RegexOptions.CultureInvariant);
 
+    // Worst-case cleanup wait: exit grace (5s) + stdout drain (5s) + stderr drain (5s).
+    private static readonly TimeSpan CleanupGracePeriod = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan OutputDrainTimeout = TimeSpan.FromSeconds(5);
+
     public static async Task<int> Main(string[] args)
     {
         if (args.Length > 0 && string.Equals(args[0], "robustness", StringComparison.OrdinalIgnoreCase))
@@ -64,50 +68,96 @@ internal static class Program
             return 2;
         }
 
-        var noiseControl = await RunNoiseControlAsync(options, workRoot);
-        Console.WriteLine(
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"Noise control (Go vs Go): version p95 {noiseControl.Version.P95RelativeDifference * 100:F1}%, medium p95 {noiseControl.Medium.P95RelativeDifference * 100:F1}%"));
         var summaries = new List<WorkloadSummary>();
-        foreach (var workload in workloads)
+        var noiseControl = NoiseControlSummary.CreateEmpty();
+        string? failure = null;
+        var timedOut = false;
+        var runtimeBudgetExceeded = false;
+        var memoryLimitExceeded = false;
+        var totalStopwatch = Stopwatch.StartNew();
+        try
         {
-            Console.WriteLine($"Preparing {workload.Name}...");
-            var workloadDirectory = Path.Combine(workRoot, workload.Name);
-            FixtureBuilder.Prepare(workload, workloadDirectory);
-            var workMetrics = await RunWorkMetricsGateAsync(workload, options, workloadDirectory);
-            var observations = new List<RunObservation>();
-            var totalRuns = options.Warmups + options.Samples;
-            for (var iteration = 0; iteration < totalRuns; iteration++)
+            var budget = new RuntimeBudget(options, totalStopwatch);
+            noiseControl = await RunNoiseControlAsync(options, workRoot, budget);
+            Console.WriteLine(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Noise control (Go vs Go): version p95 {noiseControl.Version.P95RelativeDifference * 100:F1}%, medium p95 {noiseControl.Medium.P95RelativeDifference * 100:F1}%"));
+            foreach (var workload in workloads)
             {
-                var oracleFirst = (iteration & 1) == 0;
-                var first = oracleFirst ? "oracle" : "candidate";
-                var second = oracleFirst ? "candidate" : "oracle";
-                var firstObservation = await ExecuteAsync(
-                    workload,
-                    first,
-                    GetExecutable(options, first),
-                    Path.Combine(workloadDirectory, first),
-                    options.ServerGc,
-                    options.CandidateUsesDotnet && first == "candidate");
-                var secondObservation = await ExecuteAsync(
-                    workload,
-                    second,
-                    GetExecutable(options, second),
-                    Path.Combine(workloadDirectory, second),
-                    options.ServerGc,
-                    options.CandidateUsesDotnet && second == "candidate");
-                EnsureEquivalent(workload, firstObservation, secondObservation);
-                if (iteration >= options.Warmups)
+                Console.WriteLine($"Preparing {workload.Name}...");
+                var workloadDirectory = Path.Combine(workRoot, workload.Name);
+                FixtureBuilder.Prepare(workload, workloadDirectory);
+                var workMetrics = await RunWorkMetricsGateAsync(workload, options, workloadDirectory, budget);
+                var observations = new List<RunObservation>();
+                var totalRuns = options.Warmups + options.Samples;
+                for (var iteration = 0; iteration < totalRuns; iteration++)
                 {
-                    observations.Add(firstObservation);
-                    observations.Add(secondObservation);
+                    var oracleFirst = (iteration & 1) == 0;
+                    var first = oracleFirst ? "oracle" : "candidate";
+                    var second = oracleFirst ? "candidate" : "oracle";
+                    var firstObservation = await ExecuteAsync(
+                        workload,
+                        first,
+                        GetExecutable(options, first),
+                        Path.Combine(workloadDirectory, first),
+                        options.ServerGc,
+                        options.CandidateUsesDotnet && first == "candidate",
+                        options,
+                        budget);
+                    var secondObservation = await ExecuteAsync(
+                        workload,
+                        second,
+                        GetExecutable(options, second),
+                        Path.Combine(workloadDirectory, second),
+                        options.ServerGc,
+                        options.CandidateUsesDotnet && second == "candidate",
+                        options,
+                        budget);
+                    EnsureEquivalent(workload, firstObservation, secondObservation);
+                    if (iteration >= options.Warmups)
+                    {
+                        observations.Add(firstObservation);
+                        observations.Add(secondObservation);
+                    }
                 }
+
+                var summary = Summarize(workload, observations, workMetrics);
+                summaries.Add(summary);
+                PrintSummary(summary);
             }
 
-            var summary = Summarize(workload, observations, workMetrics);
-            summaries.Add(summary);
-            PrintSummary(summary);
+            budget.ThrowIfExceeded("performance harness");
+        }
+        catch (HarnessRunFailureException exception)
+        {
+            failure = exception.Message;
+            timedOut = exception.TimedOut;
+            runtimeBudgetExceeded = exception.RuntimeBudgetExceeded;
+            memoryLimitExceeded = exception.MemoryLimitExceeded;
+            Console.Error.WriteLine($"Harness failed: {failure}");
+        }
+        catch (Exception exception)
+        {
+            failure = exception.Message;
+            Console.Error.WriteLine($"Harness failed: {failure}");
+        }
+
+        totalStopwatch.Stop();
+        var oraclePayloadUnchanged = string.Equals(
+            oracleBefore.PayloadDigest,
+            RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false).PayloadDigest,
+            StringComparison.Ordinal);
+        var candidatePayloadUnchanged = string.Equals(
+            candidateBefore.PayloadDigest,
+            RobustnessRunner.CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet).PayloadDigest,
+            StringComparison.Ordinal);
+        if (!oraclePayloadUnchanged || !candidatePayloadUnchanged)
+        {
+            var payloadFailure =
+                $"Binary payload changed during run: oracle={oraclePayloadUnchanged}, candidate={candidatePayloadUnchanged}.";
+            failure = string.IsNullOrEmpty(failure) ? payloadFailure : $"{failure} {payloadFailure}";
+            Console.Error.WriteLine(payloadFailure);
         }
 
         var report = new HarnessReport
@@ -123,14 +173,8 @@ internal static class Program
             CandidatePayloadDigest = candidateBefore.PayloadDigest,
             OraclePayload = oracleBefore.Payload,
             CandidatePayload = candidateBefore.Payload,
-            OraclePayloadUnchangedDuringRun = string.Equals(
-                oracleBefore.PayloadDigest,
-                RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false).PayloadDigest,
-                StringComparison.Ordinal),
-            CandidatePayloadUnchangedDuringRun = string.Equals(
-                candidateBefore.PayloadDigest,
-                RobustnessRunner.CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet).PayloadDigest,
-                StringComparison.Ordinal),
+            OraclePayloadUnchangedDuringRun = oraclePayloadUnchanged,
+            CandidatePayloadUnchangedDuringRun = candidatePayloadUnchanged,
             Samples = options.Samples,
             Warmups = options.Warmups,
             ServerGc = options.ServerGc,
@@ -145,6 +189,16 @@ internal static class Program
             },
             Workloads = summaries,
             NoiseControl = noiseControl,
+            Status = failure is null ? "pass" : "fail",
+            Passed = failure is null,
+            Failure = failure,
+            TimedOut = timedOut,
+            RuntimeBudgetExceeded = runtimeBudgetExceeded,
+            MemoryLimitExceeded = memoryLimitExceeded,
+            TimeoutMs = options.TimeoutMs,
+            MaxRuntimeMs = options.MaxRuntimeMs,
+            ProcessMemoryLimitBytes = options.ProcessMemoryLimitBytes,
+            JobMemoryLimitBytes = options.JobMemoryLimitBytes,
         };
         var reportPath = Path.Combine(workRoot, "summary.json");
         await File.WriteAllTextAsync(
@@ -157,25 +211,24 @@ internal static class Program
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"Binary size: Go {report.OracleExecutableBytes / 1048576.0:F2} MiB, C# {report.CandidateExecutableBytes / 1048576.0:F2} MiB"));
-        if (!report.OraclePayloadUnchangedDuringRun || !report.CandidatePayloadUnchangedDuringRun)
-        {
-            Console.Error.WriteLine(
-                $"Binary payload changed during run: oracle={report.OraclePayloadUnchangedDuringRun}, candidate={report.CandidatePayloadUnchangedDuringRun}.");
-            return 1;
-        }
-        return 0;
+        return failure is null ? 0 : 1;
     }
 
-    private static async Task<NoiseControlSummary> RunNoiseControlAsync(HarnessOptions options, string workRoot)
+    private static async Task<NoiseControlSummary> RunNoiseControlAsync(
+        HarnessOptions options,
+        string workRoot,
+        RuntimeBudget budget)
     {
         var versionResult = await RunNoiseGroupAsync(
             Workload.All.Single(static workload => workload.Name == "version"),
             options,
-            Path.Combine(workRoot, "_noise-control", "version"));
+            Path.Combine(workRoot, "_noise-control", "version"),
+            budget);
         var mediumResult = await RunNoiseGroupAsync(
             Workload.All.Single(static workload => workload.Name == "medium"),
             options,
-            Path.Combine(workRoot, "_noise-control", "medium"));
+            Path.Combine(workRoot, "_noise-control", "medium"),
+            budget);
         return new NoiseControlSummary
         {
             Version = versionResult,
@@ -183,7 +236,11 @@ internal static class Program
         };
     }
 
-    private static async Task<NoiseGroupSummary> RunNoiseGroupAsync(Workload workload, HarnessOptions options, string directory)
+    private static async Task<NoiseGroupSummary> RunNoiseGroupAsync(
+        Workload workload,
+        HarnessOptions options,
+        string directory,
+        RuntimeBudget budget)
     {
         FixtureBuilder.Prepare(workload, directory);
         var relativeDifferences = new List<double>();
@@ -193,8 +250,24 @@ internal static class Program
             var oracleFirst = (iteration & 1) == 0;
             var firstLabel = oracleFirst ? "oracle" : "control";
             var secondLabel = oracleFirst ? "control" : "oracle";
-            var first = await ExecuteAsync(workload, firstLabel, options.OracleExecutable, Path.Combine(directory, "oracle"), options.ServerGc, candidateUsesDotnet: false);
-            var second = await ExecuteAsync(workload, secondLabel, options.OracleExecutable, Path.Combine(directory, "candidate"), options.ServerGc, candidateUsesDotnet: false);
+            var first = await ExecuteAsync(
+                workload,
+                firstLabel,
+                options.OracleExecutable,
+                Path.Combine(directory, "oracle"),
+                options.ServerGc,
+                candidateUsesDotnet: false,
+                options,
+                budget);
+            var second = await ExecuteAsync(
+                workload,
+                secondLabel,
+                options.OracleExecutable,
+                Path.Combine(directory, "candidate"),
+                options.ServerGc,
+                candidateUsesDotnet: false,
+                options,
+                budget);
             EnsureEquivalent(workload, first, second);
             if (iteration < options.Warmups)
             {
@@ -234,7 +307,9 @@ internal static class Program
         string executable,
         string directory,
         bool serverGc,
-        bool candidateUsesDotnet)
+        bool candidateUsesDotnet,
+        HarnessOptions options,
+        RuntimeBudget budget)
     {
         var outputDirectory = Path.Combine(directory, "out");
         if (Directory.Exists(outputDirectory))
@@ -263,56 +338,373 @@ internal static class Program
 
         startInfo.Environment["DOTNET_gcServer"] = serverGc ? "1" : "0";
         startInfo.Environment["COMPlus_gcServer"] = serverGc ? "1" : "0";
+        var result = await RunProcessAsync(startInfo, options, budget, $"{workload.Name}/{backend}").ConfigureAwait(false);
+        if (result.FailureReason is not null)
+        {
+            throw new HarnessRunFailureException(
+                result.FailureReason,
+                result.TimedOut,
+                result.RuntimeBudgetExceeded,
+                result.MemoryLimitExceeded);
+        }
+
+        var stdout = NormalizeText(result.StandardOutput, directory);
+        var stderr = NormalizeText(result.StandardError, directory);
+        var artifacts = SnapshotArtifacts(outputDirectory);
+        return new RunObservation
+        {
+            Backend = backend,
+            ExitCode = result.ExitCode,
+            ElapsedMilliseconds = result.ElapsedMilliseconds,
+            ProcessorMilliseconds = result.ProcessorMilliseconds,
+            PeakWorkingSetBytes = result.PeakWorkingSetBytes,
+            StandardOutput = stdout,
+            StandardError = stderr,
+            Artifacts = artifacts,
+            OutputFingerprint = ComputeFingerprint(result.ExitCode, stdout, stderr, artifacts),
+        };
+    }
+
+    private static async Task<ProcessExecutionResult> RunProcessAsync(
+        ProcessStartInfo startInfo,
+        HarnessOptions options,
+        RuntimeBudget budget,
+        string description)
+    {
+        var effectiveTimeoutMs = budget.GetEffectiveTimeoutMs(options.TimeoutMs, out var deadlineIsOverallBudget);
+        if (effectiveTimeoutMs == 0 && deadlineIsOverallBudget)
+        {
+            throw new HarnessRunFailureException(
+                $"{description}: runtime budget of {options.MaxRuntimeMs} ms exhausted before process start.",
+                runtimeBudgetExceeded: true);
+        }
+
         var stopwatch = Stopwatch.StartNew();
         using var process = new Process { StartInfo = startInfo };
-        process.Start();
-        using var job = ProcessTreeJob.TryAttach(process);
+        if (!process.Start())
+        {
+            throw new InvalidOperationException($"{description}: process failed to start.");
+        }
+
+        using ProcessTreeJob? job = options.HasMemoryLimits
+            ? ProcessTreeJob.TryAttach(process, options.ProcessMemoryLimitBytes, options.JobMemoryLimitBytes)
+            : ProcessTreeJob.TryAttach(process);
+        if (options.HasMemoryLimits && job is null)
+        {
+            TerminateProcessTree(process, null, 124);
+            await WaitForExitBoundedAsync(process).ConfigureAwait(false);
+            throw new HarnessRunFailureException(
+                $"{description}: failed to attach a process-tree Job Object for requested memory limits (Windows Job Objects are unavailable on non-Windows hosts; nonzero limits fail closed).");
+        }
+
+        var memoryLimitsActive = job is { HasMemoryLimits: true };
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        var cleanupDone = false;
         try
         {
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
+            var waitOutcome = await WaitForProcessAsync(
+                process,
+                job,
+                stopwatch,
+                effectiveTimeoutMs,
+                deadlineIsOverallBudget,
+                memoryLimitsActive,
+                budget).ConfigureAwait(false);
+            var timedOut = waitOutcome is ProcessWaitOutcome.TimedOut or ProcessWaitOutcome.RuntimeBudgetExceeded;
+            var runtimeBudgetExceeded = waitOutcome == ProcessWaitOutcome.RuntimeBudgetExceeded;
+            var memoryLimitExceeded = waitOutcome == ProcessWaitOutcome.MemoryLimitExceeded;
+
+            if (job is not null && job.PollLimitNotifications())
+            {
+                memoryLimitExceeded = true;
+            }
+
             stopwatch.Stop();
-            var cpu = process.TotalProcessorTime;
-            long peakWorkingSet;
+            if (waitOutcome != ProcessWaitOutcome.Exited || memoryLimitExceeded)
+            {
+                TerminateProcessTree(process, job, memoryLimitExceeded ? 137 : 124);
+                await WaitForExitBoundedAsync(process).ConfigureAwait(false);
+            }
+            else if (job is not null)
+            {
+                // The root exited but descendants may still hold inherited stdout/
+                // stderr pipes. Terminate them while keeping the job handle alive so
+                // EOF completes and the root's buffered OOM output is not lost.
+                try
+                {
+                    job.TerminateJobObject(1);
+                }
+                catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                }
+            }
+
+            var actualProcessMemoryLimit = job?.ProcessMemoryLimitBytes ?? options.ProcessMemoryLimitBytes;
+            var actualJobMemoryLimit = job?.JobMemoryLimitBytes ?? options.JobMemoryLimitBytes;
+            var stderr = await AwaitOutputBoundedAsync(stderrTask).ConfigureAwait(false);
+            var exitCode = TryGetExitCode(process) ?? -1;
+            if (memoryLimitsActive &&
+                waitOutcome == ProcessWaitOutcome.Exited &&
+                !memoryLimitExceeded &&
+                job is not null &&
+                job.ClassifyMemoryLimitFailure(exitCode, stderr))
+            {
+                memoryLimitExceeded = true;
+            }
+
+            var processMemoryLimitExceeded = job?.ProcessMemoryLimitExceeded == true;
+            var jobMemoryLimitExceeded = job?.JobMemoryLimitExceeded == true;
+            job?.Dispose();
+            cleanupDone = true;
+
+            var stdout = await AwaitOutputBoundedAsync(stdoutTask).ConfigureAwait(false);
+
+            var processorMilliseconds = 0.0;
             try
             {
-                process.Refresh();
-                peakWorkingSet = OperatingSystem.IsWindows()
-                    ? WindowsProcessMetrics.GetPeakWorkingSet(process.Handle)
-                    : process.PeakWorkingSet64;
+                if (process.HasExited)
+                {
+                    processorMilliseconds = process.TotalProcessorTime.TotalMilliseconds;
+                }
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+            }
+
+            long peakWorkingSet = 0;
+            try
+            {
+                if (process.HasExited)
+                {
+                    process.Refresh();
+                    peakWorkingSet = OperatingSystem.IsWindows()
+                        ? WindowsProcessMetrics.GetPeakWorkingSet(process.Handle)
+                        : process.PeakWorkingSet64;
+                }
             }
             catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 peakWorkingSet = 0;
             }
 
-            var stdout = NormalizeText(await stdoutTask, directory);
-            var stderr = NormalizeText(await stderrTask, directory);
-            var artifacts = SnapshotArtifacts(outputDirectory);
-            return new RunObservation
+            string? failureReason = null;
+            if (memoryLimitExceeded)
             {
-                Backend = backend,
-                ExitCode = process.ExitCode,
+                var hitLimit = (processMemoryLimitExceeded, jobMemoryLimitExceeded) switch
+                {
+                    (true, true) => "process and job memory limits",
+                    (true, false) => "process memory limit",
+                    (false, true) => "job memory limit",
+                    _ => "memory limit",
+                };
+                failureReason =
+                    $"{description}: {hitLimit} exceeded (processLimit={actualProcessMemoryLimit} B, jobLimit={actualJobMemoryLimit} B).";
+            }
+            else if (runtimeBudgetExceeded)
+            {
+                failureReason = $"{description}: runtime budget of {options.MaxRuntimeMs} ms exceeded.";
+            }
+            else if (timedOut)
+            {
+                failureReason = $"{description}: process timed out after {effectiveTimeoutMs} ms.";
+            }
+
+            return new ProcessExecutionResult
+            {
+                ExitCode = exitCode,
                 ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds,
-                ProcessorMilliseconds = cpu.TotalMilliseconds,
+                ProcessorMilliseconds = processorMilliseconds,
                 PeakWorkingSetBytes = peakWorkingSet,
                 StandardOutput = stdout,
                 StandardError = stderr,
-                Artifacts = artifacts,
-                OutputFingerprint = ComputeFingerprint(process.ExitCode, stdout, stderr, artifacts),
+                TimedOut = timedOut,
+                RuntimeBudgetExceeded = runtimeBudgetExceeded,
+                MemoryLimitExceeded = memoryLimitExceeded,
+                FailureReason = failureReason,
             };
         }
         finally
         {
-            ProcessTreeJob.KillIfRunning(process);
+            if (!cleanupDone)
+            {
+                TerminateProcessTree(process, job, 124);
+                await WaitForExitBoundedAsync(process).ConfigureAwait(false);
+                job?.Dispose();
+            }
+        }
+    }
+
+    private static async Task<ProcessWaitOutcome> WaitForProcessAsync(
+        Process process,
+        ProcessTreeJob? job,
+        Stopwatch stopwatch,
+        int effectiveTimeoutMs,
+        bool deadlineIsOverallBudget,
+        bool memoryLimitsActive,
+        RuntimeBudget budget)
+    {
+        if (memoryLimitsActive && job is not null)
+        {
+            while (true)
+            {
+                if (job.PollLimitNotifications())
+                {
+                    return ProcessWaitOutcome.MemoryLimitExceeded;
+                }
+
+                if (process.HasExited)
+                {
+                    return ProcessWaitOutcome.Exited;
+                }
+
+                if (effectiveTimeoutMs > 0 && stopwatch.ElapsedMilliseconds >= effectiveTimeoutMs)
+                {
+                    return deadlineIsOverallBudget
+                        ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                        : ProcessWaitOutcome.TimedOut;
+                }
+
+                if (budget.IsEnabled && budget.IsExhausted)
+                {
+                    return ProcessWaitOutcome.RuntimeBudgetExceeded;
+                }
+
+                var remainingMs = effectiveTimeoutMs > 0
+                    ? effectiveTimeoutMs - (int)Math.Min(stopwatch.ElapsedMilliseconds, int.MaxValue)
+                    : 10;
+                await Task.Delay(Math.Clamp(remainingMs, 1, 10)).ConfigureAwait(false);
+            }
+        }
+
+        if (effectiveTimeoutMs > 0)
+        {
+            var remainingMs = effectiveTimeoutMs - (int)Math.Min(stopwatch.ElapsedMilliseconds, int.MaxValue);
+            if (remainingMs <= 0)
+            {
+                if (process.HasExited)
+                {
+                    return ProcessWaitOutcome.Exited;
+                }
+
+                return deadlineIsOverallBudget
+                    ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                    : ProcessWaitOutcome.TimedOut;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(remainingMs);
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+            {
+                if (process.HasExited)
+                {
+                    return ProcessWaitOutcome.Exited;
+                }
+
+                return deadlineIsOverallBudget
+                    ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                    : ProcessWaitOutcome.TimedOut;
+            }
+        }
+
+        await process.WaitForExitAsync().ConfigureAwait(false);
+        return ProcessWaitOutcome.Exited;
+    }
+
+    private static void TerminateProcessTree(Process process, ProcessTreeJob? job, int exitCode)
+    {
+        try
+        {
+            job?.TerminateJobObject(exitCode);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+        }
+
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill();
+                }
+            }
+            catch (Exception nestedException) when (nestedException is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            {
+            }
+        }
+    }
+
+    private static async Task WaitForExitBoundedAsync(Process process)
+    {
+        using var timeoutCts = new CancellationTokenSource(CleanupGracePeriod);
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+        }
+    }
+
+    private static async Task<string> AwaitOutputBoundedAsync(Task<string> task)
+    {
+        try
+        {
+            return await task.WaitAsync(OutputDrainTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            ObserveFault(task);
+            return "";
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            return "";
+        }
+    }
+
+    private static void ObserveFault(Task task)
+    {
+        _ = task.ContinueWith(
+            static completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static int? TryGetExitCode(Process process)
+    {
+        try
+        {
+            return process.HasExited ? process.ExitCode : null;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
         }
     }
 
     private static async Task<WorkMetricsSummary?> RunWorkMetricsGateAsync(
         Workload workload,
         HarnessOptions options,
-        string workloadDirectory)
+        string workloadDirectory,
+        RuntimeBudget budget)
     {
         if (workload.Name == "version")
         {
@@ -348,72 +740,73 @@ internal static class Program
         startInfo.ArgumentList.Add("--workMetrics");
         startInfo.Environment["DOTNET_gcServer"] = options.ServerGc ? "1" : "0";
         startInfo.Environment["COMPlus_gcServer"] = options.ServerGc ? "1" : "0";
-        using var process = new Process { StartInfo = startInfo };
-        process.Start();
-        using var job = ProcessTreeJob.TryAttach(process);
-        try
+        var result = await RunProcessAsync(
+            startInfo,
+            options,
+            budget,
+            $"{workload.Name}/work-metrics").ConfigureAwait(false);
+        if (result.FailureReason is not null)
         {
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            var stdout = await stdoutTask;
-            var stderr = await stderrTask;
-            if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(stdout))
-            {
-                throw new InvalidOperationException(
-                    $"{workload.Name}: work-metrics preflight failed (exit {process.ExitCode}).\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            }
-
-            var match = WorkMetricsLinePattern.Match(stderr);
-            if (!match.Success)
-            {
-                throw new InvalidOperationException(
-                    $"{workload.Name}: work-metrics preflight did not produce the expected metrics line.\nstderr:\n{stderr}");
-            }
-
-            var metrics = new WorkMetricsSummary
-            {
-                Modules = int.Parse(match.Groups["modules"].Value, CultureInfo.InvariantCulture),
-                Libraries = int.Parse(match.Groups["libraries"].Value, CultureInfo.InvariantCulture),
-                TopLevelStatements = int.Parse(match.Groups["statements"].Value, CultureInfo.InvariantCulture),
-                TypeSymbols = int.Parse(match.Groups["types"].Value, CultureInfo.InvariantCulture),
-                ValueSymbols = int.Parse(match.Groups["values"].Value, CultureInfo.InvariantCulture),
-                Diagnostics = int.Parse(match.Groups["diagnostics"].Value, CultureInfo.InvariantCulture),
-                EmittedFiles = int.Parse(match.Groups["emitted"].Value, CultureInfo.InvariantCulture),
-            };
-            var artifacts = SnapshotArtifacts(outputDirectory);
-            var expectedModules = workload.Name switch
-            {
-                "medium" => workload.MediumFileCount,
-                "declarations" => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0),
-                "huge-file" => 1,
-                _ => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0) + (workload.HugeFileLines > 0 ? 1 : 0),
-            };
-            var minimumStatements = workload.MediumFileCount > 0
-                ? workload.MediumFileCount * 48 + (workload.IncludeGeneric ? 3 : 0)
-                : workload.HugeFileLines;
-            if (metrics.Modules != expectedModules ||
-                metrics.TopLevelStatements < minimumStatements ||
-                metrics.TypeSymbols < workload.MediumFileCount * 24 ||
-                metrics.ValueSymbols < workload.MediumFileCount * 24 + workload.HugeFileLines ||
-                metrics.Diagnostics != 0 ||
-                metrics.EmittedFiles == 0 ||
-                metrics.EmittedFiles != artifacts.Count)
-            {
-                throw new InvalidOperationException(
-                    $"{workload.Name}: work-metrics gate failed: modules={metrics.Modules}/{expectedModules} statements={metrics.TopLevelStatements}/{minimumStatements} types={metrics.TypeSymbols}/{workload.MediumFileCount * 24} values={metrics.ValueSymbols}/{workload.MediumFileCount * 24 + workload.HugeFileLines} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}/{artifacts.Count}.");
-            }
-
-            Console.WriteLine(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Work metrics gate: modules={metrics.Modules} libraries={metrics.Libraries} statements={metrics.TopLevelStatements} types={metrics.TypeSymbols} values={metrics.ValueSymbols} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}"));
-            return metrics;
+            throw new HarnessRunFailureException(
+                result.FailureReason,
+                result.TimedOut,
+                result.RuntimeBudgetExceeded,
+                result.MemoryLimitExceeded);
         }
-        finally
+
+        var stdout = result.StandardOutput;
+        var stderr = result.StandardError;
+        if (result.ExitCode != 0 || !string.IsNullOrWhiteSpace(stdout))
         {
-            ProcessTreeJob.KillIfRunning(process);
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics preflight failed (exit {result.ExitCode}).\nstdout:\n{stdout}\nstderr:\n{stderr}");
         }
+
+        var match = WorkMetricsLinePattern.Match(stderr);
+        if (!match.Success)
+        {
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics preflight did not produce the expected metrics line.\nstderr:\n{stderr}");
+        }
+
+        var metrics = new WorkMetricsSummary
+        {
+            Modules = int.Parse(match.Groups["modules"].Value, CultureInfo.InvariantCulture),
+            Libraries = int.Parse(match.Groups["libraries"].Value, CultureInfo.InvariantCulture),
+            TopLevelStatements = int.Parse(match.Groups["statements"].Value, CultureInfo.InvariantCulture),
+            TypeSymbols = int.Parse(match.Groups["types"].Value, CultureInfo.InvariantCulture),
+            ValueSymbols = int.Parse(match.Groups["values"].Value, CultureInfo.InvariantCulture),
+            Diagnostics = int.Parse(match.Groups["diagnostics"].Value, CultureInfo.InvariantCulture),
+            EmittedFiles = int.Parse(match.Groups["emitted"].Value, CultureInfo.InvariantCulture),
+        };
+        var artifacts = SnapshotArtifacts(outputDirectory);
+        var expectedModules = workload.Name switch
+        {
+            "medium" => workload.MediumFileCount,
+            "declarations" => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0),
+            "huge-file" => 1,
+            _ => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0) + (workload.HugeFileLines > 0 ? 1 : 0),
+        };
+        var minimumStatements = workload.MediumFileCount > 0
+            ? workload.MediumFileCount * 48 + (workload.IncludeGeneric ? 3 : 0)
+            : workload.HugeFileLines;
+        if (metrics.Modules != expectedModules ||
+            metrics.TopLevelStatements < minimumStatements ||
+            metrics.TypeSymbols < workload.MediumFileCount * 24 ||
+            metrics.ValueSymbols < workload.MediumFileCount * 24 + workload.HugeFileLines ||
+            metrics.Diagnostics != 0 ||
+            metrics.EmittedFiles == 0 ||
+            metrics.EmittedFiles != artifacts.Count)
+        {
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics gate failed: modules={metrics.Modules}/{expectedModules} statements={metrics.TopLevelStatements}/{minimumStatements} types={metrics.TypeSymbols}/{workload.MediumFileCount * 24} values={metrics.ValueSymbols}/{workload.MediumFileCount * 24 + workload.HugeFileLines} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}/{artifacts.Count}.");
+        }
+
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Work metrics gate: modules={metrics.Modules} libraries={metrics.Libraries} statements={metrics.TopLevelStatements} types={metrics.TypeSymbols} values={metrics.ValueSymbols} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}"));
+        return metrics;
     }
 
     private static void EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)
@@ -540,6 +933,12 @@ internal static class Program
         Console.WriteLine("  --filter <re>   Workload regex (version, medium, declarations, huge-file).");
         Console.WriteLine("  --server-gc     Request Server GC from .NET executables.");
         Console.WriteLine("  --candidate-dotnet  Run --candidate as a managed DLL with dotnet.");
+        Console.WriteLine("  --timeout-ms <n>                 Per-process timeout in ms; 0 disables (default 0).");
+        Console.WriteLine("  --max-runtime-ms <n>             Overall run budget in ms; 0 disables (default 0).");
+        Console.WriteLine("  --process-memory-limit-mib <n>   Per-process committed-memory cap; 0 disables (default 0).");
+        Console.WriteLine("  --job-memory-limit-mib <n>       Whole-job committed-memory cap; 0 disables (default 0).");
+        Console.WriteLine("  --memory-limit-mib <n>           Alias for --job-memory-limit-mib.");
+        Console.WriteLine("  Non-Windows hosts fail closed when either memory limit is nonzero (Windows Job Objects are required).");
         Console.WriteLine();
         Console.WriteLine("Robustness:");
         Console.WriteLine("  tscs-harness robustness --oracle <tsgo> --candidate <tscs> [options]");
@@ -563,6 +962,11 @@ internal sealed class HarnessOptions
     public bool ServerGc { get; init; }
     public bool CandidateUsesDotnet { get; init; }
     public Regex Filter { get; init; } = new(".*", RegexOptions.CultureInvariant);
+    public int TimeoutMs { get; init; }
+    public int MaxRuntimeMs { get; init; }
+    public long ProcessMemoryLimitBytes { get; init; }
+    public long JobMemoryLimitBytes { get; init; }
+    public bool HasMemoryLimits => ProcessMemoryLimitBytes > 0 || JobMemoryLimitBytes > 0;
 
     public static HarnessOptions Parse(string[] args)
     {
@@ -574,6 +978,10 @@ internal sealed class HarnessOptions
         var serverGc = false;
         var candidateUsesDotnet = false;
         var filter = new Regex(".*", RegexOptions.CultureInvariant);
+        var timeoutMs = 0;
+        var maxRuntimeMs = 0;
+        var processMemoryLimitBytes = 0L;
+        var jobMemoryLimitBytes = 0L;
         for (var i = 0; i < args.Length; i++)
         {
             var argument = args[i];
@@ -603,6 +1011,19 @@ internal sealed class HarnessOptions
                 case "--candidate-dotnet":
                     candidateUsesDotnet = true;
                     break;
+                case "--timeout-ms":
+                    timeoutMs = ParseNonNegativeInt(TakeValue(args, ref i, argument), argument);
+                    break;
+                case "--max-runtime-ms":
+                    maxRuntimeMs = ParseNonNegativeInt(TakeValue(args, ref i, argument), argument);
+                    break;
+                case "--process-memory-limit-mib":
+                    processMemoryLimitBytes = ParseMemoryLimitMiB(TakeValue(args, ref i, argument), argument);
+                    break;
+                case "--job-memory-limit-mib":
+                case "--memory-limit-mib":
+                    jobMemoryLimitBytes = ParseMemoryLimitMiB(TakeValue(args, ref i, argument), argument);
+                    break;
                 default:
                     throw new ArgumentException($"Unknown option '{argument}'.");
             }
@@ -628,7 +1049,33 @@ internal sealed class HarnessOptions
             ServerGc = serverGc,
             CandidateUsesDotnet = candidateUsesDotnet,
             Filter = filter,
+            TimeoutMs = timeoutMs,
+            MaxRuntimeMs = maxRuntimeMs,
+            ProcessMemoryLimitBytes = processMemoryLimitBytes,
+            JobMemoryLimitBytes = jobMemoryLimitBytes,
         };
+    }
+
+    private static int ParseNonNegativeInt(string text, string option)
+    {
+        if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value < 0)
+        {
+            throw new ArgumentException($"Option '{option}' expects a non-negative integer.");
+        }
+
+        return value;
+    }
+
+    private static long ParseMemoryLimitMiB(string text, string option)
+    {
+        if (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) ||
+            value < 0 ||
+            value > long.MaxValue / 1048576L)
+        {
+            throw new ArgumentException($"Option '{option}' expects a non-negative MiB value within the 64-bit byte range.");
+        }
+
+        return value * 1048576L;
     }
 
     private static string TakeValue(string[] args, ref int index, string option)
@@ -731,6 +1178,100 @@ internal static class FixtureBuilder
     }
 }
 
+internal sealed class RuntimeBudget
+{
+    private readonly int maxRuntimeMs;
+    private readonly Stopwatch stopwatch;
+
+    public RuntimeBudget(HarnessOptions options, Stopwatch stopwatch)
+    {
+        maxRuntimeMs = options.MaxRuntimeMs;
+        this.stopwatch = stopwatch;
+    }
+
+    public bool IsEnabled => maxRuntimeMs > 0;
+
+    public bool IsExhausted => maxRuntimeMs > 0 && stopwatch.ElapsedMilliseconds >= maxRuntimeMs;
+
+    public int GetEffectiveTimeoutMs(int perProcessTimeoutMs, out bool deadlineIsOverallBudget)
+    {
+        deadlineIsOverallBudget = false;
+        if (maxRuntimeMs <= 0)
+        {
+            return perProcessTimeoutMs;
+        }
+
+        var remainingMs = maxRuntimeMs - stopwatch.ElapsedMilliseconds;
+        if (remainingMs <= 0)
+        {
+            deadlineIsOverallBudget = true;
+            return 0;
+        }
+
+        var remainingClamped = (int)Math.Min(remainingMs, int.MaxValue);
+        if (perProcessTimeoutMs > 0 && perProcessTimeoutMs <= remainingClamped)
+        {
+            return perProcessTimeoutMs;
+        }
+
+        deadlineIsOverallBudget = true;
+        return remainingClamped;
+    }
+
+    public void ThrowIfExceeded(string description)
+    {
+        if (IsExhausted)
+        {
+            throw new HarnessRunFailureException(
+                $"{description}: runtime budget of {maxRuntimeMs} ms exceeded.",
+                runtimeBudgetExceeded: true);
+        }
+    }
+}
+
+internal sealed class HarnessRunFailureException : Exception
+{
+    public HarnessRunFailureException(
+        string message,
+        bool timedOut = false,
+        bool runtimeBudgetExceeded = false,
+        bool memoryLimitExceeded = false)
+        : base(message)
+    {
+        TimedOut = timedOut;
+        RuntimeBudgetExceeded = runtimeBudgetExceeded;
+        MemoryLimitExceeded = memoryLimitExceeded;
+    }
+
+    public bool TimedOut { get; }
+
+    public bool RuntimeBudgetExceeded { get; }
+
+    public bool MemoryLimitExceeded { get; }
+}
+
+internal sealed class ProcessExecutionResult
+{
+    public required int ExitCode { get; init; }
+    public required double ElapsedMilliseconds { get; init; }
+    public required double ProcessorMilliseconds { get; init; }
+    public required long PeakWorkingSetBytes { get; init; }
+    public required string StandardOutput { get; init; }
+    public required string StandardError { get; init; }
+    public required bool TimedOut { get; init; }
+    public required bool RuntimeBudgetExceeded { get; init; }
+    public required bool MemoryLimitExceeded { get; init; }
+    public string? FailureReason { get; init; }
+}
+
+internal enum ProcessWaitOutcome
+{
+    Exited,
+    TimedOut,
+    RuntimeBudgetExceeded,
+    MemoryLimitExceeded,
+}
+
 internal sealed class RunObservation
 {
     public required string Backend { get; init; }
@@ -766,12 +1307,28 @@ internal sealed class HarnessReport
     public required MachineInfo Machine { get; init; }
     public required List<WorkloadSummary> Workloads { get; init; }
     public required NoiseControlSummary NoiseControl { get; init; }
+    public required string Status { get; init; }
+    public required bool Passed { get; init; }
+    public string? Failure { get; init; }
+    public required bool TimedOut { get; init; }
+    public required bool RuntimeBudgetExceeded { get; init; }
+    public required bool MemoryLimitExceeded { get; init; }
+    public required int TimeoutMs { get; init; }
+    public required int MaxRuntimeMs { get; init; }
+    public required long ProcessMemoryLimitBytes { get; init; }
+    public required long JobMemoryLimitBytes { get; init; }
 }
 
 internal sealed class NoiseControlSummary
 {
     public required NoiseGroupSummary Version { get; init; }
     public required NoiseGroupSummary Medium { get; init; }
+
+    public static NoiseControlSummary CreateEmpty() => new()
+    {
+        Version = NoiseGroupSummary.CreateEmpty(),
+        Medium = NoiseGroupSummary.CreateEmpty(),
+    };
 }
 
 internal sealed class NoiseGroupSummary
@@ -781,6 +1338,15 @@ internal sealed class NoiseGroupSummary
     public required double MedianRelativeDifference { get; init; }
     public required double MedianAbsoluteDifferenceMs { get; init; }
     public required double MaxAbsoluteDifferenceMs { get; init; }
+
+    public static NoiseGroupSummary CreateEmpty() => new()
+    {
+        Samples = 0,
+        P95RelativeDifference = 0,
+        MedianRelativeDifference = 0,
+        MedianAbsoluteDifferenceMs = 0,
+        MaxAbsoluteDifferenceMs = 0,
+    };
 }
 
 internal sealed class MachineInfo

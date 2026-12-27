@@ -18,7 +18,10 @@ param(
     [string]$OutputDirectory,
 
     [ValidateRange(1, 1800)]
-    [int]$TimeoutSeconds = 300
+    [int]$TimeoutSeconds = 300,
+
+    [ValidateRange(1, 86400)]
+    [int]$SetupTimeoutSeconds = 1800
 )
 
 Set-StrictMode -Version Latest
@@ -51,7 +54,7 @@ $electronTypesSha256 = 'D432FD5690A053C8E0D82F528974D0DB6DBE38EEB867FDF956ACB8E7
 
 $nodeDir = Join-Path $toolchainRoot "node-v$nodeVersion-win-x64"
 $nodeExe = Join-Path $nodeDir 'node.exe'
-$npmCmd = Join-Path $nodeDir 'npm.cmd'
+$npmEntry = Join-Path $nodeDir 'node_modules\npm\bin\npm-cli.js'
 $pnpmHome = Join-Path $toolchainRoot "pnpm-$pnpmVersion"
 $pnpmEntry = Join-Path $pnpmHome 'node_modules\pnpm\bin\pnpm.mjs'
 $pnpmStore = Join-Path $toolchainRoot 'pnpm-store'
@@ -155,17 +158,27 @@ function Invoke-Git([string[]]$Arguments, [string]$WorkDirectory = $null) {
 
 function Invoke-SetupCommand([string]$Label, [string]$Executable, [string[]]$Arguments, [string]$WorkDirectory) {
     Write-Host "==> $Label"
-    Push-Location $WorkDirectory
-    try {
-        & $Executable @Arguments
-        $code = $LASTEXITCODE
+    $result = Invoke-HiddenProcess -FilePath $Executable -Arguments $Arguments -WorkingDirectory $WorkDirectory -TimeoutSeconds $SetupTimeoutSeconds
+    if ($result.timedOut) {
+        throw "$Label timed out after $SetupTimeoutSeconds seconds"
     }
-    finally {
-        Pop-Location
+    if ($result.memoryLimitExceeded) {
+        throw "$Label exceeded the configured process memory limit"
     }
-    if ($code -ne 0) {
-        throw "$Label failed with exit code $code"
+    if ($result.exitCode -ne 0) {
+        throw "$Label failed with exit code $($result.exitCode)"
     }
+}
+
+function Get-NodeToolVersion([string]$Label, [string[]]$Arguments) {
+    $result = Invoke-HiddenProcess -FilePath $nodeExe -Arguments $Arguments -WorkingDirectory $challengeRoot -TimeoutSeconds 60 -CaptureOutput
+    if ($result.timedOut) {
+        throw "$Label timed out after 60 seconds"
+    }
+    if ($result.exitCode -ne 0) {
+        throw "$Label failed with exit code $($result.exitCode)"
+    }
+    return ([string]$result.stdout).Trim()
 }
 
 function Get-ProcessResult(
@@ -244,9 +257,12 @@ function Initialize-Setup {
             throw "VSCode target exists but is not a Git checkout: $vscodeRoot"
         }
         Write-Host "==> Cloning $vscodeRepoUrl at tag $vscodeTag"
-        $cloneOutput = & git clone --depth 1 --branch $vscodeTag --single-branch $vscodeRepoUrl $vscodeRoot 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "VSCode clone failed with exit code $LASTEXITCODE`n$($cloneOutput -join "`n")"
+        $cloneResult = Invoke-HiddenProcess -FilePath 'git' -Arguments @('clone', '--depth', '1', '--branch', $vscodeTag, '--single-branch', $vscodeRepoUrl, $vscodeRoot) -WorkingDirectory $challengeRoot -TimeoutSeconds $SetupTimeoutSeconds -CaptureOutput
+        if ($cloneResult.timedOut) {
+            throw "VSCode clone timed out after $SetupTimeoutSeconds seconds"
+        }
+        if ($cloneResult.exitCode -ne 0) {
+            throw "VSCode clone failed with exit code $($cloneResult.exitCode)`n$($cloneResult.stderr)$($cloneResult.stdout)"
         }
     }
 
@@ -289,8 +305,11 @@ function Initialize-Setup {
     if (-not (Test-Path -LiteralPath $nodeExe)) {
         Expand-Archive -LiteralPath $nodeZip -DestinationPath $toolchainRoot -Force
     }
-    $actualNodeVersion = (& $nodeExe --version).Trim()
-    $actualNpmVersion = (& $npmCmd --version).Trim()
+    if (-not (Test-Path -LiteralPath $npmEntry)) {
+        throw "npm CLI entrypoint is missing: $npmEntry"
+    }
+    $actualNodeVersion = Get-NodeToolVersion 'node --version' @('--version')
+    $actualNpmVersion = Get-NodeToolVersion 'npm --version' @($npmEntry, '--version')
     if ($actualNodeVersion -ne "v$nodeVersion") {
         throw "Node version is $actualNodeVersion; expected v$nodeVersion."
     }
@@ -300,7 +319,8 @@ function Initialize-Setup {
 
     if (-not (Test-Path -LiteralPath $pnpmEntry)) {
         Write-Host "==> Installing pnpm $pnpmVersion into artifacts"
-        Invoke-SetupCommand "npm install pnpm@$pnpmVersion" $npmCmd @(
+        Invoke-SetupCommand "npm install pnpm@$pnpmVersion" $nodeExe @(
+            $npmEntry,
             '--prefix', $pnpmHome,
             'install', "pnpm@$pnpmVersion",
             '--no-save', '--ignore-scripts',
@@ -308,7 +328,7 @@ function Initialize-Setup {
             '--audit', 'false', '--fund', 'false', '--loglevel=error'
         ) $challengeRoot
     }
-    $actualPnpmVersion = (& $nodeExe $pnpmEntry --version).Trim()
+    $actualPnpmVersion = Get-NodeToolVersion 'pnpm --version' @($pnpmEntry, '--version')
     if ($actualPnpmVersion -ne $pnpmVersion) {
         throw "pnpm version is $actualPnpmVersion; expected $pnpmVersion."
     }
@@ -388,17 +408,17 @@ function Assert-PinnedInputs {
         (Get-FileSha256 $electronTypesPath) -ne $electronTypesSha256) {
         throw 'Pinned Electron declarations are missing or their SHA-256 differs.'
     }
-    if (-not (Test-Path -LiteralPath $nodeExe) -or -not (Test-Path -LiteralPath $npmCmd) -or
+    if (-not (Test-Path -LiteralPath $nodeExe) -or -not (Test-Path -LiteralPath $npmEntry) -or
         -not (Test-Path -LiteralPath $pnpmEntry)) {
         throw 'Pinned Node/npm/pnpm toolchain is incomplete; run with setup enabled.'
     }
-    if (((& $nodeExe --version) | Out-String).Trim() -ne "v$nodeVersion") {
+    if ((Get-NodeToolVersion 'node --version' @('--version')) -ne "v$nodeVersion") {
         throw 'Pinned Node version mismatch.'
     }
-    if (((& $npmCmd --version) | Out-String).Trim() -ne $expectedNpmVersion) {
+    if ((Get-NodeToolVersion 'npm --version' @($npmEntry, '--version')) -ne $expectedNpmVersion) {
         throw 'Pinned npm version mismatch.'
     }
-    if (((& $nodeExe $pnpmEntry --version) | Out-String).Trim() -ne $pnpmVersion) {
+    if ((Get-NodeToolVersion 'pnpm --version' @($pnpmEntry, '--version')) -ne $pnpmVersion) {
         throw 'Pinned pnpm version mismatch.'
     }
     if (-not (Test-Path -LiteralPath $Oracle)) { throw "Pinned oracle is missing: $Oracle" }

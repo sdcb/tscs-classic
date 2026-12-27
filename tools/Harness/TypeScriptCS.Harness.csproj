@@ -9,4 +9,7 @@
   <ItemGroup>
     <Compile Include="../Shared/ProcessTreeJob.cs" Link="ProcessTreeJob.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="TypeScriptCS.Tests" />
+  </ItemGroup>
 </Project>

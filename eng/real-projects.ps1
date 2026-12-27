@@ -1,3 +1,24 @@
+<#
+.DESCRIPTION
+Runs frozen real-project check/emit comparisons under Windows Job Object budgets.
+
+Resource semantics:
+- TimeoutSeconds (default 90) is the per-compiler timeout. Hono uses
+  LongRunningTimeoutSeconds (default 180) unless TimeoutSeconds was bound explicitly.
+- MaxWorkingSetMiB=0 disables working-set polling; a positive value stops a
+  compiler when the sampled working set reaches that cap.
+- ProcessMemoryLimitMiB=0 and JobMemoryLimitMiB=0 disable the corresponding
+  regular committed-memory Job limits. Hono also has separate
+  LongRunningProcessMemoryLimitMiB (default 1536) and
+  LongRunningJobMemoryLimitMiB (default 3072). For Hono, a positive long-running
+  value applies when the regular value is zero or larger, so setting only the
+  regular value to 0 does not disable Hono's cap; set both the regular and
+  long-running values to 0 to disable that dimension for all projects.
+- Effective per-project budgets are recorded in each result.json under
+  resources; requested defaults are recorded in summary.json under resources.
+- Job memory limits cover committed memory and are Windows-only; any requested
+  nonzero limit fails closed on non-Windows hosts.
+#>
 [CmdletBinding()]
 param(
     [ValidateSet('freeze', 'verify', 'run')]
@@ -14,12 +35,25 @@ param(
     [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
     [switch]$Force,
     [switch]$FailOnDifference,
+    [ValidateRange(1, 86400)]
     [int]$TimeoutSeconds = 90,
-    [int]$MaxWorkingSetMiB = 0
+    [ValidateRange(1, 86400)]
+    [int]$LongRunningTimeoutSeconds = 180,
+    [ValidateRange(0, 2147483647)]
+    [int]$MaxWorkingSetMiB = 0,
+    [ValidateRange(0, 2147483647)]
+    [int]$ProcessMemoryLimitMiB = 2048,
+    [ValidateRange(0, 2147483647)]
+    [int]$LongRunningProcessMemoryLimitMiB = 1536,
+    [ValidateRange(0, 2147483647)]
+    [int]$JobMemoryLimitMiB = 4096,
+    [ValidateRange(0, 2147483647)]
+    [int]$LongRunningJobMemoryLimitMiB = 3072
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'process-tree-job.ps1')
+$timeoutWasExplicit = $PSBoundParameters.ContainsKey('TimeoutSeconds')
 if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
@@ -1214,7 +1248,7 @@ function Compare-DiagnosticSets($OracleDiagnostics, $CandidateDiagnostics) {
     }
 }
 
-function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName, [int]$TimeoutSeconds, [int]$MaxWorkingSetMiB) {
+function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName, [int]$TimeoutSeconds, [int]$MaxWorkingSetMiB, [int]$ProcessMemoryLimitMiB, [int]$JobMemoryLimitMiB) {
     $emitDirectory = Join-Path $WorkDirectory 'out'
     if ($VariantName -eq 'emit') {
         Remove-ArtifactDirectory $emitDirectory
@@ -1239,7 +1273,12 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
     $job = $null
     $cleanupAttempted = $false
     try {
-        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process)
+        $processMemoryLimitBytes = if ($ProcessMemoryLimitMiB -gt 0) { [int64]$ProcessMemoryLimitMiB * 1MB } else { 0L }
+        $jobMemoryLimitBytes = if ($JobMemoryLimitMiB -gt 0) { [int64]$JobMemoryLimitMiB * 1MB } else { 0L }
+        $job = [TypeScriptCS.Eng.ProcessTreeJob]::TryAttach($process, $processMemoryLimitBytes, $jobMemoryLimitBytes)
+        if (($processMemoryLimitBytes -gt 0 -or $jobMemoryLimitBytes -gt 0) -and $null -eq $job) {
+            throw 'Failed to attach requested process-tree memory limit (Windows Job Object unavailable or rejected the request); failing closed.'
+        }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $peakWorkingSet = 0L
@@ -1247,6 +1286,14 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
         $memoryLimitExceeded = $false
         $memoryLimitBytes = if ($MaxWorkingSetMiB -gt 0) { [int64]$MaxWorkingSetMiB * 1MB } else { 0L }
         while (-not $process.HasExited) {
+            if ($null -ne $job -and $job.HasMemoryLimits -and $job.PollLimitNotifications()) {
+                $memoryLimitExceeded = $true
+                [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+                $job = $null
+                $cleanupAttempted = $true
+                break
+            }
+
             $currentWorkingSet = 0L
             try {
                 $process.Refresh()
@@ -1277,25 +1324,26 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
             Start-Sleep -Milliseconds 20
         }
 
-        if (-not $cleanupAttempted) {
+        if (-not $cleanupAttempted -and $null -ne $job -and $job.HasMemoryLimits) {
+            [void]$job.PollLimitNotifications()
+            if ($job.HasMemoryLimitExceeded) {
+                $memoryLimitExceeded = $true
+            }
+        }
+
+        if (-not $cleanupAttempted -and $memoryLimitExceeded) {
             [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
             $job = $null
             $cleanupAttempted = $true
         }
+        elseif (-not $cleanupAttempted -and $null -ne $job) {
+            # Root exited; kill remaining descendants without disposing the job so
+            # inherited stdout/stderr pipes close and root OOM output is preserved.
+            try { [void]$job.TerminateJobObject(1) } catch { }
+        }
         $stopwatch.Stop()
         $stdout = Wait-ProcessOutputBounded -Task $stdoutTask -TimeoutMs 5000
         $stderr = Wait-ProcessOutputBounded -Task $stderrTask -TimeoutMs 5000
-        $artifacts = New-Object System.Collections.Generic.List[object]
-        if ($VariantName -eq 'emit' -and (Test-Path -LiteralPath $emitDirectory)) {
-            foreach ($file in (Get-ChildItem -LiteralPath $emitDirectory -Recurse -File | Sort-Object FullName)) {
-                $artifacts.Add([ordered]@{
-                    path = [IO.Path]::GetRelativePath($emitDirectory, $file.FullName).Replace('\', '/')
-                    bytes = $file.Length
-                    sha256 = Get-FileSha256 $file.FullName
-                })
-            }
-        }
-
         $exitCode = -1
         $cpuMs = 0.0
         try {
@@ -1305,6 +1353,29 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
             }
         }
         catch {
+        }
+
+        if (-not $cleanupAttempted -and -not $timedOut -and -not $memoryLimitExceeded -and $null -ne $job -and $job.HasMemoryLimits) {
+            if ($job.ClassifyMemoryLimitFailure($exitCode, $stderr)) {
+                $memoryLimitExceeded = $true
+            }
+        }
+
+        if (-not $cleanupAttempted) {
+            [void](Stop-ProcessTreeBounded -Process $process -Job $job -TimeoutMs 5000)
+            $job = $null
+            $cleanupAttempted = $true
+        }
+
+        $artifacts = New-Object System.Collections.Generic.List[object]
+        if ($VariantName -eq 'emit' -and (Test-Path -LiteralPath $emitDirectory)) {
+            foreach ($file in (Get-ChildItem -LiteralPath $emitDirectory -Recurse -File | Sort-Object FullName)) {
+                $artifacts.Add([ordered]@{
+                    path = [IO.Path]::GetRelativePath($emitDirectory, $file.FullName).Replace('\', '/')
+                    bytes = $file.Length
+                    sha256 = Get-FileSha256 $file.FullName
+                })
+            }
         }
 
         return [ordered]@{
@@ -1330,6 +1401,49 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
             try { $job.Dispose() } catch { }
         }
         try { $process.Dispose() } catch { }
+    }
+}
+
+function Get-ProjectResourceBudget {
+    param(
+        [string]$ProjectId,
+        [bool]$TimeoutWasExplicit,
+        [int]$DefaultTimeoutSeconds,
+        [int]$LongRunningTimeoutSeconds,
+        [int]$DefaultProcessMemoryLimitMiB,
+        [int]$DefaultJobMemoryLimitMiB,
+        [int]$LongRunningProcessMemoryLimitMiB,
+        [int]$LongRunningJobMemoryLimitMiB
+    )
+
+    $isLongRunning = $ProjectId -eq 'hono'
+    $timeoutSeconds = if ($isLongRunning -and -not $TimeoutWasExplicit) {
+        $LongRunningTimeoutSeconds
+    }
+    else {
+        $DefaultTimeoutSeconds
+    }
+    $processMemoryLimitMiB = if ($isLongRunning -and
+                                  $LongRunningProcessMemoryLimitMiB -gt 0 -and
+                                  ($DefaultProcessMemoryLimitMiB -eq 0 -or $LongRunningProcessMemoryLimitMiB -lt $DefaultProcessMemoryLimitMiB)) {
+        $LongRunningProcessMemoryLimitMiB
+    }
+    else {
+        $DefaultProcessMemoryLimitMiB
+    }
+    $jobMemoryLimitMiB = if ($isLongRunning -and
+                              $LongRunningJobMemoryLimitMiB -gt 0 -and
+                              ($DefaultJobMemoryLimitMiB -eq 0 -or $LongRunningJobMemoryLimitMiB -lt $DefaultJobMemoryLimitMiB)) {
+        $LongRunningJobMemoryLimitMiB
+    }
+    else {
+        $DefaultJobMemoryLimitMiB
+    }
+
+    return [ordered]@{
+        timeoutSeconds = $timeoutSeconds
+        processMemoryLimitMiB = $processMemoryLimitMiB
+        jobMemoryLimitMiB = $jobMemoryLimitMiB
     }
 }
 
@@ -1421,19 +1535,32 @@ function Run-FrozenProjects {
             continue
         }
 
+        $projectBudget = Get-ProjectResourceBudget `
+            -ProjectId $project.id `
+            -TimeoutWasExplicit $timeoutWasExplicit `
+            -DefaultTimeoutSeconds $TimeoutSeconds `
+            -LongRunningTimeoutSeconds $LongRunningTimeoutSeconds `
+            -DefaultProcessMemoryLimitMiB $ProcessMemoryLimitMiB `
+            -DefaultJobMemoryLimitMiB $JobMemoryLimitMiB `
+            -LongRunningProcessMemoryLimitMiB $LongRunningProcessMemoryLimitMiB `
+            -LongRunningJobMemoryLimitMiB $LongRunningJobMemoryLimitMiB
+        $projectTimeoutSeconds = $projectBudget.timeoutSeconds
+        $projectProcessMemoryLimitMiB = $projectBudget.processMemoryLimitMiB
+        $projectJobMemoryLimitMiB = $projectBudget.jobMemoryLimitMiB
+
         $work = Materialize-FrozenProject $project $Variant $runRoot
         $projectOutput = Join-Path $outputRoot $project.id
         New-Item -ItemType Directory -Force -Path $projectOutput | Out-Null
 
         Write-Output "[RUN ] $($project.id) $Variant oracle..."
-        $oracleRun = Invoke-Compiler $Oracle $work $Variant $TimeoutSeconds $MaxWorkingSetMiB
+        $oracleRun = Invoke-Compiler $Oracle $work $Variant $projectTimeoutSeconds $MaxWorkingSetMiB $projectProcessMemoryLimitMiB $projectJobMemoryLimitMiB
         Copy-EmittedTree $work (Join-Path $projectOutput 'oracle-out')
         if ($Variant -eq 'emit') {
             Remove-ArtifactDirectory (Join-Path $work 'out')
         }
 
         Write-Output "[RUN ] $($project.id) $Variant candidate..."
-        $candidateRun = Invoke-Compiler $Candidate $work $Variant $TimeoutSeconds $MaxWorkingSetMiB
+        $candidateRun = Invoke-Compiler $Candidate $work $Variant $projectTimeoutSeconds $MaxWorkingSetMiB $projectProcessMemoryLimitMiB $projectJobMemoryLimitMiB
         Copy-EmittedTree $work (Join-Path $projectOutput 'candidate-out')
 
         [IO.File]::WriteAllText((Join-Path $projectOutput 'oracle.stdout.txt'), $oracleRun.stdout, $utf8NoBom)
@@ -1460,6 +1587,12 @@ function Run-FrozenProjects {
             id = $project.id
             variant = $Variant
             status = if ($pass) { 'pass' } else { 'fail' }
+            resources = [ordered]@{
+                timeoutSeconds = $projectTimeoutSeconds
+                processMemoryLimitMiB = $projectProcessMemoryLimitMiB
+                jobMemoryLimitMiB = $projectJobMemoryLimitMiB
+                maxWorkingSetMiB = $MaxWorkingSetMiB
+            }
             immutableInputs = [ordered]@{
                 commit = $project.commit
                 treeDigest = $project.treeDigest
@@ -1535,6 +1668,16 @@ function Run-FrozenProjects {
         candidate = $toolIdentity.candidate
         oracle = $toolIdentity.oracle
         variant = $Variant
+        resources = [ordered]@{
+            timeoutSeconds = $TimeoutSeconds
+            longRunningTimeoutSeconds = $LongRunningTimeoutSeconds
+            timeoutWasExplicit = $timeoutWasExplicit
+            processMemoryLimitMiB = $ProcessMemoryLimitMiB
+            longRunningProcessMemoryLimitMiB = $LongRunningProcessMemoryLimitMiB
+            jobMemoryLimitMiB = $JobMemoryLimitMiB
+            longRunningJobMemoryLimitMiB = $LongRunningJobMemoryLimitMiB
+            maxWorkingSetMiB = $MaxWorkingSetMiB
+        }
         binaryUnchangedDuringRun = $binaryUnchangedDuringRun
         workDirectory = $runRoot
         projects = $results.ToArray()
