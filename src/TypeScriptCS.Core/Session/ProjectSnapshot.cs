@@ -389,12 +389,16 @@ public sealed class SnapshotFileSystem : IFileSystem
     public IEnumerable<string> EnumerateFiles(string directory)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        return _enumeratedFiles.TryGetValue(key, out var files) ? files : PhysicalFileSystem.Instance.EnumerateFiles(directory);
+        return _enumeratedFiles.TryGetValue(key, out var files)
+            ? (string[])files.Clone()
+            : PhysicalFileSystem.Instance.EnumerateFiles(directory);
     }
 
     public IEnumerable<string> EnumerateDirectories(string directory)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        return _enumeratedDirectories.TryGetValue(key, out var directories) ? directories : PhysicalFileSystem.Instance.EnumerateDirectories(directory);
+        return _enumeratedDirectories.TryGetValue(key, out var directories)
+            ? (string[])directories.Clone()
+            : PhysicalFileSystem.Instance.EnumerateDirectories(directory);
     }
 }

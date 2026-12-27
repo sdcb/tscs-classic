@@ -227,7 +227,9 @@ public sealed class OverlayFileSystem : IFileSystem
             }
         }
 
-        var prefix = fullDirectory + Path.DirectorySeparatorChar;
+        var prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
         foreach (var pair in _entries)
         {
             if (pair.Value is null || !pair.Key.StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
