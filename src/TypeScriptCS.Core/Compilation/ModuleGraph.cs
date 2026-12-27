@@ -368,7 +368,8 @@ internal sealed class ModuleGraph
                         rawSpecifier,
                         specifier,
                         literal.Span,
-                        resolution.FilePath));
+                        resolution.FilePath,
+                        mode));
                     if (queued.Add(resolution.FilePath))
                     {
                         queue.Enqueue(resolution.FilePath);

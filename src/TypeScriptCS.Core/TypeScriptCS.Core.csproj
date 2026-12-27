@@ -19,6 +19,9 @@
     <EmbeddedResource Include="Bundled/Libs/*.d.ts" LogicalName="TypeScriptCS.BundledLibs.%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="TypeScriptCS.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="../../assets/icon.png" Pack="true" PackagePath="/" Link="icon.png" />
     <None Include="../../README.md" Pack="true" PackagePath="/" Link="README.md" />
     <None Include="linqpad-samples/*.linq" Pack="true" PackagePath="linqpad-samples" />

@@ -42,6 +42,16 @@ public sealed class PhysicalFileSystem : IFileSystem
 public static class CompilationFileSystem
 {
     private static readonly AsyncLocal<AmbientState?> State = new();
+    private static readonly AsyncLocal<int> PathCasingProbeDepth = new();
+
+    internal static bool IsPathCasingProbe => PathCasingProbeDepth.Value > 0;
+
+    internal static PathCasingProbeScope BeginPathCasingProbe()
+    {
+        var previous = PathCasingProbeDepth.Value;
+        PathCasingProbeDepth.Value = previous + 1;
+        return new PathCasingProbeScope(previous);
+    }
 
     public static IFileSystem Current => State.Value?.FileSystem ?? PhysicalFileSystem.Instance;
 
@@ -110,6 +120,15 @@ public static class CompilationFileSystem
                 State.Value = _previous;
             }
         }
+    }
+
+    internal readonly struct PathCasingProbeScope : IDisposable
+    {
+        private readonly int _previous;
+
+        public PathCasingProbeScope(int previous) => _previous = previous;
+
+        public void Dispose() => PathCasingProbeDepth.Value = _previous;
     }
 
     internal sealed record AmbientState(IFileSystem FileSystem, CancellationToken CancellationToken);

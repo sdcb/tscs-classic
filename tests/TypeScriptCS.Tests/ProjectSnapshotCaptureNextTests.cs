@@ -247,6 +247,332 @@ public sealed class ProjectSnapshotCaptureNextTests
             DiagnosticSignature(await diagnostics.CompileAsync(emit: false)));
     }
 
+    [Fact]
+    public async Task DiagnosticsSnapshots_RetainShadowObservationAndFirstUpdatesAreNoOps()
+    {
+        using var workspace = Workspace.Create("diagnostics-shadow-diff");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"files":["src/main.ts"]}
+            """);
+        workspace.Write("src/main.ts", "export const value: number = 1;\n");
+        var mainPath = workspace.PathOf("src/main.ts");
+
+        var rootCaptured = ProjectSnapshot.CreateForDiagnostics(workspace.Root);
+        using var root = rootCaptured.Snapshot;
+        var noChangeCaptured = root.UpdateForDiagnostics();
+        using var noChange = noChangeCaptured.Snapshot;
+        var noChangeDiff = noChange.ComputeDiff(root);
+        Assert.True(noChangeDiff.IsNoOp);
+        Assert.Empty(noChangeDiff.Reasons);
+
+        var refreshedCaptured = await root.RefreshForDiagnosticsAsync();
+        using var refreshed = refreshedCaptured.Snapshot;
+        Assert.True(refreshed.ComputeDiff(root).IsNoOp);
+
+        var explicitCaptured = ProjectSnapshot.CreateForDiagnostics(workspace.PathOf("tsconfig.json"));
+        using var explicitRoot = explicitCaptured.Snapshot;
+        var explicitNextCaptured = explicitRoot.UpdateForDiagnostics();
+        using var explicitNext = explicitNextCaptured.Snapshot;
+        Assert.True(explicitNext.ComputeDiff(explicitRoot).IsNoOp);
+
+        var changedCaptured = root.UpdateForDiagnostics(
+            FileOverlay.Create(workspace.Root)
+                .WithFile("src/main.ts", "export const value: number = 2;\n"));
+        using var changed = changedCaptured.Snapshot;
+        var changedDiff = changed.ComputeDiff(root);
+        Assert.False(changedDiff.IsNoOp);
+        Assert.True(changedDiff.HasPathReason(SnapshotDiffReasonKind.FileContentChanged, mainPath));
+        Assert.True(root.ComputeDiff(changed).HasPathReason(SnapshotDiffReasonKind.FileContentChanged, mainPath));
+    }
+
+    [Fact]
+    public async Task AncestorDirectoryChanges_DoNotInvalidateFullOrDiagnosticsRefresh()
+    {
+        var ancestor = Path.Combine(
+            Path.GetTempPath(),
+            "tscs-capture-next-ancestor",
+            Guid.NewGuid().ToString("N"));
+        var projectRoot = Path.Combine(ancestor, "project");
+        var unrelatedSibling = Path.Combine(ancestor, "unrelated-sibling");
+        Directory.CreateDirectory(projectRoot);
+        try
+        {
+            using var workspace = Workspace.CreateAt(projectRoot);
+            workspace.Write("tsconfig.json", """
+                {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"files":["src/main.ts"]}
+                """);
+            workspace.Write("src/main.ts", "export const value: number = 1;\n");
+
+            using var fullRoot = ProjectSnapshot.Create(workspace.Root);
+            var diagnosticsCaptured = ProjectSnapshot.CreateForDiagnostics(workspace.Root);
+            using var diagnosticsRoot = diagnosticsCaptured.Snapshot;
+
+            AssertProjectScopedObservation(fullRoot);
+            AssertProjectScopedObservation(diagnosticsRoot);
+
+            using (var firstUpdate = fullRoot.Update(overlay: null))
+            {
+                AssertNoDiff(firstUpdate.ComputeDiff(fullRoot), "first full Update(null)");
+                AssertProjectScopedObservation(firstUpdate);
+            }
+
+            var firstDiagnostics = diagnosticsRoot.UpdateForDiagnostics();
+            using (var firstDiagnosticsSnapshot = firstDiagnostics.Snapshot)
+            {
+                AssertNoDiff(firstDiagnosticsSnapshot.ComputeDiff(diagnosticsRoot), "first diagnostics Update(null)");
+                AssertProjectScopedObservation(firstDiagnosticsSnapshot);
+            }
+
+            await AssertQuietRefreshAsync(fullRoot, diagnosticsRoot);
+
+            Directory.CreateDirectory(unrelatedSibling);
+            await AssertQuietRefreshAsync(fullRoot, diagnosticsRoot);
+
+            Directory.Delete(unrelatedSibling);
+            await AssertQuietRefreshAsync(fullRoot, diagnosticsRoot);
+        }
+        finally
+        {
+            DeleteDirectory(ancestor);
+        }
+    }
+
+    [Fact]
+    public async Task ProjectInternalFileAndDirectoryEnumerationChanges_StillInvalidateDiff()
+    {
+        using var workspace = Workspace.Create("project-internal-diff");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"include":["src/**/*.ts"]}
+            """);
+        workspace.Write("src/main.ts", "export const value: number = 1;\n");
+
+        using var root = ProjectSnapshot.Create(workspace.Root);
+        using var quiet = await root.RefreshAsync();
+        AssertNoDiff(quiet.ComputeDiff(root), "initial refresh");
+
+        var extraPath = workspace.PathOf("src/extra.ts");
+        workspace.Write("src/extra.ts", "export const extra: number = 2;\n");
+        using var withFile = await root.RefreshAsync();
+        var addFileDiff = withFile.ComputeDiff(root);
+        Assert.False(addFileDiff.IsNoOp, DescribeDiff(addFileDiff));
+        Assert.True(addFileDiff.HasPathReason(SnapshotDiffReasonKind.FileCreated, extraPath), DescribeDiff(addFileDiff));
+        Assert.True(addFileDiff.HasReason(SnapshotDiffReasonKind.EnumerationChanged), DescribeDiff(addFileDiff));
+
+        File.Delete(extraPath);
+        using var afterFileDelete = await withFile.RefreshAsync();
+        var deleteFileDiff = afterFileDelete.ComputeDiff(withFile);
+        Assert.True(deleteFileDiff.HasPathReason(SnapshotDiffReasonKind.FileDeleted, extraPath), DescribeDiff(deleteFileDiff));
+        Assert.True(deleteFileDiff.HasReason(SnapshotDiffReasonKind.EnumerationChanged), DescribeDiff(deleteFileDiff));
+
+        var srcDirectory = workspace.PathOf("src");
+        var emptyDirectory = workspace.PathOf("src/empty-dir");
+        Directory.CreateDirectory(emptyDirectory);
+        using var withDirectory = await afterFileDelete.RefreshAsync();
+        var addDirectoryDiff = withDirectory.ComputeDiff(afterFileDelete);
+        Assert.False(addDirectoryDiff.IsNoOp, DescribeDiff(addDirectoryDiff));
+        Assert.True(
+            addDirectoryDiff.HasPathReason(SnapshotDiffReasonKind.EnumerationChanged, srcDirectory),
+            DescribeDiff(addDirectoryDiff));
+        Assert.Empty(addDirectoryDiff.FileChanges);
+
+        Directory.Delete(emptyDirectory);
+        using var afterDirectoryDelete = await withDirectory.RefreshAsync();
+        var deleteDirectoryDiff = afterDirectoryDelete.ComputeDiff(withDirectory);
+        Assert.True(
+            deleteDirectoryDiff.HasPathReason(SnapshotDiffReasonKind.EnumerationChanged, srcDirectory),
+            DescribeDiff(deleteDirectoryDiff));
+        Assert.Empty(deleteDirectoryDiff.FileChanges);
+
+        var diagnosticsRootCaptured = ProjectSnapshot.CreateForDiagnostics(workspace.Root);
+        using var diagnosticsRoot = diagnosticsRootCaptured.Snapshot;
+        Directory.CreateDirectory(emptyDirectory);
+        var diagnosticsUpdated = await diagnosticsRoot.RefreshForDiagnosticsAsync();
+        using var diagnosticsUpdatedSnapshot = diagnosticsUpdated.Snapshot;
+        var diagnosticsDiff = diagnosticsUpdatedSnapshot.ComputeDiff(diagnosticsRoot);
+        Assert.True(
+            diagnosticsDiff.HasPathReason(SnapshotDiffReasonKind.EnumerationChanged, srcDirectory),
+            DescribeDiff(diagnosticsDiff));
+        Directory.Delete(emptyDirectory);
+    }
+
+    [Fact]
+    public async Task ProjectFileAndDirectoryCasingChanges_StillInvalidateRefreshDiff()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var workspace = Workspace.Create("casing-diff");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"files":["src/CaseFolder/File.ts"]}
+            """);
+        workspace.Write("src/CaseFolder/File.ts", "export const value: number = 1;\n");
+
+        using var root = ProjectSnapshot.Create(workspace.Root);
+        using var quiet = await root.RefreshAsync();
+        AssertNoDiff(quiet.ComputeDiff(root), "quiet casing refresh");
+
+        var oldDirectory = workspace.PathOf("src/CaseFolder");
+        var renamedDirectory = workspace.PathOf("src/casefolder");
+        var temporaryDirectory = workspace.PathOf("src/CaseFolder.case-rename");
+        Directory.Move(oldDirectory, temporaryDirectory);
+        Directory.Move(temporaryDirectory, renamedDirectory);
+
+        var oldFilePath = workspace.PathOf("src/CaseFolder/File.ts");
+        var renamedFilePath = workspace.PathOf("src/casefolder/File.ts");
+        using var afterDirectoryRename = await root.RefreshAsync();
+        var directoryDiff = afterDirectoryRename.ComputeDiff(root);
+        Assert.False(directoryDiff.IsNoOp, DescribeDiff(directoryDiff));
+        Assert.True(
+            directoryDiff.HasPathReason(SnapshotDiffReasonKind.FileContentChanged, renamedFilePath),
+            DescribeDiff(directoryDiff));
+        Assert.Contains(
+            directoryDiff.FileChanges,
+            change => string.Equals(change.Path, renamedFilePath, StringComparison.Ordinal) &&
+                string.Equals(change.Detail, "path-display-casing", StringComparison.Ordinal));
+        Assert.Contains(root.Files.Keys, path => string.Equals(path, oldFilePath, StringComparison.Ordinal));
+        Assert.Contains(afterDirectoryRename.Files.Keys, path => string.Equals(path, renamedFilePath, StringComparison.Ordinal));
+
+        var temporaryFile = workspace.PathOf("src/casefolder/File.ts.case-rename");
+        var renamedFileName = workspace.PathOf("src/casefolder/file.ts");
+        File.Move(renamedFilePath, temporaryFile);
+        File.Move(temporaryFile, renamedFileName);
+        using var afterFileRename = await afterDirectoryRename.RefreshAsync();
+        var fileDiff = afterFileRename.ComputeDiff(afterDirectoryRename);
+        Assert.False(fileDiff.IsNoOp, DescribeDiff(fileDiff));
+        Assert.True(
+            fileDiff.HasPathReason(SnapshotDiffReasonKind.FileContentChanged, renamedFileName),
+            DescribeDiff(fileDiff));
+        Assert.Contains(
+            fileDiff.FileChanges,
+            change => string.Equals(change.Path, renamedFileName, StringComparison.Ordinal) &&
+                string.Equals(change.Detail, "path-display-casing", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TypePackageDirectoryEnumerationChanges_StillInvalidateRefreshDiff()
+    {
+        using var workspace = Workspace.Create("type-root-enumeration");
+        workspace.Write("tsconfig.json", """
+            {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true,"types":["*"],"typeRoots":["node_modules/@types"]},"files":["src/main.ts"]}
+            """);
+        workspace.Write("src/main.ts", "export const value: number = 1;\n");
+        workspace.Write("node_modules/@types/base/package.json", """
+            {"name":"@types/base","version":"1.0.0","types":"index.d.ts"}
+            """);
+        workspace.Write("node_modules/@types/base/index.d.ts", "declare const baseValue: number;\n");
+
+        using var root = ProjectSnapshot.Create(workspace.Root);
+        AssertNoNotCaptured(root);
+        var typeRoots = workspace.PathOf("node_modules/@types");
+        Assert.Contains(
+            root.Observation.Queries,
+            query => query.Kind == SnapshotQueryKind.EnumerateDirectories &&
+                PathsEqual(query.Path, typeRoots));
+        using var quiet = await root.RefreshAsync();
+        AssertNoDiff(quiet.ComputeDiff(root), "quiet type-root refresh");
+
+        workspace.Write("node_modules/@types/extra/package.json", """
+            {"name":"@types/extra","version":"1.0.0","types":"index.d.ts"}
+            """);
+        workspace.Write("node_modules/@types/extra/index.d.ts", "declare const extraValue: number;\n");
+        using var added = await root.RefreshAsync();
+        var addDiff = added.ComputeDiff(root);
+        Assert.True(
+            addDiff.HasPathReason(SnapshotDiffReasonKind.EnumerationChanged, typeRoots),
+            DescribeDiff(addDiff));
+        Assert.True(
+            addDiff.HasPathReason(
+                SnapshotDiffReasonKind.FileCreated,
+                workspace.PathOf("node_modules/@types/extra/index.d.ts")),
+            DescribeDiff(addDiff));
+
+        DeleteDirectory(workspace.PathOf("node_modules/@types/extra"));
+        using var removed = await added.RefreshAsync();
+        var removeDiff = removed.ComputeDiff(added);
+        Assert.True(
+            removeDiff.HasPathReason(SnapshotDiffReasonKind.EnumerationChanged, typeRoots),
+            DescribeDiff(removeDiff));
+        Assert.True(
+            removeDiff.HasPathReason(
+                SnapshotDiffReasonKind.FileDeleted,
+                workspace.PathOf("node_modules/@types/extra/index.d.ts")),
+            DescribeDiff(removeDiff));
+    }
+
+    [Fact]
+    public async Task ProjectSymlinkTargetChanges_StillInvalidateRefreshDiff()
+    {
+        var parent = Path.Combine(
+            Path.GetTempPath(),
+            "tscs-capture-next-symlink",
+            Guid.NewGuid().ToString("N"));
+        var targetA = Path.Combine(parent, "target-a");
+        var targetB = Path.Combine(parent, "target-b");
+        var projectRoot = Path.Combine(parent, "project");
+        Directory.CreateDirectory(targetA);
+        Directory.CreateDirectory(targetB);
+        Directory.CreateDirectory(projectRoot);
+        try
+        {
+            using var workspace = Workspace.CreateAt(projectRoot);
+            workspace.Write("tsconfig.json", """
+                {"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"files":["src/main.ts"]}
+                """);
+            workspace.Write(
+                "src/main.ts",
+                "import { linked } from \"./linked/dep\";\nexport const value: number = linked;\n");
+            File.WriteAllText(
+                Path.Combine(targetA, "dep.ts"),
+                "export const linked: number = 1;\n",
+                Utf8NoBom);
+
+            var linkedDirectory = workspace.PathOf("src/linked");
+            try
+            {
+                Directory.CreateSymbolicLink(linkedDirectory, targetA);
+            }
+            catch (Exception exception) when (
+                exception is UnauthorizedAccessException or PlatformNotSupportedException or IOException)
+            {
+                return;
+            }
+
+            using var root = ProjectSnapshot.Create(workspace.Root);
+            Assert.Empty(root.CompileSnapshot(emit: false).Diagnostics);
+
+            File.WriteAllText(
+                Path.Combine(targetA, "dep.ts"),
+                "export const linked: number = 2;\n",
+                Utf8NoBom);
+            using var afterTargetEdit = await root.RefreshAsync();
+            var editDiff = afterTargetEdit.ComputeDiff(root);
+            Assert.False(editDiff.IsNoOp, DescribeDiff(editDiff));
+            Assert.Contains(
+                editDiff.FileChanges,
+                change => PathsEqual(change.Path, workspace.PathOf("src/linked/dep.ts")) ||
+                    PathsEqual(change.Path, Path.Combine(targetA, "dep.ts")));
+
+            File.WriteAllText(
+                Path.Combine(targetB, "dep.ts"),
+                "export const linked: string = \"target-b\";\n",
+                Utf8NoBom);
+            Directory.Delete(linkedDirectory);
+            Directory.CreateSymbolicLink(linkedDirectory, targetB);
+            using var afterLinkRetarget = await afterTargetEdit.RefreshAsync();
+            var retargetDiff = afterLinkRetarget.ComputeDiff(afterTargetEdit);
+            Assert.False(retargetDiff.IsNoOp, DescribeDiff(retargetDiff));
+            Assert.Contains(
+                afterLinkRetarget.CompileSnapshot(emit: false).Diagnostics,
+                static diagnostic => diagnostic.Code == 2322);
+        }
+        finally
+        {
+            DeleteDirectory(parent);
+        }
+    }
+
     private const string A1NodeNextConfig = """
         {
           "compilerOptions": {
@@ -392,6 +718,56 @@ public sealed class ProjectSnapshotCaptureNextTests
         Path.GetFullPath(right),
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
+    private static async Task AssertQuietRefreshAsync(
+        ProjectSnapshot fullRoot,
+        ProjectSnapshot diagnosticsRoot)
+    {
+        using var refreshedFull = await fullRoot.RefreshAsync();
+        AssertNoDiff(refreshedFull.ComputeDiff(fullRoot), "full Refresh");
+        AssertProjectScopedObservation(refreshedFull);
+
+        var refreshedDiagnostics = await diagnosticsRoot.RefreshForDiagnosticsAsync();
+        using var refreshedDiagnosticsSnapshot = refreshedDiagnostics.Snapshot;
+        AssertNoDiff(refreshedDiagnosticsSnapshot.ComputeDiff(diagnosticsRoot), "diagnostics Refresh");
+        Assert.Empty(refreshedDiagnostics.Result.Diagnostics);
+        AssertProjectScopedObservation(refreshedDiagnosticsSnapshot);
+    }
+
+    private static void AssertNoDiff(SnapshotDiffResult diff, string context)
+    {
+        Assert.True(diff.IsNoOp, context + ": " + DescribeDiff(diff));
+    }
+
+    private static string DescribeDiff(SnapshotDiffResult diff) =>
+        string.Join(
+            "; ",
+            diff.Reasons.Select(static reason => $"{reason.Kind}:{reason.Path}:{reason.Detail}"));
+
+    private static void AssertProjectScopedObservation(ProjectSnapshot snapshot)
+    {
+        Assert.True(snapshot.Observation.IsComplete, string.Join("; ", snapshot.Observation.IncompleteReasons));
+        Assert.NotEmpty(snapshot.Observation.Queries);
+        Assert.All(
+            snapshot.Observation.Queries,
+            query => Assert.True(
+                IsPathWithinDirectory(snapshot.ProjectDirectory, query.Path),
+                $"Observation query escaped project directory: {query.Kind}:{query.Path}"));
+    }
+
+    private static bool IsPathWithinDirectory(string directory, string path)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (string.Equals(root, fullPath, comparison))
+        {
+            return true;
+        }
+
+        var prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(prefix, comparison);
+    }
+
     private static void DeleteDirectory(string path)
     {
         if (Directory.Exists(path))
@@ -412,6 +788,12 @@ public sealed class ProjectSnapshotCaptureNextTests
         public static Workspace Create(string label)
         {
             var root = Path.Combine(Path.GetTempPath(), "tscs-capture-next-tests", label, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            return new Workspace(root);
+        }
+
+        public static Workspace CreateAt(string root)
+        {
             Directory.CreateDirectory(root);
             return new Workspace(root);
         }

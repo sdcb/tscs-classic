@@ -11,7 +11,8 @@ internal sealed record ModuleImportTypeReference(
     string RawSpecifier,
     string Specifier,
     TextSpan SpecifierSpan,
-    string ResolvedFilePath);
+    string ResolvedFilePath,
+    ModuleFormat ResolutionMode);
 
 internal enum ExportLookupStatus
 {
@@ -154,6 +155,8 @@ internal sealed class SourceModule(
         {
             var existing = _importTypeReferences[i];
             if (existing.SpecifierSpan.Start == reference.SpecifierSpan.Start &&
+                existing.SpecifierSpan.Length == reference.SpecifierSpan.Length &&
+                existing.ResolutionMode == reference.ResolutionMode &&
                 string.Equals(existing.ResolvedFilePath, reference.ResolvedFilePath, StringComparison.OrdinalIgnoreCase))
             {
                 return;

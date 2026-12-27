@@ -93,6 +93,15 @@ public sealed record CompilationWorkMetrics(
     }
 }
 
+internal readonly record struct CompilationObservedReferenceTypeEdge(
+    string OwnerPath,
+    string TypeName,
+    int SpanStart,
+    int SpanLength,
+    string ResolutionMode,
+    string? TargetPath,
+    int DiagnosticCode);
+
 public sealed partial class Compiler
 {
     private static readonly ConcurrentDictionary<string, object> EmitPathLocks =
@@ -127,7 +136,11 @@ public sealed partial class Compiler
         CompilerProject project,
         out IReadOnlyList<string> modulePaths)
     {
-        return CompileProjectForSnapshot(project, captureEmitInputs: true, out modulePaths);
+        return CompileProjectForSnapshot(
+            project,
+            captureEmitInputs: true,
+            out modulePaths,
+            graphObserver: null);
     }
 
     internal static CompilationResult CompileProjectForSnapshot(
@@ -135,13 +148,31 @@ public sealed partial class Compiler
         bool captureEmitInputs,
         out IReadOnlyList<string> modulePaths)
     {
+        return CompileProjectForSnapshot(project, captureEmitInputs, out modulePaths, graphObserver: null);
+    }
+
+    internal static CompilationResult CompileProjectForSnapshot(
+        CompilerProject project,
+        out IReadOnlyList<string> modulePaths,
+        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver)
+    {
+        return CompileProjectForSnapshot(project, captureEmitInputs: true, out modulePaths, graphObserver);
+    }
+
+    internal static CompilationResult CompileProjectForSnapshot(
+        CompilerProject project,
+        bool captureEmitInputs,
+        out IReadOnlyList<string> modulePaths,
+        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver)
+    {
         var result = CompileProjectCore(
             project,
             emit: captureEmitInputs,
             writeEmit: false,
             out _,
             out var graph,
-            queryRecorder: null);
+            queryRecorder: null,
+            graphObserver);
         modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
         return result;
     }
@@ -186,7 +217,8 @@ public sealed partial class Compiler
         bool writeEmit,
         out CompilationPhaseTimings timings,
         out ModuleGraph moduleGraph,
-        SemanticQueryRecorder? queryRecorder)
+        SemanticQueryRecorder? queryRecorder,
+        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver = null)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -232,12 +264,24 @@ public sealed partial class Compiler
             module.Diagnostics.MarkParseDiagnosticBoundary();
         }
 
-        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(graph, moduleResolver, options);
+        var referenceTypeEdges = graphObserver is null
+            ? null
+            : new List<CompilationObservedReferenceTypeEdge>();
+        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(
+            graph,
+            moduleResolver,
+            options,
+            referenceTypeEdges);
         var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         IReadOnlyList<string> referencedLibraries = options.NoLib
             ? Array.Empty<string>()
             : ModuleGraph.GetReferencedLibraries(graph.Modules);
+        graphObserver?.Invoke(
+            graph,
+            referencedLibraries,
+            (IReadOnlyList<CompilationObservedReferenceTypeEdge>?)referenceTypeEdges ??
+            Array.Empty<CompilationObservedReferenceTypeEdge>());
         var referenceLibraryDiagnostics = options.NoLib
             ? new List<PendingReferenceTypeDiagnostic>()
             : CollectReferenceLibraryDiagnostics(graph.Modules);
@@ -621,7 +665,8 @@ public sealed partial class Compiler
     private static List<PendingReferenceTypeDiagnostic> ExpandTripleSlashTypeReferences(
         ModuleGraph graph,
         ModuleResolver resolver,
-        CompilerOptions options)
+        CompilerOptions options,
+        List<CompilationObservedReferenceTypeEdge>? observedEdges = null)
     {
         var pendingDiagnostics = new List<PendingReferenceTypeDiagnostic>();
         if (options.NoResolve)
@@ -663,9 +708,25 @@ public sealed partial class Compiler
                         directive.TypeNameSpan,
                         2688,
                         DiagnosticMessages.Format(2688, directive.TypeName)));
+                    observedEdges?.Add(new CompilationObservedReferenceTypeEdge(
+                        module.FilePath,
+                        directive.TypeName,
+                        directive.TypeNameSpan.Start,
+                        directive.TypeNameSpan.Length,
+                        directive.ResolutionMode.ToString(),
+                        TargetPath: null,
+                        2688));
                     continue;
                 }
 
+                observedEdges?.Add(new CompilationObservedReferenceTypeEdge(
+                    module.FilePath,
+                    directive.TypeName,
+                    directive.TypeNameSpan.Start,
+                    directive.TypeNameSpan.Length,
+                    directive.ResolutionMode.ToString(),
+                    resolved.FilePath,
+                    0));
                 EnsureGraphModule(context, resolved.FilePath, resolver, options);
             }
         }
@@ -817,10 +878,24 @@ public sealed partial class Compiler
                 }
             }
 
+            // Import-type resolution probes each resolution mode independently. Keep every
+            // (source import, target) pair for graph/rootDir analysis, but do not repeat the
+            // same incoming-import reason when several modes resolve to the same target.
+            var seenImportTypeReferences = new HashSet<(string ResolvedPath, string RawSpecifier, int SpanStart, int SpanLength)>();
             foreach (var reference in module.ImportTypeReferences)
             {
+                var resolvedPath = PathUtilities.GetFullPath(reference.ResolvedFilePath);
+                if (!seenImportTypeReferences.Add((
+                        resolvedPath,
+                        reference.RawSpecifier,
+                        reference.SpecifierSpan.Start,
+                        reference.SpecifierSpan.Length)))
+                {
+                    continue;
+                }
+
                 moduleImports.Add((
-                    PathUtilities.GetFullPath(reference.ResolvedFilePath),
+                    resolvedPath,
                     reference.RawSpecifier,
                     reference.SpecifierSpan,
                     IsStatic: false));

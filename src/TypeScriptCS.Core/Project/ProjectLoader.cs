@@ -1101,6 +1101,11 @@ public static partial class ProjectLoader
             return fullPath;
         }
 
+        // This helper only recovers disk casing for display/path identity. Its ancestor listings
+        // are not semantic compiler inputs, so keep them out of D1 observation (recording still
+        // replays them from the snapshot base file system).
+        using var _ = CompilationFileSystem.BeginPathCasingProbe();
+
         var root = Path.GetPathRoot(fullPath);
         if (string.IsNullOrEmpty(root))
         {
