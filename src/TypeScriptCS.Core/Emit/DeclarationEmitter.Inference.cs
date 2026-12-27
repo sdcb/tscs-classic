@@ -3,6 +3,7 @@ using System.Text.Json;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
+using TypeScriptCS.Session;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
@@ -6201,7 +6202,7 @@ public sealed partial class DeclarationEmitter
         try
         {
             var fullPath = Path.GetFullPath(Path.Combine(baseDirectory, specifier));
-            return File.Exists(fullPath) ? fullPath : null;
+            return CompilationFileSystem.FileExists(fullPath) ? fullPath : null;
         }
         catch
         {
@@ -6219,7 +6220,7 @@ public sealed partial class DeclarationEmitter
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(jsonPath));
+            using var document = JsonDocument.Parse(CompilationFileSystem.ReadAllBytes(jsonPath));
             var rootType = ConvertJsonType(document.RootElement, 0);
             var properties = new List<DeclaredProperty>();
             if (document.RootElement.ValueKind == JsonValueKind.Object)

@@ -17,7 +17,7 @@ public static class SourceTextDecoder
     /// </summary>
     public static byte[] DecodeBytes(ReadOnlySpan<byte> bytes) => DecodeBytesCore(bytes, ownedBytes: null);
 
-    // Used by SourceText.FromFile after File.ReadAllBytes. Returning the owned array directly
+    // Used by SourceText.FromFile after CompilationFileSystem.ReadAllBytes. Returning the owned array directly
     // for the common non-BOM case mirrors Go's zero-copy byte-to-string conversion in ReadFile.
     internal static byte[] DecodeOwnedBytes(byte[] bytes) => DecodeBytesCore(bytes, bytes);
 

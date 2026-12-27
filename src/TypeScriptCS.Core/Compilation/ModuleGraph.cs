@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
+using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -910,7 +911,7 @@ internal sealed class ModuleGraph
                     DiagnosticMessages.Format(6054, displayPath, FormatExtensionList(supported)));
             }
 
-            return File.Exists(referencedPath)
+            return CompilationFileSystem.FileExists(referencedPath)
                 ? new ReferencePathResolution(referencedPath, 0, string.Empty)
                 : new ReferencePathResolution(null, 6053, DiagnosticMessages.Format(6053, displayPath));
         }
@@ -921,7 +922,7 @@ internal sealed class ModuleGraph
         foreach (var extension in firstGroup)
         {
             var candidate = referencedPath + extension;
-            if (File.Exists(candidate))
+            if (CompilationFileSystem.FileExists(candidate))
             {
                 return new ReferencePathResolution(candidate, 0, string.Empty);
             }

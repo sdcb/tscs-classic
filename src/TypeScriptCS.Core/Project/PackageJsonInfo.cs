@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Project;
 
@@ -58,24 +60,39 @@ internal sealed class PackageJsonLookup
         MaxDepth = 1024,
     };
 
-    private readonly ConcurrentDictionary<string, PackageJsonInfo> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _scopeTypeCache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private sealed class BoundaryCache
+    {
+        public ConcurrentDictionary<string, PackageJsonInfo> Packages { get; } = new(PathComparer);
+
+        public ConcurrentDictionary<string, string> ScopeTypes { get; } = new(PathComparer);
+    }
+
+    // ModuleResolver.Default is shared between calls, so keep package lookups scoped to the
+    // active compilation file-system boundary instead of leaking them across snapshots/overlays.
+    private readonly ConditionalWeakTable<IFileSystem, BoundaryCache> _boundaryCaches = new();
+
+    private BoundaryCache GetBoundaryCache() =>
+        _boundaryCaches.GetValue(CompilationFileSystem.Current, static _ => new BoundaryCache());
 
     public PackageJsonInfo Get(string packageDirectory)
     {
-        return GetNormalized(PathUtilities.GetFullPath(packageDirectory));
+        var cache = GetBoundaryCache();
+        return GetNormalized(PathUtilities.GetFullPath(packageDirectory), cache);
     }
 
-    private PackageJsonInfo GetNormalized(string normalizedDirectory)
+    private PackageJsonInfo GetNormalized(string normalizedDirectory, BoundaryCache cache)
     {
-        if (_cache.TryGetValue(normalizedDirectory, out var cached))
+        if (cache.Packages.TryGetValue(normalizedDirectory, out var cached))
         {
             return cached;
         }
 
         var packageJsonPath = Path.Combine(normalizedDirectory, "package.json");
         PackageJsonInfo info;
-        if (!File.Exists(packageJsonPath))
+        if (!CompilationFileSystem.FileExists(packageJsonPath))
         {
             info = new PackageJsonInfo
             {
@@ -88,7 +105,7 @@ internal sealed class PackageJsonLookup
         {
             try
             {
-                using var document = JsonDocument.Parse(File.ReadAllBytes(packageJsonPath), ParseOptions);
+                using var document = JsonDocument.Parse(CompilationFileSystem.ReadAllBytes(packageJsonPath), ParseOptions);
                 var root = document.RootElement;
                 if (root.ValueKind != JsonValueKind.Object)
                 {
@@ -98,7 +115,7 @@ internal sealed class PackageJsonLookup
                         PackageJsonPath = packageJsonPath,
                         Exists = true,
                     };
-                    return _cache.GetOrAdd(normalizedDirectory, info);
+                    return cache.Packages.GetOrAdd(normalizedDirectory, info);
                 }
 
                 info = new PackageJsonInfo
@@ -128,15 +145,21 @@ internal sealed class PackageJsonLookup
             }
         }
 
-        return _cache.GetOrAdd(normalizedDirectory, info);
+        return cache.Packages.GetOrAdd(normalizedDirectory, info);
     }
 
     public PackageJsonInfo? GetScopeForDirectory(string directory)
     {
+        var cache = GetBoundaryCache();
+        return GetScopeForDirectory(directory, cache);
+    }
+
+    private PackageJsonInfo? GetScopeForDirectory(string directory, BoundaryCache cache)
+    {
         var current = PathUtilities.GetFullPath(directory);
         while (!string.IsNullOrEmpty(current))
         {
-            var info = GetNormalized(current);
+            var info = GetNormalized(current, cache);
             if (info.Exists)
             {
                 return info;
@@ -162,13 +185,14 @@ internal sealed class PackageJsonLookup
             return null;
         }
 
-        if (_scopeTypeCache.TryGetValue(directory, out var cached))
+        var cache = GetBoundaryCache();
+        if (cache.ScopeTypes.TryGetValue(directory, out var cached))
         {
             return cached.Length == 0 ? null : cached;
         }
 
-        var packageType = GetScopeForDirectory(directory)?.Type ?? string.Empty;
-        packageType = _scopeTypeCache.GetOrAdd(directory, packageType);
+        var packageType = GetScopeForDirectory(directory, cache)?.Type ?? string.Empty;
+        packageType = cache.ScopeTypes.GetOrAdd(directory, packageType);
         return packageType.Length == 0 ? null : packageType;
     }
 

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
 using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Project;
@@ -63,7 +64,7 @@ public static partial class ProjectLoader
         byte[] sourceBytes;
         try
         {
-            sourceBytes = SourceTextDecoder.DecodeBytes(File.ReadAllBytes(fullPath));
+            sourceBytes = SourceTextDecoder.DecodeBytes(CompilationFileSystem.ReadAllBytes(fullPath));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -504,7 +505,7 @@ public static partial class ProjectLoader
         for (var directory = new DirectoryInfo(configDirectory); directory is not null; directory = directory.Parent)
         {
             var nodeModules = Path.Combine(directory.FullName, "node_modules");
-            if (!Directory.Exists(nodeModules))
+            if (!CompilationFileSystem.DirectoryExists(nodeModules))
             {
                 continue;
             }
@@ -527,20 +528,20 @@ public static partial class ProjectLoader
 
     private static string? ResolveConfigCandidate(string candidate)
     {
-        if (File.Exists(candidate))
+        if (CompilationFileSystem.FileExists(candidate))
         {
             return Path.GetFullPath(candidate);
         }
 
-        if (!candidate.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && File.Exists(candidate + ".json"))
+        if (!candidate.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && CompilationFileSystem.FileExists(candidate + ".json"))
         {
             return Path.GetFullPath(candidate + ".json");
         }
 
-        if (Directory.Exists(candidate))
+        if (CompilationFileSystem.DirectoryExists(candidate))
         {
             var tsconfig = Path.Combine(candidate, "tsconfig.json");
-            if (File.Exists(tsconfig))
+            if (CompilationFileSystem.FileExists(tsconfig))
             {
                 return Path.GetFullPath(tsconfig);
             }
@@ -638,8 +639,8 @@ public static partial class ProjectLoader
     {
         try
         {
-            return File.Exists(path)
-                ? JsonDocument.Parse(File.ReadAllBytes(path), JsonOptions)
+            return CompilationFileSystem.FileExists(path)
+                ? JsonDocument.Parse(CompilationFileSystem.ReadAllBytes(path), JsonOptions)
                 : null;
         }
         catch (Exception exception) when (
@@ -651,13 +652,13 @@ public static partial class ProjectLoader
 
     private static string? ResolveBareConfigFile(string candidate)
     {
-        if (candidate.EndsWith(".json", StringComparison.Ordinal) && File.Exists(candidate))
+        if (candidate.EndsWith(".json", StringComparison.Ordinal) && CompilationFileSystem.FileExists(candidate))
         {
             return Path.GetFullPath(candidate);
         }
 
         var withExtension = candidate + ".json";
-        return File.Exists(withExtension) ? Path.GetFullPath(withExtension) : null;
+        return CompilationFileSystem.FileExists(withExtension) ? Path.GetFullPath(withExtension) : null;
     }
 
     private static string? ReadPackageTsconfigField(JsonElement root)
@@ -691,21 +692,21 @@ public static partial class ProjectLoader
         var trimmedTarget = root is not null && targetPath.Equals(root, StringComparison.OrdinalIgnoreCase)
             ? targetPath
             : targetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (trimmedTarget.EndsWith(".json", StringComparison.Ordinal) && File.Exists(trimmedTarget))
+        if (trimmedTarget.EndsWith(".json", StringComparison.Ordinal) && CompilationFileSystem.FileExists(trimmedTarget))
         {
             return trimmedTarget;
         }
 
         var withExtension = trimmedTarget + ".json";
-        if (File.Exists(withExtension))
+        if (CompilationFileSystem.FileExists(withExtension))
         {
             return withExtension;
         }
 
-        if (Directory.Exists(trimmedTarget))
+        if (CompilationFileSystem.DirectoryExists(trimmedTarget))
         {
             var defaultConfig = Path.Combine(trimmedTarget, "tsconfig.json");
-            if (File.Exists(defaultConfig))
+            if (CompilationFileSystem.FileExists(defaultConfig))
             {
                 return defaultConfig;
             }
@@ -718,13 +719,13 @@ public static partial class ProjectLoader
     {
         try
         {
-            if (!Directory.Exists(candidateDirectory))
+            if (!CompilationFileSystem.DirectoryExists(candidateDirectory))
             {
                 return null;
             }
 
             var tsconfig = Path.Combine(candidateDirectory, "tsconfig.json");
-            return File.Exists(tsconfig) ? Path.GetFullPath(tsconfig) : null;
+            return CompilationFileSystem.FileExists(tsconfig) ? Path.GetFullPath(tsconfig) : null;
         }
         catch (Exception exception) when (
             exception is ArgumentException or NotSupportedException or PathTooLongException)
@@ -876,7 +877,7 @@ public static partial class ProjectLoader
                     return ConfigLookupResult.NotFound;
                 }
 
-                return fullPath.EndsWith(".json", StringComparison.Ordinal) && File.Exists(fullPath)
+                return fullPath.EndsWith(".json", StringComparison.Ordinal) && CompilationFileSystem.FileExists(fullPath)
                     ? ConfigLookupResult.Resolved(fullPath)
                     : ConfigLookupResult.NotFound;
             case JsonValueKind.Array:

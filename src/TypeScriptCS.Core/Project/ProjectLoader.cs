@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Project;
 
@@ -20,8 +21,8 @@ public static partial class ProjectLoader
     public static CompilerProject Load(string path, Action<CompilerOptions>? applyCommandLine)
     {
         var fullPath = Path.GetFullPath(path);
-        var configPath = Directory.Exists(fullPath) ? Path.Combine(fullPath, "tsconfig.json") : fullPath;
-        if (!File.Exists(configPath))
+        var configPath = CompilationFileSystem.DirectoryExists(fullPath) ? Path.Combine(fullPath, "tsconfig.json") : fullPath;
+        if (!CompilationFileSystem.FileExists(configPath))
         {
             throw new FileNotFoundException($"Cannot find a tsconfig file at '{configPath}'.", configPath);
         }
@@ -58,7 +59,7 @@ public static partial class ProjectLoader
                     fullFilePath = CombinePathText(projectDirectory, substituted);
                 }
 
-                if (fullFilePath.IndexOf('\0') < 0 && File.Exists(fullFilePath))
+                if (fullFilePath.IndexOf('\0') < 0 && CompilationFileSystem.FileExists(fullFilePath))
                 {
                     fullFilePath = NormalizeExistingPathCasing(fullFilePath);
                     literalFiles.Add(fullFilePath);
@@ -253,7 +254,7 @@ public static partial class ProjectLoader
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var typeRoot in typeRoots)
         {
-            if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+            if (string.IsNullOrEmpty(typeRoot) || !CompilationFileSystem.DirectoryExists(typeRoot))
             {
                 continue;
             }
@@ -261,7 +262,7 @@ public static partial class ProjectLoader
             string[] children;
             try
             {
-                children = Directory.EnumerateDirectories(typeRoot).Order(StringComparer.Ordinal).ToArray();
+                children = CompilationFileSystem.EnumerateDirectories(typeRoot).Order(StringComparer.Ordinal).ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -292,7 +293,7 @@ public static partial class ProjectLoader
     {
         foreach (var typeRoot in typeRoots)
         {
-            if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+            if (string.IsNullOrEmpty(typeRoot) || !CompilationFileSystem.DirectoryExists(typeRoot))
             {
                 continue;
             }
@@ -355,7 +356,7 @@ public static partial class ProjectLoader
             }
 
             var nodeModules = Path.Combine(directory, "node_modules");
-            if (!Directory.Exists(nodeModules))
+            if (!CompilationFileSystem.DirectoryExists(nodeModules))
             {
                 continue;
             }
@@ -389,7 +390,7 @@ public static partial class ProjectLoader
         }
 
         var atTypesDirectory = Path.Combine(nodeModulesDirectory, "@types");
-        if (!Directory.Exists(atTypesDirectory))
+        if (!CompilationFileSystem.DirectoryExists(atTypesDirectory))
         {
             return null;
         }
@@ -461,7 +462,7 @@ public static partial class ProjectLoader
             return null;
         }
 
-        if (!Directory.Exists(fullDirectory))
+        if (!CompilationFileSystem.DirectoryExists(fullDirectory))
         {
             return null;
         }
@@ -887,7 +888,7 @@ public static partial class ProjectLoader
             foreach (var implementationExtension in new[] { ".ts", ".tsx" })
             {
                 var implementation = candidate + implementationExtension;
-                if (File.Exists(implementation))
+                if (CompilationFileSystem.FileExists(implementation))
                 {
                     return Path.GetFullPath(implementation);
                 }
@@ -899,7 +900,7 @@ public static partial class ProjectLoader
                 return directDeclaration;
             }
 
-            if (!allowDirectoryIndexFallback || !Directory.Exists(candidate))
+            if (!allowDirectoryIndexFallback || !CompilationFileSystem.DirectoryExists(candidate))
             {
                 return null;
             }
@@ -908,7 +909,7 @@ public static partial class ProjectLoader
             foreach (var indexExtension in new[] { ".ts", ".tsx", ".d.ts" })
             {
                 var indexed = indexBase + indexExtension;
-                if (File.Exists(indexed))
+                if (CompilationFileSystem.FileExists(indexed))
                 {
                     return Path.GetFullPath(indexed);
                 }
@@ -923,7 +924,7 @@ public static partial class ProjectLoader
             return declaration;
         }
 
-        if (File.Exists(candidate) && IsImplementationTypeScriptFile(candidate))
+        if (CompilationFileSystem.FileExists(candidate) && IsImplementationTypeScriptFile(candidate))
         {
             return Path.GetFullPath(candidate);
         }
@@ -938,7 +939,7 @@ public static partial class ProjectLoader
                              : new[] { ".ts", ".tsx" })
             {
                 var implementation = extensionless + implementationExtension;
-                if (File.Exists(implementation))
+                if (CompilationFileSystem.FileExists(implementation))
                 {
                     return Path.GetFullPath(implementation);
                 }
@@ -969,7 +970,7 @@ public static partial class ProjectLoader
 
         if (IsDeclarationFilePath(normalized))
         {
-            return File.Exists(normalized) ? normalized : null;
+            return CompilationFileSystem.FileExists(normalized) ? normalized : null;
         }
 
         var extension = Path.GetExtension(normalized);
@@ -988,7 +989,7 @@ public static partial class ProjectLoader
             foreach (var declarationExtension in declarationExtensions)
             {
                 var declarationPath = withoutExtension + declarationExtension;
-                if (File.Exists(declarationPath))
+                if (CompilationFileSystem.FileExists(declarationPath))
                 {
                     return Path.GetFullPath(declarationPath);
                 }
@@ -1006,7 +1007,7 @@ public static partial class ProjectLoader
                     ? ".d.cts"
                     : ".d.ts";
             var declarationPath = withoutExtension + declarationExtension;
-            if (File.Exists(declarationPath))
+            if (CompilationFileSystem.FileExists(declarationPath))
             {
                 return Path.GetFullPath(declarationPath);
             }
@@ -1112,13 +1113,21 @@ public static partial class ProjectLoader
         {
             var candidate = Path.Combine(current, segment);
             string? actual = null;
-            if (Directory.Exists(candidate))
+            if (CompilationFileSystem.DirectoryExists(candidate))
             {
-                actual = Directory.EnumerateDirectories(current, segment).FirstOrDefault();
+                actual = CompilationFileSystem.EnumerateDirectories(current).FirstOrDefault(child =>
+                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
+                        segment.AsSpan(),
+                        Path.GetFileName(child.AsSpan()),
+                        ignoreCase: true));
             }
-            else if (File.Exists(candidate))
+            else if (CompilationFileSystem.FileExists(candidate))
             {
-                actual = Directory.EnumerateFiles(current, segment).FirstOrDefault();
+                actual = CompilationFileSystem.EnumerateFiles(current).FirstOrDefault(child =>
+                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
+                        segment.AsSpan(),
+                        Path.GetFileName(child.AsSpan()),
+                        ignoreCase: true));
             }
 
             current = actual ?? candidate;
@@ -1193,7 +1202,7 @@ public static partial class ProjectLoader
                     continue;
                 }
 
-                if (File.Exists(exactPath) &&
+                if (CompilationFileSystem.FileExists(exactPath) &&
                     includeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))) &&
                     !excludeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))))
                 {
@@ -1221,7 +1230,7 @@ public static partial class ProjectLoader
                 : slash == 0
                     ? "/"
                     : Directory.GetCurrentDirectory();
-            if (Directory.Exists(root))
+            if (CompilationFileSystem.DirectoryExists(root))
             {
                 searchRoots.Add(NormalizeExistingPathCasing(Path.GetFullPath(root)));
             }
@@ -1425,12 +1434,12 @@ public static partial class ProjectLoader
         while (directories.Count > 0)
         {
             var directory = directories.Pop();
-            foreach (var file in Directory.EnumerateFiles(directory))
+            foreach (var file in CompilationFileSystem.EnumerateFiles(directory))
             {
                 yield return file;
             }
 
-            foreach (var child in Directory.EnumerateDirectories(directory))
+            foreach (var child in CompilationFileSystem.EnumerateDirectories(directory))
             {
                 var name = Path.GetFileName(child);
                 var absolute = NormalizeAbsolutePattern(Path.GetFullPath(child));

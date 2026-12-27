@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Text;
 
@@ -39,7 +40,7 @@ public sealed class SourceText
         FromFile(filePath, Path.GetFullPath(filePath));
 
     internal static SourceText FromFile(string filePath, string normalizedPath) =>
-        new(normalizedPath, SourceTextDecoder.DecodeOwnedBytes(File.ReadAllBytes(filePath)));
+        new(normalizedPath, SourceTextDecoder.DecodeOwnedBytes(CompilationFileSystem.ReadAllBytes(filePath)));
 
     /// <summary>
     /// Encodes a caller-provided host string directly as UTF-8. This does not apply the VFS

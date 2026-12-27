@@ -1,4 +1,5 @@
 using System.Text.Json;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Project;
 
@@ -65,11 +66,11 @@ public static class ModuleFormatHelpers
         while (!string.IsNullOrEmpty(directory))
         {
             var packageJsonPath = Path.Combine(directory, "package.json");
-            if (File.Exists(packageJsonPath))
+            if (CompilationFileSystem.FileExists(packageJsonPath))
             {
                 try
                 {
-                    using var document = JsonDocument.Parse(File.ReadAllBytes(packageJsonPath), PackageJsonOptions);
+                    using var document = JsonDocument.Parse(CompilationFileSystem.ReadAllBytes(packageJsonPath), PackageJsonOptions);
                     var root = document.RootElement;
                     return root.ValueKind == JsonValueKind.Object &&
                            root.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String

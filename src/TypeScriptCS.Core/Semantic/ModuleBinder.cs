@@ -6,6 +6,7 @@ using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
+using TypeScriptCS.Session;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -2567,7 +2568,7 @@ internal sealed partial class ModuleBinder
         try
         {
             using var document = JsonDocument.Parse(
-                SourceTextDecoder.DecodeBytes(File.ReadAllBytes(_module.FilePath)),
+                SourceTextDecoder.DecodeBytes(CompilationFileSystem.ReadAllBytes(_module.FilePath)),
                 new JsonDocumentOptions
                 {
                     AllowTrailingCommas = true,
@@ -3741,7 +3742,7 @@ internal sealed partial class ModuleBinder
         ];
         foreach (var (inputExtension, outputExtension) in candidates)
         {
-            if (File.Exists(basePath + inputExtension))
+            if (CompilationFileSystem.FileExists(basePath + inputExtension))
             {
                 return specifier + outputExtension;
             }

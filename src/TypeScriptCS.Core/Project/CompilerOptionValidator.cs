@@ -1,5 +1,6 @@
 using System.Text;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
 using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Project;
@@ -406,11 +407,11 @@ public static class CompilerOptionValidator
             FilePath = !string.IsNullOrEmpty(project.ConfigPath)
                 ? project.ConfigPath
                 : string.Empty;
-            if (!string.IsNullOrEmpty(project.ConfigPath) && File.Exists(project.ConfigPath))
+            if (!string.IsNullOrEmpty(project.ConfigPath) && CompilationFileSystem.FileExists(project.ConfigPath))
             {
                 try
                 {
-                    _bytes = File.ReadAllBytes(project.ConfigPath);
+                    _bytes = CompilationFileSystem.ReadAllBytes(project.ConfigPath);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {

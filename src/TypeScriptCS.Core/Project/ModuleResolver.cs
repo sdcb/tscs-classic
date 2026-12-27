@@ -1,4 +1,5 @@
 using System.Text.Json;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Project;
 
@@ -551,7 +552,7 @@ public sealed class ModuleResolver
         {
             foreach (var typeRoot in GetEffectiveTypeRoots(containingDirectory))
             {
-                if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+                if (string.IsNullOrEmpty(typeRoot) || !CompilationFileSystem.DirectoryExists(typeRoot))
                 {
                     continue;
                 }
@@ -638,7 +639,7 @@ public sealed class ModuleResolver
         {
             foreach (var typeRoot in Options.TypeRoots)
             {
-                if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+                if (string.IsNullOrEmpty(typeRoot) || !CompilationFileSystem.DirectoryExists(typeRoot))
                 {
                     continue;
                 }
@@ -814,7 +815,7 @@ public sealed class ModuleResolver
                 if (!string.Equals(Path.GetFileName(directory), "node_modules", PathComparison))
                 {
                     var nodeModulesDirectory = Path.Combine(directory, "node_modules");
-                    if (Directory.Exists(nodeModulesDirectory))
+                    if (CompilationFileSystem.DirectoryExists(nodeModulesDirectory))
                     {
                         var packageResult = LoadPackageFromNodeModulesDirectory(
                             nodeModulesDirectory,
@@ -827,7 +828,7 @@ public sealed class ModuleResolver
                         }
 
                         var atTypesDirectory = Path.Combine(nodeModulesDirectory, "@types");
-                        if (Directory.Exists(atTypesDirectory))
+                        if (CompilationFileSystem.DirectoryExists(atTypesDirectory))
                         {
                             var mangledName = MangleScopedPackageName(moduleName);
                             if (TrySplitPackageName(mangledName, out var mangledPackageName, out var mangledRest))
@@ -1371,7 +1372,7 @@ public sealed class ModuleResolver
                 foreach (var inputExtension in inputExtensions)
                 {
                     var possibleInput = extensionless + inputExtension;
-                    if (!File.Exists(possibleInput))
+                    if (!CompilationFileSystem.FileExists(possibleInput))
                     {
                         continue;
                     }
@@ -1392,7 +1393,7 @@ public sealed class ModuleResolver
             if (!HasTrailingDirectorySeparator(candidate))
             {
                 var parent = Path.GetDirectoryName(candidate);
-                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                if (!string.IsNullOrEmpty(parent) && CompilationFileSystem.DirectoryExists(parent))
                 {
                     var fromFile = LoadModuleFromFile(candidate, esmMode);
                     if (!fromFile.ContinueSearching)
@@ -1402,7 +1403,7 @@ public sealed class ModuleResolver
                 }
             }
 
-            if (!Directory.Exists(candidate))
+            if (!CompilationFileSystem.DirectoryExists(candidate))
             {
                 return ResolveResult.Continue;
             }
@@ -1474,7 +1475,7 @@ public sealed class ModuleResolver
                 return ResolveResult.Continue;
             }
 
-            if (!Directory.Exists(candidateDirectory))
+            if (!CompilationFileSystem.DirectoryExists(candidateDirectory))
             {
                 return ResolveResult.Continue;
             }
@@ -1508,7 +1509,7 @@ public sealed class ModuleResolver
         {
             if (IsImplementationTypeScriptExtension(candidate))
             {
-                if (!declarationOnly && File.Exists(candidate))
+                if (!declarationOnly && CompilationFileSystem.FileExists(candidate))
                 {
                     return ResolveResult.Found(CreateResolvedModule(candidate, mappedFromJavaScript: false, isJson: false));
                 }
@@ -1518,7 +1519,7 @@ public sealed class ModuleResolver
 
             if (IsDeclarationFileName(candidate))
             {
-                return File.Exists(candidate)
+                return CompilationFileSystem.FileExists(candidate)
                     ? ResolveResult.Found(CreateResolvedModule(candidate, mappedFromJavaScript: false, isJson: false))
                     : ResolveResult.Continue;
             }
@@ -1589,7 +1590,7 @@ public sealed class ModuleResolver
             bool declarationOnly = false)
         {
             var directory = Path.GetDirectoryName(extensionless);
-            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+            if (!string.IsNullOrEmpty(directory) && !CompilationFileSystem.DirectoryExists(directory))
             {
                 return ResolveResult.Continue;
             }
@@ -1634,7 +1635,7 @@ public sealed class ModuleResolver
                 foreach (var suffix in moduleSuffixes)
                 {
                     var path = extensionless + suffix + candidateExtension;
-                    if (!File.Exists(path))
+                    if (!CompilationFileSystem.FileExists(path))
                     {
                         continue;
                     }
@@ -1652,7 +1653,7 @@ public sealed class ModuleResolver
 
         private ResolvedModule? TryResolveFile(string path, bool mappedFromJavaScript, bool isJson)
         {
-            if (!File.Exists(path))
+            if (!CompilationFileSystem.FileExists(path))
             {
                 return null;
             }
