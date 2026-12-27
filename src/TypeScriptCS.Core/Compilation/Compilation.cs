@@ -115,12 +115,26 @@ public sealed partial class Compiler
 
     public static CompilationResult CompileProject(CompilerProject project, bool emit = true)
     {
-        return CompileProject(project, emit, out _);
+        return CompileProject(project, emit, writeEmit: true, out _);
+    }
+
+    internal static CompilationResult CompileProject(CompilerProject project, bool emit, bool writeEmit)
+    {
+        return CompileProject(project, emit, writeEmit, out _);
     }
 
     public static CompilationResult CompileProject(
         CompilerProject project,
         bool emit,
+        out CompilationPhaseTimings timings)
+    {
+        return CompileProject(project, emit, writeEmit: true, out timings);
+    }
+
+    private static CompilationResult CompileProject(
+        CompilerProject project,
+        bool emit,
+        bool writeEmit,
         out CompilationPhaseTimings timings)
     {
         var totalStarted = Stopwatch.GetTimestamp();
@@ -503,7 +517,7 @@ public sealed partial class Compiler
             }
             else
             {
-                emitSkipped = EmitFiles(project, files, emitted, allProjectDiagnostics);
+                emitSkipped = EmitFiles(project, files, emitted, allProjectDiagnostics, writeEmit);
             }
         }
         var emitElapsed = Stopwatch.GetElapsedTime(phaseStarted);
@@ -1741,7 +1755,8 @@ public sealed partial class Compiler
         CompilerProject project,
         IReadOnlyList<FileCompilation> files,
         List<string> emitted,
-        List<Diagnostic> projectDiagnostics)
+        List<Diagnostic> projectDiagnostics,
+        bool writeEmit)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var projectFileIndex = DeclarationEmitter.BuildProjectFileIndex(files.Select(static file => file.Syntax));
@@ -1788,17 +1803,20 @@ public sealed partial class Compiler
                 }
             }
 
-            var hadNoEmitWriteError = false;
-            foreach (var result in results)
+            if (writeEmit)
             {
-                hadNoEmitWriteError |= WriteFileEmit(
-                    result,
-                    emitted,
-                    utf8,
-                    blockedOutputPaths,
-                    project.Options.EmitBOM,
-                    outputDirectories,
-                    projectDiagnostics);
+                var hadNoEmitWriteError = false;
+                foreach (var result in results)
+                {
+                    hadNoEmitWriteError |= WriteFileEmit(
+                        result,
+                        emitted,
+                        utf8,
+                        blockedOutputPaths,
+                        project.Options.EmitBOM,
+                        outputDirectories,
+                        projectDiagnostics);
+                }
             }
 
             return false;
@@ -1821,14 +1839,18 @@ public sealed partial class Compiler
                     moduleResolver,
                     javaScriptOptionsCache,
                     outputDirectories);
-                hadWriteError |= WriteFileEmit(
-                    result,
-                    emitted,
-                    utf8,
-                    blockedOutputPaths,
-                    project.Options.EmitBOM,
-                    outputDirectories,
-                    projectDiagnostics);
+                if (writeEmit)
+                {
+                    hadWriteError |= WriteFileEmit(
+                        result,
+                        emitted,
+                        utf8,
+                        blockedOutputPaths,
+                        project.Options.EmitBOM,
+                        outputDirectories,
+                        projectDiagnostics);
+                }
+
                 emitSkipped |= result.Skipped;
             }
 
@@ -1849,7 +1871,8 @@ public sealed partial class Compiler
             emitted,
             emitSkipped,
             blockedOutputPaths,
-            projectDiagnostics);
+            projectDiagnostics,
+            writeEmit);
     }
 
     private static FileEmitResult[] GenerateFileEmitResultsForNoEmitOnError(
@@ -1930,7 +1953,8 @@ public sealed partial class Compiler
         List<string> emitted,
         bool emitSkipped,
         IReadOnlySet<string> blockedOutputPaths,
-        List<Diagnostic> projectDiagnostics)
+        List<Diagnostic> projectDiagnostics,
+        bool writeEmit)
     {
         // Output path uniqueness was checked above. Generate a bounded batch in parallel,
         // then write it in source order on this thread to avoid concurrent directory
@@ -1963,16 +1987,20 @@ public sealed partial class Compiler
             for (var offset = 0; offset < batchCount; offset++)
             {
                 var result = batchResults[offset];
-                var paths = new List<string>(result.Artifacts.Count);
-                hadWriteError |= WriteFileEmit(
-                    result,
-                    paths,
-                    utf8,
-                    blockedOutputPaths,
-                    project.Options.EmitBOM,
-                    outputDirectories,
-                    projectDiagnostics);
-                emitted.AddRange(paths);
+                if (writeEmit)
+                {
+                    var paths = new List<string>(result.Artifacts.Count);
+                    hadWriteError |= WriteFileEmit(
+                        result,
+                        paths,
+                        utf8,
+                        blockedOutputPaths,
+                        project.Options.EmitBOM,
+                        outputDirectories,
+                        projectDiagnostics);
+                    emitted.AddRange(paths);
+                }
+
                 emitSkipped |= result.Skipped;
             }
         }

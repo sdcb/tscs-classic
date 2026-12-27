@@ -225,7 +225,9 @@ public sealed class ProjectSnapshot : IDisposable
             var project = ProjectLoader.Load(ProjectPath);
             var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
             _ = CompilerOptionValidator.Validate(project);
-            _ = Compiler.CompileProject(project, emit: false);
+            // Preflight emit while recording so declaration-only and emit-only file-system
+            // probes enter the snapshot; dry-run mode skips all output directory/file writes.
+            _ = Compiler.CompileProject(project, emit: true, writeEmit: false);
             cancellationToken.ThrowIfCancellationRequested();
 
             var baseFileSystem = recording.CreateSnapshot(_baseFileSystem);
@@ -354,7 +356,9 @@ public sealed class ProjectSnapshot : IDisposable
             var project = ProjectLoader.Load(projectPath);
             var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
             _ = CompilerOptionValidator.Validate(project);
-            _ = Compiler.CompileProject(project, emit: false);
+            // Preflight emit while recording so declaration-only and emit-only file-system
+            // probes enter the snapshot; dry-run mode skips all output directory/file writes.
+            _ = Compiler.CompileProject(project, emit: true, writeEmit: false);
             cancellationToken.ThrowIfCancellationRequested();
             var baseFileSystem = recording.CreateSnapshot();
             var effective = new OverlayFileSystem(baseFileSystem, resolved);
