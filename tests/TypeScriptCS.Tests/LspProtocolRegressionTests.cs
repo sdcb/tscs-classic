@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -162,6 +163,321 @@ public sealed class LspProtocolRegressionTests
         }
     }
 
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 0)]
+    public void RunAsyncClearsRetainedHostStateAndReleasesStoppedSessionAndDocumentReferences(
+        bool gracefulExit,
+        int expectedExitCode)
+    {
+        var observation = RunRetainedHostScenario(gracefulExit);
+
+        Assert.Equal(expectedExitCode, observation.ExitCode);
+        Assert.True(observation.DiagnosticNotifications > 0, "Expected compiled-project diagnostics before shutdown.");
+        Assert.Equal(1, observation.QueryResponses);
+        Assert.Equal(gracefulExit ? 1 : 0, observation.ShutdownResponses);
+        AssertRetainedStateIsCleared(
+            observation.RetainedServer,
+            gracefulExit ? "ShutdownRequested" : "Initialized");
+
+        var references = new[]
+        {
+            observation.Session,
+            observation.Worker,
+            observation.Document,
+            observation.DocumentText,
+            observation.DocumentUri,
+        };
+        Assert.True(CollectAll(references), FailureMessage(references));
+        GC.KeepAlive(observation.RetainedServer);
+    }
+
+    [Fact]
+    public void RunAsyncClearsPendingQueryStateAndSuppressesLateResponseAfterReturn()
+    {
+        var observation = RunPendingQueryScenario();
+
+        Assert.True(observation.StateWasPopulated, "Expected the pending query and document state before shutdown.");
+        Assert.Equal(1, observation.ExitCode);
+        Assert.Equal(0, observation.LateResponses);
+        AssertRetainedStateIsCleared(observation.RetainedServer, "Initialized");
+
+        var references = new[]
+        {
+            observation.Session,
+            observation.Document,
+            observation.DocumentText,
+            observation.DocumentUri,
+            observation.QueryState,
+            observation.QueryCancellation,
+            observation.QueryTask,
+        };
+        Assert.True(CollectAll(references), FailureMessage(references));
+        GC.KeepAlive(observation.RetainedServer);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static RetentionObservation RunRetainedHostScenario(bool gracefulExit)
+    {
+        using var project = new TemporaryLspProject();
+        var documentText = $"export const value = 1;\nvalue; // {Guid.NewGuid():N}\n";
+        var input = new BlockingInputStream(BuildFrames(project, documentText)
+            .SelectMany(static frame => frame)
+            .ToArray());
+        var output = new RecordingOutput();
+        var server = new LspServer(new JsonRpcTransport(input, output));
+        var runTask = server.RunAsync();
+        try
+        {
+            WaitUntil(
+                () => output.CountResponseFrames(2) > 0,
+                TimeSpan.FromSeconds(30),
+                runTask);
+
+            var captured = CaptureRetainedEntries(server);
+            if (gracefulExit)
+            {
+                input.Append(BuildShutdownAndExitFrames()
+                    .SelectMany(static frame => frame)
+                    .ToArray());
+            }
+            else
+            {
+                input.ReleaseEof();
+            }
+
+            var exitCode = runTask.GetAwaiter().GetResult();
+            return new RetentionObservation(
+                server,
+                exitCode,
+                captured.Session,
+                captured.Worker,
+                captured.Document,
+                captured.DocumentText,
+                captured.DocumentUri,
+                output.CountMethodFrames("textDocument/publishDiagnostics"),
+                output.CountResponseFrames(2),
+                output.CountResponseFrames(100));
+        }
+        finally
+        {
+            if (!runTask.IsCompleted)
+            {
+                input.ReleaseEof();
+                try
+                {
+                    runTask.Wait(TimeSpan.FromSeconds(10));
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static PendingQueryObservation RunPendingQueryScenario()
+    {
+        using var project = new TemporaryLspProject();
+        var documentText = $"export const value = 1;\nvalue; // {Guid.NewGuid():N}\n";
+        var sourceUri = new Uri(project.SourcePath).AbsoluteUri;
+        var projectPath = Path.Combine(project.Root, "tsconfig.json");
+        var input = new BlockingInputStream([]);
+        var output = new RecordingOutput();
+        var server = new LspServer(new JsonRpcTransport(input, output));
+        var serverType = typeof(LspServer);
+        var compileGate = (SemaphoreSlim)GetField(serverType, "_compileGate").GetValue(server)!;
+        var session = new ProjectSession(
+            projectPath,
+            compileGate,
+            static (_, _, _, _) => { },
+            static (_, _, _) => { },
+            static _ => { });
+        var cancellation = new CancellationTokenSource();
+        var cancellationDisposed = false;
+
+        try
+        {
+            var lifecycleField = GetField(serverType, "_lifecycleState");
+            lifecycleField.SetValue(server, Enum.Parse(lifecycleField.FieldType, "Initialized"));
+
+            var openDocumentType = serverType.GetNestedType("OpenDocument", BindingFlags.NonPublic)
+                ?? throw new MissingMemberException(nameof(LspServer), "OpenDocument");
+            var openDocument = Activator.CreateInstance(openDocumentType, nonPublic: true)
+                ?? throw new MissingMethodException(openDocumentType.FullName, ".ctor");
+            SetProperty(openDocumentType, openDocument, "FilePath", project.SourcePath);
+            SetProperty(openDocumentType, openDocument, "Uri", sourceUri);
+            SetProperty(openDocumentType, openDocument, "Version", 1);
+            SetProperty(openDocumentType, openDocument, "Text", documentText);
+            SetProperty(openDocumentType, openDocument, "Session", session);
+
+            var documents = (IDictionary)GetField(serverType, "_documents").GetValue(server)!;
+            documents.Add(project.SourcePath, openDocument);
+            var documentUris = (IDictionary)GetField(serverType, "_documentUris").GetValue(server)!;
+            documentUris.Add(project.SourcePath, sourceUri);
+            var activeSessions = (IDictionary)GetField(serverType, "_activeSessions").GetValue(server)!;
+            activeSessions.Add(session.ProjectPath, session);
+            var allSessions = (IList)GetField(serverType, "_allSessions").GetValue(server)!;
+            allSessions.Add(session);
+            var workspaceRoots = (IList)GetField(serverType, "_workspaceRoots").GetValue(server)!;
+            workspaceRoots.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(project.Root)));
+
+            var stateType = serverType.GetNestedType("QueryRequestState", BindingFlags.NonPublic)
+                ?? throw new MissingMemberException(nameof(LspServer), "QueryRequestState");
+            var queryState = Activator.CreateInstance(stateType, nonPublic: true)
+                ?? throw new MissingMethodException(stateType.FullName, ".ctor");
+            SetProperty(stateType, queryState, "Kind", Enum.Parse(GetProperty(stateType, "Kind").PropertyType, "Hover"));
+            SetProperty(stateType, queryState, "FilePath", project.SourcePath);
+            SetProperty(stateType, queryState, "Cancellation", cancellation);
+            var pendingTask = Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token);
+            SetProperty(stateType, queryState, "Task", pendingTask);
+            var queryRequests = (IDictionary)GetField(serverType, "_queryRequests").GetValue(server)!;
+            queryRequests.Add("90001", queryState);
+
+            var stateWasPopulated = queryRequests.Count == 1 &&
+                                    documents.Count == 1 &&
+                                    activeSessions.Count == 1 &&
+                                    allSessions.Count == 1 &&
+                                    documentUris.Count == 1 &&
+                                    workspaceRoots.Count == 1;
+
+            input.ReleaseEof();
+            var exitCode = server.RunAsync().GetAwaiter().GetResult();
+
+            var sendQueryResponse = GetMethod(serverType, "SendQueryResponse");
+            sendQueryResponse.Invoke(server, ["90001", queryState, JsonValue.Create(90001), null, false]);
+            cancellation.Dispose();
+            cancellationDisposed = true;
+
+            return new PendingQueryObservation(
+                server,
+                exitCode,
+                stateWasPopulated,
+                new WeakReference(session),
+                new WeakReference(openDocument),
+                new WeakReference(documentText),
+                new WeakReference(sourceUri),
+                new WeakReference(queryState),
+                new WeakReference(cancellation),
+                new WeakReference(pendingTask),
+                output.CountResponseFrames(90001));
+        }
+        finally
+        {
+            if (!cancellationDisposed)
+            {
+                cancellation.Dispose();
+            }
+
+            try
+            {
+                session.Stop();
+                session.Completion.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CapturedRetention CaptureRetainedEntries(LspServer server)
+    {
+        var serverType = typeof(LspServer);
+        var allSessions = (IList)GetField(serverType, "_allSessions").GetValue(server)!;
+        var activeSessions = (IDictionary)GetField(serverType, "_activeSessions").GetValue(server)!;
+        var documents = (IDictionary)GetField(serverType, "_documents").GetValue(server)!;
+        var documentUris = (IDictionary)GetField(serverType, "_documentUris").GetValue(server)!;
+        var workspaceRoots = (IList)GetField(serverType, "_workspaceRoots").GetValue(server)!;
+        if (allSessions.Count != 1 ||
+            activeSessions.Count != 1 ||
+            documents.Count != 1 ||
+            documentUris.Count != 1 ||
+            workspaceRoots.Count != 1)
+        {
+            throw new InvalidOperationException("Expected one active session, document, URI, and workspace root before shutdown.");
+        }
+
+        var document = documents.Values.Cast<object>().Single();
+        var documentType = document.GetType();
+        var session = (ProjectSession)GetProperty(documentType, "Session").GetValue(document)!;
+        if (!ReferenceEquals(session, allSessions[0]) ||
+            !ReferenceEquals(session, activeSessions.Values.Cast<object>().Single()))
+        {
+            throw new InvalidOperationException("Expected retained session tables to reference the document session.");
+        }
+
+        return new CapturedRetention(
+            new WeakReference(session),
+            new WeakReference(session.Completion),
+            new WeakReference(document),
+            new WeakReference((string)GetProperty(documentType, "Text").GetValue(document)!),
+            new WeakReference((string)GetProperty(documentType, "Uri").GetValue(document)!));
+    }
+
+    private static void AssertRetainedStateIsCleared(LspServer server, string expectedLifecycle)
+    {
+        var serverType = typeof(LspServer);
+        foreach (var fieldName in new[]
+                 {
+                     "_allSessions",
+                     "_activeSessions",
+                     "_documents",
+                     "_documentUris",
+                     "_queryRequests",
+                     "_workspaceRoots",
+                 })
+        {
+            var collection = (ICollection)GetField(serverType, fieldName).GetValue(server)!;
+            Assert.True(collection.Count == 0, $"Expected {fieldName} to be empty after RunAsync returned.");
+        }
+
+        Assert.True((bool)GetField(serverType, "_closing").GetValue(server)!);
+        Assert.Equal(
+            expectedLifecycle,
+            GetField(serverType, "_lifecycleState").GetValue(server)?.ToString());
+    }
+
+    private static void WaitUntil(Func<bool> condition, TimeSpan timeout, Task runTask)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (runTask.IsCompleted)
+            {
+                runTask.GetAwaiter().GetResult();
+                throw new InvalidOperationException("LSP server exited before producing the expected query response.");
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Timed out waiting for the LSP server query response.");
+            }
+
+            Thread.Sleep(10);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool CollectAll(WeakReference[] references)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (references.All(static reference => !reference.IsAlive))
+            {
+                return true;
+            }
+        }
+
+        return references.All(static reference => !reference.IsAlive);
+    }
+
+    private static string FailureMessage(WeakReference[] references) =>
+        string.Join(",", references.Select(static (reference, index) => $"{index}:{reference.IsAlive}"));
+
     private static FieldInfo GetField(Type type, string name) =>
         type.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
         ?? throw new MissingFieldException(type.FullName, name);
@@ -177,7 +493,10 @@ public sealed class LspProtocolRegressionTests
     private static void SetProperty(Type type, object instance, string name, object? value) =>
         GetProperty(type, name).SetValue(instance, value);
 
-    private static IEnumerable<byte[]> BuildFrames(TemporaryLspProject project)
+    private static IEnumerable<byte[]> BuildFrames(TemporaryLspProject project) =>
+        BuildFrames(project, project.Source);
+
+    private static IEnumerable<byte[]> BuildFrames(TemporaryLspProject project, string documentText)
     {
         var sourceUri = new Uri(project.SourcePath).AbsoluteUri;
         var messages = new[]
@@ -206,7 +525,7 @@ public sealed class LspProtocolRegressionTests
                         uri = sourceUri,
                         languageId = "typescript",
                         version = 1,
-                        text = project.Source,
+                        text = documentText,
                     },
                 },
             }),
@@ -220,6 +539,26 @@ public sealed class LspProtocolRegressionTests
                     textDocument = new { uri = sourceUri },
                     position = new { line = 0, character = 15 },
                 },
+            }),
+        };
+
+        return messages.Select(Frame);
+    }
+
+    private static IEnumerable<byte[]> BuildShutdownAndExitFrames()
+    {
+        var messages = new[]
+        {
+            JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 100,
+                method = "shutdown",
+            }),
+            JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                method = "exit",
             }),
         };
 
@@ -275,12 +614,45 @@ public sealed class LspProtocolRegressionTests
         }
     }
 
-    private sealed class BlockingInputStream(byte[] initialBytes) : Stream
+    private sealed class BlockingInputStream : Stream
     {
-        private readonly TaskCompletionSource _eof = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly object _gate = new();
+        private readonly Queue<byte[]> _chunks = new();
+        private TaskCompletionSource _available = CreateSignal();
         private int _offset;
+        private bool _eof;
 
-        public void ReleaseEof() => _eof.TrySetResult();
+        public BlockingInputStream(byte[] initialBytes)
+        {
+            if (initialBytes.Length > 0)
+            {
+                _chunks.Enqueue(initialBytes);
+                _available.TrySetResult();
+            }
+        }
+
+        public void Append(byte[] bytes)
+        {
+            if (bytes.Length == 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                _chunks.Enqueue(bytes);
+                _available.TrySetResult();
+            }
+        }
+
+        public void ReleaseEof()
+        {
+            lock (_gate)
+            {
+                _eof = true;
+                _available.TrySetResult();
+            }
+        }
 
         public override bool CanRead => true;
         public override bool CanSeek => false;
@@ -296,16 +668,49 @@ public sealed class LspProtocolRegressionTests
             Memory<byte> buffer,
             CancellationToken cancellationToken = default)
         {
-            if (_offset < initialBytes.Length)
+            while (true)
             {
-                var take = Math.Min(initialBytes.Length - _offset, buffer.Length);
-                initialBytes.AsMemory(_offset, take).CopyTo(buffer);
-                _offset += take;
-                return take;
-            }
+                Task wait;
+                lock (_gate)
+                {
+                    if (_chunks.Count > 0)
+                    {
+                        var chunk = _chunks.Peek();
+                        var remaining = chunk.Length - _offset;
+                        if (remaining > 0)
+                        {
+                            var take = Math.Min(remaining, buffer.Length);
+                            chunk.AsSpan(_offset, take).CopyTo(buffer.Span);
+                            _offset += take;
+                            if (_offset == chunk.Length)
+                            {
+                                _chunks.Dequeue();
+                                _offset = 0;
+                            }
 
-            await _eof.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return 0;
+                            return take;
+                        }
+
+                        _chunks.Dequeue();
+                        _offset = 0;
+                        continue;
+                    }
+
+                    if (_eof)
+                    {
+                        return 0;
+                    }
+
+                    if (_available.Task.IsCompleted)
+                    {
+                        _available = CreateSignal();
+                    }
+
+                    wait = _available.Task;
+                }
+
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         public override int Read(byte[] buffer, int offset, int count) =>
@@ -320,6 +725,9 @@ public sealed class LspProtocolRegressionTests
         public override void SetLength(long value) => throw new NotSupportedException();
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private static TaskCompletionSource CreateSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class ThrowOnQueryOutput : Stream
@@ -388,6 +796,17 @@ public sealed class LspProtocolRegressionTests
             }
         }
 
+        public int CountMethodFrames(string method)
+        {
+            lock (_gate)
+            {
+                return _messages.Count(message =>
+                    message["method"] is JsonValue methodNode &&
+                    methodNode.TryGetValue<string>(out var value) &&
+                    value == method);
+            }
+        }
+
         public override bool CanRead => false;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
@@ -423,4 +842,36 @@ public sealed class LspProtocolRegressionTests
 
         public override void SetLength(long value) => throw new NotSupportedException();
     }
+
+    private sealed record CapturedRetention(
+        WeakReference Session,
+        WeakReference Worker,
+        WeakReference Document,
+        WeakReference DocumentText,
+        WeakReference DocumentUri);
+
+    private sealed record RetentionObservation(
+        LspServer RetainedServer,
+        int ExitCode,
+        WeakReference Session,
+        WeakReference Worker,
+        WeakReference Document,
+        WeakReference DocumentText,
+        WeakReference DocumentUri,
+        int DiagnosticNotifications,
+        int QueryResponses,
+        int ShutdownResponses);
+
+    private sealed record PendingQueryObservation(
+        LspServer RetainedServer,
+        int ExitCode,
+        bool StateWasPopulated,
+        WeakReference Session,
+        WeakReference Document,
+        WeakReference DocumentText,
+        WeakReference DocumentUri,
+        WeakReference QueryState,
+        WeakReference QueryCancellation,
+        WeakReference QueryTask,
+        int LateResponses);
 }

@@ -20,7 +20,7 @@ internal sealed class LspServer
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
     private readonly Dictionary<string, ProjectSession> _activeSessions = new(PathComparer);
-    private readonly Dictionary<string, string> _documentUris = new(PathComparer);
+    private Dictionary<string, string> _documentUris = new(PathComparer);
     private readonly List<ProjectSession> _allSessions = [];
     private readonly List<string> _workspaceRoots = [];
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
@@ -53,29 +53,36 @@ internal sealed class LspServer
         }
         finally
         {
-            Task[] queryTasks;
-            lock (_queryGate)
+            try
             {
-                _closing = true;
-                CancelAllQueryRequestsLocked();
-                queryTasks = _queryRequests.Values
-                    .Select(static state => state.Task)
-                    .Where(static task => task is not null)
-                    .Select(static task => task!)
+                Task[] queryTasks;
+                lock (_queryGate)
+                {
+                    _closing = true;
+                    CancelAllQueryRequestsLocked();
+                    queryTasks = _queryRequests.Values
+                        .Select(static state => state.Task)
+                        .Where(static task => task is not null)
+                        .Select(static task => task!)
+                        .ToArray();
+                }
+
+                CancelAllSessions();
+                var workers = _allSessions.Select(static session => session.Completion)
+                    .Concat(queryTasks)
                     .ToArray();
-            }
+                if (workers.Length > 0)
+                {
+                    var allWorkers = Task.WhenAll(workers);
+                    await Task.WhenAny(allWorkers, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                }
 
-            CancelAllSessions();
-            var workers = _allSessions.Select(static session => session.Completion)
-                .Concat(queryTasks)
-                .ToArray();
-            if (workers.Length > 0)
+                _transport.Flush();
+            }
+            finally
             {
-                var allWorkers = Task.WhenAll(workers);
-                await Task.WhenAny(allWorkers, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                ClearRetainedState();
             }
-
-            _transport.Flush();
         }
 
         return exitCode;
@@ -393,7 +400,12 @@ internal sealed class LspServer
         };
         session.OpenPaths.Add(filePath);
         _documents.Add(filePath, document);
-        _documentUris[filePath] = uri;
+        // Publish a fresh map so a query task retiring after RunAsync cleanup can
+        // finish its lookup against an immutable dictionary instance.
+        _documentUris = new Dictionary<string, string>(_documentUris, PathComparer)
+        {
+            [filePath] = uri,
+        };
         ScheduleCompilation(session, forceCreate: true);
     }
 
@@ -742,7 +754,8 @@ internal sealed class LspServer
             FilePath = request.FilePath,
             Cancellation = new CancellationTokenSource(),
         };
-        var frontier = document.Session.LatestSequence;
+        var session = document.Session;
+        var frontier = session.LatestSequence;
         QueryRequestState? previousToCancel = null;
 
         lock (_queryGate)
@@ -773,7 +786,7 @@ internal sealed class LspServer
         // A cached analysis makes every await inside the query path complete
         // synchronously. Dispatch through Task.Run so the stdio loop can keep
         // reading $/cancelRequest, didChange, didClose, and shutdown messages.
-        var task = Task.Run(() => RunQueryRequestAsync(key, id, state, document.Session, frontier, request));
+        var task = Task.Run(() => RunQueryRequestAsync(key, id, state, session, frontier, request));
         ObserveQueryTaskFault(task, kind);
         lock (_queryGate)
         {
@@ -1080,8 +1093,11 @@ internal sealed class LspServer
         return array;
     }
 
-    private string ResolveDocumentUri(string filePath) =>
-        _documentUris.TryGetValue(filePath, out var uri) ? uri : FileUri.FromPath(filePath);
+    private string ResolveDocumentUri(string filePath)
+    {
+        var documentUris = _documentUris;
+        return documentUris.TryGetValue(filePath, out var uri) ? uri : FileUri.FromPath(filePath);
+    }
 
     private static JsonObject ToHoverResponse(HoverResult hover) => new()
     {
@@ -1220,6 +1236,22 @@ internal sealed class LspServer
         {
             session.Stop();
         }
+    }
+
+    private void ClearRetainedState()
+    {
+        lock (_queryGate)
+        {
+            // Query tasks may still be unwinding after the bounded wait. Keep _closing
+            // and lifecycle state set so any late response remains suppressed.
+            _queryRequests.Clear();
+            _documentUris = new Dictionary<string, string>(PathComparer);
+        }
+
+        _allSessions.Clear();
+        _activeSessions.Clear();
+        _documents.Clear();
+        _workspaceRoots.Clear();
     }
 
     private void RespondResult(JsonNode? id, JsonNode? result, bool hasId = true)
