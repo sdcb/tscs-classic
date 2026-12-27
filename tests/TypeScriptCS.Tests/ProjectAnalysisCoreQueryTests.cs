@@ -462,12 +462,14 @@ public sealed class ProjectAnalysisCoreQueryTests
         using var workspace = new TemporaryWorkspace("core-namespace-gap");
         workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
         const string model = "export const shared: number = 1;\n";
-        const string main = "import * as ns from \"./model\";\nns.shared;\n";
+        const string main = "import * as ns from \"./model\";\nconst ordinary: number = 1;\nordinary;\nmissingName;\nns.shared;\n";
         workspace.Write("src/model.ts", model);
         workspace.Write("src/main.ts", main);
         var mainPath = workspace.PathOf("src/main.ts");
         var memberUse = PositionOf(main, "shared");
         var nsUse = PositionOf(main, "ns", occurrence: 1);
+        var ordinaryUse = PositionOf(main, "ordinary", occurrence: 1);
+        var missingUse = PositionOf(main, "missingName");
 
         using var snapshot = ProjectSnapshot.Create(workspace.Root);
         using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
@@ -485,7 +487,22 @@ public sealed class ProjectAnalysisCoreQueryTests
         var definition = await lease.DefinitionAsync(
             new DefinitionRequest(mainPath, memberUse.Line, memberUse.Character + 1));
         Assert.Empty(definition.Locations);
-        Assert.NotEmpty(definition.Gaps);
+        Assert.Contains(definition.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var typeDefinition = await lease.TypeDefinitionAsync(
+            new TypeDefinitionRequest(mainPath, memberUse.Line, memberUse.Character + 1));
+        Assert.Empty(typeDefinition.Locations);
+        Assert.Contains(typeDefinition.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var ordinaryDefinition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, ordinaryUse.Line, ordinaryUse.Character + 1));
+        Assert.Empty(ordinaryDefinition.Gaps);
+        Assert.Equal(RangeOf(main, "ordinary"), Assert.Single(ordinaryDefinition.Locations).Range);
+
+        var missingDefinition = await lease.DefinitionAsync(
+            new DefinitionRequest(mainPath, missingUse.Line, missingUse.Character + 1));
+        Assert.Empty(missingDefinition.Locations);
+        Assert.Contains(missingDefinition.Gaps, gap => gap.Kind == QueryGapKind.NoSymbol);
         Assert.True(analysis.GetDiagnostics().GapCount > 0);
     }
 

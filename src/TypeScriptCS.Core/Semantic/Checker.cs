@@ -25187,6 +25187,14 @@ public sealed partial class Checker
 
     private TsType CheckPropertyAccessWithBase(PropertyAccessExpressionSyntax access, TsType expressionType)
     {
+        if (_queryRecorder is not null && expressionType is ModuleNamespaceType)
+        {
+            // Namespace-member resolution is not represented in the query index. Record this
+            // exact access span so definition queries can fail with UnsupportedConstruct
+            // without classifying unrelated missing symbols in the same analysis as unsupported.
+            _queryRecorder.RecordUnsupportedMemberAccess(_sourceFile.Source, access.Name.Span);
+        }
+
         if (TypeRelations.Materialize(expressionType) is PrimitiveType { DisplayName: "unknown" })
         {
             if (IsOptionalChainParticipant(access))

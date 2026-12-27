@@ -303,6 +303,26 @@ internal sealed class SemanticQueryRecorder
         }
     }
 
+    internal void RecordUnsupportedMemberAccess(SourceText source, TextSpan span)
+    {
+        if (span.Length <= 0)
+        {
+            return;
+        }
+
+        var path = source.FilePath;
+        if (string.IsNullOrEmpty(path) || path.StartsWith("<bundled>/", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var normalizedPath = Path.GetFullPath(path);
+        lock (_gate)
+        {
+            GetOrAddFileLocked(normalizedPath, source).UnsupportedMemberSpans.Add(span);
+        }
+    }
+
     internal SemanticQueryIndex BuildIndex()
     {
         lock (_gate)
@@ -326,7 +346,13 @@ internal sealed class SemanticQueryRecorder
                         fact.IsTopLevel,
                         fact.IsCompletionVisible))
                     .ToArray();
-                files.Add(pair.Key, new SemanticQueryFile(pair.Key, pair.Value.Source, facts));
+                var unsupportedSpans = pair.Value.UnsupportedMemberSpans
+                    .OrderBy(static span => span.Start)
+                    .ThenBy(static span => span.Length)
+                    .ToArray();
+                files.Add(
+                    pair.Key,
+                    new SemanticQueryFile(pair.Key, pair.Value.Source, facts, unsupportedSpans));
             }
 
             var index = new SemanticQueryIndex(
@@ -486,6 +512,8 @@ internal sealed class SemanticQueryRecorder
         public SourceText Source { get; } = source;
 
         public Dictionary<TextSpan, MutableFact> Facts { get; } = [];
+
+        public HashSet<TextSpan> UnsupportedMemberSpans { get; } = [];
     }
 
     private sealed record MutableFact(
@@ -960,6 +988,14 @@ internal sealed class SemanticQueryIndex
             return false;
         }
 
+        if (file.ContainsUnsupportedMemberSpan(byteOffset))
+        {
+            gap = new QueryGap(
+                QueryGapKind.UnsupportedConstruct,
+                "Module namespace member access is not indexed by this analysis.");
+            return false;
+        }
+
         var fact = file.FindContaining(byteOffset);
         if (fact is null)
         {
@@ -1123,13 +1159,43 @@ internal sealed class SemanticQueryIndex
     private readonly record struct IndexedFact(SemanticQueryFile File, SemanticQueryFact Fact);
 }
 
-internal sealed class SemanticQueryFile(string filePath, SourceText source, SemanticQueryFact[] facts)
+internal sealed class SemanticQueryFile(
+    string filePath,
+    SourceText source,
+    SemanticQueryFact[] facts,
+    TextSpan[] unsupportedMemberSpans)
 {
     public string FilePath { get; } = filePath;
 
     public SourceText Source { get; } = source;
 
     public SemanticQueryFact[] Facts { get; } = facts;
+
+    public bool ContainsUnsupportedMemberSpan(int byteOffset)
+    {
+        var low = 0;
+        var high = unsupportedMemberSpans.Length;
+        while (low < high)
+        {
+            var middle = low + ((high - low) >> 1);
+            if (unsupportedMemberSpans[middle].Start <= byteOffset)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        if (low == 0)
+        {
+            return false;
+        }
+
+        var candidate = unsupportedMemberSpans[low - 1];
+        return candidate.Start <= byteOffset && byteOffset < candidate.End;
+    }
 
     public SemanticQueryFact? FindContaining(int byteOffset)
     {

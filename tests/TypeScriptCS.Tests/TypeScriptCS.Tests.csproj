@@ -13,6 +13,7 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../../tools/Lsp/TypeScriptCS.Lsp.csproj" />
     <ProjectReference Include="../../src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
     <ProjectReference Include="../../src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj" />
     <ProjectReference Include="../../tools/Harness/TypeScriptCS.Harness.csproj" />

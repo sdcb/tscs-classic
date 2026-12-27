@@ -279,6 +279,25 @@ function Send-LspRequest {
     return $id
 }
 
+function Send-LspRequestWithId {
+    param(
+        [Parameter(Mandatory)][int]$Id,
+        [Parameter(Mandatory)][string]$Method,
+        [object]$Parameters = $null
+    )
+
+    $message = [ordered]@{
+        jsonrpc = '2.0'
+        id = $Id
+        method = $Method
+    }
+    if ($null -ne $Parameters) {
+        $message['params'] = $Parameters
+    }
+
+    Send-LspMessage -Message $message
+}
+
 function Wait-LspResponse {
     param(
         [Parameter(Mandatory)][int]$Id,
@@ -864,9 +883,12 @@ function Invoke-HoverRegressions {
         $outOfRange = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri }; position = [ordered]@{ line = 999; character = 0 } }
         Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $outOfRange) 'out-of-range line hover'
         $negative = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri }; position = [ordered]@{ line = 0; character = -1 } }
-        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $negative) 'negative character hover'
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $negative) -32602 'negative character hover'
         $malformed = [ordered]@{ textDocument = [ordered]@{ uri = $sourceUri } }
-        Assert-NullHoverResult (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $malformed) 'missing position hover'
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $malformed) -32602 'missing position hover'
+        $missingTextDocument = [ordered]@{ position = [ordered]@{ line = 0; character = 0 } }
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $missingTextDocument) -32602 'missing textDocument hover'
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/hover' -Parameters $null) -32602 'missing params hover'
 
         [void](Wait-PublishDiagnostics -Uri $sourceUri -ExpectedVersion 2)
         Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
@@ -1059,6 +1081,58 @@ function hidden() {
         })
         Assert-LspError $disabledCompletion -32601 'disabled completion method'
 
+        $queryMethods = @(
+            'textDocument/hover',
+            'textDocument/definition',
+            'textDocument/typeDefinition',
+            'textDocument/references',
+            'textDocument/rename'
+        )
+        foreach ($method in $queryMethods) {
+            $missingDocumentParameters = [ordered]@{
+                position = [ordered]@{ line = 0; character = 0 }
+            }
+            $negativePositionParameters = [ordered]@{
+                textDocument = [ordered]@{ uri = $mainUri }
+                position = [ordered]@{ line = -1; character = 0 }
+            }
+            if ($method -eq 'textDocument/references') {
+                $missingDocumentParameters['context'] = [ordered]@{ includeDeclaration = $true }
+                $negativePositionParameters['context'] = [ordered]@{ includeDeclaration = $true }
+            }
+            elseif ($method -eq 'textDocument/rename') {
+                $missingDocumentParameters['newName'] = 'renamedUser'
+                $negativePositionParameters['newName'] = 'renamedUser'
+            }
+
+            Assert-LspError (Invoke-LspRequest -Method $method -Parameters $missingDocumentParameters) -32602 "$method missing textDocument"
+            Assert-LspError (Invoke-LspRequest -Method $method -Parameters $negativePositionParameters) -32602 "$method negative position"
+        }
+
+        $missingReferenceContext = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+        }
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/references' -Parameters $missingReferenceContext) -32602 'references missing context'
+        $invalidReferenceContext = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+            context = [ordered]@{ includeDeclaration = 'yes' }
+        }
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/references' -Parameters $invalidReferenceContext) -32602 'references non-boolean includeDeclaration'
+
+        $missingRenameNewName = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+        }
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/rename' -Parameters $missingRenameNewName) -32602 'rename missing newName'
+        $nonStringRenameNewName = [ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+            newName = 42
+        }
+        Assert-LspError (Invoke-LspRequest -Method 'textDocument/rename' -Parameters $nonStringRenameNewName) -32602 'rename non-string newName'
+
         $invalidDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters ([ordered]@{
             textDocument = [ordered]@{ uri = $mainUri }
             position = [ordered]@{ line = 999; character = 0 }
@@ -1090,6 +1164,17 @@ function hidden() {
         })
         $closedDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters (New-PositionParameters $mainUri $countUse)
         Assert-True ($null -eq (Get-JsonProperty $closedDefinition 'result')) 'closed document definition must return null.'
+        $closedRename = Invoke-LspRequest -Method 'textDocument/rename' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = $countUse.character }
+            newName = 'renamedUser'
+        })
+        Assert-True ($null -eq (Get-JsonProperty $closedRename 'result')) 'closed document rename must return null.'
+        $invalidClosedDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = $countUse.line; character = -1 }
+        })
+        Assert-LspError $invalidClosedDefinition -32602 'malformed closed document definition'
 
         Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
             textDocument = [ordered]@{ uri = $mainUri; languageId = 'typescript'; version = 3; text = $mainSource }
@@ -1103,6 +1188,8 @@ function hidden() {
         $shutdownId = Send-LspRequest -Method 'shutdown' -Parameters $null
         $shutdownResponse = Wait-LspResponse -Id $shutdownId
         Assert-True ($null -eq (Get-JsonProperty $shutdownResponse 'result')) 'shutdown during query must return null result.'
+        $afterShutdownDefinition = Invoke-LspRequest -Method 'textDocument/definition' -Parameters (New-PositionParameters $mainUri $countUse)
+        Assert-LspError $afterShutdownDefinition -32600 'definition request after shutdown'
         $lateQuery = @($script:Notifications | Where-Object {
             (Test-JsonProperty $_ 'id') -and (Get-JsonProperty $_ 'id') -eq $pendingReferenceId
         })
@@ -1115,6 +1202,88 @@ function hidden() {
     }
 
     Write-Host 'PASS: Core query definition/typeDefinition/references/rename, disabled completion, and cancellation regressions.'
+}
+
+function Invoke-DuplicateRequestIdRegressions {
+    param(
+        [Parameter(Mandatory)][string]$DllPath,
+        [Parameter(Mandatory)][string]$ParentDirectory
+    )
+
+    $projectDirectory = Join-Path $ParentDirectory 'reg-duplicate-id'
+    $sourceDirectory = Join-Path $projectDirectory 'src'
+    [void][System.IO.Directory]::CreateDirectory($sourceDirectory)
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $tsconfigPath = Join-Path $projectDirectory 'tsconfig.json'
+    $sourcePath = Join-Path $sourceDirectory 'main.ts'
+    $source = "export const shared: number = 1;`nshared;`nshared;`n"
+    $filler = (0..4999 | ForEach-Object { 'const duplicateFiller{0}: number = {0};' -f $_ }) -join "`n"
+    [System.IO.File]::WriteAllText(
+        $tsconfigPath,
+        '{"compilerOptions":{"strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}',
+        $utf8NoBom)
+    [System.IO.File]::WriteAllText($sourcePath, $source, $utf8NoBom)
+    $rootUri = ConvertTo-FileUri $projectDirectory
+    $mainUri = ConvertTo-FileUri $sourcePath
+    $lines = $source -split "`n"
+    $use = @{ line = 1; character = $lines[1].IndexOf('shared') + 1 }
+    $positionParameters = [ordered]@{
+        textDocument = [ordered]@{ uri = $mainUri }
+        position = [ordered]@{ line = $use.line; character = $use.character }
+    }
+    $referenceParameters = [ordered]@{
+        textDocument = [ordered]@{ uri = $mainUri }
+        position = [ordered]@{ line = $use.line; character = $use.character }
+        context = [ordered]@{ includeDeclaration = $true }
+    }
+
+    try {
+        Start-LspServer -DllPath $DllPath
+        Initialize-LspSession -RootUri $rootUri -WorkspaceName 'duplicate-request-id'
+        Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+            textDocument = [ordered]@{
+                uri = $mainUri
+                languageId = 'typescript'
+                version = 1
+                text = $source
+            }
+        })
+        [void](Wait-PublishDiagnostics -Uri $mainUri -ExpectedVersion 1)
+
+        for ($round = 1; $round -le 2; $round++) {
+            $version = $round + 1
+            $duplicateId = 90000 + $round
+            $slowSource = $source + "`nconst duplicateRound$round = $round;`n" + $filler + "`n"
+            Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+                textDocument = [ordered]@{ uri = $mainUri; version = $version }
+                contentChanges = @([ordered]@{ text = $slowSource })
+            })
+            Send-LspRequestWithId -Id $duplicateId -Method 'textDocument/references' -Parameters $referenceParameters
+            [System.Threading.Thread]::Sleep(40)
+            Send-LspRequestWithId -Id $duplicateId -Method 'textDocument/references' -Parameters $referenceParameters
+
+            $firstDuplicate = Wait-LspResponse -Id $duplicateId -TimeoutMs 45000
+            $barrier = Invoke-LspRequest -Method 'textDocument/definition' -Parameters $positionParameters
+            Assert-True (@(Get-JsonProperty $barrier 'result' @()).Count -eq 1) "duplicate round $round barrier definition must return one location."
+            $duplicateFrames = @($firstDuplicate) + @($script:Notifications | Where-Object {
+                (Test-JsonProperty $_ 'id') -and
+                    (Get-JsonProperty $_ 'id') -eq $duplicateId -and
+                    -not (Test-JsonProperty $_ 'method')
+            })
+            Assert-True ($duplicateFrames.Count -eq 1) "duplicate request id $duplicateId must receive exactly one frame, got $($duplicateFrames.Count)."
+            $duplicateResult = Get-JsonProperty $duplicateFrames[0] 'result'
+            Assert-True ($null -ne $duplicateResult) "duplicate request id $duplicateId surviving frame must be the replacement result."
+            Assert-True (@($duplicateResult).Count -eq 3) "duplicate request id $duplicateId must return 3 reference locations, got $(@($duplicateResult).Count)."
+        }
+
+        Complete-LspSession
+        Stop-LspServer
+    }
+    finally {
+        Stop-LspServer
+    }
+
+    Write-Host 'PASS: duplicate request ID replacement suppresses the superseded cancellation response.'
 }
 
 $scriptDirectory = $PSScriptRoot
@@ -1294,6 +1463,7 @@ try {
         Invoke-DiskCloseRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-HoverRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-CoreQueryRegressions -DllPath $ServerDll -ParentDirectory $tempProject
+        Invoke-DuplicateRequestIdRegressions -DllPath $ServerDll -ParentDirectory $tempProject
         Invoke-LifecycleRegressions -DllPath $ServerDll
         Invoke-AbruptTerminationRegressions -DllPath $ServerDll
 

@@ -723,8 +723,13 @@ internal sealed class LspServer
 
     private void StartQueryRequest(JsonNode? id, JsonNode? parametersNode, QueryRequestKind kind)
     {
-        if (!TryParseQuery(parametersNode, kind, out var request) ||
-            !_documents.TryGetValue(request.FilePath, out var document))
+        if (!TryParseQuery(parametersNode, kind, out var request))
+        {
+            SendError(id, -32602, "Invalid params");
+            return;
+        }
+
+        if (!_documents.TryGetValue(request.FilePath, out var document))
         {
             RespondResult(id, null);
             return;
@@ -738,6 +743,7 @@ internal sealed class LspServer
             Cancellation = new CancellationTokenSource(),
         };
         var frontier = document.Session.LatestSequence;
+        QueryRequestState? previousToCancel = null;
 
         lock (_queryGate)
         {
@@ -750,20 +756,55 @@ internal sealed class LspServer
             if (_queryRequests.TryGetValue(key, out var previous))
             {
                 previous.ReturnNullOnCancellation = true;
-                CancelNoThrow(previous.Cancellation);
+                previousToCancel = previous;
             }
 
             _queryRequests[key] = state;
+        }
+
+        if (previousToCancel is not null)
+        {
+            // Publish the replacement before cancelling so a synchronous cancellation
+            // continuation re-entering SendQueryResponse observes the new state and
+            // suppresses the superseded request's response.
+            CancelNoThrow(previousToCancel.Cancellation);
         }
 
         // A cached analysis makes every await inside the query path complete
         // synchronously. Dispatch through Task.Run so the stdio loop can keep
         // reading $/cancelRequest, didChange, didClose, and shutdown messages.
         var task = Task.Run(() => RunQueryRequestAsync(key, id, state, document.Session, frontier, request));
+        ObserveQueryTaskFault(task, kind);
         lock (_queryGate)
         {
             state.Task = task;
         }
+    }
+
+    private static void ObserveQueryTaskFault(Task task, QueryRequestKind kind)
+    {
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var exception = completed.Exception;
+                if (exception is null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    Log($"{state} query task faulted: {exception.GetBaseException().Message}");
+                }
+                catch
+                {
+                    // Fault observation must never create a new unobserved task failure.
+                }
+            },
+            kind,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task RunQueryRequestAsync(
@@ -936,19 +977,23 @@ internal sealed class LspServer
             !TryGetString(textDocument["uri"], out var uri) ||
             parameters["position"] is not JsonObject position ||
             !TryGetInt(position["line"], out var line) ||
+            line < 0 ||
             !TryGetInt(position["character"], out var character) ||
+            character < 0 ||
             !FileUri.TryGetFilePath(uri, out var filePath))
         {
             return false;
         }
 
         var includeDeclaration = false;
-        if (kind == QueryRequestKind.References &&
-            parameters["context"] is JsonObject context &&
-            context["includeDeclaration"] is JsonValue includeDeclarationNode &&
-            includeDeclarationNode.TryGetValue<bool>(out var includeDeclarationValue))
+        if (kind == QueryRequestKind.References)
         {
-            includeDeclaration = includeDeclarationValue;
+            if (parameters["context"] is not JsonObject context ||
+                context["includeDeclaration"] is not JsonValue includeDeclarationNode ||
+                !includeDeclarationNode.TryGetValue<bool>(out includeDeclaration))
+            {
+                return false;
+            }
         }
 
         string? newName = null;
