@@ -780,6 +780,26 @@ public sealed partial class Checker
         t_activeFlowChecker = this;
     }
 
+    // Preserve the enclosing checker/flow bridge across nested on-demand checks, then
+    // restore it on exit so a persistent worker thread retains neither the checker graph
+    // nor the last FlowResult chain.
+    private readonly record struct FlowThreadState(
+        Checker? ActiveChecker,
+        FlowResult? LastConstructedResult,
+        FlowResult? PendingForIncrementorResult);
+
+    private static FlowThreadState CaptureFlowThreadState() => new(
+        t_activeFlowChecker,
+        t_lastConstructedFlowResult,
+        t_pendingForIncrementorFlowResult);
+
+    private static void RestoreFlowThreadState(FlowThreadState previous)
+    {
+        t_activeFlowChecker = previous.ActiveChecker;
+        t_lastConstructedFlowResult = previous.LastConstructedResult;
+        t_pendingForIncrementorFlowResult = previous.PendingForIncrementorResult;
+    }
+
     private void OnFlowStateCloned()
     {
         ActivateFlowChecker();

@@ -340,6 +340,8 @@ public sealed partial class Checker
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
+            TypeSymbol.ClearInstantiationKeyThreadCache();
+            TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
         }
     }
@@ -439,6 +441,7 @@ public sealed partial class Checker
             return _checkedSemanticModel;
         }
 
+        var previousFlowState = CaptureFlowThreadState();
         _isChecking = true;
         var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
@@ -504,10 +507,13 @@ public sealed partial class Checker
         }
         finally
         {
+            RestoreFlowThreadState(previousFlowState);
             _isChecking = false;
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
+            TypeSymbol.ClearInstantiationKeyThreadCache();
+            TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
         }
     }

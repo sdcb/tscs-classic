@@ -45,6 +45,10 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
     [ThreadStatic]
     private static InstantiationKeyCacheEntry[]? t_instantiationKeyCache;
 
+    // The cache only avoids rebuilding deterministic key strings. Clearing it at semantic
+    // boundaries releases the strong TsType arguments that otherwise retain old graphs.
+    internal static void ClearInstantiationKeyThreadCache() => t_instantiationKeyCache = null;
+
     internal static string BuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
         if (arguments.Count == 0)

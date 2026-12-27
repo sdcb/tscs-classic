@@ -2837,6 +2837,14 @@ public static class TypeRelations
         t_lastStrictFunctionTypes = value;
     }
 
+    // The per-context value remains in StrictFunctionTypesByContext while that context is
+    // alive; only the one-entry thread-static memo can pin an exited semantic context.
+    internal static void ResetStrictFunctionTypesThreadCache()
+    {
+        t_lastStrictFunctionTypesContext = null;
+        t_lastStrictFunctionTypes = false;
+    }
+
     internal static bool StrictFunctionTypes
     {
         get
