@@ -263,6 +263,8 @@ $logs = Join-Path $root 'logs'
 New-Item -ItemType Directory -Force -Path (Join-Path $project 'src'), $logs | Out-Null
 $utf8 = [Text.UTF8Encoding]::new($false)
 $nl = [Environment]::NewLine
+$script:WatchCleanupFailures = [Collections.Generic.List[string]]::new()
+$script:WatchPumpFaultObserver = $null
 
 function Read-SharedText([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return '' }
@@ -443,44 +445,246 @@ function Start-Watch([string]$ProjectPath, [string[]]$WatchArguments, [string]$N
         ErrFile = $errFile
         OutputPumps = $outputPumps
         OutputStreams = @($outStream, $errStream)
+        CleanedUp = $false
+        CleanupFailure = $null
     }
+}
+
+function Register-WatchPumpFaultObserver([System.Threading.Tasks.Task]$Pump) {
+    if ($null -eq $Pump) { return }
+
+    $isCompleted = $Pump.IsCompleted
+    if ($isCompleted) {
+        if ($Pump.IsFaulted) {
+            $null = $Pump.Exception
+        }
+        return
+    }
+
+    if ($null -eq $script:WatchPumpFaultObserver) {
+        # Mirrors Harness/Conformance ObserveFault without invoking a PowerShell
+        # runspace callback from a thread-pool continuation.
+        $exceptionGetter = [System.Threading.Tasks.Task].GetProperty('Exception').GetMethod
+        $script:WatchPumpFaultObserver = [System.Delegate]::CreateDelegate(
+            [System.Func[System.Threading.Tasks.Task, System.AggregateException]],
+            $exceptionGetter)
+    }
+
+    [void]$Pump.ContinueWith(
+        $script:WatchPumpFaultObserver,
+        [System.Threading.CancellationToken]::None,
+        [System.Threading.Tasks.TaskContinuationOptions]::OnlyOnFaulted -bor
+            [System.Threading.Tasks.TaskContinuationOptions]::ExecuteSynchronously,
+        [System.Threading.Tasks.TaskScheduler]::Default)
 }
 
 function Wait-WatchOutput($Watch, [int]$TimeoutMs = 5000) {
     if ($null -eq $Watch -or $null -eq $Watch.OutputPumps) { return }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     $pumps = @($Watch.OutputPumps)
-    $streams = @($Watch.OutputStreams)
+    $streams = if ($null -ne $Watch.OutputStreams) { @($Watch.OutputStreams) } else { @() }
     $Watch.OutputPumps = $null
     $Watch.OutputStreams = $null
-    foreach ($pump in $pumps) {
-        if ($null -ne $pump) {
-            try { [void]$pump.Wait($TimeoutMs) } catch { }
+
+    $failures = [Collections.Generic.List[string]]::new()
+    try {
+        for ($index = 0; $index -lt $pumps.Count; $index++) {
+            $pump = $pumps[$index]
+            if ($null -eq $pump) { continue }
+
+            $isCompleted = $pump.IsCompleted
+            if ($isCompleted) {
+                if ($pump.IsFaulted) {
+                    $fault = $pump.Exception.GetBaseException()
+                    $null = $pump.Exception
+                    $failures.Add("Watch output pump $index faulted: $($fault.Message)")
+                }
+                elseif ($pump.IsCanceled) {
+                    $failures.Add("Watch output pump $index was canceled.")
+                }
+                continue
+            }
+
+            $remainingMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
+            if ($remainingMs -le 0) {
+                $failures.Add("Watch output pump $index did not drain within the shared $TimeoutMs ms deadline.")
+                continue
+            }
+
+            $waitMs = [int][Math]::Ceiling($remainingMs)
+            $completed = $false
+            try {
+                $completed = $pump.Wait($waitMs)
+            }
+            catch {
+                if ($pump.IsFaulted) {
+                    $fault = $pump.Exception.GetBaseException()
+                    $null = $pump.Exception
+                    $failures.Add("Watch output pump $index faulted: $($fault.Message)")
+                }
+                elseif ($pump.IsCanceled) {
+                    $failures.Add("Watch output pump $index was canceled.")
+                }
+                else {
+                    $failures.Add("Watch output pump $index failed: $($_.Exception.GetBaseException().Message)")
+                }
+                continue
+            }
+
+            if (-not $completed) {
+                $failures.Add("Watch output pump $index did not drain within the shared $TimeoutMs ms deadline.")
+                continue
+            }
+            if ($pump.IsFaulted) {
+                $fault = $pump.Exception.GetBaseException()
+                $null = $pump.Exception
+                $failures.Add("Watch output pump $index faulted: $($fault.Message)")
+            }
+            elseif ($pump.IsCanceled) {
+                $failures.Add("Watch output pump $index was canceled.")
+            }
         }
     }
-    foreach ($stream in $streams) {
-        if ($null -ne $stream) {
-            try { $stream.Flush() } catch { }
-            try { $stream.Dispose() } catch { }
+    finally {
+        for ($streamIndex = 0; $streamIndex -lt $streams.Count; $streamIndex++) {
+            $stream = $streams[$streamIndex]
+            if ($null -eq $stream) { continue }
+            try {
+                $stream.Flush()
+            }
+            catch {
+                $failures.Add("Watch output stream $streamIndex flush failed: $($_.Exception.GetBaseException().Message)")
+            }
+            try {
+                $stream.Dispose()
+            }
+            catch {
+                $failures.Add("Watch output stream $streamIndex dispose failed: $($_.Exception.GetBaseException().Message)")
+            }
+        }
+        if ($null -ne $Watch.Process) {
+            try {
+                $Watch.Process.StandardOutput.Dispose()
+            }
+            catch {
+                $failures.Add("Watch standard output dispose failed: $($_.Exception.GetBaseException().Message)")
+            }
+            try {
+                $Watch.Process.StandardError.Dispose()
+            }
+            catch {
+                $failures.Add("Watch standard error dispose failed: $($_.Exception.GetBaseException().Message)")
+            }
+        }
+        foreach ($pump in $pumps) {
+            if ($null -ne $pump) {
+                try { Register-WatchPumpFaultObserver $pump } catch {
+                    $failures.Add("Watch output pump fault observation failed: $($_.Exception.GetBaseException().Message)")
+                }
+            }
         }
     }
-    if ($null -ne $Watch.Process) {
-        try { $Watch.Process.StandardOutput.Dispose() } catch { }
-        try { $Watch.Process.StandardError.Dispose() } catch { }
+
+    if ($failures.Count -gt 0) {
+        throw ($failures -join ' ')
     }
 }
 
 function Stop-Watch($Watch) {
     if ($null -eq $Watch) { return }
-    [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
-    $Watch.Job = $null
-    Wait-WatchOutput $Watch
+    if ($Watch.CleanedUp) { return }
+    $Watch.CleanedUp = $true
+
+    $failures = [Collections.Generic.List[string]]::new()
+    try {
+        try {
+            [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
+        }
+        catch {
+            $failures.Add("process-tree stop failed: $($_.Exception.GetBaseException().Message)")
+        }
+        finally {
+            if ($null -ne $Watch.Job) {
+                try { $Watch.Job.Dispose() } catch {
+                    $failures.Add("job dispose failed: $($_.Exception.GetBaseException().Message)")
+                }
+            }
+            $Watch.Job = $null
+        }
+
+        try {
+            Wait-WatchOutput $Watch -TimeoutMs 5000
+        }
+        catch {
+            $failures.Add($_.Exception.GetBaseException().Message)
+        }
+    }
+    finally {
+        if ($null -ne $Watch.Process) {
+            try { $Watch.Process.Dispose() } catch {
+                $failures.Add("process dispose failed: $($_.Exception.GetBaseException().Message)")
+            }
+        }
+    }
+
+    if ($failures.Count -gt 0) {
+        $message = "watch cleanup failed: $($failures -join '; ')"
+        $Watch.CleanupFailure = $message
+        if ($null -eq $script:WatchCleanupFailures) {
+            $script:WatchCleanupFailures = [Collections.Generic.List[string]]::new()
+        }
+        $script:WatchCleanupFailures.Add($message)
+        Write-Warning -Message $message -WarningAction Continue
+    }
 }
 
 function Wait-WatchExit($Watch, [int]$TimeoutMs = 15000) {
-    if (-not $Watch.Process.WaitForExit($TimeoutMs)) {
-        throw "watch process did not exit within $TimeoutMs ms"
+    if ($null -eq $Watch -or $null -eq $Watch.Process) {
+        throw 'watch process is not available.'
     }
-    Wait-WatchOutput $Watch
+
+    try {
+        if (-not $Watch.Process.WaitForExit($TimeoutMs)) {
+            throw "watch process did not exit within $TimeoutMs ms"
+        }
+        Wait-WatchOutput $Watch
+    }
+    catch {
+        $failure = $_
+        try {
+            try {
+                [void](Stop-ProcessTreeBounded -Process $Watch.Process -Job $Watch.Job -TimeoutMs 5000)
+            }
+            catch {
+                Write-Warning -Message "watch cleanup after failure could not stop process tree: $($_.Exception.GetBaseException().Message)" -WarningAction Continue
+            }
+            finally {
+                if ($null -ne $Watch.Job) {
+                    try { $Watch.Job.Dispose() } catch {
+                        Write-Warning -Message "watch cleanup after failure could not dispose job: $($_.Exception.GetBaseException().Message)" -WarningAction Continue
+                    }
+                }
+                $Watch.Job = $null
+            }
+
+            try {
+                Wait-WatchOutput $Watch -TimeoutMs 5000
+            }
+            catch {
+                Write-Warning -Message "watch cleanup after failure could not drain output: $($_.Exception.GetBaseException().Message)" -WarningAction Continue
+            }
+        }
+        finally {
+            try {
+                $Watch.Process.Dispose()
+            }
+            catch {
+                Write-Warning -Message "watch cleanup after failure could not dispose process: $($_.Exception.GetBaseException().Message)" -WarningAction Continue
+            }
+            $Watch.CleanedUp = $true
+        }
+        throw $failure
+    }
 }
 
 function Assert-NoStderr($Watch) {
@@ -1046,6 +1250,7 @@ try {
         if ($null -ne $memoryWatch) { $memoryWatch.Process.Dispose() }
     }
 
+    Assert-True ($script:WatchCleanupFailures.Count -eq 0) ("watch cleanup failures: " + ($script:WatchCleanupFailures -join ' | '))
     Write-Output ("WATCH_BURST_METRICS snapshots2500={0} snapshots100k={1} peakGrowthMiB={2:N1} workingSetGrowthMiB={3:N1}" -f $burstSnapshots, $memorySnapshots, ($memoryPeakGrowth / 1MB), ($memoryWorkingSetGrowth / 1MB))
     Write-Output 'WATCH_SMOKE_PASS changes=modify->fix->create->delete->rename->config regressions=idle0->events->external-delete-recreate->missing-external->scope-outside->broken-pipe->ctrlc-broken-pipe->ancestor-noise->lock->initial-race bursts=2500->large-memory'
 }

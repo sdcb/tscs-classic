@@ -36,6 +36,7 @@ $script:Process = $null
 $script:Job = $null
 $script:Stdout = $null
 $script:StderrTask = $null
+$script:MaxLspContentLength = 64 * 1024 * 1024
 
 function Assert-True {
     param(
@@ -96,13 +97,41 @@ function Write-LspFrame {
 function Read-StreamByte {
     param(
         [Parameter(Mandatory)][System.IO.Stream]$Stream,
-        [Parameter(Mandatory)][int]$TimeoutMs
+        [Parameter(Mandatory)][int]$TimeoutMs,
+        [int]$ReportedTimeoutMs = 0
     )
 
+    $timeoutLabel = if ($ReportedTimeoutMs -gt 0) { $ReportedTimeoutMs } else { $TimeoutMs }
     $buffer = [byte[]]::new(1)
     $task = $Stream.ReadAsync($buffer, 0, 1)
-    if (-not $task.Wait($TimeoutMs)) {
-        throw "Timed out after $TimeoutMs ms waiting for data from tscs-lsp stdout."
+    $completed = $false
+    try {
+        $completed = $task.Wait($TimeoutMs)
+    }
+    catch {
+        if ($null -ne $task.Exception) {
+            throw $task.Exception.GetBaseException()
+        }
+        throw
+    }
+    if (-not $completed) {
+        $exceptionGetter = [System.Threading.Tasks.Task].GetProperty('Exception').GetMethod
+        $faultObserver = [System.Delegate]::CreateDelegate(
+            [System.Func[System.Threading.Tasks.Task, System.AggregateException]],
+            $exceptionGetter)
+        [void]$task.ContinueWith(
+            $faultObserver,
+            [System.Threading.CancellationToken]::None,
+            [System.Threading.Tasks.TaskContinuationOptions]::OnlyOnFaulted -bor
+                [System.Threading.Tasks.TaskContinuationOptions]::ExecuteSynchronously,
+            [System.Threading.Tasks.TaskScheduler]::Default)
+        throw "Timed out after $timeoutLabel ms waiting for data from tscs-lsp stdout."
+    }
+    if ($task.IsCanceled) {
+        throw 'Reading from tscs-lsp stdout was canceled.'
+    }
+    if ($task.IsFaulted) {
+        throw $task.Exception.GetBaseException()
     }
 
     if ($task.Result -eq 0) {
@@ -112,13 +141,30 @@ function Read-StreamByte {
     return [int]$buffer[0]
 }
 
+function Get-LspRemainingTimeoutMs {
+    param(
+        [Parameter(Mandatory)][DateTime]$Deadline,
+        [Parameter(Mandatory)][int]$TimeoutMs,
+        [Parameter(Mandatory)][string]$Context
+    )
+
+    $remainingMs = ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
+    if ($remainingMs -le 0) {
+        throw "Timed out after $TimeoutMs ms $Context."
+    }
+
+    return [int][Math]::Ceiling($remainingMs)
+}
+
 function Read-LspMessage {
     param([int]$TimeoutMs = 30000)
 
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     $stream = $script:Stdout
     $headers = [System.Collections.Generic.List[byte]]::new()
     while ($true) {
-        $next = Read-StreamByte -Stream $stream -TimeoutMs $TimeoutMs
+        $remaining = Get-LspRemainingTimeoutMs -Deadline $deadline -TimeoutMs $TimeoutMs -Context 'waiting for data from tscs-lsp stdout'
+        $next = Read-StreamByte -Stream $stream -TimeoutMs $remaining -ReportedTimeoutMs $TimeoutMs
         if ($next -lt 0) {
             if ($headers.Count -eq 0) {
                 return $null
@@ -148,14 +194,42 @@ function Read-LspMessage {
 
     $headerText = [System.Text.Encoding]::ASCII.GetString($headers.ToArray())
     $contentLength = -1
+    $seenContentLength = $false
     foreach ($line in ($headerText -split "`r?`n")) {
-        if ($line -match '^Content-Length\s*:\s*(\d+)\s*$') {
-            $contentLength = [int]$Matches[1]
+        if ($line -match '^Content-Length([ \t]*):(.*)$') {
+            if ($Matches[1].Length -ne 0) {
+                throw "Invalid Content-Length header: $headerText"
+            }
+            if ($seenContentLength) {
+                throw "Duplicate Content-Length header: $headerText"
+            }
+            $seenContentLength = $true
+            $headerValue = $Matches[2]
+            if ($headerValue -notmatch '^[ \t]*-?[0-9]+[ \t]*$') {
+                throw "Invalid Content-Length header value '$($headerValue.Trim())': $headerText"
+            }
+            $rawContentLength = $headerValue -replace '^[ \t]+|[ \t]+$', ''
+            [long]$parsedContentLength = 0
+            $parsed = [long]::TryParse(
+                $rawContentLength,
+                [System.Globalization.NumberStyles]::Integer,
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [ref]$parsedContentLength)
+            if (-not $parsed) {
+                throw "Invalid Content-Length header value '$rawContentLength': $headerText"
+            }
+            if ($parsedContentLength -le 0) {
+                throw "Content-Length must be positive: $headerText"
+            }
+            if ($parsedContentLength -gt $script:MaxLspContentLength) {
+                throw "Content-Length $parsedContentLength exceeds the $($script:MaxLspContentLength)-byte limit."
+            }
+            $contentLength = [int]$parsedContentLength
         }
     }
 
     if ($contentLength -lt 0) {
-        throw "Missing or invalid Content-Length header: $headerText"
+        throw "Missing Content-Length header: $headerText"
     }
 
     $payload = [byte[]]::new($contentLength)
@@ -163,9 +237,36 @@ function Read-LspMessage {
     while ($offset -lt $contentLength) {
         $chunkSize = [Math]::Min(8192, $contentLength - $offset)
         $chunk = [byte[]]::new($chunkSize)
+        $remaining = Get-LspRemainingTimeoutMs -Deadline $deadline -TimeoutMs $TimeoutMs -Context 'waiting for a JSON-RPC payload'
         $task = $stream.ReadAsync($chunk, 0, $chunkSize)
-        if (-not $task.Wait($TimeoutMs)) {
+        $completed = $false
+        try {
+            $completed = $task.Wait($remaining)
+        }
+        catch {
+            if ($null -ne $task.Exception) {
+                throw $task.Exception.GetBaseException()
+            }
+            throw
+        }
+        if (-not $completed) {
+            $exceptionGetter = [System.Threading.Tasks.Task].GetProperty('Exception').GetMethod
+            $faultObserver = [System.Delegate]::CreateDelegate(
+                [System.Func[System.Threading.Tasks.Task, System.AggregateException]],
+                $exceptionGetter)
+            [void]$task.ContinueWith(
+                $faultObserver,
+                [System.Threading.CancellationToken]::None,
+                [System.Threading.Tasks.TaskContinuationOptions]::OnlyOnFaulted -bor
+                    [System.Threading.Tasks.TaskContinuationOptions]::ExecuteSynchronously,
+                [System.Threading.Tasks.TaskScheduler]::Default)
             throw "Timed out after $TimeoutMs ms waiting for a JSON-RPC payload."
+        }
+        if ($task.IsCanceled) {
+            throw 'Reading a JSON-RPC payload was canceled.'
+        }
+        if ($task.IsFaulted) {
+            throw $task.Exception.GetBaseException()
         }
 
         $read = $task.Result
