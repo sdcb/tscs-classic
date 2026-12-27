@@ -526,6 +526,3 @@ Entry gates for E (build/project references/content mappers/API transport):
 - D2 is either still hard-off with the three weak tables/design carry-over intact, or its per-program context, T1–T13/P0 shared-AST concurrency/GC tests, and cold/warm diagnostic, exit-code, module-path, and emit-byte equivalence are green before enabling any incremental switch.
 - Resource/platform boundaries are documented and exercised where claimed; Hono, robustness, output capture, LSP request bounds, Job attach, and non-Windows scope have owners and gates.
 - The `tscs-watch` friend disposition is recorded, public API docs/DTO cleanup is tracked, and standard four-workload performance stays separate from zod's dedicated A/B design.
-
-
-
