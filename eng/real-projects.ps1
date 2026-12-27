@@ -32,7 +32,7 @@ param(
     [string]$Variant = 'check',
     [string[]]$Filter = @(),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\real-projects\latest'),
-    [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
+    [string]$Upstream = '',
     [switch]$Force,
     [switch]$FailOnDifference,
     [ValidateRange(1, 86400)]
@@ -59,6 +59,8 @@ if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $PSScriptRoot 'typescript-go-path.ps1')
+$Upstream = Resolve-TypeScriptGoRoot -RepoRoot $repoRoot -ConfiguredPath $Upstream
 $frozenRoot = Join-Path $repoRoot "benchmarks\real-projects\$Batch"
 $manifestPath = Join-Path $frozenRoot 'manifest.json'
 $projectArtifactsRoot = Join-Path $repoRoot 'artifacts\real-projects'

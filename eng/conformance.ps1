@@ -3,7 +3,7 @@ param(
     [ValidateSet('run', 'inventory', 'selfcheck')]
     [string]$Mode = 'run',
     [string]$Manifest = (Join-Path $PSScriptRoot '..\benchmarks\conformance\manifest.json'),
-    [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
+    [string]$Upstream = '',
     [string]$LockFile = (Join-Path $PSScriptRoot '..\upstream.lock.json'),
     [string]$Oracle = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
     [string]$Candidate = (Join-Path $PSScriptRoot '..\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'),
@@ -28,6 +28,7 @@ if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $PSScriptRoot 'typescript-go-path.ps1')
 $toolProject = Join-Path $repoRoot 'tools\Conformance\TypeScriptCS.Conformance.csproj'
 $toolExe = Join-Path $repoRoot 'tools\Conformance\bin\Release\net11.0\tscs-conformance.exe'
 $exitCode = 0
@@ -90,7 +91,7 @@ try {
     }
     else {
         $Manifest = [IO.Path]::GetFullPath($Manifest)
-        $Upstream = [IO.Path]::GetFullPath($Upstream)
+        $Upstream = Resolve-TypeScriptGoRoot -RepoRoot $repoRoot -ConfiguredPath $Upstream
         $LockFile = [IO.Path]::GetFullPath($LockFile)
         $Oracle = [IO.Path]::GetFullPath($Oracle)
         $Candidate = [IO.Path]::GetFullPath($Candidate)

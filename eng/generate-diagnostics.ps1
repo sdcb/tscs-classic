@@ -1,11 +1,12 @@
 param(
-    [string]$ReferenceRoot = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
+    [string]$ReferenceRoot = '',
     [string]$Output = (Join-Path $PSScriptRoot '..\src\TypeScriptCS.Core\Diagnostics\DiagnosticMessages.Generated.cs')
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$ReferenceRoot = [IO.Path]::GetFullPath($ReferenceRoot)
+. (Join-Path $PSScriptRoot 'typescript-go-path.ps1')
+$ReferenceRoot = Resolve-TypeScriptGoRoot -RepoRoot $repoRoot -ConfiguredPath $ReferenceRoot
 $lock = Get-Content -LiteralPath (Join-Path $repoRoot 'upstream.lock.json') -Raw | ConvertFrom-Json
 
 function Assert-PinnedCheckout([string]$Path, [string]$ExpectedCommit, [string]$Label) {

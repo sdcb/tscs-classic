@@ -24,8 +24,15 @@ if (-not $Output) {
 }
 $outputFull = [IO.Path]::GetFullPath($Output)
 
-if (-not $TypeScriptRoot) {
-    $TypeScriptRoot = Join-Path $repoFull '.reference\typescript-go\_submodules\TypeScript'
+$scriptRepoRoot = [IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot '..') '..'))
+. (Join-Path (Join-Path $scriptRepoRoot 'eng') 'typescript-go-path.ps1')
+$resolvedUpstreamRoot = Resolve-TypeScriptGoRoot -RepoRoot $repoFull
+$typeScriptRootWasExplicit = -not [string]::IsNullOrWhiteSpace($TypeScriptRoot)
+if (-not $typeScriptRootWasExplicit) {
+    $TypeScriptRoot = Join-Path (Join-Path $resolvedUpstreamRoot '_submodules') 'TypeScript'
+}
+elseif (-not [IO.Path]::IsPathRooted($TypeScriptRoot)) {
+    $TypeScriptRoot = Join-Path $repoFull $TypeScriptRoot
 }
 $tsRoot = [IO.Path]::GetFullPath($TypeScriptRoot)
 if (-not (Test-Path -LiteralPath $tsRoot -PathType Container)) {
@@ -62,9 +69,14 @@ $repoStatus = & git -C $repoFull status --porcelain --untracked-files=normal 2>$
 if ($LASTEXITCODE -ne 0 -or $repoStatus) {
     throw "Repository worktree is dirty; held-out verification requires a clean tree: $repoFull"
 }
-$upstreamRoot = [IO.Path]::GetFullPath((Join-Path $repoFull '.reference\typescript-go'))
-if (-not (Test-Path -LiteralPath (Join-Path $upstreamRoot '.git'))) {
-    $upstreamRoot = [IO.Path]::GetFullPath((Join-Path $tsRoot '..\..'))
+if ($typeScriptRootWasExplicit) {
+    $upstreamRoot = [IO.Path]::GetFullPath((Join-Path (Join-Path $repoFull '.reference') 'typescript-go'))
+    if (-not (Test-Path -LiteralPath (Join-Path $upstreamRoot '.git'))) {
+        $upstreamRoot = [IO.Path]::GetFullPath((Join-Path $tsRoot '..\..'))
+    }
+}
+else {
+    $upstreamRoot = $resolvedUpstreamRoot
 }
 Assert-PinnedGit $upstreamRoot $oracleCommit 'typescript-go'
 Assert-PinnedGit $tsRoot $typeScriptCommit 'TypeScript submodule'

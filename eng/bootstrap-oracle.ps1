@@ -1,13 +1,14 @@
 param(
-    [string]$ReferenceRoot = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
+    [string]$ReferenceRoot = '',
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\tools')
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $PSScriptRoot 'typescript-go-path.ps1')
+$ReferenceRoot = Resolve-TypeScriptGoRoot -RepoRoot $repoRoot -ConfiguredPath $ReferenceRoot
 $lock = Get-Content -LiteralPath (Join-Path $repoRoot 'upstream.lock.json') -Raw | ConvertFrom-Json
 $commit = $lock.upstream.commit
-$ReferenceRoot = [IO.Path]::GetFullPath($ReferenceRoot)
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 
 if (-not (Test-Path -LiteralPath (Join-Path $ReferenceRoot '.git'))) {
