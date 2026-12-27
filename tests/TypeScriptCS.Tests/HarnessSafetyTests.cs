@@ -70,18 +70,22 @@ public sealed class HarnessSafetyTests
             "--timeout-ms", "250",
             "--max-runtime-ms", "1000",
         ]);
-        var budget = new RuntimeBudget(configured, Stopwatch.StartNew());
+        var elapsedMs = 10L;
+        var budget = new RuntimeBudget(configured, () => elapsedMs);
 
         Assert.True(budget.IsEnabled);
         Assert.Equal(250, budget.GetEffectiveTimeoutMs(250, out var overallDeadline));
         Assert.False(overallDeadline);
         var overallTimeout = budget.GetEffectiveTimeoutMs(0, out overallDeadline);
         Assert.True(overallDeadline);
-        Assert.InRange(overallTimeout, 1, 1000);
+        Assert.Equal(990, overallTimeout);
 
         var expired = HarnessOptions.Parse([.. BaseArguments, "--max-runtime-ms", "1"]);
-        var expiredBudget = new RuntimeBudget(expired, Stopwatch.StartNew());
-        Thread.Sleep(25);
+        elapsedMs = 0;
+        var expiredBudget = new RuntimeBudget(expired, () => elapsedMs);
+        Assert.False(expiredBudget.IsExhausted);
+        expiredBudget.ThrowIfExceeded("test harness");
+        elapsedMs = 1;
         Assert.True(expiredBudget.IsExhausted);
         var failure = Assert.Throws<HarnessRunFailureException>(() => expiredBudget.ThrowIfExceeded("test harness"));
         Assert.True(failure.RuntimeBudgetExceeded);

@@ -1194,17 +1194,23 @@ internal static class FixtureBuilder
 internal sealed class RuntimeBudget
 {
     private readonly int maxRuntimeMs;
-    private readonly Stopwatch stopwatch;
+    private readonly Func<long> elapsedMillisecondsProvider;
 
     public RuntimeBudget(HarnessOptions options, Stopwatch stopwatch)
+        : this(options, () => stopwatch.ElapsedMilliseconds)
     {
+    }
+
+    internal RuntimeBudget(HarnessOptions options, Func<long> elapsedMillisecondsProvider)
+    {
+        ArgumentNullException.ThrowIfNull(elapsedMillisecondsProvider);
         maxRuntimeMs = options.MaxRuntimeMs;
-        this.stopwatch = stopwatch;
+        this.elapsedMillisecondsProvider = elapsedMillisecondsProvider;
     }
 
     public bool IsEnabled => maxRuntimeMs > 0;
 
-    public bool IsExhausted => maxRuntimeMs > 0 && stopwatch.ElapsedMilliseconds >= maxRuntimeMs;
+    public bool IsExhausted => maxRuntimeMs > 0 && elapsedMillisecondsProvider() >= maxRuntimeMs;
 
     public int GetEffectiveTimeoutMs(int perProcessTimeoutMs, out bool deadlineIsOverallBudget)
     {
@@ -1214,7 +1220,7 @@ internal sealed class RuntimeBudget
             return perProcessTimeoutMs;
         }
 
-        var remainingMs = maxRuntimeMs - stopwatch.ElapsedMilliseconds;
+        var remainingMs = maxRuntimeMs - elapsedMillisecondsProvider();
         if (remainingMs <= 0)
         {
             deadlineIsOverallBudget = true;
