@@ -3834,7 +3834,12 @@ public sealed partial class Checker
         {
             if (explicitThisType is not null)
             {
-                BindParameterPattern(declaration.Parameters[0].Name, explicitThisType, functionScope, functionFlow);
+                BindParameterPattern(
+                    declaration.Parameters[0].Name,
+                    explicitThisType,
+                    functionScope,
+                    functionFlow,
+                    includeHoverText: true);
             }
 
             for (var i = 0; i < parameters.Parameters.Count; i++)
@@ -3856,7 +3861,8 @@ public sealed partial class Checker
                     parameterType,
                     functionScope,
                     functionFlow,
-                    hasExplicitTypeAnnotation: parameterSyntax.Type is not null);
+                    hasExplicitTypeAnnotation: parameterSyntax.Type is not null,
+                    includeHoverText: true);
                 if (parameterSyntax.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -28888,7 +28894,8 @@ public sealed partial class Checker
                     parameterType,
                     arrowScope,
                     arrowFlow,
-                    hasExplicitTypeAnnotation: arrow.Parameters[i].Type is not null);
+                    hasExplicitTypeAnnotation: arrow.Parameters[i].Type is not null,
+                    includeHoverText: true);
                 if (arrow.Parameters[i].Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     CheckBindingPatternExpressions(
@@ -29544,7 +29551,8 @@ public sealed partial class Checker
         Dictionary<string, ValueSymbol> scope,
         FlowState flow,
         bool isConst = true,
-        bool hasExplicitTypeAnnotation = false)
+        bool hasExplicitTypeAnnotation = false,
+        bool includeHoverText = false)
     {
         var group = name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
             ? CreateDestructuredBindingGroup(type)
@@ -29557,7 +29565,8 @@ public sealed partial class Checker
             isConst,
             group,
             propertyPath: null,
-            hasExplicitTypeAnnotation: hasExplicitTypeAnnotation);
+            hasExplicitTypeAnnotation: hasExplicitTypeAnnotation,
+            includeHoverText: includeHoverText);
     }
 
     // Provenance: pinned typescript-go internal/binder/binder.go ParameterExcludes
@@ -29868,7 +29877,8 @@ public sealed partial class Checker
         string? propertyPath,
         VariableDeclarationSyntax? declaration = null,
         SyntaxKind? declarationKind = null,
-        bool hasExplicitTypeAnnotation = false)
+        bool hasExplicitTypeAnnotation = false,
+        bool includeHoverText = false)
     {
         var explicitBindingType = hasExplicitTypeAnnotation || declaration?.Type is not null;
         var preserveLiteralDefault = declaration is not null && declarationKind == SyntaxKind.ConstKeyword;
@@ -29951,7 +29961,8 @@ public sealed partial class Checker
                         : AppendFlowPathProperty(propertyPath, propertyName),
                     declaration,
                     declarationKind,
-                    hasExplicitTypeAnnotation: explicitBindingType);
+                    hasExplicitTypeAnnotation: explicitBindingType,
+                    includeHoverText: includeHoverText);
             }
 
             return;
@@ -30030,7 +30041,8 @@ public sealed partial class Checker
                     isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                     declaration,
                     declarationKind,
-                    hasExplicitTypeAnnotation: explicitBindingType);
+                    hasExplicitTypeAnnotation: explicitBindingType,
+                    includeHoverText: includeHoverText);
             }
 
             return;
@@ -30096,7 +30108,7 @@ public sealed partial class Checker
                 SemanticQueryFactKind.Declaration,
                 isTopLevel: false,
                 isCompletionVisible: false,
-                includeHoverText: false,
+                includeHoverText: includeHoverText,
                 symbolKindOverride: declaration is null ? CompletionItemKind.Parameter : null);
         }
 

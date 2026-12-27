@@ -161,6 +161,16 @@ internal sealed class SemanticQueryRecorder
             return;
         }
 
+        string? plainText = null;
+        if (kind == SemanticQueryFactKind.Reference)
+        {
+            var typeDisplay = TypeRelations.FormatTypeForDiagnostic(type);
+            if (!string.IsNullOrWhiteSpace(typeDisplay))
+            {
+                plainText = $"{memberName}: {typeDisplay}";
+            }
+        }
+
         var normalizedPath = Path.GetFullPath(path);
         lock (_gate)
         {
@@ -179,7 +189,7 @@ internal sealed class SemanticQueryRecorder
                     span,
                     symbolId,
                     memberName,
-                    PlainText: null,
+                    plainText,
                     kind,
                     symbolKind,
                     DefinitionTargetSymbolId: null,

@@ -280,6 +280,139 @@ public sealed class ProjectAnalysisCoreQueryTests
     }
 
     [Fact]
+    public async Task HoverCoversParameterDeclarationAndResolvedMemberAccessWithoutChangingCoreQueries()
+    {
+        const string source = """
+            class Counter {
+                count: number = 0;
+            }
+            class LabelBox {
+                count: string = "";
+            }
+            function read(tally: Counter, input: string): string {
+                const current = tally.count;
+                const box = new LabelBox();
+                const label = box.count;
+                return input + current + label;
+            }
+            """;
+        using var workspace = new TemporaryWorkspace("core-hover-gaps");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var parameterDeclaration = PositionOf(source, "input", occurrence: 0);
+        var parameterDeclarationHover = await lease.HoverAsync(
+            new HoverRequest(path, parameterDeclaration.Line, parameterDeclaration.Character + 1));
+        Assert.NotNull(parameterDeclarationHover);
+        Assert.Equal(
+            new HoverRange(
+                parameterDeclaration.Line,
+                parameterDeclaration.Character,
+                parameterDeclaration.Line,
+                parameterDeclaration.Character + "input".Length),
+            parameterDeclarationHover.Range);
+        Assert.Equal("input: string", parameterDeclarationHover.PlainText);
+
+        var parameterUse = PositionOf(source, "input", occurrence: 1);
+        var parameterUseHover = await lease.HoverAsync(
+            new HoverRequest(path, parameterUse.Line, parameterUse.Character + 1));
+        Assert.NotNull(parameterUseHover);
+        Assert.Equal(
+            new HoverRange(
+                parameterUse.Line,
+                parameterUse.Character,
+                parameterUse.Line,
+                parameterUse.Character + "input".Length),
+            parameterUseHover.Range);
+        Assert.Equal("input: string", parameterUseHover.PlainText);
+
+        var currentDeclaration = PositionOf(source, "current");
+        var currentHover = await lease.HoverAsync(
+            new HoverRequest(path, currentDeclaration.Line, currentDeclaration.Character + 1));
+        Assert.NotNull(currentHover);
+        Assert.Equal("current: number", currentHover.PlainText);
+
+        var counterCount = PositionOf(source, "count", occurrence: 2);
+        var counterCountHover = await lease.HoverAsync(
+            new HoverRequest(path, counterCount.Line, counterCount.Character + 1));
+        Assert.NotNull(counterCountHover);
+        Assert.Equal(
+            new HoverRange(
+                counterCount.Line,
+                counterCount.Character,
+                counterCount.Line,
+                counterCount.Character + "count".Length),
+            counterCountHover.Range);
+        Assert.Equal("count: number", counterCountHover.PlainText);
+
+        var boxCount = PositionOf(source, "count", occurrence: 3);
+        var boxCountHover = await lease.HoverAsync(
+            new HoverRequest(path, boxCount.Line, boxCount.Character + 1));
+        Assert.NotNull(boxCountHover);
+        Assert.Equal(
+            new HoverRange(
+                boxCount.Line,
+                boxCount.Character,
+                boxCount.Line,
+                boxCount.Character + "count".Length),
+            boxCountHover.Range);
+        Assert.Equal("count: string", boxCountHover.PlainText);
+
+        var definition = await lease.DefinitionAsync(
+            new DefinitionRequest(path, counterCount.Line, counterCount.Character + 1));
+        Assert.Empty(definition.Gaps);
+        AssertLocation(Assert.Single(definition.Locations), path, source, "count", occurrence: 0);
+
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(
+                path,
+                counterCount.Line,
+                counterCount.Character + 1,
+                IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Collection(
+            references.Locations,
+            location => AssertLocation(location, path, source, "count", occurrence: 0),
+            location => AssertLocation(location, path, source, "count", occurrence: 2));
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(path, counterCount.Line, counterCount.Character + 1, "totalCount"));
+        Assert.Empty(rename.Gaps);
+        Assert.Collection(
+            rename.Edits,
+            edit =>
+            {
+                Assert.Equal(Path.GetFullPath(path), edit.FilePath);
+                Assert.Equal(RangeOf(source, "count", occurrence: 0), edit.Range);
+                Assert.Equal("totalCount", edit.NewText);
+            },
+            edit =>
+            {
+                Assert.Equal(Path.GetFullPath(path), edit.FilePath);
+                Assert.Equal(RangeOf(source, "count", occurrence: 2), edit.Range);
+                Assert.Equal("totalCount", edit.NewText);
+            });
+        Assert.Equal(source, File.ReadAllText(path));
+
+        var completion = await lease.CompletionAsync(
+            new CompletionRequest(path, counterCount.Line, counterCount.Character));
+        var item = Assert.Single(completion.Items);
+        Assert.Equal("count", item.Label);
+        Assert.Equal(CompletionItemKind.Property, item.Kind);
+        Assert.Equal(
+            new QueryRange(
+                counterCount.Line,
+                counterCount.Character,
+                counterCount.Line,
+                counterCount.Character + "count".Length),
+            item.Range);
+    }
+
+    [Fact]
     public async Task ExportAliasKeepsPublicNameOutOfLocalReferencesAndRename()
     {
         const string source = """
