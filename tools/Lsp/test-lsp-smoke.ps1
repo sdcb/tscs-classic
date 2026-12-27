@@ -207,6 +207,14 @@ function Send-LspNotification {
     Send-LspMessage -Message $message
 }
 
+function Send-RawLspStdin {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+
+    $stream = $script:Process.StandardInput.BaseStream
+    $stream.Write($Bytes, 0, $Bytes.Length)
+    $stream.Flush()
+}
+
 function Invoke-LspRequest {
     param(
         [Parameter(Mandatory)][string]$Method,
@@ -253,7 +261,7 @@ function Wait-PublishDiagnostics {
         [Parameter(Mandatory)][string]$Uri,
         [object]$ExpectedVersion = $null,
         [switch]$RequireEmpty,
-        [int]$TimeoutMs = 60000
+        [int]$TimeoutMs = 15000
     )
 
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
@@ -325,6 +333,8 @@ function Start-LspServer {
         throw 'Failed to start tscs-lsp.'
     }
 
+    $script:Sequence = 0
+    $script:Notifications.Clear()
     $script:Process = $process
     $script:Stdout = $process.StandardOutput.BaseStream
     $script:StderrTask = $process.StandardError.ReadToEndAsync()
@@ -430,10 +440,61 @@ function Initialize-LspSession {
     Send-LspNotification -Method 'initialized' -Parameters ([ordered]@{})
 }
 
-function Complete-LspSession {
-    $shutdown = Invoke-LspRequest -Method 'shutdown' -Parameters $null
-    Assert-True (Test-JsonProperty $shutdown 'result') 'shutdown response must contain result: null.'
-    Assert-True ($null -eq (Get-JsonProperty $shutdown 'result')) 'shutdown result must be null.'
+function Assert-LspError {
+    param(
+        [Parameter(Mandatory)][object]$Response,
+        [Parameter(Mandatory)][int]$Code,
+        [Parameter(Mandatory)][string]$Context
+    )
+
+    Assert-True (-not (Test-JsonProperty $Response 'result')) "$Context must not contain a result."
+    $errorResponse = Get-JsonProperty $Response 'error'
+    Assert-True ($null -ne $errorResponse) "$Context must contain an error object."
+    $actualCode = Get-JsonProperty $errorResponse 'code'
+    Assert-True ($actualCode -eq $Code) "$Context expected error code $Code, got $actualCode."
+}
+
+function Assert-NoLspMessage {
+    param([int]$TimeoutMs = 1000)
+
+    $buffer = [byte[]]::new(1)
+    $cts = [System.Threading.CancellationTokenSource]::new($TimeoutMs)
+    try {
+        $task = $script:Stdout.ReadAsync($buffer, 0, 1, $cts.Token)
+        try {
+            [void]$task.Wait()
+        }
+        catch {
+        }
+
+        if ($task.IsCanceled) {
+            return
+        }
+
+        if ($task.IsFaulted) {
+            if ($script:Process.HasExited) {
+                throw 'Server exited while asserting that no LSP message would be emitted.'
+            }
+
+            throw $task.Exception.GetBaseException()
+        }
+
+        if ($task.Result -eq 0) {
+            throw 'Server exited while asserting that no LSP message would be emitted.'
+        }
+
+        throw "Unexpected LSP stdout byte received: 0x$($buffer[0].ToString('X2'))"
+    }
+    finally {
+        $cts.Dispose()
+    }
+}
+
+function Send-LspExitAndWait {
+    param(
+        [int]$ExpectedExitCode = 0,
+        [int]$TimeoutMs = 5000
+    )
 
     Send-LspNotification -Method 'exit' -Parameters $null
     try {
@@ -442,14 +503,210 @@ function Complete-LspSession {
     catch {
     }
 
-    if (-not $script:Process.WaitForExit(5000)) {
-        throw 'tscs-lsp did not exit within 5000 ms after the exit notification.'
+    if (-not $script:Process.WaitForExit($TimeoutMs)) {
+        throw "tscs-lsp did not exit within $TimeoutMs ms after the exit notification."
     }
 
     $exitCode = $script:Process.ExitCode
     $stderr = Get-ServerStderr
-    Assert-True ($exitCode -eq 0) "tscs-lsp exited with code $exitCode. stderr: $stderr"
+    Assert-True ($exitCode -eq $ExpectedExitCode) "tscs-lsp exited with code $exitCode, expected $ExpectedExitCode. stderr: $stderr"
     Assert-True ($script:Process.HasExited) 'tscs-lsp process must have exited.'
+    return $exitCode
+}
+
+function Close-LspStdinAndWait {
+    param(
+        [int]$ExpectedExitCode = 1,
+        [int]$TimeoutMs = 5000
+    )
+
+    try {
+        $script:Process.StandardInput.BaseStream.Close()
+    }
+    catch {
+    }
+
+    if (-not $script:Process.WaitForExit($TimeoutMs)) {
+        throw "tscs-lsp did not exit within $TimeoutMs ms after stdin closed."
+    }
+
+    $exitCode = $script:Process.ExitCode
+    $stderr = Get-ServerStderr
+    Assert-True ($exitCode -eq $ExpectedExitCode) "tscs-lsp exited with code $exitCode, expected $ExpectedExitCode. stderr: $stderr"
+    Assert-True ($script:Process.HasExited) 'tscs-lsp process must have exited.'
+    return $exitCode
+}
+
+function Complete-LspSession {
+    $shutdown = Invoke-LspRequest -Method 'shutdown' -Parameters $null
+    Assert-True (Test-JsonProperty $shutdown 'result') 'shutdown response must contain result: null.'
+    Assert-True ($null -eq (Get-JsonProperty $shutdown 'result')) 'shutdown result must be null.'
+
+    [void](Send-LspExitAndWait -ExpectedExitCode 0)
+}
+
+function Invoke-LifecycleRegressions {
+    param([Parameter(Mandatory)][string]$DllPath)
+
+    Start-LspServer -DllPath $DllPath
+    $preInitializeShutdown = Invoke-LspRequest -Method 'shutdown' -Parameters $null
+    Assert-LspError $preInitializeShutdown -32002 'shutdown before initialize'
+
+    Send-LspNotification -Method 'initialized' -Parameters ([ordered]@{})
+    Assert-NoLspMessage -TimeoutMs 300
+
+    Initialize-LspSession
+    $secondInitialize = Invoke-LspRequest -Method 'initialize' -Parameters ([ordered]@{
+        capabilities = [ordered]@{}
+    })
+    Assert-LspError $secondInitialize -32600 'second initialize'
+
+    $shutdown = Invoke-LspRequest -Method 'shutdown' -Parameters $null
+    Assert-True (Test-JsonProperty $shutdown 'result') 'shutdown response must contain result: null.'
+    Assert-True ($null -eq (Get-JsonProperty $shutdown 'result')) 'shutdown result must be null.'
+
+    $afterShutdown = Invoke-LspRequest -Method 'initialize' -Parameters ([ordered]@{
+        capabilities = [ordered]@{}
+    })
+    Assert-LspError $afterShutdown -32600 'request after shutdown'
+    [void](Send-LspExitAndWait -ExpectedExitCode 0)
+    Stop-LspServer
+
+    Start-LspServer -DllPath $DllPath
+    Initialize-LspSession
+    [void](Send-LspExitAndWait -ExpectedExitCode 1)
+    Stop-LspServer
+    Write-Host 'PASS: lifecycle state-machine and exit-code regressions.'
+}
+
+function Invoke-AbruptTerminationRegressions {
+    param([Parameter(Mandatory)][string]$DllPath)
+
+    Start-LspServer -DllPath $DllPath
+    [void](Close-LspStdinAndWait -ExpectedExitCode 1)
+    Stop-LspServer
+
+    Start-LspServer -DllPath $DllPath
+    $headerText = 'Content-Length: 40' + [char]13 + [char]10 + [char]13 + [char]10
+    $header = [System.Text.Encoding]::ASCII.GetBytes($headerText)
+    $body = [System.Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":')
+    $frame = [byte[]]::new($header.Length + $body.Length)
+    [Array]::Copy($header, 0, $frame, 0, $header.Length)
+    [Array]::Copy($body, 0, $frame, $header.Length, $body.Length)
+    Send-RawLspStdin -Bytes $frame
+    [void](Close-LspStdinAndWait -ExpectedExitCode 1)
+    Stop-LspServer
+
+    Start-LspServer -DllPath $DllPath
+    Initialize-LspSession
+    $shutdown = Invoke-LspRequest -Method 'shutdown' -Parameters $null
+    Assert-True ($null -eq (Get-JsonProperty $shutdown 'result')) 'shutdown result must be null before EOF.'
+    [void](Close-LspStdinAndWait -ExpectedExitCode 1)
+    Stop-LspServer
+    Write-Host 'PASS: abrupt EOF and truncated-frame exit-code regressions.'
+}
+
+function Invoke-DiskCloseRegressions {
+    param(
+        [Parameter(Mandatory)][string]$DllPath,
+        [Parameter(Mandatory)][string]$ParentDirectory
+    )
+
+    $projectDirectory = Join-Path $ParentDirectory 'reg-disk-close'
+    $sourceDirectory = Join-Path $projectDirectory 'src'
+    [void][System.IO.Directory]::CreateDirectory($sourceDirectory)
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $tsconfigPath = Join-Path $projectDirectory 'tsconfig.json'
+    $aPath = Join-Path $sourceDirectory 'a.ts'
+    $bPath = Join-Path $sourceDirectory 'b.ts'
+    $diskError = 'export const diskValue: number = "disk error";'
+    $diskCleanB = 'export const other: number = 1;'
+    $fixedOverlay = 'export const diskValue: number = 1;'
+    $errorOverlayB = 'export const other: number = "overlay error";'
+    [System.IO.File]::WriteAllText(
+        $tsconfigPath,
+        '{"compilerOptions":{"strict":true,"noEmit":true},"include":["src/**/*.ts"]}',
+        $utf8NoBom)
+    [System.IO.File]::WriteAllText($aPath, $diskError, $utf8NoBom)
+    [System.IO.File]::WriteAllText($bPath, $diskCleanB, $utf8NoBom)
+    $aHash = (Get-FileHash -LiteralPath $aPath -Algorithm SHA256).Hash
+    $bHash = (Get-FileHash -LiteralPath $bPath -Algorithm SHA256).Hash
+
+    $rootUri = ConvertTo-FileUri $projectDirectory
+    $aUri = ConvertTo-FileUri $aPath
+    $bUri = ConvertTo-FileUri $bPath
+
+    Start-LspServer -DllPath $DllPath
+    Initialize-LspSession -RootUri $rootUri -WorkspaceName 'disk-close-single'
+    Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+        textDocument = [ordered]@{
+            uri = $aUri
+            languageId = 'typescript'
+            version = 1
+            text = $fixedOverlay
+        }
+    })
+    $openDiagnostics = Wait-PublishDiagnostics -Uri $aUri -ExpectedVersion 1
+    Assert-True (@(Get-JsonProperty $openDiagnostics.params 'diagnostics' @()).Count -eq 0) 'Fixed overlay should hide disk TS2322.'
+    Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
+        textDocument = [ordered]@{ uri = $aUri }
+    })
+    $restored = Wait-PublishDiagnostics -Uri $aUri
+    $restoredItems = @(Get-JsonProperty $restored.params 'diagnostics' @())
+    $restoredTs2322 = @($restoredItems | Where-Object {
+        $code = Get-JsonProperty $_ 'code'
+        $code -eq 2322 -or "$code" -eq 'TS2322' -or "$code" -eq '2322'
+    }) | Select-Object -First 1
+    Assert-True ($null -ne $restoredTs2322) 'Last didClose must restore on-disk TS2322 diagnostics.'
+    Assert-True (-not (Test-JsonProperty $restored.params 'version')) 'Closed-document disk diagnostics must not carry an open-document version.'
+    Complete-LspSession
+    Stop-LspServer
+
+    Start-LspServer -DllPath $DllPath
+    Initialize-LspSession -RootUri $rootUri -WorkspaceName 'disk-close-multi'
+    Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+        textDocument = [ordered]@{
+            uri = $aUri
+            languageId = 'typescript'
+            version = 1
+            text = $fixedOverlay
+        }
+    })
+    $firstOpen = Wait-PublishDiagnostics -Uri $aUri -ExpectedVersion 1
+    Assert-True (@(Get-JsonProperty $firstOpen.params 'diagnostics' @()).Count -eq 0) 'First overlay should start clean.'
+    Send-LspNotification -Method 'textDocument/didOpen' -Parameters ([ordered]@{
+        textDocument = [ordered]@{
+            uri = $bUri
+            languageId = 'typescript'
+            version = 1
+            text = $errorOverlayB
+        }
+    })
+    $secondOpen = Wait-PublishDiagnostics -Uri $bUri -ExpectedVersion 1
+    Assert-True (@(Get-JsonProperty $secondOpen.params 'diagnostics' @()).Count -gt 0) 'Second overlay should report TS2322.'
+    $script:Notifications.Clear()
+
+    Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
+        textDocument = [ordered]@{ uri = $aUri }
+    })
+    $multiRestored = Wait-PublishDiagnostics -Uri $aUri
+    $multiItems = @(Get-JsonProperty $multiRestored.params 'diagnostics' @())
+    Assert-True (@($multiItems | Where-Object { (Get-JsonProperty $_ 'code') -eq 2322 }).Count -gt 0) 'Closing one of two documents must restore its disk TS2322.'
+    $script:Notifications.Clear()
+
+    Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
+        textDocument = [ordered]@{ uri = $bUri }
+    })
+    $lastDisk = Wait-PublishDiagnostics -Uri $aUri -RequireEmpty
+    Assert-True (@(Get-JsonProperty $lastDisk.params 'diagnostics' @()).Count -eq 0) 'Retiring the last document must clear diagnostics previously published for other closed files.'
+    $lastClosed = Wait-PublishDiagnostics -Uri $bUri -RequireEmpty
+    Assert-True (@(Get-JsonProperty $lastClosed.params 'diagnostics' @()).Count -eq 0) 'Last closed clean file must publish empty disk diagnostics.'
+    Complete-LspSession
+    Stop-LspServer
+
+    Assert-True ((Get-FileHash -LiteralPath $aPath -Algorithm SHA256).Hash -eq $aHash) 'Disk error source changed during didClose regressions.'
+    Assert-True ((Get-FileHash -LiteralPath $bPath -Algorithm SHA256).Hash -eq $bHash) 'Disk second source changed during didClose regressions.'
+    Write-Host 'PASS: single-document and multi-document didClose disk-restoration regressions.'
 }
 
 $scriptDirectory = $PSScriptRoot
@@ -584,6 +841,30 @@ try {
         }) | Select-Object -First 1
         Assert-True ($null -ne $secondTs2322) 'Expected TS2322 again at version 3.'
 
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{
+                uri = $sourceUri
+                version = 2
+            }
+            contentChanges = @([ordered]@{
+                text = $errorSource
+            })
+        })
+        Assert-NoLspMessage -TimeoutMs 900
+
+        Send-LspNotification -Method 'textDocument/didChange' -Parameters ([ordered]@{
+            textDocument = [ordered]@{
+                uri = $sourceUri
+                version = 4
+            }
+            contentChanges = @([ordered]@{
+                text = $fixedSource
+            })
+        })
+        $v4Diagnostics = Wait-PublishDiagnostics -Uri $sourceUri -ExpectedVersion 4
+        Assert-True (@(Get-JsonProperty $v4Diagnostics.params 'diagnostics' @()).Count -eq 0) 'Version 4 fix should publish empty diagnostics.'
+        Write-Host 'PASS: out-of-order didChange version regression.'
+
         Send-LspNotification -Method 'textDocument/didClose' -Parameters ([ordered]@{
             textDocument = [ordered]@{
                 uri = $sourceUri
@@ -595,6 +876,11 @@ try {
         Assert-True ($closedItems.Count -eq 0) 'didClose must leave an empty diagnostics notification.'
 
         Complete-LspSession
+        Stop-LspServer
+
+        Invoke-DiskCloseRegressions -DllPath $ServerDll -ParentDirectory $tempProject
+        Invoke-LifecycleRegressions -DllPath $ServerDll
+        Invoke-AbruptTerminationRegressions -DllPath $ServerDll
 
         $leftover = @(Get-MatchingServerProcessIds -DllPath $ServerDll |
             Where-Object { $baselineServerPids -notcontains $_ })

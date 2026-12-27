@@ -18,9 +18,10 @@ internal sealed class LspServer
     private readonly SemaphoreSlim _compileGate = new(1, 1);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
     private readonly Dictionary<string, ProjectSession> _activeSessions = new(PathComparer);
+    private readonly Dictionary<string, string> _documentUris = new(PathComparer);
     private readonly List<ProjectSession> _allSessions = [];
     private readonly List<string> _workspaceRoots = [];
-    private bool _shutdownRequested;
+    private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
 
     public LspServer(JsonRpcTransport transport)
     {
@@ -29,7 +30,7 @@ internal sealed class LspServer
 
     public async Task<int> RunAsync()
     {
-        var exitCode = 0;
+        var exitCode = 1;
         try
         {
             while (true)
@@ -42,7 +43,7 @@ internal sealed class LspServer
 
                 if (HandlePayload(payload) == MessageDisposition.Exit)
                 {
-                    exitCode = _shutdownRequested ? 0 : 1;
+                    exitCode = _lifecycleState == LifecycleState.ShutdownRequested ? 0 : 1;
                     break;
                 }
             }
@@ -105,8 +106,39 @@ internal sealed class LspServer
             return MessageDisposition.Continue;
         }
 
-        if (_shutdownRequested && method != "exit")
+        if (_lifecycleState == LifecycleState.Uninitialized)
         {
+            if (method == "initialize")
+            {
+                if (hasId)
+                {
+                    _lifecycleState = LifecycleState.Initialized;
+                    RespondResult(id, Initialize(message["params"]));
+                }
+
+                return MessageDisposition.Continue;
+            }
+
+            if (method == "exit" && !hasId)
+            {
+                return MessageDisposition.Exit;
+            }
+
+            if (hasId)
+            {
+                SendError(id, -32002, "Server not initialized");
+            }
+
+            return MessageDisposition.Continue;
+        }
+
+        if (_lifecycleState == LifecycleState.ShutdownRequested)
+        {
+            if (method == "exit")
+            {
+                return MessageDisposition.Exit;
+            }
+
             if (hasId)
             {
                 SendError(id, -32600, "Server is shutting down");
@@ -115,17 +147,23 @@ internal sealed class LspServer
             return MessageDisposition.Continue;
         }
 
+        if (method == "initialize")
+        {
+            if (hasId)
+            {
+                SendError(id, -32600, "Initialize request received after initialization");
+            }
+
+            return MessageDisposition.Continue;
+        }
+
         switch (method)
         {
-            case "initialize":
-                RespondResult(id, Initialize(message["params"]), hasId);
-                return MessageDisposition.Continue;
-
             case "initialized":
                 return MessageDisposition.Continue;
 
             case "shutdown":
-                _shutdownRequested = true;
+                _lifecycleState = LifecycleState.ShutdownRequested;
                 CancelAllSessions();
                 if (hasId)
                 {
@@ -282,6 +320,7 @@ internal sealed class LspServer
         };
         session.OpenPaths.Add(filePath);
         _documents.Add(filePath, document);
+        _documentUris[filePath] = uri;
         ScheduleCompilation(session, forceCreate: true);
     }
 
@@ -320,6 +359,12 @@ internal sealed class LspServer
             return;
         }
 
+        if (version <= document.Version)
+        {
+            Log($"Ignoring out-of-order didChange for '{uri}': version {version} <= current version {document.Version}.");
+            return;
+        }
+
         document.Version = version;
         document.Text = text;
         ScheduleCompilation(document.Session, forceCreate: false);
@@ -344,34 +389,12 @@ internal sealed class LspServer
 
         var session = document.Session;
         session.OpenPaths.Remove(filePath);
-        if (session.OpenPaths.Count == 0)
-        {
-            var previouslyPublished = StopSession(session);
-            PublishEmptyDiagnostics(document.Uri);
-            foreach (var previousPath in previouslyPublished)
-            {
-                if (PathComparer.Equals(previousPath, filePath))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    PublishEmptyDiagnostics(FileUri.FromPath(previousPath));
-                }
-                catch (Exception exception) when (
-                    exception is ArgumentException or UriFormatException or NotSupportedException)
-                {
-                    Log($"Cannot map cleared diagnostic path '{previousPath}' to a file URI: {exception.Message}");
-                }
-            }
-
-            return;
-        }
-
         session.CancelPending();
-        PublishEmptyDiagnostics(document.Uri);
-        ScheduleCompilation(session, forceCreate: false);
+        ScheduleCompilation(
+            session,
+            forceCreate: false,
+            affectedPath: filePath,
+            retireAfterCompile: session.OpenPaths.Count == 0);
     }
 
     private void HandleWorkspaceFoldersChanged(JsonNode? parametersNode)
@@ -411,10 +434,21 @@ internal sealed class LspServer
         }
     }
 
-    private void ScheduleCompilation(ProjectSession session, bool forceCreate)
+    private void ScheduleCompilation(
+        ProjectSession session,
+        bool forceCreate,
+        string? affectedPath = null,
+        bool retireAfterCompile = false)
     {
         var overlay = FileOverlay.Create();
         var openDocuments = new Dictionary<string, OpenDocumentSnapshot>(PathComparer);
+        var knownUris = new Dictionary<string, string>(_documentUris, PathComparer);
+        var affectedPaths = new List<string>();
+        if (affectedPath is not null)
+        {
+            affectedPaths.Add(affectedPath);
+        }
+
         foreach (var path in session.OpenPaths.OrderBy(static path => path, StringComparer.Ordinal))
         {
             if (!_documents.TryGetValue(path, out var document))
@@ -428,7 +462,13 @@ internal sealed class LspServer
 
         try
         {
-            session.RequestCompile(overlay, forceCreate, openDocuments);
+            session.RequestCompile(
+                overlay,
+                forceCreate,
+                openDocuments,
+                knownUris,
+                affectedPaths,
+                retireAfterCompile);
         }
         catch (InvalidOperationException exception)
         {
@@ -443,10 +483,24 @@ internal sealed class LspServer
         ProjectSnapshot snapshot)
     {
         var grouped = LspDiagnostics.Build(result, snapshot);
-        var publishPaths = new HashSet<string>(grouped.Keys, PathComparer);
+        var publishPaths = new HashSet<string>(PathComparer);
+        if (!request.RetireAfterCompile)
+        {
+            foreach (var groupedPath in grouped.Keys)
+            {
+                publishPaths.Add(groupedPath);
+            }
+        }
+
         foreach (var openPath in request.OpenDocuments.Keys)
         {
             publishPaths.Add(openPath);
+        }
+
+        var affectedPaths = new HashSet<string>(request.AffectedPaths, PathComparer);
+        foreach (var affectedPath in request.AffectedPaths)
+        {
+            publishPaths.Add(affectedPath);
         }
 
         foreach (var previousPath in session.PublishedDiagnosticPaths)
@@ -454,7 +508,23 @@ internal sealed class LspServer
             publishPaths.Add(previousPath);
         }
 
-        session.PublishedDiagnosticPaths = new HashSet<string>(grouped.Keys, PathComparer);
+        if (request.RetireAfterCompile)
+        {
+            var retainedPaths = new HashSet<string>(PathComparer);
+            foreach (var affectedPath in affectedPaths)
+            {
+                if (grouped.ContainsKey(affectedPath))
+                {
+                    retainedPaths.Add(affectedPath);
+                }
+            }
+
+            session.PublishedDiagnosticPaths = retainedPaths;
+        }
+        else
+        {
+            session.PublishedDiagnosticPaths = new HashSet<string>(grouped.Keys, PathComparer);
+        }
 
         foreach (var path in publishPaths.OrderBy(static path => path, StringComparer.Ordinal))
         {
@@ -464,6 +534,10 @@ internal sealed class LspServer
             {
                 uri = openDocument.Uri;
                 version = openDocument.Version;
+            }
+            else if (request.KnownUris.TryGetValue(path, out var knownUri))
+            {
+                uri = knownUri;
             }
             else
             {
@@ -479,7 +553,8 @@ internal sealed class LspServer
             }
 
             var diagnostics = new JsonArray();
-            if (grouped.TryGetValue(path, out var items))
+            if ((!request.RetireAfterCompile || affectedPaths.Contains(path)) &&
+                grouped.TryGetValue(path, out var items))
             {
                 foreach (var item in items)
                 {
@@ -545,7 +620,10 @@ internal sealed class LspServer
 
             try
             {
-                PublishEmptyDiagnostics(FileUri.FromPath(previousPath));
+                var uri = request.KnownUris.TryGetValue(previousPath, out var knownUri)
+                    ? knownUri
+                    : FileUri.FromPath(previousPath);
+                PublishEmptyDiagnostics(uri);
             }
             catch (Exception uriException) when (
                 uriException is ArgumentException or UriFormatException or NotSupportedException)
@@ -741,6 +819,13 @@ internal sealed class LspServer
     {
         Continue,
         Exit,
+    }
+
+    private enum LifecycleState
+    {
+        Uninitialized,
+        Initialized,
+        ShutdownRequested,
     }
 
     private sealed class OpenDocument

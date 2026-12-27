@@ -9,7 +9,10 @@ internal sealed record CompileRequest(
     long Sequence,
     FileOverlay Overlay,
     bool ForceCreate,
-    IReadOnlyDictionary<string, OpenDocumentSnapshot> OpenDocuments);
+    IReadOnlyDictionary<string, OpenDocumentSnapshot> OpenDocuments,
+    IReadOnlyDictionary<string, string> KnownUris,
+    IReadOnlyCollection<string> AffectedPaths,
+    bool RetireAfterCompile);
 
 internal sealed class ProjectSession
 {
@@ -58,7 +61,10 @@ internal sealed class ProjectSession
     public void RequestCompile(
         FileOverlay overlay,
         bool forceCreate,
-        IReadOnlyDictionary<string, OpenDocumentSnapshot> openDocuments)
+        IReadOnlyDictionary<string, OpenDocumentSnapshot> openDocuments,
+        IReadOnlyDictionary<string, string> knownUris,
+        IReadOnlyCollection<string> affectedPaths,
+        bool retireAfterCompile)
     {
         lock (_gate)
         {
@@ -68,7 +74,7 @@ internal sealed class ProjectSession
             }
 
             var sequence = ++_latestSequence;
-            _pending = new CompileRequest(sequence, overlay, forceCreate, openDocuments);
+            _pending = new CompileRequest(sequence, overlay, forceCreate, openDocuments, knownUris, affectedPaths, retireAfterCompile);
             CancelCurrentNoThrow();
             _wake.Release();
         }

@@ -10,10 +10,15 @@ internal static class Program
         {
             return await server.RunAsync().ConfigureAwait(false);
         }
+        catch (EndOfStreamException exception)
+        {
+            Console.Error.WriteLine($"[tscs-lsp] unexpected end of input: {exception.Message}");
+            return 1;
+        }
         catch (IOException exception)
         {
-            Console.Error.WriteLine($"[tscs-lsp] transport closed: {exception.Message}");
-            return 0;
+            Console.Error.WriteLine($"[tscs-lsp] transport error: {exception.Message}");
+            return 1;
         }
         catch (InvalidDataException exception)
         {
