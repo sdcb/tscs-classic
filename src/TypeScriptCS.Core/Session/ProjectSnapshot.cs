@@ -143,6 +143,7 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
         var target = overlay is null ? this : Update(overlay);
         return target.CompileAsync(emit, cancellationToken);
     }
