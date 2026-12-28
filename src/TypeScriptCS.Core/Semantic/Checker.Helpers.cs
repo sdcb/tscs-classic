@@ -754,6 +754,7 @@ public sealed partial class Checker
         {
             LiteralType contextualLiteral => contextualLiteral.BaseType.DisplayName == literal.BaseType.DisplayName,
             UnionType union => union.Types.Any(member => ShouldPreserveInferredReturnLiteral(literal, member)),
+            PrimitiveType { DisplayName: "never" } => false,
             _ => IsEnumLiteralContext(context, literal) || ShouldPreserveLiteral(context),
         };
     }
@@ -7794,10 +7795,13 @@ public sealed partial class Checker
         var contextualReturnType = explicitReturnType is null ? contextualMethodType?.ReturnType : null;
         var declaredReturnType = explicitReturnType ?? contextualReturnType;
         var bodyReturnType = isAsync && declaredReturnType is not null
-            ? UnwrapAwaitType(declaredReturnType)
+            ? UnwrapAwaitType(declaredReturnType, preserveAwaitedTypes: true)
             : declaredReturnType ?? PrimitiveType.Any;
         var asyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
             ? declaredReturnType
+            : null;
+        var asyncReturnExpressionContext = isAsync && asyncReturnType is not null
+            ? CreateAsyncReturnExpressionContext(bodyReturnType)
             : null;
         if (explicitReturnType is not null && isAsync && asyncReturnType is null)
         {
@@ -7830,8 +7834,9 @@ public sealed partial class Checker
 
         var previousFlow = _flow;
         var previousReturn = _currentReturnType;
-        var previousAsyncReturn = _currentAsyncReturnType;
+        var previousAsyncReturnExpressionContext = _currentAsyncReturnExpressionContext;
         var previousContextualReturn = _currentReturnTypeIsContextual;
+        var previousIifeReturnContext = _currentReturnTypeIsIifeReturnContext;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
@@ -7842,6 +7847,7 @@ public sealed partial class Checker
         var previousInGenerator = _inGeneratorFunction;
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         var previousInAsyncFunction = _inAsyncFunction;
+        var previousInSetterAccessor = _inSetterAccessor;
         var previousNewTargetType = _currentNewTargetType;
 
         var body = method.Body;
@@ -7928,12 +7934,14 @@ public sealed partial class Checker
                 hoisted.Values);
             _currentThisType = explicitThisType ?? contextualThisType ?? previousThis;
             _currentReturnType = bodyReturnType;
-            _currentAsyncReturnType = asyncReturnType;
+            _currentAsyncReturnExpressionContext = asyncReturnExpressionContext;
             _currentReturnTypeIsContextual = explicitReturnType is null && contextualReturnType is not null;
+            _currentReturnTypeIsIifeReturnContext = false;
             _currentReturnTypeWasInferred = collectInferredReturns;
             _inGeneratorFunction = isGenerator;
             _currentGeneratorHasReturnType = isGenerator && method.ReturnType is not null;
             _inAsyncFunction = (method.Modifiers & SyntaxModifiers.Async) != 0;
+            _inSetterAccessor = false;
             _currentNewTargetType = null;
             _constructorWritablePropertyNames = null;
             _currentStaticBlockClass = null;
@@ -8012,8 +8020,9 @@ public sealed partial class Checker
             _flow = previousFlow;
             _currentThisType = previousThis;
             _currentReturnType = previousReturn;
-            _currentAsyncReturnType = previousAsyncReturn;
+            _currentAsyncReturnExpressionContext = previousAsyncReturnExpressionContext;
             _currentReturnTypeIsContextual = previousContextualReturn;
+            _currentReturnTypeIsIifeReturnContext = previousIifeReturnContext;
             _currentReturnTypeWasInferred = previousInferredReturn;
             if (collectInferredReturns)
             {
@@ -8028,6 +8037,7 @@ public sealed partial class Checker
             _inGeneratorFunction = previousInGenerator;
             _currentGeneratorHasReturnType = previousGeneratorHasReturnType;
             _inAsyncFunction = previousInAsyncFunction;
+            _inSetterAccessor = previousInSetterAccessor;
             _currentNewTargetType = previousNewTargetType;
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();

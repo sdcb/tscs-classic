@@ -501,6 +501,71 @@ public sealed class SymbolFlagsAlignmentTests
         Assert.Throws<ArgumentOutOfRangeException>(() => SymbolFlagsAdapter.GetExcludes(SymbolFlags.Class | SymbolFlags.Interface));
     }
 
+    [Fact]
+    public void CombinedMergeFlagsMirrorCheckerExclusionUnion()
+    {
+        Assert.Equal(SymbolFlags.None, SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.None));
+        Assert.Equal(
+            SymbolFlags.FunctionExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.Function | SymbolFlags.Optional));
+        Assert.Equal(
+            SymbolFlags.FunctionExcludes | SymbolFlags.ValueModuleExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.Function | SymbolFlags.ValueModule));
+        Assert.Equal(
+            SymbolFlags.ClassExcludes | SymbolFlags.ValueModuleExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.Class | SymbolFlags.ValueModule));
+        Assert.Equal(
+            SymbolFlags.RegularEnumExcludes | SymbolFlags.ValueModuleExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.RegularEnum | SymbolFlags.ValueModule));
+        Assert.Equal(
+            SymbolFlags.AccessorExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.GetAccessor | SymbolFlags.SetAccessor));
+        Assert.Equal(
+            SymbolFlags.MethodExcludes,
+            SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.Method | SymbolFlags.ReplaceableByMethod));
+
+        // Function/class + namespace composites stay compatible with their constituent
+        // declarations and namespaces in either merge direction.
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Function | SymbolFlags.ValueModule,
+            SymbolFlags.Function));
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Function,
+            SymbolFlags.Function | SymbolFlags.ValueModule));
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Function | SymbolFlags.ValueModule,
+            SymbolFlags.ValueModule));
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Class | SymbolFlags.ValueModule,
+            SymbolFlags.ValueModule));
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.ValueModule,
+            SymbolFlags.Class | SymbolFlags.ValueModule));
+        Assert.True(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.RegularEnum | SymbolFlags.ValueModule,
+            SymbolFlags.RegularEnum));
+
+        // Variables and duplicate classes remain binder conflicts after decomposition.
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Function | SymbolFlags.ValueModule,
+            SymbolFlags.FunctionScopedVariable));
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.FunctionScopedVariable,
+            SymbolFlags.Function | SymbolFlags.ValueModule));
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Class | SymbolFlags.ValueModule,
+            SymbolFlags.BlockScopedVariable));
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.BlockScopedVariable,
+            SymbolFlags.Class | SymbolFlags.ValueModule));
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Class | SymbolFlags.ValueModule,
+            SymbolFlags.Class));
+        Assert.False(SymbolFlagsAdapter.CanMergeCombinedFlags(
+            SymbolFlags.Class,
+            SymbolFlags.Class | SymbolFlags.ValueModule));
+    }
+
     private static (SourceFileSyntax File, DiagnosticBag Diagnostics) ParseSample()
     {
         const string source = """

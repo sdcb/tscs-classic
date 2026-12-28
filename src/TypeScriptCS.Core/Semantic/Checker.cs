@@ -139,9 +139,9 @@ public sealed partial class Checker
     private readonly HashSet<ValueSymbol> _jsDocTypedQueryParameters =
         new(ReferenceEqualityComparer.Instance);
     private TsType _currentReturnType = PrimitiveType.Any;
-    private TsType? _currentAsyncReturnType;
     private TsType? _currentAsyncReturnExpressionContext;
     private bool _currentReturnTypeIsContextual;
+    private bool _currentReturnTypeIsIifeReturnContext;
     private bool _currentReturnTypeWasInferred;
     private bool _hasReturnValue;
     private int _satisfiesOperandDepth;
@@ -198,6 +198,7 @@ public sealed partial class Checker
     private SyntaxNode? _pendingIifeFunction;
     private SyntaxNode? _pendingSyntacticIifeFunction;
     private CallExpressionSyntax? _pendingIifeCall;
+    private CallExpressionSyntax? _pendingSyntacticIifeCall;
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
     private int _topLevelInitializerCheckDepth;
@@ -294,6 +295,8 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
         _resolver.LocalTypeLookup = LookupLocalType;
+        _resolver.GlobalTypeLookup = name => TryLookupGlobalType(name, out var symbol) ? symbol : null;
+        _resolver.GlobalExportNamesLookup = EnumerateGlobalExportNames;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _resolver.ImportModuleLookup = ResolveImportTypeModule;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
@@ -328,6 +331,8 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
         _resolver.LocalTypeLookup = LookupLocalType;
+        _resolver.GlobalTypeLookup = name => TryLookupGlobalType(name, out var symbol) ? symbol : null;
+        _resolver.GlobalExportNamesLookup = EnumerateGlobalExportNames;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _resolver.ImportModuleLookup = ResolveImportTypeModule;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
@@ -3753,7 +3758,7 @@ public sealed partial class Checker
             ? declaration.Name.Value.Length > 0 ? declaration.Name.Span : declaration.Span
             : (TextSpan?)null;
         var bodyReturnType = isAsync
-            ? UnwrapAwaitType(parameters.ReturnType, asyncReturnDiagnosticSpan, asyncReturn: true)
+            ? UnwrapAwaitType(parameters.ReturnType, asyncReturnDiagnosticSpan, asyncReturn: true, preserveAwaitedTypes: true)
             : parameters.ReturnType;
         var asyncReturnExpressionContext = isAsync &&
             asyncReturnType is not null &&
@@ -3951,9 +3956,9 @@ public sealed partial class Checker
         _typeEnvironments.Push(environment);
         var previousFlow = _flow;
         var previousReturn = _currentReturnType;
-        var previousAsyncReturn = _currentAsyncReturnType;
         var previousAsyncReturnExpressionContext = _currentAsyncReturnExpressionContext;
         var previousContextualReturn = _currentReturnTypeIsContextual;
+        var previousIifeReturnContext = _currentReturnTypeIsIifeReturnContext;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
@@ -3974,9 +3979,9 @@ public sealed partial class Checker
             declaration.Span,
             hoisted.Values);
         _currentReturnType = isConstructor ? PrimitiveType.Any : contextualReturnType ?? bodyReturnType;
-        _currentAsyncReturnType = isConstructor ? null : asyncReturnType;
         _currentAsyncReturnExpressionContext = isConstructor ? null : asyncReturnExpressionContext;
         _currentReturnTypeIsContextual = contextualReturnType is not null;
+        _currentReturnTypeIsIifeReturnContext = false;
         _currentReturnTypeWasInferred = collectInferredReturns;
         ReturnTypeCollector? returnTypeCollector = null;
         if (collectInferredReturns)
@@ -4179,9 +4184,9 @@ public sealed partial class Checker
 
             _flow = previousFlow;
             _currentReturnType = previousReturn;
-            _currentAsyncReturnType = previousAsyncReturn;
             _currentAsyncReturnExpressionContext = previousAsyncReturnExpressionContext;
             _currentReturnTypeIsContextual = previousContextualReturn;
+            _currentReturnTypeIsIifeReturnContext = previousIifeReturnContext;
             _currentReturnTypeWasInferred = previousInferredReturn;
             if (collectInferredReturns)
             {
@@ -4249,7 +4254,7 @@ public sealed partial class Checker
 
     private TsType WrapPromiseType(TsType rawBodyType)
     {
-        var awaited = UnwrapAwaitType(rawBodyType);
+        var awaited = UnwrapAwaitType(rawBodyType, preserveAwaitedTypes: true);
         if (_libraries is not null &&
             _libraries.TryGetType("Promise", out var promiseType) &&
             promiseType is InterfaceSymbol promiseInterface)
@@ -7163,7 +7168,9 @@ public sealed partial class Checker
             return;
         }
 
-        var hasReliableReturnType = !CurrentReturnTypeContainsForeignTypeParameter() && !_currentReturnTypeIsContextual;
+        var hasReliableReturnType = !CurrentReturnTypeContainsForeignTypeParameter() &&
+            !_currentReturnTypeIsContextual &&
+            !_currentReturnTypeIsIifeReturnContext;
         var returnTargetType = _inGeneratorFunction
             ? GetGeneratorValueReturnType(_currentReturnType)
             : _currentReturnType;
@@ -7201,7 +7208,9 @@ public sealed partial class Checker
         }
 
         var checkExpressionDirectly = returnTargetType.IsAny ||
-            _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual;
+            _currentReturnTypeWasInferred &&
+            !_currentReturnTypeIsContextual &&
+            !_currentReturnTypeIsIifeReturnContext;
         var returnCheckHadError = false;
         TsType expressionType;
         if (checkExpressionDirectly)
@@ -7209,7 +7218,8 @@ public sealed partial class Checker
             expressionType = CheckExpression(statement.Expression);
         }
         else if (!_currentReturnTypeIsContextual &&
-                 _currentAsyncReturnType is null &&
+                 !_currentReturnTypeIsIifeReturnContext &&
+                 !_inAsyncFunction &&
                  returnExpression is ConditionalExpressionSyntax)
         {
             var conditionalResult = CheckReturnExpressionAgainstType(returnExpression, returnTargetType);
@@ -7221,7 +7231,8 @@ public sealed partial class Checker
             var contextualResult = CheckExpressionWithContextPropagated(
                 statement.Expression,
                 returnExpressionContext,
-                reportContextualMismatches: !_currentReturnTypeIsContextual);
+                reportContextualMismatches: !_currentReturnTypeIsContextual &&
+                    !_currentReturnTypeIsIifeReturnContext);
             expressionType = contextualResult.Type;
             returnCheckHadError = contextualResult.HadError;
         }
@@ -7232,17 +7243,18 @@ public sealed partial class Checker
             collector.Expressions.Add(statement.Expression);
         }
 
-        var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, returnTargetType);
-        var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
-            IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentAsyncReturnType);
-        if (hasReliableReturnType && !_currentReturnTypeWasInferred && !returnCheckHadError && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
+        // Provenance: pinned typescript-go internal/checker/checker.go checkReturnExpression.
+        // Async returns compare the awaited expression type with the unwrapped return type;
+        // promises are assimilated rather than compared as raw Promise<T> values.
+        var comparedExpressionType = _inAsyncFunction
+            ? UnwrapAwaitType(expressionType, statement.Span, asyncReturn: true, preserveAwaitedTypes: true)
+            : expressionType;
+        var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(comparedExpressionType, returnTargetType);
+        if (hasReliableReturnType && !_currentReturnTypeWasInferred && !returnCheckHadError && !matchesDeclaredReturn)
         {
-            var failureType = _currentAsyncReturnType is not null && IsPromiseReturnType(expressionType)
-                ? UnwrapAwaitType(expressionType)
-                : expressionType;
-            if (!TryElaborateRelationFailure(returnExpression, failureType, returnTargetType))
+            if (!TryElaborateRelationFailure(returnExpression, comparedExpressionType, returnTargetType))
             {
-                ReportRelationFailure(WidenType(failureType), returnTargetType, statement.Span, 2322);
+                ReportRelationFailure(WidenType(comparedExpressionType), returnTargetType, statement.Span, 2322);
             }
         }
     }
@@ -7289,7 +7301,7 @@ public sealed partial class Checker
         var type = TypeRelations.Materialize(rawType);
         if (isAsync)
         {
-            type = UnwrapAwaitType(type);
+            type = UnwrapAwaitType(type, preserveAwaitedTypes: true);
         }
 
         return IsUnwrappedReturnTypeUndefinedVoidOrAny(type);
@@ -10245,12 +10257,14 @@ public sealed partial class Checker
     private TsType UnwrapAwaitType(
         TsType rawType,
         TextSpan? diagnosticSpan = null,
-        bool asyncReturn = false)
+        bool asyncReturn = false,
+        bool preserveAwaitedTypes = false)
     {
         var result = UnwrapAwaitTypeCore(
             rawType,
             new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-            depth: 0);
+            depth: 0,
+            preserveAwaitedTypes);
         if (result.Failure == AwaitUnwrapFailure.None)
         {
             return result.Type;
@@ -10270,7 +10284,8 @@ public sealed partial class Checker
     private AwaitUnwrapResult UnwrapAwaitTypeCore(
         TsType rawType,
         HashSet<TsType> active,
-        int depth)
+        int depth,
+        bool preserveAwaitedTypes)
     {
         var type = TypeRelations.Materialize(rawType);
         if (depth > 64 || type.IsAny)
@@ -10291,7 +10306,7 @@ public sealed partial class Checker
                 var awaitedMembers = new List<TsType>(union.Types.Count);
                 foreach (var member in union.Types)
                 {
-                    var memberResult = UnwrapAwaitTypeCore(member, active, depth + 1);
+                    var memberResult = UnwrapAwaitTypeCore(member, active, depth + 1, preserveAwaitedTypes);
                     if (memberResult.Failure != AwaitUnwrapFailure.None)
                     {
                         return new AwaitUnwrapResult(type, Changed: false, memberResult.Failure);
@@ -10311,6 +10326,15 @@ public sealed partial class Checker
             }
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go getAwaitedTypeNoAliasEx.
+        // Async return checking and directly invoked async IIFE return contexts pass
+        // preserveAwaitedTypes (withAlias=false), so a generic type whose constraint is
+        // promise-like stays deferred instead of being replaced by its constraint.
+        if (preserveAwaitedTypes && IsAwaitedTypeNeeded(type))
+        {
+            return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.None);
+        }
+
         if (type is TypeParameterType { Constraint: not null } parameter)
         {
             if (!active.Add(type))
@@ -10320,7 +10344,7 @@ public sealed partial class Checker
 
             try
             {
-                var constraintResult = UnwrapAwaitTypeCore(parameter.Constraint, active, depth + 1);
+                var constraintResult = UnwrapAwaitTypeCore(parameter.Constraint, active, depth + 1, preserveAwaitedTypes);
                 if (constraintResult.Failure != AwaitUnwrapFailure.None)
                 {
                     return new AwaitUnwrapResult(type, Changed: false, constraintResult.Failure);
@@ -10362,7 +10386,7 @@ public sealed partial class Checker
 
         try
         {
-            var promisedResult = UnwrapAwaitTypeCore(promisedType, active, depth + 1);
+            var promisedResult = UnwrapAwaitTypeCore(promisedType, active, depth + 1, preserveAwaitedTypes);
             return promisedResult.Failure != AwaitUnwrapFailure.None
                 ? new AwaitUnwrapResult(type, Changed: false, promisedResult.Failure)
                 : new AwaitUnwrapResult(promisedResult.Type, Changed: true, AwaitUnwrapFailure.None);
@@ -10570,6 +10594,82 @@ public sealed partial class Checker
 
         var signatures = new List<FunctionType>();
         return TryGetCallSignaturesOfType(RemoveNullOrUndefined(thenFunction), signatures);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go isAwaitedTypeNeeded.
+    // Generic parameters constrained to a thenable (or to any/unknown/object/empty object)
+    // are not collapsed to the constraint by getAwaitedTypeNoAlias during async return checks.
+    private bool IsAwaitedTypeNeeded(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny || type is not TypeParameterType parameter)
+        {
+            return false;
+        }
+
+        if (parameter.Constraint is null)
+        {
+            return true;
+        }
+
+        var constraint = TypeRelations.Materialize(parameter.Constraint);
+        return constraint.IsAny ||
+            constraint is PrimitiveType { DisplayName: "unknown" } ||
+            IsEmptyObjectConstraintForAwaited(constraint) ||
+            SomeTypeIsThenable(constraint);
+    }
+
+    private bool SomeTypeIsThenable(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case UnionType union:
+                return union.Types.Any(member => SomeTypeIsThenable(member, depth + 1));
+            case IntersectionType intersection:
+                return intersection.Types.Any(member => SomeTypeIsThenable(member, depth + 1));
+            case TypeParameterType { Constraint: not null } parameter:
+                return SomeTypeIsThenable(parameter.Constraint, depth + 1);
+            default:
+                return IsThenableType(type);
+        }
+    }
+
+    private static bool IsEmptyObjectConstraintForAwaited(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case PrimitiveType { DisplayName: "object" }:
+                return true;
+            case UnionType union:
+                return union.Types.Any(member => IsEmptyObjectConstraintForAwaited(member, depth + 1));
+            case IntersectionType intersection:
+                return intersection.Types.All(member => IsEmptyObjectConstraintForAwaited(member, depth + 1));
+            case TypeParameterType { Constraint: not null } parameter:
+                return IsEmptyObjectConstraintForAwaited(parameter.Constraint, depth + 1);
+            case ObjectType objectType when
+                objectType.Name is null &&
+                objectType.CallSignatures.Count == 0 &&
+                objectType.ConstructSignatures.Count == 0 &&
+                objectType.Properties.Count == 0 &&
+                objectType.IndexSignatures.Count == 0 &&
+                !objectType.IsMaterializedMappedType &&
+                objectType.SourceMappedType is null:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static TsType RemoveNullOrUndefined(TsType rawType)
@@ -13587,11 +13687,13 @@ public sealed partial class Checker
         var previousPendingIifeFunction = _pendingIifeFunction;
         var previousPendingSyntacticIifeFunction = _pendingSyntacticIifeFunction;
         var previousPendingIifeCall = _pendingIifeCall;
+        var previousPendingSyntacticIifeCall = _pendingSyntacticIifeCall;
         if (iifeTarget is ArrowFunctionSyntax or FunctionExpressionSyntax)
         {
             _pendingSyntacticIifeFunction = iifeTarget is ArrowFunctionSyntax
                 ? iifeTarget
                 : ((FunctionExpressionSyntax)iifeTarget).Declaration;
+            _pendingSyntacticIifeCall = call;
         }
 
         if (isIife)
@@ -13620,6 +13722,7 @@ public sealed partial class Checker
             if (iifeTarget is ArrowFunctionSyntax or FunctionExpressionSyntax)
             {
                 _pendingSyntacticIifeFunction = previousPendingSyntacticIifeFunction;
+                _pendingSyntacticIifeCall = previousPendingSyntacticIifeCall;
             }
         }
 
@@ -15398,6 +15501,31 @@ public sealed partial class Checker
         if (candidates.Count == 0)
         {
             return null;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // chooseOverload / hasCorrectTypeArgumentArity. Explicit type arguments identify
+        // the overload before arguments are checked; rejecting the only type-argument-
+        // compatible candidate from a context-free argument pre-check (for example a
+        // call expression containing a context-sensitive callback) would otherwise fall
+        // back to a non-generic overload and corrupt contextual return typing.
+        var uniqueCandidate = default((IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType));
+        var uniqueCandidateCount = 0;
+        foreach (var candidate in candidates)
+        {
+            if (explicitTypeArguments.Count > candidate.TypeParameters.Count ||
+                !HasValidArgumentCount(candidate.Parameters, arguments.Count))
+            {
+                continue;
+            }
+
+            uniqueCandidate = candidate;
+            uniqueCandidateCount++;
+        }
+
+        if (explicitTypeArguments.Count > 0 && uniqueCandidateCount == 1)
+        {
+            return uniqueCandidate;
         }
 
         // Check arguments that do not depend on contextual typing before choosing which
@@ -19091,6 +19219,8 @@ public sealed partial class Checker
             resolver.QueryRecorder = _queryRecorder;
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
+            resolver.GlobalTypeLookup = name => TryLookupGlobalType(name, out var symbol) ? symbol : null;
+            resolver.GlobalExportNamesLookup = EnumerateGlobalExportNames;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
             resolver.ImportModuleLookup = ResolveImportTypeModule;
             resolver.UnionOrIntersectionPropertyResolver = _unionOrIntersectionPropertyResolver;
@@ -19738,7 +19868,13 @@ public sealed partial class Checker
             return;
         }
 
-        if (argumentType is IntersectionType intersectionArgument && parameterType is not IntersectionType)
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes
+        // handles union targets before descending into an intersection source. Keeping a
+        // union target on that path lets a naked type variable receive the full intersection
+        // instead of binding to the first constituent and completing inference early.
+        if (argumentType is IntersectionType intersectionArgument &&
+            parameterType is not IntersectionType &&
+            parameterType is not UnionType)
         {
             InferFromIntersectionArgument(parameterType, intersectionArgument, state, depth);
             return;
@@ -29714,9 +29850,9 @@ public sealed partial class Checker
         }
 
         var previousReturn = _currentReturnType;
-        var previousAsyncReturn = _currentAsyncReturnType;
         var previousAsyncReturnExpressionContext = _currentAsyncReturnExpressionContext;
         var previousContextualReturn = _currentReturnTypeIsContextual;
+        var previousIifeReturnContext = _currentReturnTypeIsIifeReturnContext;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
@@ -29733,6 +29869,17 @@ public sealed partial class Checker
         _inSetterAccessor = false;
         _constructorWritablePropertyNames = null;
         SeedCapturedParameterNarrowings(previousFlow, arrowFlow, arrowScope, arrow.Span);
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getContextualReturnType.
+        // With no explicit annotation or contextual signature, a directly invoked arrow takes
+        // its return-expression context from the call expression's registered contextual type.
+        // Keep this separate from contextualType so the outer arrow still infers and widens its
+        // own return type as an uncontextualized signature.
+        var iifeContextualReturnType = arrow.ReturnType is null &&
+            contextualType?.ReturnType is null &&
+            isSyntacticIife
+            ? TryGetIifeContextualReturnType(arrow)
+            : null;
         var declaredReturnType = explicitReturnType ?? contextualType?.ReturnType;
         var arrowAsyncReturnDiagnosticSpan = isAsync &&
             explicitReturnType is not null &&
@@ -29740,17 +29887,24 @@ public sealed partial class Checker
                 ? arrow.Span
                 : (TextSpan?)null;
         var bodyReturnType = isAsync && declaredReturnType is not null
-            ? UnwrapAwaitType(declaredReturnType, arrowAsyncReturnDiagnosticSpan, asyncReturn: true)
+            ? UnwrapAwaitType(declaredReturnType, arrowAsyncReturnDiagnosticSpan, asyncReturn: true, preserveAwaitedTypes: true)
             : declaredReturnType ?? PrimitiveType.Any;
         var asyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
             ? declaredReturnType
             : null;
-        _currentReturnType = bodyReturnType;
-        _currentAsyncReturnType = asyncReturnType;
+        var iifeBodyReturnType = iifeContextualReturnType is null
+            ? null
+            : isAsync
+                ? UnwrapAwaitType(iifeContextualReturnType, preserveAwaitedTypes: true)
+                : iifeContextualReturnType;
+        _currentReturnType = iifeBodyReturnType ?? bodyReturnType;
         _currentAsyncReturnExpressionContext = asyncReturnType is not null
             ? CreateAsyncReturnExpressionContext(bodyReturnType)
-            : null;
+            : iifeBodyReturnType is not null && isAsync
+                ? CreateAsyncReturnExpressionContext(iifeBodyReturnType)
+                : null;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
+        _currentReturnTypeIsIifeReturnContext = iifeBodyReturnType is not null;
         var collectInferredReturns = explicitReturnType is null &&
             arrow.Body is BlockSyntax &&
             (allowUncontextualizedBlockReturnInference || contextualType?.ReturnType is not null) &&
@@ -29787,9 +29941,11 @@ public sealed partial class Checker
         {
             if (arrow.Body is ExpressionSyntax bodyExpression)
             {
-                var expressionContext = declaredReturnType is null
-                    ? null
-                    : _currentAsyncReturnExpressionContext ?? bodyReturnType;
+                var expressionContext = declaredReturnType is not null
+                    ? _currentAsyncReturnExpressionContext ?? bodyReturnType
+                    : _currentReturnTypeIsIifeReturnContext
+                        ? _currentAsyncReturnExpressionContext ?? _currentReturnType
+                        : null;
                 var expressionType = expressionContext is null
                     ? CheckExpression(bodyExpression)
                     : CheckExpressionWithContextPropagated(
@@ -29797,17 +29953,18 @@ public sealed partial class Checker
                         expressionContext,
                         reportContextualMismatches: explicitReturnType is not null).Type;
                 propagationFlow = _flow.Clone();
+                var comparedExpressionType = isAsync
+                    ? UnwrapAwaitType(expressionType, bodyExpression.Span, asyncReturn: true, preserveAwaitedTypes: true)
+                    : expressionType;
                 if (explicitReturnType is not null)
                 {
-                    var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType);
-                    var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
-                        IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentAsyncReturnType);
-                    if (!matchesDeclaredReturn && !matchesAsyncPromiseReturn)
+                    var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(comparedExpressionType, bodyReturnType);
+                    if (!matchesDeclaredReturn)
                     {
-                        if (!TryElaborateRelationFailure(bodyExpression, expressionType, bodyReturnType))
+                        if (!TryElaborateRelationFailure(bodyExpression, comparedExpressionType, bodyReturnType))
                         {
                             var displayedExpressionType = GetFreshLiteralRelationDisplayType(
-                                expressionType,
+                                comparedExpressionType,
                                 bodyReturnType,
                                 bodyExpression);
                             ReportRelationFailure(displayedExpressionType, bodyReturnType, bodyExpression.Span, 2322);
@@ -29822,13 +29979,13 @@ public sealed partial class Checker
                     {
                         if (reportContextualReturnMismatch &&
                             TypeRelations.Materialize(bodyReturnType) is not PrimitiveType { DisplayName: "void" } &&
-                            !IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType))
+                            !IsAssignableToConsideringUnconstrainedTypeParameter(comparedExpressionType, bodyReturnType))
                         {
-                            if (!TryElaborateRelationFailure(bodyExpression, expressionType, bodyReturnType))
+                            if (!TryElaborateRelationFailure(bodyExpression, comparedExpressionType, bodyReturnType))
                             {
                                 var displayedExpressionType = GetContextualReturnDisplayType(
                                     GetFreshLiteralRelationDisplayType(
-                                        expressionType,
+                                        comparedExpressionType,
                                         bodyReturnType,
                                         bodyExpression),
                                     bodyReturnType);
@@ -29839,7 +29996,9 @@ public sealed partial class Checker
                         }
                         else
                         {
-                            returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
+                            returnType = isAsync
+                                ? WrapPromiseType(WidenType(expressionType))
+                                : WidenInferredReturnValueType(expressionType, contextualReturnType: bodyReturnType);
                         }
                     }
                     else
@@ -29955,9 +30114,9 @@ public sealed partial class Checker
             _flow = previousFlow;
             _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
             _currentReturnType = previousReturn;
-            _currentAsyncReturnType = previousAsyncReturn;
             _currentAsyncReturnExpressionContext = previousAsyncReturnExpressionContext;
             _currentReturnTypeIsContextual = previousContextualReturn;
+            _currentReturnTypeIsIifeReturnContext = previousIifeReturnContext;
             _currentReturnTypeWasInferred = previousInferredReturn;
             if (collectInferredReturns)
             {
@@ -30008,15 +30167,35 @@ public sealed partial class Checker
         }
     }
 
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getContextuallyTypedParameterType. When a function expression or arrow is the direct
-    // callee of a call, its parameters receive contextual types from the effective call
-    // arguments. A rest parameter receives the tuple of the remaining argument types.
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getContextualReturnType. The call's registered
+    // contextual type is the return expression context for a directly invoked
+    // function with no annotation or signature.
+    private TsType? TryGetIifeContextualReturnType(SyntaxNode callee)
+    {
+        if (_pendingSyntacticIifeCall is not { } call ||
+            !ReferenceEquals(UnwrapParentheses(call.Expression), callee) ||
+            !_contextualExpressionTypes.TryGetValue(call, out var context))
+        {
+            return null;
+        }
+
+        return context;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getContextuallyTypedParameterType. When a function
+    // expression or arrow is the direct callee of a call, its parameters receive
+    // contextual types from the effective call arguments. A rest parameter receives
+    // the tuple of the remaining argument types.
     private IReadOnlyList<ParameterType>? TryGetIifeContextualParameters(
         SyntaxNode callee,
         IReadOnlyList<ParameterSyntax> parameters)
     {
-        if (_pendingIifeCall is not { } call ||
+        // Upstream getContextuallyTypedParameterType uses
+        // ast.GetImmediatelyInvokedFunctionExpression, which includes async arrows.
+        var iifeCall = callee is ArrowFunctionSyntax ? _pendingSyntacticIifeCall : _pendingIifeCall;
+        if (iifeCall is not { } call ||
             parameters.Count == 0 ||
             !ReferenceEquals(UnwrapParentheses(call.Expression), callee) ||
             parameters.Any(static parameter => parameter.Name is IdentifierNameSyntax { Value: "this" }))
@@ -32688,6 +32867,42 @@ public sealed partial class Checker
 
         symbol = null!;
         return false;
+    }
+
+    private IReadOnlyCollection<string> EnumerateGlobalExportNames()
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (_libraries is not null)
+        {
+            names.UnionWith(_libraries.EnumerateGlobalExportNames());
+        }
+
+        if (_linkContext is not null)
+        {
+            var scope = GetProgramGlobalScope();
+            names.UnionWith(scope.Types.Keys);
+            names.UnionWith(scope.Values.Keys);
+        }
+
+        if (!_sourceFile.IsExternalModule)
+        {
+            names.UnionWith(_types.Keys);
+            names.UnionWith(_values.Keys);
+        }
+
+        if (_linkContext is not null)
+        {
+            foreach (var module in _linkContext.Modules)
+            {
+                if (!module.Syntax.IsExternalModule)
+                {
+                    names.UnionWith(module.Types.Keys);
+                    names.UnionWith(module.Values.Keys);
+                }
+            }
+        }
+
+        return names;
     }
 
     private static List<FunctionType> CollectGlobalCallSignatures(TsType rawType)

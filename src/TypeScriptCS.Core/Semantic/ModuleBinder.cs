@@ -1413,6 +1413,8 @@ internal sealed partial class ModuleBinder
 
     internal IReadOnlyList<string> NamespacePath { get; }
 
+    internal ModuleBinder? ParentNamespaceBinder => _parentNamespaceBinder;
+
     /// <summary>
     /// Root value type of a resolved JSON module. Importers use this directly for
     /// CommonJS namespace imports and wrap it in <c>{ default: ... }</c> for ESM imports
@@ -1494,23 +1496,49 @@ internal sealed partial class ModuleBinder
     internal void ApplyProgramNamespaceMerges(BundledLibraryLoader libraries)
     {
         Dictionary<TypeSymbol, TypeSymbol>? replacements = null;
+        Dictionary<ValueSymbol, ValueSymbol>? valueReplacements = null;
         foreach (var state in libraries.ProgramNamespaceMergeStates.Values)
         {
-            if (state.Replacements.Count == 0)
+            if (state.Replacements.Count != 0)
             {
-                continue;
+                replacements ??= new Dictionary<TypeSymbol, TypeSymbol>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in state.Replacements)
+                {
+                    replacements[pair.Key] = pair.Value;
+                }
             }
 
-            replacements ??= new Dictionary<TypeSymbol, TypeSymbol>(ReferenceEqualityComparer.Instance);
-            foreach (var pair in state.Replacements)
+            if (state.ValueReplacements.Count != 0)
             {
-                replacements[pair.Key] = pair.Value;
+                valueReplacements ??= new Dictionary<ValueSymbol, ValueSymbol>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in state.ValueReplacements)
+                {
+                    valueReplacements[pair.Key] = pair.Value;
+                }
+            }
+        }
+
+        foreach (var state in libraries.ProgramNamespaceMergeStates.Values)
+        {
+            foreach (var nested in state.NestedScopes.Values)
+            {
+                if (nested.ValueReplacements.Count == 0)
+                {
+                    continue;
+                }
+
+                valueReplacements ??= new Dictionary<ValueSymbol, ValueSymbol>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in nested.ValueReplacements)
+                {
+                    valueReplacements[pair.Key] = pair.Value;
+                }
             }
         }
 
         foreach (var pair in libraries.ProgramNamespaceMergeStates)
         {
             _resolver.ApplyProgramNamespaceExports(pair.Key, pair.Value.ExportedTypes);
+            _resolver.ApplyProgramNamespaceValues(pair.Key, pair.Value.ExportedValues);
         }
 
         if (replacements is { Count: > 0 })
@@ -1519,12 +1547,13 @@ internal sealed partial class ModuleBinder
             _resolver.ReplaceNamespaceTypeSymbols(replacements);
         }
 
-        var programNamespaceName = GetProgramNamespaceStateName();
-        if (programNamespaceName is not null &&
-            libraries.ProgramNamespaceMergeStates.TryGetValue(programNamespaceName, out var namespaceState))
+        if (valueReplacements is { Count: > 0 })
         {
-            ApplyMergedNamespaceTypes(namespaceState);
+            ApplyValueSymbolReplacements(valueReplacements);
+            _resolver.ReplaceNamespaceValueSymbols(valueReplacements);
         }
+
+        ApplyCurrentProgramNamespaceMerge(libraries);
 
         if (_nestedNamespaceBinders is not null)
         {
@@ -1535,6 +1564,72 @@ internal sealed partial class ModuleBinder
         }
     }
 
+    private void ApplyCurrentProgramNamespaceMerge(BundledLibraryLoader libraries)
+    {
+        var programNamespaceName = GetProgramNamespaceStateName();
+        var scopePath = GetProgramNamespaceScopePath();
+        if (programNamespaceName is null ||
+            scopePath is null ||
+            !libraries.ProgramNamespaceMergeStates.TryGetValue(programNamespaceName, out var namespaceState))
+        {
+            return;
+        }
+
+        if (string.Equals(scopePath, programNamespaceName, StringComparison.Ordinal))
+        {
+            ApplyMergedNamespaceTypes(
+                namespaceState.ExportedTypes,
+                namespaceState.Replacements,
+                namespaceState.ExportedTypeNamesByBinder);
+            ApplyMergedNamespaceValues(
+                namespaceState.ExportedValues,
+                namespaceState.ExportedTypes,
+                namespaceState.ValueReplacements);
+            if (NamespacePath.Count > 0)
+            {
+                _resolver.ApplyProgramNamespaceExports(NamespacePath, namespaceState.ExportedTypes);
+                _resolver.ApplyProgramNamespaceValues(NamespacePath, namespaceState.ExportedValues);
+            }
+
+            return;
+        }
+
+        if (namespaceState.NestedScopes.TryGetValue(scopePath, out var scopeState))
+        {
+            ApplyMergedNamespaceTypes(
+                scopeState.ExportedTypes,
+                scopeState.Replacements,
+                scopeState.ExportedTypeNamesByBinder);
+            ApplyMergedNamespaceValues(
+                scopeState.ExportedValues,
+                scopeState.ExportedTypes,
+                scopeState.ValueReplacements);
+            if (NamespacePath.Count > 0)
+            {
+                _resolver.ApplyProgramNamespaceExports(NamespacePath, scopeState.ExportedTypes);
+                _resolver.ApplyProgramNamespaceValues(NamespacePath, scopeState.ExportedValues);
+            }
+        }
+    }
+
+    private string? GetProgramNamespaceScopePath()
+    {
+        if (NamespacePath.Count == 0)
+        {
+            return null;
+        }
+
+        var start = string.Equals(NamespacePath[0], "global", StringComparison.Ordinal) ? 1 : 0;
+        if (start >= NamespacePath.Count)
+        {
+            return null;
+        }
+
+        return start == NamespacePath.Count - 1
+            ? NamespacePath[start]
+            : string.Join(".", NamespacePath.Skip(start));
+    }
+
     private string? GetProgramNamespaceStateName() => NamespacePath.Count switch
     {
         >= 2 when string.Equals(NamespacePath[0], "global", StringComparison.Ordinal) => NamespacePath[1],
@@ -1542,16 +1637,19 @@ internal sealed partial class ModuleBinder
         _ => null,
     };
 
-    private void ApplyMergedNamespaceTypes(BundledLibraryLoader.ProgramNamespaceMergeState state)
+    private void ApplyMergedNamespaceTypes(
+        IReadOnlyDictionary<string, TypeSymbol> exportedTypes,
+        IReadOnlyDictionary<TypeSymbol, TypeSymbol> replacements,
+        IReadOnlyDictionary<ModuleBinder, HashSet<string>> exportedTypeNamesByBinder)
     {
-        var ownExportedNames = state.ExportedTypeNamesByBinder.GetValueOrDefault(this);
-        foreach (var pair in state.ExportedTypes)
+        var ownExportedNames = exportedTypeNamesByBinder.GetValueOrDefault(this);
+        foreach (var pair in exportedTypes)
         {
             var name = pair.Key;
             var canonical = pair.Value;
             if (_module.Types.TryGetValue(name, out var existing))
             {
-                if (state.Replacements.TryGetValue(existing, out var replacement))
+                if (replacements.TryGetValue(existing, out var replacement))
                 {
                     _module.Types[name] = replacement;
                 }
@@ -1567,6 +1665,99 @@ internal sealed partial class ModuleBinder
                 // types is needed when `interface Arg extends Base` in one file refers to
                 // `Base` from another file of `declare namespace Ns`.
                 _module.Types[name] = canonical;
+            }
+        }
+    }
+
+    private void ApplyMergedNamespaceValues(
+        IReadOnlyDictionary<string, ValueSymbol> exportedValues,
+        IReadOnlyDictionary<string, TypeSymbol> exportedTypes,
+        IReadOnlyDictionary<ValueSymbol, ValueSymbol> valueReplacements)
+    {
+        if (exportedValues.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var pair in exportedValues)
+        {
+            var name = pair.Key;
+            var canonical = pair.Value;
+            exportedTypes.TryGetValue(name, out var typeSymbol);
+            if (_module.Values.TryGetValue(name, out var existing))
+            {
+                if (valueReplacements.ContainsKey(existing) ||
+                    ReferenceEquals(existing, canonical))
+                {
+                    _module.Values[name] = canonical;
+                }
+            }
+            else
+            {
+                // Cross-file namespace runtime members are visible unqualified inside
+                // every declaration block of the same merged namespace.
+                _module.Values[name] = canonical;
+            }
+
+            if (_directExports is not null && _directExports.TryGetValue(name, out var binding))
+            {
+                if (binding.ValueSymbol is null ||
+                    valueReplacements.ContainsKey(binding.ValueSymbol) ||
+                    ReferenceEquals(binding.ValueSymbol, canonical))
+                {
+                    _directExports[name] = new ExportBinding(
+                        binding.Owner,
+                        typeSymbol ?? binding.TypeSymbol,
+                        canonical,
+                        binding.IsTypeOnly);
+                }
+            }
+            else
+            {
+                // Ensure lookups through this binder see cross-file exported runtime values,
+                // including when the binder had no direct exports yet.
+                _directExports ??= new Dictionary<string, ExportBinding>(StringComparer.Ordinal);
+                _directExports[name] = new ExportBinding(this, typeSymbol, canonical, isTypeOnly: false);
+            }
+        }
+
+        _namespaceRuntimeProperties = null;
+    }
+
+    private void ApplyValueSymbolReplacements(IReadOnlyDictionary<ValueSymbol, ValueSymbol> replacements)
+    {
+        foreach (var pair in _module.Values.ToArray())
+        {
+            if (replacements.TryGetValue(pair.Value, out var replacement))
+            {
+                _module.Values[pair.Key] = replacement;
+            }
+        }
+
+        if (_namespaceSymbolsByName is not null)
+        {
+            foreach (var key in _namespaceSymbolsByName.Keys.ToArray())
+            {
+                if (replacements.TryGetValue(_namespaceSymbolsByName[key], out var replacement))
+                {
+                    _namespaceSymbolsByName[key] = replacement;
+                }
+            }
+        }
+
+        if (_directExports is not null)
+        {
+            foreach (var key in _directExports.Keys.ToArray())
+            {
+                var binding = _directExports[key];
+                if (binding.ValueSymbol is { } value && replacements.TryGetValue(value, out var replacement))
+                {
+                    _directExports[key] = new ExportBinding(
+                        binding.Owner,
+                        binding.TypeSymbol,
+                        replacement,
+                        binding.IsTypeOnly);
+                }
             }
         }
     }
@@ -2422,6 +2613,48 @@ internal sealed partial class ModuleBinder
 
     internal List<TsProperty> GetNamespaceRuntimeProperties()
     {
+        return GetOwnNamespaceRuntimeProperties();
+    }
+
+    internal List<TsProperty> GetNamespaceRuntimePropertiesIncludingMerged()
+    {
+        var properties = new List<TsProperty>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<ModuleBinder>(ReferenceEqualityComparer.Instance);
+        Collect(this, properties, seen, visited);
+        return properties;
+
+        static void Collect(
+            ModuleBinder binder,
+            List<TsProperty> properties,
+            HashSet<string> seen,
+            HashSet<ModuleBinder> visited)
+        {
+            if (!visited.Add(binder))
+            {
+                return;
+            }
+
+            foreach (var property in binder.GetOwnNamespaceRuntimeProperties())
+            {
+                if (seen.Add(property.Name))
+                {
+                    properties.Add(property);
+                }
+            }
+
+            if (binder._mergedNamespaceBinders is not null)
+            {
+                foreach (var merged in binder._mergedNamespaceBinders)
+                {
+                    Collect(merged, properties, seen, visited);
+                }
+            }
+        }
+    }
+
+    private List<TsProperty> GetOwnNamespaceRuntimeProperties()
+    {
         if (_namespaceRuntimeProperties is not null)
         {
             return _namespaceRuntimeProperties;
@@ -2535,7 +2768,9 @@ internal sealed partial class ModuleBinder
                         IReadOnlyList<string>? nestedPath = namespacePath is null
                             ? null
                             : [.. namespacePath, nestedName.Value];
-                        var nestedProperties = BuildNamespaceProperties(nestedBlock.Statements, nestedAmbient, nestedPath);
+                        var nestedProperties = GetNestedNamespaceBinder(nestedName.Value) is { } nestedBinder
+                            ? nestedBinder.GetNamespaceRuntimePropertiesIncludingMerged()
+                            : BuildNamespaceProperties(nestedBlock.Statements, nestedAmbient, nestedPath);
                         properties.Add(new TsProperty(
                             nestedName.Value,
                             new ObjectType(nestedName.Value, () => nestedProperties),
@@ -4079,12 +4314,14 @@ internal sealed partial class ModuleBinder
         return false;
     }
 
-    private static bool HasInstantiatedNamespaceMembers(ModuleBlockSyntax block)
+    internal static bool HasInstantiatedNamespaceMembers(ModuleBlockSyntax block) =>
+        HasInstantiatedNamespaceMembers(block.Statements);
+
+    internal static bool HasInstantiatedNamespaceMembers(IReadOnlyList<StatementSyntax> statements)
     {
         // Provenance: pinned typescript-go internal/ast/utilities.go
         // getModuleInstanceStateWorker treats exported import aliases and re-export
         // declarations as instantiated module members.
-        var statements = block.Statements;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
@@ -4114,6 +4351,38 @@ internal sealed partial class ModuleBinder
         }
 
         return false;
+    }
+
+    internal bool HasInstantiatedNamespaceMembersIncludingMerged()
+    {
+        var visited = new HashSet<ModuleBinder>(ReferenceEqualityComparer.Instance);
+        return HasMembers(this);
+
+        bool HasMembers(ModuleBinder binder)
+        {
+            if (!visited.Add(binder))
+            {
+                return false;
+            }
+
+            if (HasInstantiatedNamespaceMembers(binder._module.Syntax.Statements))
+            {
+                return true;
+            }
+
+            if (binder._mergedNamespaceBinders is not null)
+            {
+                foreach (var merged in binder._mergedNamespaceBinders)
+                {
+                    if (HasMembers(merged))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
     }
 
     private static bool IsInstantiatedNamespaceDeclaration(ModuleDeclarationSyntax declaration)
@@ -4290,6 +4559,20 @@ internal sealed partial class ModuleBinder
                 libraries.ProgramNamespaceMergeStates.TryGetValue(programNamespaceName, out var namespaceState))
             {
                 _resolver.ApplyProgramNamespaceExports(programNamespaceName, namespaceState.ExportedTypes);
+                _resolver.ApplyProgramNamespaceValues(programNamespaceName, namespaceState.ExportedValues);
+                var scopePath = GetProgramNamespaceScopePath();
+                if (scopePath is not null &&
+                    string.Equals(scopePath, programNamespaceName, StringComparison.Ordinal))
+                {
+                    _resolver.ApplyProgramNamespaceExports(NamespacePath, namespaceState.ExportedTypes);
+                    _resolver.ApplyProgramNamespaceValues(NamespacePath, namespaceState.ExportedValues);
+                }
+                else if (scopePath is not null &&
+                         namespaceState.NestedScopes.TryGetValue(scopePath, out var nestedState))
+                {
+                    _resolver.ApplyProgramNamespaceExports(NamespacePath, nestedState.ExportedTypes);
+                    _resolver.ApplyProgramNamespaceValues(NamespacePath, nestedState.ExportedValues);
+                }
             }
         }
 
@@ -5429,6 +5712,14 @@ internal sealed partial class ModuleBinder
             {
                 foreach (var mergedNamespace in _mergedNamespaceBinders)
                 {
+                    // Merged namespace binders form a union of declarations, not an alias cycle.
+                    // Skip binders already active for this lookup so symmetric A <-> B links do
+                    // not turn a missing export into a spurious Circular result.
+                    if (active.Contains(new ExportLookupKey(mergedNamespace, exportName)))
+                    {
+                        continue;
+                    }
+
                     var result = mergedNamespace.ResolveExportCore(exportName, active);
                     if (result.Status != ExportLookupStatus.NotFound)
                     {
@@ -5620,6 +5911,16 @@ internal sealed partial class ModuleBinder
 
     internal bool DeclaresLocally(string name)
     {
+        return DeclaresLocally(name, new HashSet<ModuleBinder>(ReferenceEqualityComparer.Instance));
+    }
+
+    private bool DeclaresLocally(string name, HashSet<ModuleBinder> visited)
+    {
+        if (!visited.Add(this))
+        {
+            return false;
+        }
+
         if (_module.Types.ContainsKey(name) || _module.Values.ContainsKey(name))
         {
             return true;
@@ -5629,7 +5930,7 @@ internal sealed partial class ModuleBinder
         {
             foreach (var merged in _mergedNamespaceBinders)
             {
-                if (merged.DeclaresLocally(name))
+                if (merged.DeclaresLocally(name, visited))
                 {
                     return true;
                 }

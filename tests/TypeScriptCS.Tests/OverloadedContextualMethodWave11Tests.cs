@@ -76,9 +76,13 @@ public sealed class OverloadedContextualMethodWave11Tests
             };
             """;
 
-        var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal(2339, diagnostic.Code);
-        Assert.Equal("Property 'toFixed' does not exist on type 'string'.", diagnostic.Message);
+        var diagnostics = CompileCheck(source);
+        Assert.Equal([2322, 2339], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal(
+            "Type '(x: string, y: string) => string' is not assignable to type 'Callable'.\n" +
+            "  Target signature provides too few arguments. Expected 2 or more, but got 1.",
+            diagnostics[0].Message);
+        Assert.Equal("Property 'toFixed' does not exist on type 'string'.", diagnostics[1].Message);
     }
 
     [Fact]

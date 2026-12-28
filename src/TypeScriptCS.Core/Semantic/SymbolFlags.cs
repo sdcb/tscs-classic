@@ -293,6 +293,105 @@ public static class SymbolFlagsAdapter
     }
 
     /// <summary>
+    /// Returns the combined exclusion mask used by the pinned checker's cross-file
+    /// <c>mergeSymbol</c> path. Unlike a binder declaration, a merged symbol can carry
+    /// several declaration kinds (for example <c>Function | ValueModule</c>), so the
+    /// upstream helper unions the per-kind masks instead of requiring a single flag.
+    /// </summary>
+    internal static SymbolFlags GetExcludedSymbolFlags(SymbolFlags flags)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getExcludedSymbolFlags (89d5d5b2849a0db0957065889ca58536fa6d2e4a).
+        var result = SymbolFlags.None;
+        if (flags.HasAny(SymbolFlags.BlockScopedVariable))
+        {
+            result |= SymbolFlags.BlockScopedVariableExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.FunctionScopedVariable))
+        {
+            result |= SymbolFlags.FunctionScopedVariableExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Property))
+        {
+            result |= SymbolFlags.PropertyExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.EnumMember))
+        {
+            result |= SymbolFlags.EnumMemberExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Function))
+        {
+            result |= SymbolFlags.FunctionExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Class))
+        {
+            result |= SymbolFlags.ClassExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Interface))
+        {
+            result |= SymbolFlags.InterfaceExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.RegularEnum))
+        {
+            result |= SymbolFlags.RegularEnumExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.ConstEnum))
+        {
+            result |= SymbolFlags.ConstEnumExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.ValueModule))
+        {
+            result |= SymbolFlags.ValueModuleExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Method))
+        {
+            result |= SymbolFlags.MethodExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.GetAccessor))
+        {
+            result |= SymbolFlags.GetAccessorExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.SetAccessor))
+        {
+            result |= SymbolFlags.SetAccessorExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.TypeParameter))
+        {
+            result |= SymbolFlags.TypeParameterExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.TypeAlias))
+        {
+            result |= SymbolFlags.TypeAliasExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.Alias))
+        {
+            result |= SymbolFlags.AliasExcludes;
+        }
+
+        if (flags.HasAny(SymbolFlags.ReplaceableByMethod))
+        {
+            result &= ~SymbolFlags.Method;
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Evaluates binder-level merge compatibility: an incoming declaration conflicts when its
     /// exclusion mask intersects the existing symbol's flags, mirroring declareSymbolEx in the
     /// pinned typescript-go binder. This does not perform checker-level class/interface
@@ -322,6 +421,23 @@ public static class SymbolFlagsAdapter
         // which replaces or skips the declaration instead of reporting a duplicate.
         return existingFlags.HasAny(SymbolFlags.ReplaceableByMethod) ||
                incomingDeclaredFlags.HasAny(SymbolFlags.ReplaceableByMethod);
+    }
+
+    /// <summary>
+    /// Evaluates the checker's directional <c>mergeSymbol</c> compatibility for flag sets
+    /// whose members may already combine several declaration kinds.
+    /// </summary>
+    internal static bool CanMergeCombinedFlags(
+        SymbolFlags existingFlags,
+        SymbolFlags incomingFlags)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go mergeSymbol.
+        if ((existingFlags & GetExcludedSymbolFlags(incomingFlags)) == 0)
+        {
+            return true;
+        }
+
+        return (existingFlags | incomingFlags).HasAny(SymbolFlags.Assignment);
     }
 
     /// <summary>

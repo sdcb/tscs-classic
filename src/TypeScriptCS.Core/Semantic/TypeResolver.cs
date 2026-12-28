@@ -3070,6 +3070,10 @@ public sealed class TypeResolver
 
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
+    internal Func<string, TypeSymbol?>? GlobalTypeLookup { get; set; }
+
+    internal Func<IReadOnlyCollection<string>>? GlobalExportNamesLookup { get; set; }
+
     /// <summary>
     /// Maps declaration-file/original-module source texts to the diagnostic bags owned by
     /// the real source modules. Synthetic ambient-module and namespace binders otherwise
@@ -5432,7 +5436,27 @@ public sealed class TypeResolver
             return;
         }
 
-        scope = ResolveNamespaceAlias(scope);
+        ApplyProgramNamespaceExportsToScope(ResolveNamespaceAlias(scope), exportedTypes);
+        _globalNamespaceScopes.Clear();
+    }
+
+    internal void ApplyProgramNamespaceExports(
+        IReadOnlyList<string> namespacePath,
+        IReadOnlyDictionary<string, TypeSymbol> exportedTypes)
+    {
+        if (namespacePath.Count == 0 || FindNamespaceScope(namespacePath) is not { } scope)
+        {
+            return;
+        }
+
+        ApplyProgramNamespaceExportsToScope(ResolveNamespaceAlias(scope), exportedTypes);
+        _globalNamespaceScopes.Clear();
+    }
+
+    private static void ApplyProgramNamespaceExportsToScope(
+        NamespaceScope scope,
+        IReadOnlyDictionary<string, TypeSymbol> exportedTypes)
+    {
         foreach (var pair in exportedTypes)
         {
             if (scope.Types.TryGetValue(pair.Key, out var existing))
@@ -5452,8 +5476,132 @@ public sealed class TypeResolver
             scope.Types[pair.Key] = pair.Value;
             scope.ExportedTypes[pair.Key] = pair.Value;
         }
+    }
+
+    internal void ReplaceNamespaceValueSymbols(IReadOnlyDictionary<ValueSymbol, ValueSymbol> replacements)
+    {
+        if (replacements.Count == 0)
+        {
+            return;
+        }
 
         _globalNamespaceScopes.Clear();
+        var visited = new HashSet<NamespaceScope>(ReferenceEqualityComparer.Instance);
+        foreach (var scope in _namespaces.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        foreach (var scope in _namespaceBlockScopes.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        foreach (var scope in _declarationNamespaces.Values)
+        {
+            ReplaceScope(scope);
+        }
+
+        return;
+
+        void ReplaceScope(NamespaceScope scope)
+        {
+            if (!visited.Add(scope))
+            {
+                return;
+            }
+
+            ReplaceValues(scope.Values);
+            ReplaceValues(scope.ExportedValues);
+            ReplaceValues(scope.NamespaceValueDeclarations);
+            foreach (var nested in scope.Namespaces.Values)
+            {
+                ReplaceScope(nested);
+            }
+
+            if (scope.Parent is not null)
+            {
+                ReplaceScope(scope.Parent);
+            }
+
+            if (scope.BlockParent is not null)
+            {
+                ReplaceScope(scope.BlockParent);
+            }
+        }
+
+        void ReplaceValues(Dictionary<string, ValueSymbol> values)
+        {
+            foreach (var pair in values.ToArray())
+            {
+                if (replacements.TryGetValue(pair.Value, out var replacement))
+                {
+                    values[pair.Key] = replacement;
+                }
+            }
+        }
+    }
+
+    internal void ApplyProgramNamespaceValues(
+        string namespaceName,
+        IReadOnlyDictionary<string, ValueSymbol> exportedValues)
+    {
+        if (exportedValues.Count == 0 ||
+            !_namespaces.TryGetValue(namespaceName, out var scope))
+        {
+            return;
+        }
+
+        ApplyProgramNamespaceValuesToScope(ResolveNamespaceAlias(scope), exportedValues);
+        _globalNamespaceScopes.Clear();
+    }
+
+    internal void ApplyProgramNamespaceValues(
+        IReadOnlyList<string> namespacePath,
+        IReadOnlyDictionary<string, ValueSymbol> exportedValues)
+    {
+        if (exportedValues.Count == 0 ||
+            namespacePath.Count == 0 ||
+            FindNamespaceScope(namespacePath) is not { } scope)
+        {
+            return;
+        }
+
+        ApplyProgramNamespaceValuesToScope(ResolveNamespaceAlias(scope), exportedValues);
+        _globalNamespaceScopes.Clear();
+    }
+
+    private static void ApplyProgramNamespaceValuesToScope(
+        NamespaceScope scope,
+        IReadOnlyDictionary<string, ValueSymbol> exportedValues)
+    {
+        foreach (var pair in exportedValues)
+        {
+            if (scope.Values.TryGetValue(pair.Key, out var existing))
+            {
+                if (!scope.ExportedValues.ContainsKey(pair.Key) || ReferenceEquals(existing, pair.Value))
+                {
+                    // Keep non-exported local declarations as local shadows.
+                    continue;
+                }
+
+                scope.Values[pair.Key] = pair.Value;
+                scope.ExportedValues[pair.Key] = pair.Value;
+                if (scope.NamespaceValueDeclarations.ContainsKey(pair.Key))
+                {
+                    scope.NamespaceValueDeclarations[pair.Key] = pair.Value;
+                }
+
+                continue;
+            }
+
+            scope.Values[pair.Key] = pair.Value;
+            scope.ExportedValues[pair.Key] = pair.Value;
+            if (scope.NamespaceValueDeclarations.ContainsKey(pair.Key))
+            {
+                scope.NamespaceValueDeclarations[pair.Key] = pair.Value;
+            }
+        }
     }
 
     internal void RegisterNamespaceAlias(
@@ -10911,6 +11059,16 @@ public sealed class TypeResolver
             return ResolveQualifiedTypeReference(qualifiedName, arguments, reference.Span, environment, typeArguments, reference);
         }
 
+        if (name == "globalThis" && arguments.Length == 0 && reference.TypeName is IdentifierNameSyntax)
+        {
+            _diagnostics.ReportError(
+                _source,
+                reference.TypeName.Span,
+                2709,
+                DiagnosticMessages.Format(2709, "globalThis"));
+            return ErrorType.Instance;
+        }
+
         TypeSymbol? symbol = null;
         if (PreferLibraryTypes && _libraries!.TryGetType(name, out var libraryType))
         {
@@ -12826,6 +12984,19 @@ public sealed class TypeResolver
             }
         }
 
+        if (root == "globalThis" && segments.Count >= 2)
+        {
+            return ResolveGlobalThisQualifiedTypeReference(
+                qualifiedName,
+                segments,
+                segmentSpans,
+                arguments,
+                referenceSpan,
+                environment,
+                typeArgumentSyntaxes,
+                constraintCheckNode);
+        }
+
         if (segments.Count >= 2 &&
             FindGlobalNamespaceScope(segments, segments.Count - 1) is { } namespacePrefix)
         {
@@ -12981,6 +13152,332 @@ public sealed class TypeResolver
         }
 
         return ErrorType.Instance;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checker.go
+    // globalThisSymbol.Exports = c.globals and resolveQualifiedName resolve each member of a
+    // qualified type name through the exported namespace symbols. `globalThis` itself is a
+    // module symbol whose exports are the program globals, including bundled library types.
+    private TsType ResolveGlobalThisQualifiedTypeReference(
+        QualifiedNameSyntax qualifiedName,
+        IReadOnlyList<string> segments,
+        IReadOnlyList<TextSpan> segmentSpans,
+        IReadOnlyList<TsType> arguments,
+        TextSpan referenceSpan,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<TypeSyntax>? typeArgumentSyntaxes,
+        SyntaxNode? constraintCheckNode)
+    {
+        if (segments.Count < 2)
+        {
+            _diagnostics.ReportError(
+                _source,
+                segmentSpans[0],
+                2709,
+                DiagnosticMessages.Format(2709, "globalThis"));
+            return ErrorType.Instance;
+        }
+
+        if (segments.Count == 2)
+        {
+            var memberName = segments[1];
+            if (GlobalTypeLookup?.Invoke(memberName) is { } globalType)
+            {
+                return ResolveTypeSymbol(
+                    globalType,
+                    arguments,
+                    referenceSpan,
+                    typeArgumentSyntaxes,
+                    environment,
+                    constraintCheckNode);
+            }
+
+            if (TryGetGlobalThisValue(memberName, out var globalValue) &&
+                HasRuntimeGlobalThisValue(globalValue))
+            {
+                return ReportTypeOnlyNamespace(qualifiedName.Span, 2749, string.Join(".", segments));
+            }
+
+            return ReportMissingGlobalThisNamespaceTypeMember(
+                "globalThis",
+                memberName,
+                segmentSpans[1],
+                GlobalExportNamesLookup?.Invoke() ?? Array.Empty<string>());
+        }
+
+        if (!TryResolveGlobalThisNamespaceRoot(segments[1], out var currentScope, out var currentDisplayName))
+        {
+            return ReportMissingGlobalThisNamespaceTypeMember(
+                "globalThis",
+                segments[1],
+                segmentSpans[1],
+                GlobalExportNamesLookup?.Invoke() ?? Array.Empty<string>());
+        }
+
+        for (var i = 2; i < segments.Count - 1; i++)
+        {
+            if (!TryResolveExportedNamespace(
+                    currentScope,
+                    segments[i],
+                    currentDisplayName,
+                    out var nestedScope,
+                    out var nestedDisplayName))
+            {
+                return ReportMissingGlobalThisNamespaceTypeMember(
+                    currentDisplayName,
+                    segments[i],
+                    segmentSpans[i],
+                    EnumerateNamespaceExportNames(currentScope));
+            }
+
+            currentScope = nestedScope;
+            currentDisplayName = nestedDisplayName;
+        }
+
+        var lastSegment = segments[^1];
+        if (currentScope.ExportedTypes.TryGetValue(lastSegment, out var exportedType))
+        {
+            return ResolveTypeSymbol(
+                exportedType,
+                arguments,
+                referenceSpan,
+                typeArgumentSyntaxes,
+                environment,
+                constraintCheckNode);
+        }
+
+        if (currentScope.ExportedValues.TryGetValue(lastSegment, out var exportedValue) &&
+            HasRuntimeGlobalThisValue(exportedValue))
+        {
+            return ReportTypeOnlyNamespace(qualifiedName.Span, 2749, string.Join(".", segments));
+        }
+
+        return ReportMissingGlobalThisNamespaceTypeMember(
+            currentDisplayName,
+            lastSegment,
+            segmentSpans[^1],
+            EnumerateNamespaceExportNames(currentScope));
+    }
+
+    private bool TryResolveGlobalThisNamespaceRoot(
+        string memberName,
+        out NamespaceScope scope,
+        out string displayName)
+    {
+        ModuleNamespaceType? moduleNamespace = null;
+        if (TryGetGlobalThisValue(memberName, out var value))
+        {
+            moduleNamespace = ResolveLinkedValueType(value) as ModuleNamespaceType;
+        }
+
+        if (FindGlobalOnlyNamespaceScope([memberName]) is { } globalScope)
+        {
+            scope = globalScope;
+            displayName = moduleNamespace is not null
+                ? GetGlobalNamespaceDisplayName(moduleNamespace, globalScope.Name)
+                : globalScope.Name;
+            return true;
+        }
+
+        if (moduleNamespace is not null)
+        {
+            scope = moduleNamespace.Target.CreateExportedNamespaceScope(memberName);
+            displayName = GetGlobalNamespaceDisplayName(moduleNamespace, memberName);
+            return true;
+        }
+
+        scope = null!;
+        displayName = memberName;
+        return false;
+    }
+
+    private bool TryResolveExportedNamespace(
+        NamespaceScope scope,
+        string memberName,
+        string currentDisplayName,
+        out NamespaceScope nestedScope,
+        out string nestedDisplayName)
+    {
+        var hasExportedEntry =
+            scope.ExportedValues.ContainsKey(memberName) ||
+            scope.ExportedTypes.ContainsKey(memberName) ||
+            scope.ExportedNamespaces.Contains(memberName) ||
+            scope.NamespaceValueDeclarations.ContainsKey(memberName);
+        if (hasExportedEntry && scope.Namespaces.TryGetValue(memberName, out nestedScope!))
+        {
+            nestedDisplayName = currentDisplayName + "." + memberName;
+            return true;
+        }
+
+        if ((scope.ExportedValues.TryGetValue(memberName, out var exportedValue) ||
+             scope.NamespaceValueDeclarations.TryGetValue(memberName, out exportedValue!)) &&
+            ResolveLinkedValueType(exportedValue) is ModuleNamespaceType moduleNamespace)
+        {
+            nestedScope = moduleNamespace.Target.CreateExportedNamespaceScope(memberName);
+            nestedDisplayName = GetGlobalNamespaceDisplayName(
+                moduleNamespace,
+                currentDisplayName + "." + memberName);
+            return true;
+        }
+
+        if (scope.Namespaces.TryGetValue(memberName, out nestedScope!) &&
+            (scope.ExportedNamespaces.Contains(memberName) ||
+             scope.ExportedTypes.ContainsKey(memberName) ||
+             scope.ExportedValues.ContainsKey(memberName)))
+        {
+            nestedDisplayName = currentDisplayName + "." + memberName;
+            return true;
+        }
+
+        nestedScope = null!;
+        nestedDisplayName = currentDisplayName;
+        return false;
+    }
+
+    private static string GetGlobalNamespaceDisplayName(ModuleNamespaceType namespaceType, string fallback)
+    {
+        var path = namespaceType.Target.NamespacePath;
+        return path.Count > 0 ? string.Join(".", path) : fallback;
+    }
+
+    private bool HasRuntimeGlobalThisValue(ValueSymbol value)
+    {
+        var valueType = TypeRelations.Materialize(ResolveLinkedValueType(value));
+        if (valueType is ModuleNamespaceType moduleNamespace &&
+            moduleNamespace.Target.Module.FilePath.Contains("::", StringComparison.Ordinal))
+        {
+            return moduleNamespace.Target.HasInstantiatedNamespaceMembersIncludingMerged();
+        }
+
+        return true;
+    }
+
+    private TsType ReportMissingGlobalThisNamespaceTypeMember(
+        string namespaceDisplayName,
+        string memberName,
+        TextSpan memberSpan,
+        IReadOnlyCollection<string> candidates)
+    {
+        var suggestion = GetSpellingSuggestion(memberName, candidates);
+        if (suggestion is not null)
+        {
+            _diagnostics.ReportError(
+                _source,
+                memberSpan,
+                2724,
+                DiagnosticMessages.Format(2724, namespaceDisplayName, memberName, suggestion));
+        }
+        else
+        {
+            _diagnostics.ReportError(
+                _source,
+                memberSpan,
+                2694,
+                DiagnosticMessages.Format(2694, namespaceDisplayName, memberName));
+        }
+
+        return ErrorType.Instance;
+    }
+
+    private static IReadOnlyCollection<string> EnumerateNamespaceExportNames(NamespaceScope scope)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        names.UnionWith(scope.ExportedTypes.Keys);
+        names.UnionWith(scope.ExportedValues.Keys);
+        names.UnionWith(scope.ExportedNamespaces);
+        foreach (var pair in scope.Namespaces)
+        {
+            if (scope.ExportedNamespaces.Contains(pair.Key) ||
+                scope.ExportedValues.ContainsKey(pair.Key) ||
+                scope.ExportedTypes.ContainsKey(pair.Key))
+            {
+                names.Add(pair.Key);
+            }
+        }
+
+        return names;
+    }
+
+    // Provenance: pinned typescript-go internal/core/core.go GetSpellingSuggestion.
+    private static string? GetSpellingSuggestion(string name, IEnumerable<string> candidates)
+    {
+        var nameRunes = name.EnumerateRunes().ToArray();
+        var maximumLengthDifference = Math.Max(2, (int)(nameRunes.Length * 0.34));
+        var bestDistance = Math.Floor(nameRunes.Length * 0.4) + 0.9;
+        string? bestCandidate = null;
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrEmpty(candidate) || string.Equals(candidate, name, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var candidateRunes = candidate.EnumerateRunes().ToArray();
+            var maxLength = Math.Max(candidateRunes.Length, nameRunes.Length);
+            var minLength = Math.Min(candidateRunes.Length, nameRunes.Length);
+            if (maxLength - minLength > maximumLengthDifference)
+            {
+                continue;
+            }
+
+            if (candidateRunes.Length < 3 &&
+                !string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var distance = WeightedLevenshteinDistance(nameRunes, candidateRunes, bestDistance);
+            if (distance < 0)
+            {
+                continue;
+            }
+
+            if (distance < bestDistance ||
+                distance == bestDistance &&
+                (bestCandidate is null || string.CompareOrdinal(candidate, bestCandidate) < 0))
+            {
+                bestDistance = distance;
+                bestCandidate = candidate;
+            }
+        }
+
+        return bestCandidate;
+    }
+
+    private static double WeightedLevenshteinDistance(Rune[] left, Rune[] right, double maxDistance)
+    {
+        var previous = new double[right.Length + 1];
+        var current = new double[right.Length + 1];
+        for (var j = 0; j <= right.Length; j++)
+        {
+            previous[j] = j;
+        }
+
+        for (var i = 1; i <= left.Length; i++)
+        {
+            current[0] = i;
+            var columnMinimum = (double)i;
+            for (var j = 1; j <= right.Length; j++)
+            {
+                var substitutionDistance = Rune.ToLowerInvariant(left[i - 1]) == Rune.ToLowerInvariant(right[j - 1])
+                    ? previous[j - 1] + 0.1
+                    : previous[j - 1] + 2;
+                var distance = left[i - 1] == right[j - 1]
+                    ? previous[j - 1]
+                    : Math.Min(previous[j] + 1, Math.Min(current[j - 1] + 1, substitutionDistance));
+                current[j] = distance;
+                columnMinimum = Math.Min(columnMinimum, distance);
+            }
+
+            if (columnMinimum > maxDistance)
+            {
+                return -1;
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        return previous[right.Length] <= maxDistance ? previous[right.Length] : -1;
     }
 
     private TsType ResolveEnumMemberReference(EnumSymbol enumSymbol, string memberName, QualifiedNameSyntax qualifiedName)

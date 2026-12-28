@@ -577,6 +577,15 @@ public sealed partial class Compiler
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
 
+        // Provenance: pinned typescript-go internal/compiler/program.go
+        // SortAndDeduplicateDiagnostics runs after all file checkers finish. A later
+        // module can materialize a cross-file merged value and append diagnostics to an
+        // earlier file's bag, so normalize every bag again after the module loop.
+        foreach (var entry in checkedModules)
+        {
+            entry.Diagnostics.SortAndDeduplicate();
+        }
+
         if (!hasBlockingProgramErrors &&
             checksMissingCoreGlobals &&
             options.EffectiveExperimentalDecorators &&

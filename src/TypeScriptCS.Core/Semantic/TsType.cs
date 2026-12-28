@@ -5138,6 +5138,52 @@ public static class TypeRelations
                         enforceLoneConstructSignature: true);
                 }
 
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // signaturesRelatedTo. Mixed generic/non-generic overload sets require
+                // every target signature to match at least one source signature; both sides
+                // erase signature generics for that overload matrix. All-generic target sets
+                // retain the pre-existing single-match path to avoid regressing existing
+                // generic-overload inference (notably Hono's respond interfaces).
+                var requireAllTargetSignatures = targetCallableObject.CallSignatures.Count > 1 &&
+                    targetCallableObject.CallSignatures.Any(static signature => signature.TypeParameters.Count == 0);
+                RelationFailure? allTargetFailure = null;
+                var allTargetFailureIndex = -1;
+                if (requireAllTargetSignatures)
+                {
+                    var comparedSource = EraseCallSignatureGenericsCore(sourceCallableFunction);
+                    for (var targetIndex = 0; targetIndex < targetCallableObject.CallSignatures.Count; targetIndex++)
+                    {
+                        var callSignature = targetCallableObject.CallSignatures[targetIndex];
+                        var boundSignature = CanBindReceiverThis(targetCallableObject)
+                            ? (FunctionType)SubstituteThis(callSignature, targetCallableObject)
+                            : callSignature;
+                        var comparedTarget = EraseCallSignatureGenericsCore(boundSignature);
+                        if (IsFunctionAssignableTo(comparedSource, comparedTarget, active, out var signatureFailure))
+                        {
+                            continue;
+                        }
+
+                        var outerFailure = Mismatch(sourceCallableFunction, targetCallableObject);
+                        allTargetFailure = signatureFailure is null
+                            ? outerFailure
+                            : new RelationFailure(outerFailure.Message, signatureFailure.Chain, outerFailure.PreferredCode);
+                        allTargetFailureIndex = targetIndex;
+                        break;
+                    }
+
+                    if (allTargetFailure is null)
+                    {
+                        if (targetCallableObject.Properties.Count == 0 &&
+                            targetCallableObject.ConstructSignatures.Count == 0 &&
+                            targetCallableObject.IndexSignatures.Count > 0)
+                        {
+                            return RelateSignatureToTargetIndexSignatures(sourceCallableFunction, targetCallableObject, out failure);
+                        }
+
+                        return true;
+                    }
+                }
+
                 RelationFailure? callableFailure = null;
                 foreach (var callSignature in targetCallableObject.CallSignatures)
                 {
@@ -5146,6 +5192,12 @@ public static class TypeRelations
                         : callSignature;
                     if (IsFunctionAssignableTo(sourceCallableFunction, boundSignature, active, out var signatureFailure))
                     {
+                        if (allTargetFailure is not null)
+                        {
+                            failure = allTargetFailure;
+                            return false;
+                        }
+
                         if (targetCallableObject.Properties.Count == 0 &&
                             targetCallableObject.ConstructSignatures.Count == 0 &&
                             targetCallableObject.IndexSignatures.Count > 0)
@@ -5159,7 +5211,9 @@ public static class TypeRelations
                     callableFailure ??= signatureFailure;
                 }
 
-                failure = callableFailure ?? Mismatch(source, target);
+                failure = allTargetFailure is not null && allTargetFailureIndex == 0
+                    ? allTargetFailure
+                    : callableFailure ?? Mismatch(source, target);
                 return false;
             }
 

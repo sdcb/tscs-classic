@@ -1913,7 +1913,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
             {
                 mergedType = new ObjectType(
                     namespaceSymbol.Name,
-                    () => moduleNamespace.Target.GetNamespaceRuntimeProperties());
+                    () => moduleNamespace.Target.GetNamespaceRuntimePropertiesIncludingMerged());
             }
 
             if (mergedType is not ObjectType namespaceObject)

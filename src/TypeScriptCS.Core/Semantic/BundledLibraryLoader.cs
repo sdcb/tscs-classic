@@ -87,6 +87,7 @@ internal sealed class BundledLibraryLoader(
     private readonly Dictionary<string, ValueSymbol> _mergedNamespaceValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProgramNamespaceMergeState> _programNamespaceMergeStates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProgramNamespaceTypeGroup> _programNamespaceTypeGroups = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ProgramNamespaceValueGroup> _programNamespaceValueGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<ValueSymbol, ModuleBinder> _programNamespaceValueOwners =
         new(ReferenceEqualityComparer.Instance);
     private Dictionary<string, List<string>>? _declarationIndex;
@@ -100,6 +101,33 @@ internal sealed class BundledLibraryLoader(
 
         public Dictionary<ModuleBinder, HashSet<string>> ExportedTypeNamesByBinder { get; } =
             new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<string, ValueSymbol> ExportedValues { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<ValueSymbol, ValueSymbol> ValueReplacements { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<string, ProgramNamespaceScopeMergeState> NestedScopes { get; } =
+            new(StringComparer.Ordinal);
+
+        public Dictionary<string, ModuleBinder> NamespaceBinders { get; } =
+            new(StringComparer.Ordinal);
+    }
+
+    internal sealed class ProgramNamespaceScopeMergeState
+    {
+        public Dictionary<string, TypeSymbol> ExportedTypes { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<TypeSymbol, TypeSymbol> Replacements { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<ModuleBinder, HashSet<string>> ExportedTypeNamesByBinder { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<string, ValueSymbol> ExportedValues { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<ValueSymbol, ValueSymbol> ValueReplacements { get; } =
+            new(ReferenceEqualityComparer.Instance);
     }
 
     private sealed class ProgramNamespaceTypeGroup
@@ -109,10 +137,38 @@ internal sealed class BundledLibraryLoader(
         public TypeSymbol Canonical { get; set; } = null!;
     }
 
+    private readonly record struct ProgramNamespaceValueComponent(ModuleBinder Owner, ValueSymbol Symbol);
+
+    private sealed class ProgramNamespaceValueGroup
+    {
+        public List<ProgramNamespaceValueComponent> Components { get; } = [];
+
+        public ValueSymbol Canonical { get; set; } = null!;
+
+        public bool IsTracked { get; set; }
+    }
+
     internal IReadOnlyDictionary<string, ProgramNamespaceMergeState> ProgramNamespaceMergeStates =>
         _programNamespaceMergeStates;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
+
+    internal IReadOnlyCollection<string> EnumerateGlobalExportNames()
+    {
+        ThrowIfInParallelReadOnlyCheck();
+        _declarationIndex ??= BuildDeclarationIndex();
+        var names = new HashSet<string>(_declarationIndex.Keys, StringComparer.Ordinal);
+        names.UnionWith(_programTypes.Keys);
+        names.UnionWith(_programValues.Keys);
+        names.UnionWith(_mergedNamespaceValues.Keys);
+        foreach (var library in _loaded.Values)
+        {
+            names.UnionWith(library.Model.Types.Keys);
+            names.UnionWith(library.Model.Values.Keys);
+        }
+
+        return names;
+    }
 
     internal void AddProgramType(TypeSymbol symbol)
     {
@@ -155,38 +211,242 @@ internal sealed class BundledLibraryLoader(
             _programNamespaceMergeStates[name] = state;
         }
 
-        if (!state.ExportedTypeNamesByBinder.TryGetValue(owner, out var ownerExportedNames))
+        MergeProgramNamespaceScope(
+            target,
+            source,
+            name,
+            state,
+            owner,
+            isTopLevel: true,
+            new HashSet<ModuleBinder>(ReferenceEqualityComparer.Instance),
+            new HashSet<NamespaceScope>());
+    }
+
+    private void MergeProgramNamespaceScope(
+        NamespaceScope target,
+        NamespaceScope source,
+        string namespacePath,
+        ProgramNamespaceMergeState state,
+        ModuleBinder owner,
+        bool isTopLevel,
+        HashSet<ModuleBinder> activeBinders,
+        HashSet<NamespaceScope> activeScopes)
+    {
+        if (!activeScopes.Add(source) || !activeBinders.Add(owner))
         {
-            ownerExportedNames = new HashSet<string>(StringComparer.Ordinal);
-            state.ExportedTypeNamesByBinder[owner] = ownerExportedNames;
+            return;
         }
 
-        ownerExportedNames.UnionWith(source.ExportedTypes.Keys);
-
-        foreach (var pair in source.Types)
+        try
         {
-            var canonical = MergeProgramNamespaceType(name, pair.Key, pair.Value, state);
-            target.Types[pair.Key] = canonical;
+            if (!state.NamespaceBinders.TryGetValue(namespacePath, out var primaryBinder))
+            {
+                state.NamespaceBinders[namespacePath] = owner;
+            }
+            else if (!ReferenceEquals(primaryBinder, owner))
+            {
+                // Make cross-file namespace member lookup symmetric so runtime values and
+                // nested namespaces are visible regardless of which file registered first.
+                primaryBinder.AddMergedNamespaceBinder(owner);
+                owner.AddMergedNamespaceBinder(primaryBinder);
+            }
+
+            ProgramNamespaceScopeMergeState? scopeState = null;
+            if (isTopLevel)
+            {
+                if (!state.ExportedTypeNamesByBinder.TryGetValue(owner, out var ownerExportedNames))
+                {
+                    ownerExportedNames = new HashSet<string>(StringComparer.Ordinal);
+                    state.ExportedTypeNamesByBinder[owner] = ownerExportedNames;
+                }
+
+                ownerExportedNames.UnionWith(source.ExportedTypes.Keys);
+            }
+            else
+            {
+                if (!state.NestedScopes.TryGetValue(namespacePath, out scopeState))
+                {
+                    scopeState = new ProgramNamespaceScopeMergeState();
+                    state.NestedScopes[namespacePath] = scopeState;
+                }
+
+                if (!scopeState.ExportedTypeNamesByBinder.TryGetValue(owner, out var ownerExportedNames))
+                {
+                    ownerExportedNames = new HashSet<string>(StringComparer.Ordinal);
+                    scopeState.ExportedTypeNamesByBinder[owner] = ownerExportedNames;
+                }
+
+                ownerExportedNames.UnionWith(source.ExportedTypes.Keys);
+            }
+
+            foreach (var pair in source.Types)
+            {
+                var canonical = MergeProgramNamespaceType(namespacePath, pair.Key, pair.Value, state, scopeState);
+                target.Types[pair.Key] = canonical;
+            }
+
+            foreach (var pair in source.ExportedTypes)
+            {
+                var canonical = MergeProgramNamespaceType(namespacePath, pair.Key, pair.Value, state, scopeState);
+                target.ExportedTypes[pair.Key] = canonical;
+                if (isTopLevel)
+                {
+                    state.ExportedTypes[pair.Key] = canonical;
+                }
+                else
+                {
+                    scopeState!.ExportedTypes[pair.Key] = canonical;
+                }
+            }
+
+            foreach (var pair in source.Values)
+            {
+                var (canonical, tracked) = MergeProgramNamespaceValue(
+                    namespacePath,
+                    pair.Key,
+                    pair.Value,
+                    owner,
+                    state,
+                    scopeState);
+                if (tracked)
+                {
+                    target.Values[pair.Key] = canonical;
+                }
+                else
+                {
+                    target.Values.TryAdd(pair.Key, canonical);
+                }
+            }
+
+            foreach (var pair in source.ExportedValues)
+            {
+                var (canonical, tracked) = MergeProgramNamespaceValue(
+                    namespacePath,
+                    pair.Key,
+                    pair.Value,
+                    owner,
+                    state,
+                    scopeState);
+                if (tracked)
+                {
+                    target.ExportedValues[pair.Key] = canonical;
+                    if (isTopLevel)
+                    {
+                        state.ExportedValues[pair.Key] = canonical;
+                    }
+                    else
+                    {
+                        scopeState!.ExportedValues[pair.Key] = canonical;
+                    }
+                }
+                else
+                {
+                    target.ExportedValues.TryAdd(pair.Key, canonical);
+                }
+            }
+
+            foreach (var pair in source.NamespaceValueDeclarations)
+            {
+                if (target.ExportedValues.TryGetValue(pair.Key, out var canonical) &&
+                    !ReferenceEquals(canonical, pair.Value))
+                {
+                    target.NamespaceValueDeclarations[pair.Key] = canonical;
+                }
+                else
+                {
+                    target.NamespaceValueDeclarations.TryAdd(pair.Key, pair.Value);
+                }
+            }
+
+            target.ExportedNamespaces.UnionWith(source.ExportedNamespaces);
+            foreach (var pair in source.Namespaces)
+            {
+                var nestedTarget = GetOrCreateNestedProgramNamespaceScope(target, pair.Key);
+                target.ExportedNamespaces.Add(pair.Key);
+                MergeProgramNamespaceScope(
+                    nestedTarget,
+                    pair.Value,
+                    namespacePath + "." + pair.Key,
+                    state,
+                    owner,
+                    isTopLevel: false,
+                    activeBinders,
+                    activeScopes);
+            }
+
+            // Program namespace scopes produced from a binder's exported table expose nested
+            // namespaces as ModuleNamespaceType values rather than child NamespaceScope entries.
+            // Merge those child scopes here so multi-file ambient namespace augmentations retain
+            // nested exported members (for example `globalThis.A.B.Leaf`). Only direct nested
+            // declarations are merged; namespace aliases are left to normal export resolution
+            // and cannot form an unbounded recursive merge graph.
+            foreach (var pair in source.ExportedValues)
+            {
+                if (!TryGetDirectNestedNamespace(owner, pair.Key, pair.Value, out var nestedBinder))
+                {
+                    continue;
+                }
+
+                var nestedTarget = GetOrCreateNestedProgramNamespaceScope(target, pair.Key);
+                target.ExportedNamespaces.Add(pair.Key);
+                MergeProgramNamespaceScope(
+                    nestedTarget,
+                    nestedBinder.CreateExportedNamespaceScope(pair.Key),
+                    namespacePath + "." + pair.Key,
+                    state,
+                    nestedBinder,
+                    isTopLevel: false,
+                    activeBinders,
+                    activeScopes);
+            }
+        }
+        finally
+        {
+            activeScopes.Remove(source);
+            activeBinders.Remove(owner);
+        }
+    }
+
+    private static bool TryGetDirectNestedNamespace(
+        ModuleBinder parentBinder,
+        string name,
+        ValueSymbol value,
+        out ModuleBinder nestedBinder)
+    {
+        nestedBinder = null!;
+        if (value.Type is not ModuleNamespaceType moduleNamespace)
+        {
+            return false;
         }
 
-        foreach (var pair in source.ExportedTypes)
+        var target = moduleNamespace.Target;
+        if (ReferenceEquals(target, parentBinder) ||
+            !ReferenceEquals(target.ParentNamespaceBinder, parentBinder))
         {
-            var canonical = MergeProgramNamespaceType(name, pair.Key, pair.Value, state);
-            target.ExportedTypes[pair.Key] = canonical;
-            state.ExportedTypes[pair.Key] = canonical;
+            return false;
         }
 
-        foreach (var pair in source.Values)
+        var path = target.NamespacePath;
+        if (path.Count == 0 ||
+            !string.Equals(path[^1], name, StringComparison.Ordinal) ||
+            !target.Module.FilePath.Contains("::", StringComparison.Ordinal))
         {
-            target.Values.TryAdd(pair.Key, pair.Value);
-            _programNamespaceValueOwners.TryAdd(pair.Value, owner);
+            return false;
         }
 
-        foreach (var pair in source.ExportedValues)
+        nestedBinder = target;
+        return true;
+    }
+
+    private static NamespaceScope GetOrCreateNestedProgramNamespaceScope(NamespaceScope parent, string name)
+    {
+        if (!parent.Namespaces.TryGetValue(name, out var nested))
         {
-            target.ExportedValues.TryAdd(pair.Key, pair.Value);
-            _programNamespaceValueOwners.TryAdd(pair.Value, owner);
+            nested = new NamespaceScope(name) { Parent = parent };
+            parent.Namespaces[name] = nested;
         }
+
+        return nested;
     }
 
     internal bool TryGetProgramNamespaceValueOwner(ValueSymbol value, out ModuleBinder owner) =>
@@ -196,7 +456,8 @@ internal sealed class BundledLibraryLoader(
         string namespaceName,
         string typeName,
         TypeSymbol incoming,
-        ProgramNamespaceMergeState state)
+        ProgramNamespaceMergeState state,
+        ProgramNamespaceScopeMergeState? scopeState)
     {
         var key = namespaceName + "\0" + typeName;
         if (!_programNamespaceTypeGroups.TryGetValue(key, out var group))
@@ -219,6 +480,10 @@ internal sealed class BundledLibraryLoader(
             if (!ReferenceEquals(group.Canonical, canonical))
             {
                 state.Replacements[group.Canonical] = canonical;
+                if (scopeState is not null)
+                {
+                    scopeState.Replacements[group.Canonical] = canonical;
+                }
             }
 
             group.Canonical = canonical;
@@ -229,6 +494,10 @@ internal sealed class BundledLibraryLoader(
             if (!ReferenceEquals(original, canonical))
             {
                 state.Replacements[original] = canonical;
+                if (scopeState is not null)
+                {
+                    scopeState.Replacements[original] = canonical;
+                }
             }
         }
 
@@ -387,6 +656,349 @@ internal sealed class BundledLibraryLoader(
 
         return merged;
     }
+
+    private (ValueSymbol Symbol, bool Tracked) MergeProgramNamespaceValue(
+        string namespacePath,
+        string valueName,
+        ValueSymbol incoming,
+        ModuleBinder owner,
+        ProgramNamespaceMergeState state,
+        ProgramNamespaceScopeMergeState? scopeState)
+    {
+        var key = namespacePath + "\0" + valueName;
+        _programNamespaceValueOwners.TryAdd(incoming, owner);
+        if (!_programNamespaceValueGroups.TryGetValue(key, out var group))
+        {
+            group = new ProgramNamespaceValueGroup
+            {
+                Canonical = incoming,
+                IsTracked = !IsNamespaceValueComponent(incoming),
+            };
+            group.Components.Add(new ProgramNamespaceValueComponent(owner, incoming));
+            _programNamespaceValueGroups[key] = group;
+            return (group.Canonical, group.IsTracked);
+        }
+
+        if (group.Components.Any(component => ReferenceEquals(component.Symbol, incoming)))
+        {
+            return (group.Canonical, group.IsTracked);
+        }
+
+        var candidateComponents = new List<ProgramNamespaceValueComponent>(group.Components.Count + 1);
+        candidateComponents.AddRange(group.Components);
+        candidateComponents.Add(new ProgramNamespaceValueComponent(owner, incoming));
+
+        // Pure namespace values keep fix3's first-in-wins projection; member lookup is
+        // already resolved through symmetric merged namespace binders.
+        if (!candidateComponents.Any(static component => !IsNamespaceValueComponent(component.Symbol)))
+        {
+            return (group.Canonical, false);
+        }
+
+        if (!CanMergeProgramNamespaceValueComponents(candidateComponents))
+        {
+            return (group.Canonical, group.IsTracked);
+        }
+
+        TypeSymbol? canonicalType = null;
+        if (scopeState is not null)
+        {
+            scopeState.ExportedTypes.TryGetValue(valueName, out canonicalType);
+        }
+
+        if (canonicalType is null)
+        {
+            state.ExportedTypes.TryGetValue(valueName, out canonicalType);
+        }
+
+        var canonical = BuildCanonicalProgramNamespaceValue(valueName, candidateComponents, canonicalType);
+        group.Components.Add(new ProgramNamespaceValueComponent(owner, incoming));
+        group.Canonical = canonical;
+        group.IsTracked = true;
+        foreach (var component in group.Components)
+        {
+            if (ReferenceEquals(component.Symbol, canonical))
+            {
+                continue;
+            }
+
+            state.ValueReplacements[component.Symbol] = canonical;
+            if (scopeState is not null)
+            {
+                scopeState.ValueReplacements[component.Symbol] = canonical;
+            }
+        }
+
+        _programNamespaceValueOwners.TryAdd(canonical, group.Components[0].Owner);
+        return (canonical, true);
+    }
+
+    private static bool IsNamespaceValueComponent(ValueSymbol symbol) =>
+        symbol.FunctionDeclaration is null &&
+        symbol.FunctionDeclarations.Count == 0 &&
+        !symbol.IsFunction &&
+        symbol.VariableDeclaration is null &&
+        symbol.ClassDeclaration is null &&
+        symbol.EnumDeclaration is null &&
+        symbol.EnumDeclarations.Count == 0 &&
+        symbol.DeclarationTypeSymbol is null &&
+        symbol.ExportExpressionDeclaration is null &&
+        (symbol.Type is ModuleNamespaceType ||
+         (symbol.IsTypeResolved &&
+          symbol.Type is ObjectType { Name: var objectName } &&
+          string.Equals(objectName, symbol.Name, StringComparison.Ordinal)));
+
+    private static bool CanMergeProgramNamespaceValueComponents(
+        IReadOnlyList<ProgramNamespaceValueComponent> components)
+    {
+        for (var i = 0; i < components.Count; i++)
+        {
+            var leftFlags = SymbolFlagsAdapter.GetFlags(components[i].Symbol);
+            for (var j = i + 1; j < components.Count; j++)
+            {
+                var rightFlags = SymbolFlagsAdapter.GetFlags(components[j].Symbol);
+                if (!SymbolFlagsAdapter.CanMergeCombinedFlags(leftFlags, rightFlags) ||
+                    !SymbolFlagsAdapter.CanMergeCombinedFlags(rightFlags, leftFlags))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static ValueSymbol BuildCanonicalProgramNamespaceValue(
+        string valueName,
+        IReadOnlyList<ProgramNamespaceValueComponent> components,
+        TypeSymbol? canonicalType)
+    {
+        ProgramNamespaceValueComponent? primaryComponent = null;
+        VariableDeclarationSyntax? variableDeclaration = null;
+        EnumDeclarationSyntax? enumDeclaration = null;
+        ClassDeclarationSyntax? classDeclaration = null;
+        FunctionDeclarationSyntax? functionDeclaration = null;
+        TypeSymbol? declarationTypeSymbol = null;
+        foreach (var component in components)
+        {
+            if (IsNamespaceValueComponent(component.Symbol))
+            {
+                continue;
+            }
+
+            primaryComponent ??= component;
+            variableDeclaration ??= component.Symbol.VariableDeclaration;
+            enumDeclaration ??= component.Symbol.EnumDeclaration;
+            classDeclaration ??= component.Symbol.ClassDeclaration;
+            functionDeclaration ??= component.Symbol.FunctionDeclaration;
+            declarationTypeSymbol ??= component.Symbol.DeclarationTypeSymbol;
+        }
+
+        var primary = (primaryComponent ?? components[0]).Symbol;
+
+        // Provenance: pinned typescript-go internal/checker/checker.go mergeSymbol and
+        // internal/binder/binder.go declareSymbolEx merge same-name value declarations into
+        // one symbol carrying all function overloads, enum declarations, and namespace value
+        // members. Each contributing declaration stays resolved by its own file's checker.
+        var canonical = new ValueSymbol(valueName, primary.Span)
+        {
+            Modifiers = primary.Modifiers,
+            IsConst = primary.IsConst,
+            DeclarationKind = primary.DeclarationKind,
+            HasExplicitTypeAnnotation = primary.HasExplicitTypeAnnotation,
+            VariableDeclaration = variableDeclaration,
+            EnumDeclaration = enumDeclaration,
+            ClassDeclaration = classDeclaration,
+            FunctionDeclaration = functionDeclaration,
+            ExportExpressionDeclaration = primary.ExportExpressionDeclaration,
+            DeclarationTypeSymbol = canonicalType ?? declarationTypeSymbol,
+        };
+
+        foreach (var component in components)
+        {
+            var symbol = component.Symbol;
+            if (IsNamespaceValueComponent(symbol))
+            {
+                canonical.AddMergedNamespaceValue(symbol);
+                canonical.AbsorbMergedNamespacesFrom(symbol);
+                canonical.AddMergedValueDeclaration(symbol);
+                continue;
+            }
+
+            canonical.MergeFunctionDeclarationsFrom(symbol);
+            foreach (var declaration in symbol.EnumDeclarations)
+            {
+                canonical.AddEnumDeclaration(declaration);
+            }
+
+            canonical.AddMergedValueDeclaration(symbol);
+            canonical.AbsorbMergedNamespacesFrom(symbol);
+        }
+
+        canonical.Type = new ProgramNamespaceMergedValueType(canonical, components);
+        canonical.IsTypeResolved = true;
+        return canonical;
+    }
+
+    private sealed class ProgramNamespaceMergedValueType(
+        ValueSymbol canonical,
+        IReadOnlyList<ProgramNamespaceValueComponent> components) : DeferredType
+    {
+        private TsType? _materialized;
+        private bool _resolving;
+
+        public override string DisplayName => $"typeof {canonical.Name}";
+
+        internal override TsType Materialize()
+        {
+            if (_materialized is not null)
+            {
+                return _materialized;
+            }
+
+            if (_resolving)
+            {
+                return PrimitiveType.Any;
+            }
+
+            _resolving = true;
+            try
+            {
+                var nonNamespaceComponents = new List<ProgramNamespaceValueComponent>();
+                foreach (var component in components)
+                {
+                    if (!IsNamespaceValueComponent(component.Symbol))
+                    {
+                        nonNamespaceComponents.Add(component);
+                    }
+                }
+
+                var baseType = nonNamespaceComponents.Count == 1
+                    ? ResolveComponentType(nonNamespaceComponents[0])
+                    : CombineNonNamespaceTypes(nonNamespaceComponents);
+
+                foreach (var component in components)
+                {
+                    if (IsNamespaceValueComponent(component.Symbol))
+                    {
+                        component.Owner.Module.Checker.ResolveValueSymbolType(component.Symbol, topLevel: false);
+                    }
+                }
+
+                _materialized = canonical.ApplyMergedNamespaces(baseType);
+                return _materialized;
+            }
+            finally
+            {
+                _resolving = false;
+            }
+        }
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) =>
+            substituter.Apply(Materialize());
+
+        private static TsType ResolveComponentType(ProgramNamespaceValueComponent component)
+        {
+            component.Owner.Module.Checker.ResolveValueSymbolType(component.Symbol, topLevel: false);
+            return TypeRelations.Materialize(component.Symbol.Type);
+        }
+
+        private TsType CombineNonNamespaceTypes(
+            IReadOnlyList<ProgramNamespaceValueComponent> nonNamespaceComponents)
+        {
+            if (nonNamespaceComponents.All(static component => component.Symbol.VariableDeclaration is not null))
+            {
+                // Variables keep the first declaration's type; cross-file mismatches are
+                // reported by the declaring checkers (TS2403) rather than turned into a union.
+                return ResolveComponentType(nonNamespaceComponents[0]);
+            }
+
+            var callSignatures = new List<FunctionType>();
+            var constructSignatures = new List<ConstructorType>();
+            var indexSignatures = new List<IndexSignatureType>();
+            var properties = new List<TsProperty>();
+            var seenProperties = new HashSet<string>(StringComparer.Ordinal);
+            TsType? fallback = null;
+            TsType? indexValueType = null;
+            var isClassConstructor = false;
+            var resolvedTypes = new List<TsType>(nonNamespaceComponents.Count);
+            foreach (var component in nonNamespaceComponents)
+            {
+                resolvedTypes.Add(ResolveComponentType(component));
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go reorderCandidates
+            // inserts signatures from a later declaration parent at the front when declarations
+            // from multiple files merge into one function symbol. Preserve that candidate order
+            // so overload diagnostics and ambiguous overload selection match the oracle.
+            for (var i = resolvedTypes.Count - 1; i >= 0; i--)
+            {
+                var type = resolvedTypes[i];
+                if (type is FunctionType function)
+                {
+                    callSignatures.Add(function);
+                }
+                else if (type is ObjectType objectType)
+                {
+                    callSignatures.AddRange(objectType.CallSignatures);
+                }
+            }
+
+            foreach (var type in resolvedTypes)
+            {
+                switch (type)
+                {
+                    case FunctionType:
+                        break;
+                    case ObjectType objectType:
+                        isClassConstructor |= objectType.IsClassConstructorValue;
+                        foreach (var property in objectType.Properties)
+                        {
+                            if (seenProperties.Add(property.Name))
+                            {
+                                properties.Add(property);
+                            }
+                        }
+
+                        constructSignatures.AddRange(objectType.ConstructSignatures);
+                        indexSignatures.AddRange(objectType.IndexSignatures);
+                        indexValueType ??= objectType.IndexValueType;
+                        if (objectType.Properties.Count == 0 &&
+                            objectType.CallSignatures.Count == 0 &&
+                            objectType.ConstructSignatures.Count == 0 &&
+                            objectType.IndexSignatures.Count == 0)
+                        {
+                            fallback ??= objectType;
+                        }
+
+                        break;
+                    default:
+                        fallback ??= type;
+                        break;
+                }
+            }
+
+            if (callSignatures.Count == 0 &&
+                constructSignatures.Count == 0 &&
+                properties.Count == 0 &&
+                indexSignatures.Count == 0)
+            {
+                return fallback ?? PrimitiveType.Any;
+            }
+
+            return new ObjectType(
+                canonical.Name,
+                properties.Count > 0 ? () => properties : null,
+                indexValueType: indexValueType,
+                constructSignatures: constructSignatures.Count > 0 ? constructSignatures : null,
+                callSignatures: callSignatures.Count > 0 ? callSignatures : null,
+                indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
+            {
+                IsClassConstructorValue = isClassConstructor,
+            };
+        }
+    }
+
 
     internal NamespaceScope? GetProgramNamespaceScope(string name)
     {
