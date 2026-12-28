@@ -2918,6 +2918,7 @@ public sealed class TypeResolver
     private readonly Dictionary<InterfaceDeclarationSyntax, HashSet<string>> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressions = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressionStaticProperties = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularTypeParameterDefaults = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
@@ -7869,13 +7870,29 @@ public sealed class TypeResolver
                 return resolvedMembers;
             }
 
-            var members = ResolveClassMembersCore(declaration, environment);
-            if (members.IsProvisional)
+            // Each call synthesizes a new wrapper ClassDeclarationSyntax, so track the stable
+            // ClassExpressionSyntax identity instead. All four member resolvers share GetMembers;
+            // a reentrant lookup returns the non-cacheable provisional tables instead of
+            // recursing into the same anonymous class expression.
+            if (!_resolvingClassExpressions.Add(expression))
             {
-                return members;
+                return ResolvedObjectMembers.Provisional;
             }
 
-            return resolvedMembers = members;
+            try
+            {
+                var members = ResolveClassMembersCore(declaration, environment);
+                if (members.IsProvisional)
+                {
+                    return members;
+                }
+
+                return resolvedMembers = members;
+            }
+            finally
+            {
+                _resolvingClassExpressions.Remove(expression);
+            }
         }
 
         var arrayElementType = ResolveClassArrayElementTypeCore(declaration, environment);
@@ -18507,13 +18524,25 @@ internal static class EnumLiteralWidening
                 try
                 {
                     var properties = obj.Properties;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                    {
+                        return rawType;
+                    }
+
                     var indexSignatures = obj.IndexSignatures;
+                    if (ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+                    {
+                        return rawType;
+                    }
+
                     var callSignatures = obj.CallSignatures;
+                    if (ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance))
+                    {
+                        return rawType;
+                    }
+
                     var constructSignatures = obj.ConstructSignatures;
-                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance) ||
-                        ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance) ||
-                        ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
-                        ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    if (ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
                     {
                         return rawType;
                     }

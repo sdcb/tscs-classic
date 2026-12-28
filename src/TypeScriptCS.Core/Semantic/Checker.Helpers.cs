@@ -885,13 +885,25 @@ public sealed partial class Checker
                     return CreateCollapsedUnion(widenedMembers);
                 case ObjectType { Name: null, AliasDisplayName: null } obj:
                     var properties = obj.Properties;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                    {
+                        return obj;
+                    }
+
                     var indexSignatures = obj.IndexSignatures;
+                    if (ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+                    {
+                        return obj;
+                    }
+
                     var callSignatures = obj.CallSignatures;
+                    if (ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance))
+                    {
+                        return obj;
+                    }
+
                     var constructSignatures = obj.ConstructSignatures;
-                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance) ||
-                        ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance) ||
-                        ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
-                        ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    if (ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
                     {
                         return obj;
                     }

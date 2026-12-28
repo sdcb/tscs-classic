@@ -1526,12 +1526,12 @@ public sealed class ObjectType : TsType
     public bool IsArrayDerived { get; }
 
     public IReadOnlyList<ConstructorType> ConstructSignatures =>
-        GetOrCache(ref _constructSignatures, _constructSignatureResolver);
+        GetOrCacheGuarded(ref _constructSignatures, _constructSignatureResolver);
 
     internal IReadOnlyList<ConstructorType>? CachedConstructSignatures => _constructSignatures;
 
     public IReadOnlyList<FunctionType> CallSignatures =>
-        GetOrCache(ref _callSignatures, _callSignatureResolver);
+        GetOrCacheGuarded(ref _callSignatures, _callSignatureResolver);
 
     public IReadOnlyList<IndexSignatureType> IndexSignatures
     {
@@ -1549,7 +1549,7 @@ public sealed class ObjectType : TsType
 
             if (_indexSignatureResolver is not null)
             {
-                var resolved = GetOrCache(ref _indexSignatures, _indexSignatureResolver);
+                var resolved = GetOrCacheGuarded(ref _indexSignatures, _indexSignatureResolver);
                 if (ReferenceEquals(resolved, ProvisionalTypeList<IndexSignatureType>.Instance))
                 {
                     return resolved;
@@ -1953,6 +1953,38 @@ public sealed class ObjectType : TsType
         }
 
         return cache = resolved;
+    }
+
+    private IReadOnlyList<T> GetOrCacheGuarded<T>(ref IReadOnlyList<T>? cache, Func<IReadOnlyList<T>>? resolver)
+    {
+        if (cache is not null)
+        {
+            return cache;
+        }
+
+        if (resolver is null)
+        {
+            return cache = [];
+        }
+
+        // Share the thread-static per-object active set with Properties so a lookup that
+        // reenters any of the four member tables returns its non-cacheable provisional list.
+        var resolving = t_resolvingProperties;
+        if (resolving is not null && resolving.Contains(this))
+        {
+            return ProvisionalTypeList<T>.Instance;
+        }
+
+        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+        resolving.Add(this);
+        try
+        {
+            return GetOrCache(ref cache, resolver);
+        }
+        finally
+        {
+            resolving.Remove(this);
+        }
     }
 
     public override string DisplayName
