@@ -194,6 +194,32 @@ public sealed class ZodCorrectnessRegressionTests
         Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
     }
 
+    [Fact]
+    public void SelfExtendingClassExpressionRetainsLazyIndexSignature()
+    {
+        const string source = """
+            class IndexedBase {
+              [key: string]: number | string | (() => unknown);
+              baseValue = 1;
+              make() {
+                return class extends IndexedBase {
+                  z = 3;
+                  label = "x";
+                };
+              }
+            }
+
+            const ctor = new IndexedBase().make();
+            const value = new ctor();
+            const missing: number | string | (() => unknown) = value["missing"];
+            const numeric: number | string | (() => unknown) = value[0];
+            const baseValue: number = value.baseValue;
+            const z: number = value.z;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;
