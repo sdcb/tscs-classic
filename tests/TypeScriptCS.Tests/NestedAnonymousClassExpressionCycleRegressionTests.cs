@@ -73,76 +73,85 @@ public sealed class NestedAnonymousClassExpressionCycleRegressionTests
             const bad: string = new Base().probe.inner.leaf;
             """;
 
-        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-nested-anon-cycle", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
-        try
-        {
-            await File.WriteAllTextAsync(Path.Combine(directory, "index.ts"), source);
-            var cliAssembly = Path.Combine(AppContext.BaseDirectory, "tscs.dll");
-            Assert.True(File.Exists(cliAssembly), $"Missing CLI test build '{cliAssembly}'.");
-            var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-            if (string.IsNullOrWhiteSpace(host))
-            {
-                host = "dotnet";
-            }
+        var result = await RunIsolatedCliAsync(source);
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = host,
-                WorkingDirectory = directory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            startInfo.ArgumentList.Add(cliAssembly);
-            startInfo.ArgumentList.Add("--strict");
-            startInfo.ArgumentList.Add("--noEmit");
-            startInfo.ArgumentList.Add("--pretty");
-            startInfo.ArgumentList.Add("false");
-            startInfo.ArgumentList.Add("--skipLibCheck");
-            startInfo.ArgumentList.Add("index.ts");
+        Assert.Equal(2, result.ExitCode);
+        Assert.Equal(string.Empty, result.Stderr);
+        Assert.Contains(
+            "index.ts(6,7): error TS2322: Type 'number' is not assignable to type 'string'.",
+            result.Stdout,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("TS7022", result.Stdout, StringComparison.Ordinal);
+    }
 
-            using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start the CLI process.");
-            try
-            {
-                var stdoutTask = process.StandardOutput.ReadToEndAsync();
-                var stderrTask = process.StandardError.ReadToEndAsync();
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                await process.WaitForExitAsync(timeout.Token);
-                var stdout = (await stdoutTask).Replace("\r\n", "\n");
-                var stderr = (await stderrTask).Replace("\r\n", "\n");
+    [Fact]
+    public async Task NestedAnonymousClassExpressionOriginalIndexedCycleCompletesInIsolatedCliProcess()
+    {
+        const string source = """
+            class Base {
+              [key: string]: unknown;
+              probe = new (class extends Base {
+                inner = new (class extends Base { leaf = 1; })();
+              })();
+            }
+            const bad: string = new Base().probe;
+            """;
 
-                Assert.Equal(2, process.ExitCode);
-                Assert.Equal(string.Empty, stderr);
-                Assert.Contains(
-                    "index.ts(6,7): error TS2322: Type 'number' is not assignable to type 'string'.",
-                    stdout,
-                    StringComparison.Ordinal);
-                Assert.DoesNotContain("TS7022", stdout, StringComparison.Ordinal);
+        var result = await RunIsolatedCliAsync(source);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Equal(string.Empty, result.Stderr);
+        Assert.Equal(
+            "index.ts(7,7): error TS2322: Type '{ probe: { ... }; inner: { probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
+            result.Stdout);
+        Assert.DoesNotContain("TS7022", result.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("TS7023", result.Stdout, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NestedAnonymousClassExpressionGenericOuterIndexedCycleCompletesInIsolatedCliProcess()
+    {
+        const string source = """
+            class Base<T> {
+              [key: string]: unknown;
+              probe = new (class extends Base<T> {
+                inner = new (class extends Base<T> { leaf = 1; })();
+              })();
             }
-            finally
-            {
-                if (!process.HasExited)
-                {
-                    try
-                    {
-                        process.Kill(entireProcessTree: true);
-                        process.WaitForExit(5000);
-                    }
-                    catch (InvalidOperationException)
-                    {
-                    }
-                    catch (System.ComponentModel.Win32Exception)
-                    {
-                    }
-                }
+            const bad: string = new Base<number>().probe;
+            """;
+
+        var result = await RunIsolatedCliAsync(source);
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Equal(string.Empty, result.Stderr);
+        Assert.Equal(
+            "index.ts(7,7): error TS2322: Type '{ probe: { ... }; inner: { probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
+            result.Stdout);
+        Assert.DoesNotContain("TS7022", result.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("TS7023", result.Stdout, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NestedAnonymousClassExpressionGenericOuterNoIndexCycleCompletes()
+    {
+        const string source = """
+            class Base<T> {
+              probe = new (class extends Base<T> {
+                inner = new (class extends Base<T> { leaf = 1; })();
+              })();
             }
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
+            const bad: string = new Base<number>().probe;
+            """;
+
+        var diagnostic = Assert.Single(
+            TestCompiler.CompileDiagnosticsWithPositions(source, strict: true));
+        Assert.Equal(
+            (6, 7, 2322, "Type '{ probe: { ... }; inner: { probe: { ... }; leaf: number; }; }' is not assignable to type 'string'."),
+            diagnostic);
+        Assert.DoesNotContain(
+            TestCompiler.CompileDiagnostics(source, strict: true),
+            static candidate => candidate.Code is 7022 or 7023);
     }
 
     [Fact]
@@ -287,5 +296,72 @@ public sealed class NestedAnonymousClassExpressionCycleRegressionTests
         var signature = Assert.Single(subject.IndexSignatures);
         Assert.Equal(PrimitiveType.Number, signature.ValueType);
         Assert.Equal(2, indexCalls);
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunIsolatedCliAsync(string source)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-nested-anon-cycle", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, "index.ts"), source);
+            var cliAssembly = Path.Combine(AppContext.BaseDirectory, "tscs.dll");
+            Assert.True(File.Exists(cliAssembly), $"Missing CLI test build '{cliAssembly}'.");
+            var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                host = "dotnet";
+            }
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = host,
+                WorkingDirectory = directory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.ArgumentList.Add(cliAssembly);
+            startInfo.ArgumentList.Add("--strict");
+            startInfo.ArgumentList.Add("--noEmit");
+            startInfo.ArgumentList.Add("--pretty");
+            startInfo.ArgumentList.Add("false");
+            startInfo.ArgumentList.Add("--skipLibCheck");
+            startInfo.ArgumentList.Add("index.ts");
+
+            using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start the CLI process.");
+            try
+            {
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                await process.WaitForExitAsync(timeout.Token);
+                var stdout = (await stdoutTask).Replace("\r\n", "\n").TrimEnd('\n');
+                var stderr = (await stderrTask).Replace("\r\n", "\n").TrimEnd('\n');
+                return (process.ExitCode, stdout, stderr);
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(5000);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 }
