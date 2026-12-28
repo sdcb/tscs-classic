@@ -165,4 +165,60 @@ public sealed class HonoVarianceRelationRegressionTests
             callCafoo = callCfoo
             """, target: "es2015", strict: false));
     }
+
+    [Fact]
+    public void RequiredMappedTypeVarianceRejectsNonIdenticalConstructAndCallArguments()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            interface ObjectContaining<T> {
+              new (sample: Required<T>): Required<T>
+            }
+            interface CallContaining<T> {
+              (sample: Required<T>): Required<T>
+            }
+            interface Open { a?: number; b?: number }
+            interface Narrow { a?: number }
+
+            declare let objectOpen: ObjectContaining<Open>
+            declare let objectNarrow: ObjectContaining<Narrow>
+            objectOpen = objectNarrow
+            objectNarrow = objectOpen
+            declare let callOpen: CallContaining<Open>
+            declare let callNarrow: CallContaining<Narrow>
+            callOpen = callNarrow
+            callNarrow = callOpen
+            """, target: "es2015", strict: null);
+
+        Assert.Equal(4, diagnostics.Length);
+        Assert.All(diagnostics, static diagnostic =>
+            Assert.Contains("Property 'b' is missing", diagnostic.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void InlineRemoveOptionalMappedTypeVarianceRejectsNonIdenticalConstructAndCallArguments()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            interface ObjectContaining<T> {
+              new (sample: { [P in keyof T]-?: T[P] }): { [P in keyof T]-?: T[P] }
+            }
+            interface CallContaining<T> {
+              (sample: { [P in keyof T]-?: T[P] }): { [P in keyof T]-?: T[P] }
+            }
+            interface Open { a?: number; b?: number }
+            interface Narrow { a?: number }
+
+            declare let objectOpen: ObjectContaining<Open>
+            declare let objectNarrow: ObjectContaining<Narrow>
+            objectOpen = objectNarrow
+            objectNarrow = objectOpen
+            declare let callOpen: CallContaining<Open>
+            declare let callNarrow: CallContaining<Narrow>
+            callOpen = callNarrow
+            callNarrow = callOpen
+            """, target: "es2015", strict: null);
+
+        Assert.Equal(4, diagnostics.Length);
+        Assert.All(diagnostics, static diagnostic =>
+            Assert.Contains("Property 'b' is missing", diagnostic.Message, StringComparison.Ordinal));
+    }
 }

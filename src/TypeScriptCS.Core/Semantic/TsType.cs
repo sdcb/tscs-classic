@@ -2911,7 +2911,7 @@ public static class TypeRelations
     private static int t_varianceProbeDepth;
 
     [ThreadStatic]
-    private static bool t_varianceProbeAllowsStructuralFallback;
+    private static InferredVariance t_varianceProbeReliability;
 
     private const int MaxRelationFamilyDepth = 5;
     private const int MaxRelationRecursionDepth = 100;
@@ -3912,15 +3912,36 @@ public static class TypeRelations
 
         var sourceMapped = source as MappedType ?? (source as ObjectType)?.SourceMappedType;
         var targetMapped = target as MappedType ?? (target as ObjectType)?.SourceMappedType;
-        if (t_varianceProbeDepth > 0 &&
-            (sourceMapped is not null ||
-             targetMapped is not null ||
-             source is ObjectType { IsMaterializedMappedType: true } ||
-             target is ObjectType { IsMaterializedMappedType: true }))
+        if (t_varianceProbeDepth > 0)
         {
-            // Provenance: pinned typescript-go internal/checker/relater.go mappedTypeRelatedTo
-            // reports markers observed via reportUnreliableMapper as VarianceFlagsUnreliable.
-            t_varianceProbeAllowsStructuralFallback = true;
+            var mappedReliability = InferredVariance.Invariant;
+            if (sourceMapped is not null)
+            {
+                mappedReliability |= GetCombinedMappedTypeOptionality(sourceMapped) < 0
+                    ? InferredVariance.Unmeasurable
+                    : InferredVariance.Unreliable;
+            }
+
+            if (targetMapped is not null)
+            {
+                mappedReliability |= GetCombinedMappedTypeOptionality(targetMapped) < 0
+                    ? InferredVariance.Unmeasurable
+                    : InferredVariance.Unreliable;
+            }
+
+            if ((sourceMapped is null && source is ObjectType { IsMaterializedMappedType: true }) ||
+                (targetMapped is null && target is ObjectType { IsMaterializedMappedType: true }))
+            {
+                mappedReliability |= InferredVariance.Unreliable;
+            }
+
+            if (mappedReliability != InferredVariance.Invariant)
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go mappedTypeRelatedTo
+                // reports -? mapped constraints through reportUnmeasurableMapper and ordinary
+                // mapped constraints through reportUnreliableMapper.
+                t_varianceProbeReliability |= mappedReliability;
+            }
         }
 
         if (sourceMapped is not null && targetMapped is not null)
@@ -4418,7 +4439,7 @@ public static class TypeRelations
                 {
                     // Provenance: pinned typescript-go internal/checker/relater.go
                     // relater reports markers reached through template placeholders as unreliable.
-                    t_varianceProbeAllowsStructuralFallback = true;
+                    t_varianceProbeReliability |= InferredVariance.Unreliable;
                 }
 
                 if (source is TemplateLiteralType or LiteralType &&
@@ -10046,21 +10067,33 @@ public static class TypeRelations
 
             var normalizedVariance = variances[index] & InferredVariance.VarianceMask;
             hasInvariantVariance |= normalizedVariance == InferredVariance.Invariant;
-            allowsStructuralFallback |=
-                (variances[index] & InferredVariance.AllowsStructuralFallback) != 0;
-        }
-
-        if (t_varianceProbeDepth > 0 && allowsStructuralFallback)
-        {
-            // Unreliable variance propagates through nested marker probes, matching the pinned
-            // checker's varianceStack reliability propagation.
-            t_varianceProbeAllowsStructuralFallback = true;
+            var reliability = variances[index] & InferredVariance.AllowsStructuralFallback;
+            allowsStructuralFallback |= reliability != 0;
+            if (t_varianceProbeDepth > 0 && reliability != 0)
+            {
+                // Reliability flags propagate through nested marker probes, matching the pinned
+                // checker's varianceStack reliability propagation.
+                t_varianceProbeReliability |= reliability;
+            }
         }
 
         for (var index = 0; index < parameters.Count; index++)
         {
             var sourceArgument = sourceArguments[index];
             var targetArgument = targetArguments[index];
+            if ((variances[index] & InferredVariance.Unmeasurable) != 0)
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // typeArgumentsRelatedTo uses compareTypesIdentical for Unmeasurable variance
+                // and otherwise falls through to the structural relation.
+                if (!AreIdentical(sourceArgument, targetArgument))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
             RelationFailure? argumentFailure;
             switch (variances[index] & InferredVariance.VarianceMask)
             {
@@ -10210,8 +10243,9 @@ public static class TypeRelations
         Independent = 4,
         Unknown = 8,
         Unreliable = 16,
+        Unmeasurable = 32,
         VarianceMask = Covariant | Contravariant | Independent,
-        AllowsStructuralFallback = Unreliable,
+        AllowsStructuralFallback = Unreliable | Unmeasurable,
     }
 
     private enum VariancePolarity : byte
@@ -10606,10 +10640,10 @@ public static class TypeRelations
         markerRoots.Add(subInstantiation);
         ObjectType? otherInstantiation = null;
         var topLevelProbe = t_varianceProbeDepth == 0;
-        var previousAllowsStructuralFallback = t_varianceProbeAllowsStructuralFallback;
+        var previousReliability = t_varianceProbeReliability;
         if (topLevelProbe)
         {
-            t_varianceProbeAllowsStructuralFallback = false;
+            t_varianceProbeReliability = InferredVariance.Invariant;
         }
 
         t_varianceProbeDepth++;
@@ -10634,9 +10668,9 @@ public static class TypeRelations
                 }
             }
 
-            if (t_varianceProbeAllowsStructuralFallback)
+            if (t_varianceProbeReliability != InferredVariance.Invariant)
             {
-                measured |= InferredVariance.Unreliable;
+                measured |= t_varianceProbeReliability & InferredVariance.AllowsStructuralFallback;
             }
 
             variance = measured;
@@ -10647,7 +10681,7 @@ public static class TypeRelations
             t_varianceProbeDepth--;
             if (topLevelProbe)
             {
-                t_varianceProbeAllowsStructuralFallback = previousAllowsStructuralFallback;
+                t_varianceProbeReliability = previousReliability;
             }
 
             markerRoots.Remove(superInstantiation);
@@ -11404,7 +11438,8 @@ public static class TypeRelations
                         if ((nestedVariance & InferredVariance.AllowsStructuralFallback) != 0 &&
                             t_varianceProbeDepth > 0)
                         {
-                            t_varianceProbeAllowsStructuralFallback = true;
+                            t_varianceProbeReliability |=
+                                nestedVariance & InferredVariance.AllowsStructuralFallback;
                         }
 
                         switch (nestedVariance & InferredVariance.VarianceMask)
