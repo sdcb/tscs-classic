@@ -2904,6 +2904,12 @@ public static class TypeRelations
     [ThreadStatic]
     private static int t_varianceCycleHits;
 
+    [ThreadStatic]
+    private static HashSet<TsType>? t_varianceMarkerRootTypes;
+
+    [ThreadStatic]
+    private static int t_varianceProbeDepth;
+
     private const int MaxRelationFamilyDepth = 5;
     private const int MaxRelationRecursionDepth = 100;
 
@@ -8164,7 +8170,8 @@ public static class TypeRelations
         ObjectType target,
         HashSet<ComparisonPair> active,
         out RelationFailure? failure,
-        bool enforceLoneConstructSignature = false)
+        bool enforceLoneConstructSignature = false,
+        bool skipGenericVariance = false)
     {
         failure = null;
         if (source.GenericSymbol is InterfaceSymbol sourceGeneric &&
@@ -8187,14 +8194,44 @@ public static class TypeRelations
             return false;
         }
 
-        if (TryRelateGenericInstantiations(source, target, active, out var genericFailure))
+        if (!skipGenericVariance &&
+            TryRelateGenericInstantiations(
+                source,
+                target,
+                active,
+                out var genericFailure,
+                out var hasInvariantVariance))
         {
             if (genericFailure is null)
             {
                 return true;
             }
 
-            failure = genericFailure;
+            if (!hasInvariantVariance)
+            {
+                failure = genericFailure;
+                return false;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // structuredTypeRelatedToWorker restores the structural pass when an invariant
+            // parameter causes the variance check to fail so diagnostics explain the member's
+            // incompatibility. The variance failure remains authoritative for assignability.
+            if (IsObjectAssignableTo(
+                    source,
+                    target,
+                    active,
+                    out var structuralFailure,
+                    enforceLoneConstructSignature,
+                    skipGenericVariance: true))
+            {
+                failure = genericFailure;
+            }
+            else
+            {
+                failure = structuralFailure ?? genericFailure;
+            }
+
             return false;
         }
 
@@ -9894,9 +9931,11 @@ public static class TypeRelations
         ObjectType source,
         ObjectType target,
         HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
+        out RelationFailure? failure,
+        out bool hasInvariantVariance)
     {
         failure = null;
+        hasInvariantVariance = false;
         if (source.GenericSymbol is not (InterfaceSymbol or ClassSymbol) ||
             !ReferenceEquals(source.GenericSymbol, target.GenericSymbol) ||
             !TryGetGenericTypeParameters(source.GenericSymbol, out var parameters) ||
@@ -9912,11 +9951,30 @@ public static class TypeRelations
             return false;
         }
 
+        if (t_varianceMarkerRootTypes is { } markerRoots &&
+            (markerRoots.Contains(source) || markerRoots.Contains(target)))
+        {
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // structuredTypeRelatedTo skips variance for marker instantiations so getVariancesWorker
+            // can measure their structural relation without recursing into the same variance query.
+            return false;
+        }
+
+        if (t_varianceProbeDepth > 0 &&
+            t_activeDeclarationVarianceSymbols?.Contains(source.GenericSymbol!) == true)
+        {
+            // A variance query that reaches a symbol already on the variance stack has no usable
+            // result yet. Upstream returns TernaryUnknown for that nested variance check, which
+            // relation consumers treat as compatible while the outer probe determines the digest.
+            return true;
+        }
+
         // Provenance: pinned typescript-go internal/checker/relater.go
         // structuredTypeRelatedTo + typeArgumentsRelatedTo. Only references to the
         // same generic target use variance. Explicit in/out annotations win for their
         // parameter; remaining parameters use inferred variance. If any inferred
         // variance is unavailable, fall through to the structural object relation.
+        var cycleHitsBefore = t_varianceCycleHits;
         var variances = new InferredVariance[parameters.Count];
         for (var index = 0; index < parameters.Count; index++)
         {
@@ -9931,6 +9989,7 @@ public static class TypeRelations
                         : (modifiers & SyntaxModifiers.In) != 0
                             ? InferredVariance.Contravariant
                             : InferredVariance.Covariant;
+                hasInvariantVariance |= variances[index] == InferredVariance.Invariant;
                 continue;
             }
 
@@ -9954,8 +10013,15 @@ public static class TypeRelations
                     out variances[index]) ||
                 variances[index] == InferredVariance.Unknown)
             {
+                if (t_varianceProbeDepth > 0 && t_varianceCycleHits > cycleHitsBefore)
+                {
+                    return true;
+                }
+
                 return false;
             }
+
+            hasInvariantVariance |= variances[index] == InferredVariance.Invariant;
         }
 
         for (var index = 0; index < parameters.Count; index++)
@@ -10231,6 +10297,7 @@ public static class TypeRelations
                 return false;
             }
         }
+        var cycleHitsBeforeCore = t_varianceCycleHits;
         var succeeded = TryInferArgumentVarianceCore(
             source,
             target,
@@ -10240,7 +10307,8 @@ public static class TypeRelations
             out variance);
         if (cacheEntry is not null &&
             !IsProvisional(source.Properties) &&
-            !IsProvisional(target.Properties))
+            !IsProvisional(target.Properties) &&
+            !(t_varianceProbeDepth > 0 && t_varianceCycleHits > cycleHitsBeforeCore))
         {
             lock (cacheEntry.Gate)
             {
@@ -10321,10 +10389,19 @@ public static class TypeRelations
             if (declaredType.CallSignatures.Count != 0 ||
                 declaredType.ConstructSignatures.Count != 0)
             {
-                // Callable/constructable generic declarations are governed directly by
-                // signature relations (including strict constructor variance and optional
-                // mapped parameters). Keep the structural relation as authority.
-                return false;
+                // Provenance: pinned typescript-go internal/checker/relater.go getVariancesWorker.
+                // Signature lists have overload, generic-erasure, and method-callback variance
+                // rules that cannot be reduced to a property occurrence walk.
+                if (!TryInferCallableDeclarationVariance(
+                        parameters,
+                        declaredType,
+                        argumentIndex,
+                        out variance))
+                {
+                    return false;
+                }
+
+                return true;
             }
 
             var declaredArguments = GetOrderedTypeArguments(declaredType, parameters);
@@ -10420,6 +10497,90 @@ public static class TypeRelations
         finally
         {
             activeSymbols.Remove(symbol);
+        }
+    }
+
+    private static bool TryInferCallableDeclarationVariance(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        ObjectType declaredType,
+        int argumentIndex,
+        out InferredVariance variance)
+    {
+        // Provenance: pinned typescript-go internal/checker/relater.go getVariancesWorker.
+        // Compare instantiations whose selected type parameter is replaced with markers having a
+        // known sub/super/other relation. Marker instantiations are structurally compared instead
+        // of re-entering variance, matching the upstream markerTypes guard.
+        variance = InferredVariance.Unknown;
+        var declaredArguments = GetOrderedTypeArguments(declaredType, parameters);
+        if (declaredArguments is null || argumentIndex < 0 || argumentIndex >= declaredArguments.Count)
+        {
+            return false;
+        }
+
+        if (declaredArguments[argumentIndex] is not TypeParameterType declaredParameter)
+        {
+            return false;
+        }
+
+        var superMarker = new TypeParameterType("<variance-super>");
+        var subMarker = new TypeParameterType("<variance-sub>", superMarker);
+        var otherMarker = new TypeParameterType("<variance-other>");
+        var markerRoots = t_varianceMarkerRootTypes ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+
+        ObjectType? InstantiateMarker(TsType marker)
+        {
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [declaredParameter.Identity] = marker,
+            };
+            return Substitute(declaredType, mapping) as ObjectType;
+        }
+
+        using var diagnosticSuppression = DiagnosticBag.SuppressOnCurrentThread();
+        var superInstantiation = InstantiateMarker(superMarker);
+        var subInstantiation = InstantiateMarker(subMarker);
+        if (superInstantiation is null || subInstantiation is null)
+        {
+            return false;
+        }
+
+        markerRoots.Add(superInstantiation);
+        markerRoots.Add(subInstantiation);
+        ObjectType? otherInstantiation = null;
+        t_varianceProbeDepth++;
+        try
+        {
+            var covariant = CheckAssignable(subInstantiation, superInstantiation, out _);
+            var contravariant = CheckAssignable(superInstantiation, subInstantiation, out _);
+            var measured = (covariant ? InferredVariance.Covariant : InferredVariance.Invariant) |
+                (contravariant ? InferredVariance.Contravariant : InferredVariance.Invariant);
+            if (measured == InferredVariance.Bivariant)
+            {
+                otherInstantiation = InstantiateMarker(otherMarker);
+                if (otherInstantiation is null)
+                {
+                    return false;
+                }
+
+                markerRoots.Add(otherInstantiation);
+                if (CheckAssignable(otherInstantiation, superInstantiation, out _))
+                {
+                    measured = InferredVariance.Independent;
+                }
+            }
+
+            variance = measured;
+            return true;
+        }
+        finally
+        {
+            t_varianceProbeDepth--;
+            markerRoots.Remove(superInstantiation);
+            markerRoots.Remove(subInstantiation);
+            if (otherInstantiation is not null)
+            {
+                markerRoots.Remove(otherInstantiation);
+            }
         }
     }
 
@@ -10936,6 +11097,62 @@ public static class TypeRelations
 
             for (var i = 0; i < sourceFunction.Parameters.Count; i++)
             {
+                if (sourceFunction.BivariantParameters || targetFunction.BivariantParameters)
+                {
+                    var sourceParameterType = sourceFunction.Parameters[i].Type;
+                    var targetParameterType = targetFunction.Parameters[i].Type;
+                    var sourceCallbackType = RemoveNullishForCallbackRelation(sourceParameterType);
+                    var targetCallbackType = RemoveNullishForCallbackRelation(targetParameterType);
+                    if (ContainsUndefinedOrNullForRelation(sourceParameterType) ==
+                            ContainsUndefinedOrNullForRelation(targetParameterType) &&
+                        sourceCallbackType is FunctionType sourceCallback &&
+                        targetCallbackType is FunctionType targetCallback &&
+                        sourceCallback.TypePredicate is null &&
+                        targetCallback.TypePredicate is null &&
+                        sourceCallback.Parameters.Count == targetCallback.Parameters.Count)
+                    {
+                        // Provenance: pinned typescript-go internal/checker/relater.go
+                        // compareSignaturesRelated callback path. Callback parameters are compared in
+                        // reverse signature order with SignatureCheckModeBivariantCallback, which makes
+                        // the callback's own parameters covariant and its return type bivariant relative
+                        // to the enclosing method parameter.
+                        for (var callbackIndex = 0; callbackIndex < sourceCallback.Parameters.Count; callbackIndex++)
+                        {
+                            if (!TryCollectVarianceOccurrences(
+                                    sourceCallback.Parameters[callbackIndex].Type,
+                                    targetCallback.Parameters[callbackIndex].Type,
+                                    sourceArgument,
+                                    targetArgument,
+                                    currentGenericSymbol,
+                                    argumentIndex,
+                                    VariancePolarity.Positive,
+                                    depth + 2,
+                                    ref allowed,
+                                    ref hasOccurrence))
+                            {
+                                return false;
+                            }
+                        }
+
+                        if (!TryCollectVarianceOccurrences(
+                                sourceCallback.ReturnType,
+                                targetCallback.ReturnType,
+                                sourceArgument,
+                                targetArgument,
+                                currentGenericSymbol,
+                                argumentIndex,
+                                VariancePolarity.Bivariant,
+                                depth + 2,
+                                ref allowed,
+                                ref hasOccurrence))
+                        {
+                            return false;
+                        }
+
+                        continue;
+                    }
+                }
+
                 if (!TryCollectVarianceOccurrences(
                         sourceFunction.Parameters[i].Type,
                         targetFunction.Parameters[i].Type,
@@ -11077,25 +11294,10 @@ public static class TypeRelations
             {
                 if (ReferenceEquals(sourceGenericSymbol, currentGenericSymbol))
                 {
-                    var recursiveSourceArguments = GetTypeArgumentValues(sourceObject);
-                    var recursiveTargetArguments = GetTypeArgumentValues(targetObject);
-                    if (recursiveSourceArguments is { Count: > 0 } &&
-                        recursiveTargetArguments is { Count: > 0 } &&
-                        argumentIndex < recursiveSourceArguments.Count &&
-                        argumentIndex < recursiveTargetArguments.Count &&
-                        MatchesVarianceArgument(recursiveSourceArguments[argumentIndex], sourceArgument) &&
-                        MatchesVarianceArgument(recursiveTargetArguments[argumentIndex], targetArgument))
-                    {
-                        hasOccurrence = true;
-                        allowed &= polarity switch
-                        {
-                            VariancePolarity.Positive => InferredVariance.Covariant,
-                            VariancePolarity.Negative => InferredVariance.Contravariant,
-                            VariancePolarity.Bivariant => InferredVariance.Bivariant,
-                            _ => InferredVariance.Unknown,
-                        };
-                    }
-
+                    // Provenance: pinned typescript-go internal/checker/relater.go
+                    // getVariancesWorker returns an empty digest for a generic that re-enters its
+                    // own variance query. The recursive relation is therefore unknown rather than
+                    // an observable covariance/contravariance contribution.
                     return true;
                 }
 

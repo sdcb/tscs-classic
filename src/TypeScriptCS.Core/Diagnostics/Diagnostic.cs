@@ -40,6 +40,35 @@ public sealed class DiagnosticBag
 
     internal bool SuppressFurtherReports { get; set; }
 
+    [ThreadStatic]
+    private static int t_threadSuppressionDepth;
+
+    // Variance marker probes instantiate synthetic generic arguments; any declaration-site
+    // diagnostics produced while resolving those speculative types must not reach real bags.
+    internal static ThreadSuppressionScope SuppressOnCurrentThread()
+    {
+        t_threadSuppressionDepth++;
+        return new ThreadSuppressionScope(entered: true);
+    }
+
+    internal readonly struct ThreadSuppressionScope : IDisposable
+    {
+        private readonly bool _entered;
+
+        internal ThreadSuppressionScope(bool entered)
+        {
+            _entered = entered;
+        }
+
+        public void Dispose()
+        {
+            if (_entered && t_threadSuppressionDepth > 0)
+            {
+                t_threadSuppressionDepth--;
+            }
+        }
+    }
+
     public int Count => _diagnostics.Count;
 
     public void Truncate(int count)
@@ -104,7 +133,7 @@ public sealed class DiagnosticBag
 
     public void Report(SourceText source, TextSpan span, DiagnosticSeverity severity, int code, string message)
     {
-        if (SuppressFurtherReports)
+        if (SuppressFurtherReports || t_threadSuppressionDepth > 0)
         {
             return;
         }
