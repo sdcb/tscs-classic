@@ -109,6 +109,193 @@ public sealed class HarnessSafetyTests
         Assert.Equal(!windows, TypeScriptCS.Harness.Program.ShouldFailMemoryLimitAttach(true, jobAttached: false, processAlreadyExited: true));
     }
 
+    [Fact]
+    public void NoiseControlSummaryUsesActualSampleCountForP95()
+    {
+        var samples = Enumerable.Range(0, 31)
+            .Select(index => new NoisePairSample
+            {
+                Iteration = index,
+                Order = (index & 1) == 0 ? "oracle-first" : "control-first",
+                FirstElapsedMs = 100 + index,
+                SecondElapsedMs = 100 + index + (index + 1),
+                FirstCpuMs = index,
+                SecondCpuMs = index + 1,
+                FirstPeakWorkingSetBytes = 1024 + index,
+                SecondPeakWorkingSetBytes = 2048 + index,
+                FirstJobAttachMs = 0.5,
+                SecondJobAttachMs = 0.6,
+                FirstPostExitCleanupMs = 0.7,
+                SecondPostExitCleanupMs = 0.8,
+                AbsoluteDifferenceMs = index + 1,
+                RelativeDifference = (index + 1) / 100.0,
+            })
+            .ToArray();
+
+        var summary = NoiseGroupSummary.From(samples);
+
+        Assert.Equal(31, summary.Samples);
+        Assert.Equal(30.0, summary.P95AbsoluteDifferenceMs!.Value);
+        Assert.Equal(0.30, summary.P95RelativeDifference, 10);
+        Assert.Equal(16.0, summary.MedianAbsoluteDifferenceMs);
+        Assert.Equal(0.16, summary.MedianRelativeDifference, 10);
+        Assert.Equal(31.0, summary.MaxAbsoluteDifferenceMs);
+        Assert.NotNull(summary.RawSamples);
+        Assert.Equal(31, summary.RawSamples!.Count);
+        Assert.Equal("oracle-first", summary.RawSamples[0].Order);
+        Assert.Equal("control-first", summary.RawSamples[1].Order);
+    }
+
+    [Trait("Category", "Integration")]
+    [Fact]
+    public async Task HarnessAcceptsFastProcessWithMemoryLimitsAndEmitsRawNoiseSamples()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var probe = SafetyTestPaths.OomProbeExecutable;
+        var harness = SafetyTestPaths.HarnessExecutable;
+        Assert.True(File.Exists(probe), $"Probe not found at '{probe}'.");
+        Assert.True(File.Exists(harness), $"Harness not found at '{harness}'.");
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "tscs-harness-fast-" + Guid.NewGuid().ToString("N"));
+        var outputDirectory = Path.Combine(tempRoot, "out");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = harness,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var argument in new[]
+            {
+                "--oracle", probe,
+                "--candidate", probe,
+                "--samples", "2",
+                "--warmups", "0",
+                "--filter", "^version$",
+                "--output", outputDirectory,
+                "--timeout-ms", "10000",
+                "--max-runtime-ms", "30000",
+                "--process-memory-limit-mib", "128",
+                "--job-memory-limit-mib", "512",
+            })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            var result = await SafetyTestPaths.RunProcessAsync(startInfo, TimeSpan.FromSeconds(30));
+            Assert.Equal(0, result.ExitCode);
+            var summaryPath = Path.Combine(outputDirectory, "summary.json");
+            Assert.True(File.Exists(summaryPath), $"Harness did not write summary.json. stdout: {result.StdOut} stderr: {result.StdErr}");
+
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(summaryPath));
+            var root = document.RootElement;
+            Assert.Equal("pass", root.GetProperty("Status").GetString());
+            Assert.True(root.GetProperty("Passed").GetBoolean());
+            Assert.False(root.GetProperty("TimedOut").GetBoolean());
+            Assert.False(root.GetProperty("RuntimeBudgetExceeded").GetBoolean());
+            Assert.False(root.GetProperty("MemoryLimitExceeded").GetBoolean());
+
+            var noiseVersion = root.GetProperty("NoiseControl").GetProperty("Version");
+            Assert.Equal(2, noiseVersion.GetProperty("Samples").GetInt32());
+            Assert.True(noiseVersion.GetProperty("P95AbsoluteDifferenceMs").GetDouble() >= 0);
+            var rawSamples = noiseVersion.GetProperty("RawSamples");
+            Assert.Equal(2, rawSamples.GetArrayLength());
+            Assert.Equal("oracle-first", rawSamples[0].GetProperty("Order").GetString());
+            Assert.Equal("control-first", rawSamples[1].GetProperty("Order").GetString());
+            Assert.True(rawSamples[0].GetProperty("FirstJobAttachMs").GetDouble() >= 0);
+            Assert.True(rawSamples[0].GetProperty("FirstPostExitCleanupMs").GetDouble() >= 0);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Trait("Category", "Integration")]
+    [Fact]
+    public async Task HarnessEnforcesTimeoutWithMemoryLimits()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var probe = SafetyTestPaths.OomProbeExecutable;
+        var harness = SafetyTestPaths.HarnessExecutable;
+        Assert.True(File.Exists(probe), $"Probe not found at '{probe}'.");
+        Assert.True(File.Exists(harness), $"Harness not found at '{harness}'.");
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "tscs-harness-timeout-" + Guid.NewGuid().ToString("N"));
+        var outputDirectory = Path.Combine(tempRoot, "out");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = harness,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.Environment["TSCS_OOM_PROBE_MODE"] = "hold-pipes";
+            foreach (var argument in new[]
+            {
+                "--oracle", probe,
+                "--candidate", probe,
+                "--samples", "1",
+                "--warmups", "0",
+                "--filter", "^version$",
+                "--output", outputDirectory,
+                "--timeout-ms", "250",
+                "--max-runtime-ms", "30000",
+                "--process-memory-limit-mib", "128",
+                "--job-memory-limit-mib", "512",
+            })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            var result = await SafetyTestPaths.RunProcessAsync(startInfo, TimeSpan.FromSeconds(30));
+            Assert.Equal(1, result.ExitCode);
+            var summaryPath = Path.Combine(outputDirectory, "summary.json");
+            Assert.True(File.Exists(summaryPath), $"Harness did not write summary.json. stdout: {result.StdOut} stderr: {result.StdErr}");
+
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(summaryPath));
+            var root = document.RootElement;
+            Assert.Equal("fail", root.GetProperty("Status").GetString());
+            Assert.False(root.GetProperty("Passed").GetBoolean());
+            Assert.True(root.GetProperty("TimedOut").GetBoolean());
+            Assert.False(root.GetProperty("RuntimeBudgetExceeded").GetBoolean());
+            Assert.False(root.GetProperty("MemoryLimitExceeded").GetBoolean());
+            Assert.Contains("timed out after 250 ms", root.GetProperty("Failure").GetString());
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
     [Trait("Category", "Integration")]
     [Theory]
     [InlineData("oom")]

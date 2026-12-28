@@ -5,6 +5,25 @@
 - The default performance mode preserves the paired oracle/candidate timing, output, work-metric, and noise-control workflow.
 - `robustness` runs a fixed deterministic stress corpus against both compilers and fails only on hangs, abnormal process exits, or the harness being unable to run a process.
 
+## Performance mode timing and noise controls
+
+Measured process elapsed time starts immediately before `Process.Start` and stops when the root process exits via event-driven `WaitForExitAsync`. Job Object attachment, memory-limit watchdog polling, descendant termination, output draining, and cleanup run outside the measured elapsed window while still enforcing the configured timeout, max-runtime, and memory limits.
+
+`--samples <n>` controls the number of measured pairs in both workload summaries and the version/medium `NoiseControl` groups. Use at least 31 samples with 9 warmups when evaluating p95 noise; with only 15 samples the nearest-rank p95 is simply the largest pair.
+
+Each non-empty `NoiseGroupSummary` includes the existing aggregate fields plus `P95AbsoluteDifferenceMs` and `RawSamples`. Each raw sample records the measured iteration, `oracle-first`/`control-first` order, both elapsed values, CPU and peak working set, Job attach and post-exit cleanup timings, and the paired absolute/relative difference. These fields are additive to the existing report schema.
+
+For a local same-binary self-control calibration:
+
+```powershell
+tools/Harness/bin/Release/net11.0/tscs-harness.exe `
+  --oracle artifacts/tools/tsgo.exe --candidate artifacts/tools/tsgo.exe `
+  --samples 31 --warmups 9 --filter '^(version|medium|declarations|huge-file)$' `
+  --output artifacts/harness-calibration `
+  --timeout-ms 120000 --max-runtime-ms 1800000 `
+  --process-memory-limit-mib 2048 --job-memory-limit-mib 4096
+```
+
 ## Robustness mode
 
 ```powershell

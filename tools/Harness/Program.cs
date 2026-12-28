@@ -19,6 +19,7 @@ internal static class Program
     // Worst-case cleanup wait: exit grace (5s) + stdout drain (5s) + stderr drain (5s).
     private static readonly TimeSpan CleanupGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan OutputDrainTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MemoryLimitPollInterval = TimeSpan.FromMilliseconds(10);
 
     public static async Task<int> Main(string[] args)
     {
@@ -243,8 +244,7 @@ internal static class Program
         RuntimeBudget budget)
     {
         FixtureBuilder.Prepare(workload, directory);
-        var relativeDifferences = new List<double>();
-        var absoluteDifferences = new List<double>();
+        var pairSamples = new List<NoisePairSample>();
         for (var iteration = 0; iteration < options.Warmups + options.Samples; iteration++)
         {
             var oracleFirst = (iteration & 1) == 0;
@@ -274,29 +274,28 @@ internal static class Program
                 continue;
             }
 
-            absoluteDifferences.Add(Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds));
-            relativeDifferences.Add(Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds) / Math.Max(first.ElapsedMilliseconds, 0.001));
+            var absoluteDifference = Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds);
+            var relativeDifference = absoluteDifference / Math.Max(first.ElapsedMilliseconds, 0.001);
+            pairSamples.Add(new NoisePairSample
+            {
+                Iteration = iteration - options.Warmups,
+                Order = oracleFirst ? "oracle-first" : "control-first",
+                FirstElapsedMs = first.ElapsedMilliseconds,
+                SecondElapsedMs = second.ElapsedMilliseconds,
+                FirstCpuMs = first.ProcessorMilliseconds,
+                SecondCpuMs = second.ProcessorMilliseconds,
+                FirstPeakWorkingSetBytes = first.PeakWorkingSetBytes,
+                SecondPeakWorkingSetBytes = second.PeakWorkingSetBytes,
+                FirstJobAttachMs = first.JobAttachMilliseconds,
+                SecondJobAttachMs = second.JobAttachMilliseconds,
+                FirstPostExitCleanupMs = first.PostExitCleanupMilliseconds,
+                SecondPostExitCleanupMs = second.PostExitCleanupMilliseconds,
+                AbsoluteDifferenceMs = absoluteDifference,
+                RelativeDifference = relativeDifference,
+            });
         }
 
-        var sortedRelative = relativeDifferences.Order().ToArray();
-        var sortedAbsolute = absoluteDifferences.Order().ToArray();
-        var p95Index = Math.Clamp((int)Math.Ceiling(sortedRelative.Length * 0.95) - 1, 0, sortedRelative.Length - 1);
-        return new NoiseGroupSummary
-        {
-            Samples = sortedRelative.Length,
-            P95RelativeDifference = sortedRelative[p95Index],
-            MedianRelativeDifference = Median(sortedRelative),
-            MedianAbsoluteDifferenceMs = Median(sortedAbsolute),
-            MaxAbsoluteDifferenceMs = sortedAbsolute[^1],
-        };
-    }
-
-    private static double Median(IReadOnlyList<double> sortedValues)
-    {
-        var middle = sortedValues.Count / 2;
-        return (sortedValues.Count & 1) == 0
-            ? (sortedValues[middle - 1] + sortedValues[middle]) / 2
-            : sortedValues[middle];
+        return NoiseGroupSummary.From(pairSamples);
     }
 
     private static string GetExecutable(HarnessOptions options, string backend) => backend == "oracle" ? options.OracleExecutable : options.CandidateExecutable;
@@ -358,6 +357,8 @@ internal static class Program
             ElapsedMilliseconds = result.ElapsedMilliseconds,
             ProcessorMilliseconds = result.ProcessorMilliseconds,
             PeakWorkingSetBytes = result.PeakWorkingSetBytes,
+            JobAttachMilliseconds = result.JobAttachMilliseconds,
+            PostExitCleanupMilliseconds = result.PostExitCleanupMilliseconds,
             StandardOutput = stdout,
             StandardError = stderr,
             Artifacts = artifacts,
@@ -392,54 +393,74 @@ internal static class Program
                 runtimeBudgetExceeded: true);
         }
 
-        var stopwatch = Stopwatch.StartNew();
         using var process = new Process { StartInfo = startInfo };
+        var elapsedTimer = new ProcessElapsedTimer();
         if (!process.Start())
         {
             throw new InvalidOperationException($"{description}: process failed to start.");
         }
 
-        using ProcessTreeJob? job = options.HasMemoryLimits
-            ? ProcessTreeJob.TryAttach(process, options.ProcessMemoryLimitBytes, options.JobMemoryLimitBytes)
-            : ProcessTreeJob.TryAttach(process);
-        if (ShouldFailMemoryLimitAttach(options.HasMemoryLimits, job is not null, process.HasExited))
-        {
-            TerminateProcessTree(process, null, 124);
-            await WaitForExitBoundedAsync(process).ConfigureAwait(false);
-            throw new HarnessRunFailureException(
-                $"{description}: failed to attach a process-tree Job Object for requested memory limits (Windows Job Objects are unavailable on non-Windows hosts; nonzero limits fail closed).");
-        }
-
-        var memoryLimitsActive = job is { HasMemoryLimits: true };
+        // Register event-driven root exit observation immediately after Start so
+        // measured wall time freezes at actual root exit even while Job attach,
+        // watchdog polling, output drain, or cleanup continues.
+        var exitTask = ObserveProcessExitAsync(process, elapsedTimer);
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
+
+        ProcessTreeJob? job = null;
         var cleanupDone = false;
         try
         {
+            var jobAttachStarted = Stopwatch.GetTimestamp();
+            job = options.HasMemoryLimits
+                ? ProcessTreeJob.TryAttach(process, options.ProcessMemoryLimitBytes, options.JobMemoryLimitBytes)
+                : ProcessTreeJob.TryAttach(process);
+            var jobAttachMilliseconds = Stopwatch.GetElapsedTime(jobAttachStarted).TotalMilliseconds;
+
+            if (ShouldFailMemoryLimitAttach(options.HasMemoryLimits, job is not null, process.HasExited))
+            {
+                throw new HarnessRunFailureException(
+                    $"{description}: failed to attach a process-tree Job Object for requested memory limits (Windows Job Objects are unavailable on non-Windows hosts; nonzero limits fail closed).");
+            }
+
+            var memoryLimitsActive = job is { HasMemoryLimits: true };
             var waitOutcome = await WaitForProcessAsync(
                 process,
                 job,
-                stopwatch,
+                exitTask,
+                elapsedTimer,
                 effectiveTimeoutMs,
                 deadlineIsOverallBudget,
-                memoryLimitsActive,
-                budget).ConfigureAwait(false);
+                memoryLimitsActive).ConfigureAwait(false);
             var timedOut = waitOutcome is ProcessWaitOutcome.TimedOut or ProcessWaitOutcome.RuntimeBudgetExceeded;
             var runtimeBudgetExceeded = waitOutcome == ProcessWaitOutcome.RuntimeBudgetExceeded;
             var memoryLimitExceeded = waitOutcome == ProcessWaitOutcome.MemoryLimitExceeded;
 
+            if (waitOutcome != ProcessWaitOutcome.Exited)
+            {
+                TerminateProcessTree(process, job, memoryLimitExceeded ? 137 : 124);
+                await WaitForExitBoundedAsync(process).ConfigureAwait(false);
+                await AwaitExitObservationBoundedAsync(exitTask, elapsedTimer).ConfigureAwait(false);
+            }
+            else
+            {
+                await exitTask.ConfigureAwait(false);
+            }
+
+            // The measured timer is now frozen. Job polling, descendant cleanup,
+            // output drain, and metric collection stay outside product elapsed.
+            var cleanupStarted = Stopwatch.GetTimestamp();
             if (job is not null && job.PollLimitNotifications())
             {
                 memoryLimitExceeded = true;
             }
 
-            stopwatch.Stop();
-            if (waitOutcome != ProcessWaitOutcome.Exited || memoryLimitExceeded)
+            if (memoryLimitExceeded && waitOutcome == ProcessWaitOutcome.Exited)
             {
-                TerminateProcessTree(process, job, memoryLimitExceeded ? 137 : 124);
+                TerminateProcessTree(process, job, 137);
                 await WaitForExitBoundedAsync(process).ConfigureAwait(false);
             }
-            else if (job is not null)
+            else if (!memoryLimitExceeded && waitOutcome == ProcessWaitOutcome.Exited && job is not null)
             {
                 // The root exited but descendants may still hold inherited stdout/
                 // stderr pipes. Terminate them while keeping the job handle alive so
@@ -523,12 +544,15 @@ internal static class Program
                 failureReason = $"{description}: process timed out after {effectiveTimeoutMs} ms.";
             }
 
+            var postExitCleanupMilliseconds = Stopwatch.GetElapsedTime(cleanupStarted).TotalMilliseconds;
             return new ProcessExecutionResult
             {
                 ExitCode = exitCode,
-                ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds,
+                ElapsedMilliseconds = elapsedTimer.ElapsedMilliseconds,
                 ProcessorMilliseconds = processorMilliseconds,
                 PeakWorkingSetBytes = peakWorkingSet,
+                JobAttachMilliseconds = jobAttachMilliseconds,
+                PostExitCleanupMilliseconds = postExitCleanupMilliseconds,
                 StandardOutput = stdout,
                 StandardError = stderr,
                 TimedOut = timedOut,
@@ -543,89 +567,147 @@ internal static class Program
             {
                 TerminateProcessTree(process, job, 124);
                 await WaitForExitBoundedAsync(process).ConfigureAwait(false);
-                job?.Dispose();
+                await AwaitExitObservationBoundedAsync(exitTask, elapsedTimer).ConfigureAwait(false);
+                ObserveFault(stdoutTask);
+                ObserveFault(stderrTask);
             }
+
+            job?.Dispose();
         }
+    }
+
+    private static async Task ObserveProcessExitAsync(Process process, ProcessElapsedTimer elapsedTimer)
+    {
+        await process.WaitForExitAsync().ConfigureAwait(false);
+        elapsedTimer.MarkExit();
     }
 
     private static async Task<ProcessWaitOutcome> WaitForProcessAsync(
         Process process,
         ProcessTreeJob? job,
-        Stopwatch stopwatch,
+        Task exitTask,
+        ProcessElapsedTimer elapsedTimer,
         int effectiveTimeoutMs,
         bool deadlineIsOverallBudget,
-        bool memoryLimitsActive,
-        RuntimeBudget budget)
+        bool memoryLimitsActive)
     {
-        if (memoryLimitsActive && job is not null)
+        if (exitTask.IsCompleted)
         {
-            while (true)
-            {
-                if (job.PollLimitNotifications())
-                {
-                    return ProcessWaitOutcome.MemoryLimitExceeded;
-                }
-
-                if (process.HasExited)
-                {
-                    return ProcessWaitOutcome.Exited;
-                }
-
-                if (effectiveTimeoutMs > 0 && stopwatch.ElapsedMilliseconds >= effectiveTimeoutMs)
-                {
-                    return deadlineIsOverallBudget
-                        ? ProcessWaitOutcome.RuntimeBudgetExceeded
-                        : ProcessWaitOutcome.TimedOut;
-                }
-
-                if (budget.IsEnabled && budget.IsExhausted)
-                {
-                    return ProcessWaitOutcome.RuntimeBudgetExceeded;
-                }
-
-                var remainingMs = effectiveTimeoutMs > 0
-                    ? effectiveTimeoutMs - (int)Math.Min(stopwatch.ElapsedMilliseconds, int.MaxValue)
-                    : 10;
-                await Task.Delay(Math.Clamp(remainingMs, 1, 10)).ConfigureAwait(false);
-            }
+            await exitTask.ConfigureAwait(false);
+            return ProcessWaitOutcome.Exited;
         }
 
-        if (effectiveTimeoutMs > 0)
+        var remainingTimeoutMs = GetRemainingTimeoutMs(elapsedTimer, effectiveTimeoutMs);
+        if (effectiveTimeoutMs > 0 && remainingTimeoutMs <= 0)
         {
-            var remainingMs = effectiveTimeoutMs - (int)Math.Min(stopwatch.ElapsedMilliseconds, int.MaxValue);
-            if (remainingMs <= 0)
+            if (exitTask.IsCompleted || process.HasExited)
             {
-                if (process.HasExited)
-                {
-                    return ProcessWaitOutcome.Exited;
-                }
-
-                return deadlineIsOverallBudget
-                    ? ProcessWaitOutcome.RuntimeBudgetExceeded
-                    : ProcessWaitOutcome.TimedOut;
-            }
-
-            using var timeoutCts = new CancellationTokenSource(remainingMs);
-            try
-            {
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await exitTask.ConfigureAwait(false);
                 return ProcessWaitOutcome.Exited;
             }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-            {
-                if (process.HasExited)
-                {
-                    return ProcessWaitOutcome.Exited;
-                }
 
-                return deadlineIsOverallBudget
-                    ? ProcessWaitOutcome.RuntimeBudgetExceeded
-                    : ProcessWaitOutcome.TimedOut;
-            }
+            return deadlineIsOverallBudget
+                ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                : ProcessWaitOutcome.TimedOut;
         }
 
-        await process.WaitForExitAsync().ConfigureAwait(false);
-        return ProcessWaitOutcome.Exited;
+        if (!memoryLimitsActive || job is null)
+        {
+            if (effectiveTimeoutMs <= 0)
+            {
+                await exitTask.ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+
+            using var timeoutCts = new CancellationTokenSource();
+            var timeoutTask = Task.Delay(remainingTimeoutMs, timeoutCts.Token);
+            var completed = await Task.WhenAny(exitTask, timeoutTask).ConfigureAwait(false);
+            timeoutCts.Cancel();
+            if (completed == exitTask)
+            {
+                await exitTask.ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+
+            if (exitTask.IsCompleted || process.HasExited)
+            {
+                await exitTask.ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+
+            return deadlineIsOverallBudget
+                ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                : ProcessWaitOutcome.TimedOut;
+        }
+
+        using var watchdogCts = new CancellationTokenSource();
+        var watchdogTask = WatchMemoryLimitsAsync(job, watchdogCts.Token);
+        var budgetTimeoutTask = effectiveTimeoutMs > 0
+            ? Task.Delay(remainingTimeoutMs, watchdogCts.Token)
+            : Task.Delay(Timeout.InfiniteTimeSpan, watchdogCts.Token);
+        try
+        {
+            var completed = await Task.WhenAny(exitTask, watchdogTask, budgetTimeoutTask).ConfigureAwait(false);
+            if (completed == exitTask)
+            {
+                await exitTask.ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+
+            if (completed == watchdogTask)
+            {
+                return await watchdogTask.ConfigureAwait(false)
+                    ? ProcessWaitOutcome.MemoryLimitExceeded
+                    : ProcessWaitOutcome.Exited;
+            }
+
+            if (exitTask.IsCompleted || process.HasExited)
+            {
+                await exitTask.ConfigureAwait(false);
+                return ProcessWaitOutcome.Exited;
+            }
+
+            return deadlineIsOverallBudget
+                ? ProcessWaitOutcome.RuntimeBudgetExceeded
+                : ProcessWaitOutcome.TimedOut;
+        }
+        finally
+        {
+            watchdogCts.Cancel();
+            try
+            {
+                await watchdogTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private static async Task<bool> WatchMemoryLimitsAsync(
+        ProcessTreeJob job,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            if (job.PollLimitNotifications())
+            {
+                return true;
+            }
+
+            await Task.Delay(MemoryLimitPollInterval, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static int GetRemainingTimeoutMs(ProcessElapsedTimer elapsedTimer, int effectiveTimeoutMs)
+    {
+        if (effectiveTimeoutMs <= 0)
+        {
+            return 0;
+        }
+
+        var elapsedMs = Math.Min(elapsedTimer.ElapsedMilliseconds, effectiveTimeoutMs);
+        return Math.Max(0, effectiveTimeoutMs - (int)elapsedMs);
     }
 
     private static void TerminateProcessTree(Process process, ProcessTreeJob? job, int exitCode)
@@ -672,6 +754,23 @@ internal static class Program
         }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
         {
+        }
+    }
+
+    private static async Task AwaitExitObservationBoundedAsync(Task exitTask, ProcessElapsedTimer elapsedTimer)
+    {
+        try
+        {
+            await exitTask.WaitAsync(CleanupGracePeriod).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            elapsedTimer.MarkExit();
+            ObserveFault(exitTask);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or ObjectDisposedException)
+        {
+            elapsedTimer.MarkExit();
         }
     }
 
@@ -1275,12 +1374,36 @@ internal sealed class ProcessExecutionResult
     public required double ElapsedMilliseconds { get; init; }
     public required double ProcessorMilliseconds { get; init; }
     public required long PeakWorkingSetBytes { get; init; }
+    public required double JobAttachMilliseconds { get; init; }
+    public required double PostExitCleanupMilliseconds { get; init; }
     public required string StandardOutput { get; init; }
     public required string StandardError { get; init; }
     public required bool TimedOut { get; init; }
     public required bool RuntimeBudgetExceeded { get; init; }
     public required bool MemoryLimitExceeded { get; init; }
     public string? FailureReason { get; init; }
+}
+
+internal sealed class ProcessElapsedTimer
+{
+    private readonly long startTimestamp = Stopwatch.GetTimestamp();
+    private long stopTimestamp;
+
+    public double ElapsedMilliseconds
+    {
+        get
+        {
+            var end = Volatile.Read(ref stopTimestamp);
+            if (end == 0)
+            {
+                end = Stopwatch.GetTimestamp();
+            }
+
+            return Stopwatch.GetElapsedTime(startTimestamp, end).TotalMilliseconds;
+        }
+    }
+
+    public void MarkExit() => Interlocked.CompareExchange(ref stopTimestamp, Stopwatch.GetTimestamp(), 0);
 }
 
 internal enum ProcessWaitOutcome
@@ -1298,6 +1421,8 @@ internal sealed class RunObservation
     public required double ElapsedMilliseconds { get; init; }
     public required double ProcessorMilliseconds { get; init; }
     public required long PeakWorkingSetBytes { get; init; }
+    public required double JobAttachMilliseconds { get; init; }
+    public required double PostExitCleanupMilliseconds { get; init; }
     public required string StandardOutput { get; init; }
     public required string StandardError { get; init; }
     public required SortedDictionary<string, string> Artifacts { get; init; }
@@ -1354,18 +1479,72 @@ internal sealed class NoiseGroupSummary
 {
     public required int Samples { get; init; }
     public required double P95RelativeDifference { get; init; }
+    public double? P95AbsoluteDifferenceMs { get; init; }
     public required double MedianRelativeDifference { get; init; }
     public required double MedianAbsoluteDifferenceMs { get; init; }
     public required double MaxAbsoluteDifferenceMs { get; init; }
+    public List<NoisePairSample>? RawSamples { get; init; }
 
     public static NoiseGroupSummary CreateEmpty() => new()
     {
         Samples = 0,
         P95RelativeDifference = 0,
+        P95AbsoluteDifferenceMs = null,
         MedianRelativeDifference = 0,
         MedianAbsoluteDifferenceMs = 0,
         MaxAbsoluteDifferenceMs = 0,
+        RawSamples = null,
     };
+
+    public static NoiseGroupSummary From(IReadOnlyList<NoisePairSample> samples)
+    {
+        if (samples.Count == 0)
+        {
+            return CreateEmpty();
+        }
+
+        var sortedRelative = samples.Select(static sample => sample.RelativeDifference).Order().ToArray();
+        var sortedAbsolute = samples.Select(static sample => sample.AbsoluteDifferenceMs).Order().ToArray();
+        // Nearest-rank p95 over the actual measured pairs. With 15 pairs this is
+        // the maximum; calibration and formal runs should use at least 31 pairs.
+        var p95Index = Math.Clamp((int)Math.Ceiling(sortedRelative.Length * 0.95) - 1, 0, sortedRelative.Length - 1);
+        return new NoiseGroupSummary
+        {
+            Samples = samples.Count,
+            P95RelativeDifference = sortedRelative[p95Index],
+            P95AbsoluteDifferenceMs = sortedAbsolute[p95Index],
+            MedianRelativeDifference = Median(sortedRelative),
+            MedianAbsoluteDifferenceMs = Median(sortedAbsolute),
+            MaxAbsoluteDifferenceMs = sortedAbsolute[^1],
+            RawSamples = samples.ToList(),
+        };
+    }
+
+    private static double Median(IReadOnlyList<double> sortedValues)
+    {
+        var middle = sortedValues.Count / 2;
+        return (sortedValues.Count & 1) == 0
+            ? (sortedValues[middle - 1] + sortedValues[middle]) / 2
+            : sortedValues[middle];
+    }
+}
+
+internal sealed class NoisePairSample
+{
+    public required int Iteration { get; init; }
+    public required string Order { get; init; }
+    public required double FirstElapsedMs { get; init; }
+    public required double SecondElapsedMs { get; init; }
+    public required double FirstCpuMs { get; init; }
+    public required double SecondCpuMs { get; init; }
+    public required long FirstPeakWorkingSetBytes { get; init; }
+    public required long SecondPeakWorkingSetBytes { get; init; }
+    public double? FirstJobAttachMs { get; init; }
+    public double? SecondJobAttachMs { get; init; }
+    public double? FirstPostExitCleanupMs { get; init; }
+    public double? SecondPostExitCleanupMs { get; init; }
+    public required double AbsoluteDifferenceMs { get; init; }
+    public required double RelativeDifference { get; init; }
 }
 
 internal sealed class MachineInfo
