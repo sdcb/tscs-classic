@@ -220,6 +220,54 @@ public sealed class ZodCorrectnessRegressionTests
         Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
     }
 
+    [Fact]
+    public void WidenedFieldInitializerRetainsSelfExtendingClassExpressionMembers()
+    {
+        const string source = """
+            class Base {
+              probe = new (class extends Base {
+                z = 3;
+              })();
+            }
+
+            const z: number = new Base().probe.z;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
+    [Fact]
+    public void WidenedFieldInitializerRetainsClassExpressionSignatures()
+    {
+        const string source = """
+            interface BaseCallConstruct {
+              (value: string): number;
+              new (value: string): { made: number };
+            }
+
+            interface Base extends BaseCallConstruct {}
+
+            class Base {
+              baseValue = 1;
+              probe = new (class extends Base {
+                own = 3;
+                ownMethod(value: string): number {
+                  return value.length;
+                }
+              })();
+            }
+
+            const probe = new Base().probe;
+            const own: number = probe.own;
+            const baseValue: number = probe.baseValue;
+            const methodValue: number = probe.ownMethod("abcd");
+            const callValue: number = probe("ok");
+            const madeValue: number = new probe("ok").made;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;

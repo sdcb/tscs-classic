@@ -18507,6 +18507,17 @@ internal static class EnumLiteralWidening
                 try
                 {
                     var properties = obj.Properties;
+                    var indexSignatures = obj.IndexSignatures;
+                    var callSignatures = obj.CallSignatures;
+                    var constructSignatures = obj.ConstructSignatures;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance) ||
+                        ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance) ||
+                        ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
+                        ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    {
+                        return rawType;
+                    }
+
                     List<TsProperty>? mappedProperties = null;
                     for (var i = 0; i < properties.Count; i++)
                     {
@@ -18525,13 +18536,13 @@ internal static class EnumLiteralWidening
                     var changed = mappedProperties is not null ||
                         indexValueType is not null && !ReferenceEquals(indexValueType, obj.IndexValueType);
                     IndexSignatureType[]? mappedIndexSignatures = null;
-                    for (var i = 0; i < obj.IndexSignatures.Count; i++)
+                    for (var i = 0; i < indexSignatures.Count; i++)
                     {
-                        var signature = obj.IndexSignatures[i];
+                        var signature = indexSignatures[i];
                         var widened = Widen(signature.ValueType, active, depth + 1);
                         if (!ReferenceEquals(widened, signature.ValueType))
                         {
-                            mappedIndexSignatures ??= obj.IndexSignatures.ToArray();
+                            mappedIndexSignatures ??= indexSignatures.ToArray();
                             mappedIndexSignatures[i] = signature with { ValueType = widened };
                             changed = true;
                         }
@@ -18542,14 +18553,14 @@ internal static class EnumLiteralWidening
                         return rawType;
                     }
 
-                    IReadOnlyList<TsProperty> resolvedProperties = mappedProperties ?? obj.Properties;
+                    IReadOnlyList<TsProperty> resolvedProperties = mappedProperties ?? properties;
                     return new ObjectType(
                         null,
                         () => resolvedProperties,
                         indexValueType: indexValueType ?? obj.IndexValueType,
-                        constructSignatures: obj.ConstructSignatures,
-                        callSignatures: obj.CallSignatures,
-                        indexSignatures: mappedIndexSignatures ?? obj.IndexSignatures)
+                        constructSignatures: constructSignatures,
+                        callSignatures: callSignatures,
+                        indexSignatures: mappedIndexSignatures ?? indexSignatures)
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
                         OriginatesFromObjectLiteral = obj.OriginatesFromObjectLiteral,

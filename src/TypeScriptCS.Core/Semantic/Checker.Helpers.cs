@@ -884,13 +884,25 @@ public sealed partial class Checker
 
                     return CreateCollapsedUnion(widenedMembers);
                 case ObjectType { Name: null, AliasDisplayName: null } obj:
+                    var properties = obj.Properties;
+                    var indexSignatures = obj.IndexSignatures;
+                    var callSignatures = obj.CallSignatures;
+                    var constructSignatures = obj.ConstructSignatures;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance) ||
+                        ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance) ||
+                        ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
+                        ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    {
+                        return obj;
+                    }
+
                     active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance) { type };
                     var ancestors = active.ToArray();
                     var widenedObject = new ObjectType(
                         null,
                         () => WidenObjectProperties(obj, ancestors, context),
-                        constructSignatures: obj.ConstructSignatures,
-                        callSignatures: obj.CallSignatures,
+                        constructSignatures: constructSignatures,
+                        callSignatures: callSignatures,
                         indexSignatureResolver: () => WidenObjectIndexSignatures(obj, ancestors, context))
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
@@ -996,8 +1008,14 @@ public sealed partial class Checker
         TsType[] ancestors,
         WideningContext context)
     {
+        var properties = obj.Properties;
+        if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            return properties;
+        }
+
         var active = new HashSet<TsType>(ancestors, ReferenceEqualityComparer.Instance);
-        return obj.Properties.Select(property => property with
+        return properties.Select(property => property with
         {
             Type = WidenObjectPropertyType(property.Type, active, context),
         }).ToArray();
@@ -1008,8 +1026,14 @@ public sealed partial class Checker
         TsType[] ancestors,
         WideningContext context)
     {
+        var indexSignatures = obj.IndexSignatures;
+        if (ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+        {
+            return indexSignatures;
+        }
+
         var active = new HashSet<TsType>(ancestors, ReferenceEqualityComparer.Instance);
-        return obj.IndexSignatures.Select(signature =>
+        return indexSignatures.Select(signature =>
             new IndexSignatureType(
                 signature.KeyType,
                 WidenObjectPropertyType(signature.ValueType, active, context),
