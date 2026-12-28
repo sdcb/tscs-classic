@@ -298,7 +298,7 @@ internal sealed class ProcessTreeJob : IDisposable
             return true;
         }
 
-        var confirmed = ProcessMemoryLimitDetector.IsConfirmedOutOfMemory(exitCode, standardError) ||
+        var confirmed = IsConfirmedOutOfMemoryExit(exitCode, standardError) ||
             (exitCode != 0 && outOfMemorySignatureObserved);
         if (!confirmed)
         {
@@ -320,6 +320,9 @@ internal sealed class ProcessTreeJob : IDisposable
 
         return true;
     }
+
+    public static bool IsConfirmedOutOfMemoryExit(int exitCode, string? standardError) =>
+        ProcessMemoryLimitDetector.IsConfirmedOutOfMemory(exitCode, standardError);
 
     public bool Terminate(int exitCode = 1) => TerminateJobObject(exitCode);
 

@@ -14,6 +14,13 @@ if (string.Equals(mode, "hold-pipes", StringComparison.Ordinal))
     return 0;
 }
 
+if (string.Equals(mode, "fast-oom", StringComparison.Ordinal))
+{
+    Console.Error.WriteLine("Unhandled exception. System.OutOfMemoryException: simulated fast exit before Job attach");
+    Console.Error.Flush();
+    Environment.Exit(-532462766);
+}
+
 if (string.Equals(mode, "oom-lingering-child", StringComparison.Ordinal))
 {
     var childStartInfo = new ProcessStartInfo

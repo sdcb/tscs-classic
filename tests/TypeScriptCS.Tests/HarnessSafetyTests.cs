@@ -146,6 +146,32 @@ public sealed class HarnessSafetyTests
         Assert.Equal("control-first", summary.RawSamples[1].Order);
     }
 
+    [Fact]
+    public void FastExitOutOfMemoryClassificationDoesNotRequireAttachedJob()
+    {
+        const string oomStderr = "Unhandled exception. System.OutOfMemoryException: simulated fast exit";
+        Assert.False(TypeScriptCS.Harness.Program.ClassifyCompletedProcessMemoryFailure(
+            job: null,
+            memoryLimitsRequested: false,
+            exitCode: 1,
+            standardError: oomStderr));
+        Assert.True(TypeScriptCS.Harness.Program.ClassifyCompletedProcessMemoryFailure(
+            job: null,
+            memoryLimitsRequested: true,
+            exitCode: 1,
+            standardError: oomStderr));
+        Assert.True(TypeScriptCS.Harness.Program.ClassifyCompletedProcessMemoryFailure(
+            job: null,
+            memoryLimitsRequested: true,
+            exitCode: unchecked((int)0xC0000017),
+            standardError: null));
+        Assert.False(TypeScriptCS.Harness.Program.ClassifyCompletedProcessMemoryFailure(
+            job: null,
+            memoryLimitsRequested: true,
+            exitCode: 1,
+            standardError: "ordinary failure"));
+    }
+
     [Trait("Category", "Integration")]
     [Fact]
     public async Task HarnessAcceptsFastProcessWithMemoryLimitsAndEmitsRawNoiseSamples()
@@ -300,6 +326,7 @@ public sealed class HarnessSafetyTests
     [Theory]
     [InlineData("oom")]
     [InlineData("oom-lingering-child")]
+    [InlineData("fast-oom")]
     public async Task HarnessClassifiesBelowLimitDotNetOutOfMemoryInSummary(string probeMode)
     {
         if (!OperatingSystem.IsWindows())

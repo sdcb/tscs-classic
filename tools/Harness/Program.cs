@@ -395,22 +395,27 @@ internal static class Program
 
         using var process = new Process { StartInfo = startInfo };
         var elapsedTimer = new ProcessElapsedTimer();
+        process.EnableRaisingEvents = true;
+        process.Exited += (_, _) => elapsedTimer.MarkExit();
         if (!process.Start())
         {
             throw new InvalidOperationException($"{description}: process failed to start.");
         }
 
-        // Register event-driven root exit observation immediately after Start so
-        // measured wall time freezes at actual root exit even while Job attach,
-        // watchdog polling, output drain, or cleanup continues.
-        var exitTask = ObserveProcessExitAsync(process, elapsedTimer);
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-
         ProcessTreeJob? job = null;
+        Task? exitTask = null;
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
         var cleanupDone = false;
         try
         {
+            // Register the async root-exit observation immediately after Start as a
+            // fallback to the synchronous Exited handler above. The measured timer stops
+            // even while Job attach/watchdog polling continue with the still-live process.
+            exitTask = ObserveProcessExitAsync(process, elapsedTimer);
+            stdoutTask = process.StandardOutput.ReadToEndAsync();
+            stderrTask = process.StandardError.ReadToEndAsync();
+
             var jobAttachStarted = Stopwatch.GetTimestamp();
             job = options.HasMemoryLimits
                 ? ProcessTreeJob.TryAttach(process, options.ProcessMemoryLimitBytes, options.JobMemoryLimitBytes)
@@ -423,6 +428,7 @@ internal static class Program
                     $"{description}: failed to attach a process-tree Job Object for requested memory limits (Windows Job Objects are unavailable on non-Windows hosts; nonzero limits fail closed).");
             }
 
+            var memoryLimitsRequested = options.HasMemoryLimits;
             var memoryLimitsActive = job is { HasMemoryLimits: true };
             var waitOutcome = await WaitForProcessAsync(
                 process,
@@ -478,11 +484,10 @@ internal static class Program
             var actualJobMemoryLimit = job?.JobMemoryLimitBytes ?? options.JobMemoryLimitBytes;
             var stderr = await AwaitOutputBoundedAsync(stderrTask).ConfigureAwait(false);
             var exitCode = TryGetExitCode(process) ?? -1;
-            if (memoryLimitsActive &&
+            if (memoryLimitsRequested &&
                 waitOutcome == ProcessWaitOutcome.Exited &&
                 !memoryLimitExceeded &&
-                job is not null &&
-                job.ClassifyMemoryLimitFailure(exitCode, stderr))
+                ClassifyCompletedProcessMemoryFailure(job, memoryLimitsRequested, exitCode, stderr))
             {
                 memoryLimitExceeded = true;
             }
@@ -563,17 +568,49 @@ internal static class Program
         }
         finally
         {
-            if (!cleanupDone)
+            try
             {
-                TerminateProcessTree(process, job, 124);
-                await WaitForExitBoundedAsync(process).ConfigureAwait(false);
-                await AwaitExitObservationBoundedAsync(exitTask, elapsedTimer).ConfigureAwait(false);
-                ObserveFault(stdoutTask);
-                ObserveFault(stderrTask);
-            }
+                if (!cleanupDone)
+                {
+                    TerminateProcessTree(process, job, 124);
+                    await WaitForExitBoundedAsync(process).ConfigureAwait(false);
+                    if (exitTask is not null)
+                    {
+                        await AwaitExitObservationBoundedAsync(exitTask, elapsedTimer).ConfigureAwait(false);
+                    }
 
-            job?.Dispose();
+                    if (stdoutTask is not null)
+                    {
+                        ObserveFault(stdoutTask);
+                    }
+
+                    if (stderrTask is not null)
+                    {
+                        ObserveFault(stderrTask);
+                    }
+                }
+            }
+            finally
+            {
+                job?.Dispose();
+            }
         }
+    }
+
+    internal static bool ClassifyCompletedProcessMemoryFailure(
+        ProcessTreeJob? job,
+        bool memoryLimitsRequested,
+        int exitCode,
+        string? standardError)
+    {
+        if (!memoryLimitsRequested)
+        {
+            return false;
+        }
+
+        return job is not null
+            ? job.ClassifyMemoryLimitFailure(exitCode, standardError)
+            : ProcessTreeJob.IsConfirmedOutOfMemoryExit(exitCode, standardError);
     }
 
     private static async Task ObserveProcessExitAsync(Process process, ProcessElapsedTimer elapsedTimer)
