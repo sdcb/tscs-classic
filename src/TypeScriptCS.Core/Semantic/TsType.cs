@@ -1400,6 +1400,8 @@ public sealed class ObjectType : TsType
     private IReadOnlyList<TsProperty>? _properties;
     [ThreadStatic]
     private static HashSet<ObjectType>? t_resolvingProperties;
+    [ThreadStatic]
+    private static HashSet<ObjectType>? t_displayingObjects;
     private readonly IReadOnlyDictionary<string, TsType>? _typeArguments;
     private IReadOnlyList<ConstructorType>? _constructSignatures;
     private IReadOnlyList<FunctionType>? _callSignatures;
@@ -1967,34 +1969,47 @@ public sealed class ObjectType : TsType
                 return Name;
             }
 
-            var properties = Properties;
-            if (properties.Count == 0)
+            var active = t_displayingObjects ??= new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+            if (!active.Add(this))
             {
-                var signatures = IndexSignatures;
-                if (signatures.Count > 0)
-                {
-                    return $"{{ {string.Join("; ", signatures.Select(static signature => FormatIndexSignature(signature)))}; }}";
-                }
-
-                if (IndexValueType is not null)
-                {
-                    return $"{{ [x: string]: {IndexValueType.DisplayName}; }}";
-                }
-
-                if (CallSignatures.Count == 1 && ConstructSignatures.Count == 0)
-                {
-                    return CallSignatures[0].DisplayName;
-                }
-
-                if (ConstructSignatures.Count == 1 && CallSignatures.Count == 0)
-                {
-                    return FormatConstructSignature(ConstructSignatures[0]);
-                }
-
-                return "{}";
+                return "{ ... }";
             }
 
-            return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
+            try
+            {
+                var properties = Properties;
+                if (properties.Count == 0)
+                {
+                    var signatures = IndexSignatures;
+                    if (signatures.Count > 0)
+                    {
+                        return $"{{ {string.Join("; ", signatures.Select(static signature => FormatIndexSignature(signature)))}; }}";
+                    }
+
+                    if (IndexValueType is not null)
+                    {
+                        return $"{{ [x: string]: {IndexValueType.DisplayName}; }}";
+                    }
+
+                    if (CallSignatures.Count == 1 && ConstructSignatures.Count == 0)
+                    {
+                        return CallSignatures[0].DisplayName;
+                    }
+
+                    if (ConstructSignatures.Count == 1 && CallSignatures.Count == 0)
+                    {
+                        return FormatConstructSignature(ConstructSignatures[0]);
+                    }
+
+                    return "{}";
+                }
+
+                return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
+            }
+            finally
+            {
+                active.Remove(this);
+            }
         }
     }
 
