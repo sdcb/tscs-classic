@@ -27758,6 +27758,19 @@ public sealed partial class Checker
             return elementType;
         }
 
+        if (NoImplicitAny &&
+            indexSpan is { } fallbackSpan &&
+            ContainsAnyType(elementType) &&
+            IsStringIndexExpressionType(indexType) &&
+            TryGetNumericOnlyIndexFallback(baseType, indexType))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getPropertyTypeForIndexType reports TS7015 when a string index expression
+            // reaches the implicit-any fallback on a type with a numeric index signature
+            // but no string index signature while noImplicitAny is enabled.
+            Report(fallbackSpan, 7015, DiagnosticMessages.Format(7015));
+        }
+
         if (!isAssignmentTarget && usedIndexSignatureFallback)
         {
             elementType = IncludeIndexSignatureUndefined(elementType);
@@ -27801,6 +27814,62 @@ public sealed partial class Checker
         }
 
         return elementType;
+    }
+
+    private bool TryGetNumericOnlyIndexFallback(TsType baseType, TsType indexType)
+    {
+        if (TypeOperations.TryGetLiteralKey(indexType, out var literalKey) &&
+            TryGetPropertyType(baseType, literalKey, out _, out _))
+        {
+            return false;
+        }
+
+        // Reuse the shared union/intersection index-signature projection: a union exposes
+        // an index signature only when every constituent provides that key kind.
+        var indexSignatures = GetIndexSignaturesForReadonlyCheck(baseType);
+        if (TypeRelations.FindApplicableIndexSignature(indexSignatures, indexType) is not null)
+        {
+            return false;
+        }
+
+        var hasNumericIndex = false;
+        foreach (var signature in indexSignatures)
+        {
+            if (IndexSignatureKeyTypeContains(signature.KeyType, "string"))
+            {
+                return false;
+            }
+
+            hasNumericIndex |= IndexSignatureKeyTypeContains(signature.KeyType, "number");
+        }
+
+        return hasNumericIndex;
+    }
+
+    private static bool IsStringIndexExpressionType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" } => true,
+            LiteralType { BaseType.DisplayName: "string" } => true,
+            TemplateLiteralType => true,
+            _ => false,
+        };
+    }
+
+    private static bool IndexSignatureKeyTypeContains(TsType rawKeyType, string displayName)
+    {
+        var keyType = TypeRelations.Materialize(rawKeyType);
+        if (keyType is PrimitiveType primitive)
+        {
+            return primitive.DisplayName == displayName;
+        }
+
+        return keyType is UnionType union &&
+            union.Types.Any(member =>
+                TypeRelations.Materialize(member) is PrimitiveType memberPrimitive &&
+                memberPrimitive.DisplayName == displayName);
     }
 
     private bool TryReportMissingUnionNumericElementAccess(
