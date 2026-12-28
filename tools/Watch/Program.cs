@@ -70,6 +70,7 @@ internal static class Program
         };
         Console.CancelKeyPress += handler;
 
+        using var syntaxReuse = new SyntaxReuseSession();
         long publishedSnapshots = 0;
         var steadyExitCode = 0;
         ProjectSnapshot? currentSnapshot = null;
@@ -87,7 +88,8 @@ internal static class Program
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
-            var initialCompilation = await ProjectSnapshot.CreateForDiagnosticsAsync(
+            var initialCompilation = await CreateInitialDiagnosticsAsync(
+                syntaxReuse,
                 projectArgument,
                 cancellationToken: cancellation.Token).ConfigureAwait(false);
             currentSnapshot = initialCompilation.Snapshot;
@@ -143,9 +145,13 @@ internal static class Program
                         // capture a complete snapshot. Keep the overflow/Error latch explicit so
                         // any future fast path cannot silently downgrade a required full rebuild.
                         nextCompilation = requiresFullRebuild
-                            ? await currentSnapshot.RefreshForDiagnosticsAsync(
+                            ? await RefreshDiagnosticsAsync(
+                                syntaxReuse,
+                                currentSnapshot,
                                 cancellationToken: cancellation.Token).ConfigureAwait(false)
-                            : await currentSnapshot.RefreshForDiagnosticsAsync(
+                            : await RefreshDiagnosticsAsync(
+                                syntaxReuse,
+                                currentSnapshot,
                                 cancellationToken: cancellation.Token).ConfigureAwait(false);
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -226,6 +232,22 @@ internal static class Program
             currentSnapshot?.Dispose();
         }
     }
+
+    private static Task<ProjectSnapshotCompilation> CreateInitialDiagnosticsAsync(
+        SyntaxReuseSession syntaxReuse,
+        string projectPath,
+        CancellationToken cancellationToken) =>
+        syntaxReuse.CreateForDiagnosticsAsync(
+            projectPath,
+            cancellationToken: cancellationToken);
+
+    private static Task<ProjectSnapshotCompilation> RefreshDiagnosticsAsync(
+        SyntaxReuseSession syntaxReuse,
+        ProjectSnapshot currentSnapshot,
+        CancellationToken cancellationToken) =>
+        syntaxReuse.RefreshForDiagnosticsAsync(
+            currentSnapshot,
+            cancellationToken: cancellationToken);
 
     private static CompilationResult PrintCompilationResult(
         ProjectSnapshot snapshot,

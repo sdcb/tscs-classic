@@ -3,6 +3,9 @@ using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
+// The LSP host owns this internal session without expanding the public Core surface.
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("tscs-lsp")]
+
 namespace TypeScriptCS.Compilation;
 
 internal readonly record struct SourceSyntaxCacheStats(int Hits, int Misses, int EntryCount, long Generation);
@@ -19,6 +22,8 @@ internal sealed class SourceSyntaxCache : IDisposable
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
     private readonly HashSet<long> _activeGenerations = new();
     private readonly HashSet<long> _completedSincePrune = new();
+    private readonly List<string> _staleKeys = new();
+    private readonly AsyncLocal<long> _currentGeneration = new();
     private long _nextGeneration;
     private int _hits;
     private int _misses;
@@ -50,15 +55,19 @@ internal sealed class SourceSyntaxCache : IDisposable
         }
     }
 
-    internal long BeginGeneration()
+    internal GenerationScope BeginGeneration()
     {
+        long generation;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var generation = ++_nextGeneration;
+            generation = ++_nextGeneration;
             _activeGenerations.Add(generation);
-            return generation;
         }
+
+        var previousGeneration = _currentGeneration.Value;
+        _currentGeneration.Value = generation;
+        return new GenerationScope(this, generation, previousGeneration);
     }
 
     /// <summary>
@@ -66,39 +75,53 @@ internal sealed class SourceSyntaxCache : IDisposable
     /// still active; when the outermost active scope ends, only entries touched or inserted by
     /// one of the generations completed since the previous prune are retained.
     /// </summary>
-    internal void EndGeneration(long generation)
+    private void EndGeneration(long generation, long previousGeneration)
     {
-        lock (_gate)
+        var restoreGeneration = _currentGeneration.Value == generation;
+        try
         {
-            if (_disposed || !_activeGenerations.Remove(generation))
+            lock (_gate)
             {
-                return;
-            }
-
-            _completedSincePrune.Add(generation);
-            if (_activeGenerations.Count != 0)
-            {
-                return;
-            }
-
-            List<string>? stale = null;
-            foreach (var pair in _entries)
-            {
-                if (!_completedSincePrune.Contains(pair.Value.LastUsedGeneration))
+                if (_disposed || !_activeGenerations.Remove(generation))
                 {
-                    (stale ??= []).Add(pair.Key);
+                    return;
+                }
+
+                _completedSincePrune.Add(generation);
+                if (_activeGenerations.Count != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _staleKeys.Clear();
+                    foreach (var pair in _entries)
+                    {
+                        if (!_completedSincePrune.Contains(pair.Value.LastUsedGeneration))
+                        {
+                            _staleKeys.Add(pair.Key);
+                        }
+                    }
+
+                    foreach (var key in _staleKeys)
+                    {
+                        _entries.Remove(key);
+                    }
+                }
+                finally
+                {
+                    _staleKeys.Clear();
+                    _completedSincePrune.Clear();
                 }
             }
-
-            if (stale is not null)
+        }
+        finally
+        {
+            if (restoreGeneration)
             {
-                foreach (var key in stale)
-                {
-                    _entries.Remove(key);
-                }
+                _currentGeneration.Value = previousGeneration;
             }
-
-            _completedSincePrune.Clear();
         }
     }
 
@@ -113,9 +136,16 @@ internal sealed class SourceSyntaxCache : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(filePath);
         ArgumentNullException.ThrowIfNull(diagnostics);
 
+        long generation;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            generation = _currentGeneration.Value;
+            if (generation <= 0 || !_activeGenerations.Contains(generation))
+            {
+                throw new InvalidOperationException(
+                    "Syntax cache parsing requires an active syntax reuse generation.");
+            }
         }
 
         // Read before taking the lock: a hit must still prove that the current virtual file
@@ -124,12 +154,18 @@ internal sealed class SourceSyntaxCache : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_activeGenerations.Contains(generation))
+            {
+                throw new InvalidOperationException(
+                    "The syntax reuse generation ended while a cached file was being read.");
+            }
+
             if (_entries.TryGetValue(filePath, out var cached) &&
                 cached.IsJson == isJson &&
                 cached.ExperimentalDecorators == experimentalDecorators &&
                 cached.RawBytes.AsSpan().SequenceEqual(rawBytes))
             {
-                cached.LastUsedGeneration = _nextGeneration;
+                cached.LastUsedGeneration = generation;
                 diagnostics.AppendRange(cached.ParseDiagnostics);
                 source = cached.Source;
                 syntax = cached.Syntax;
@@ -166,6 +202,12 @@ internal sealed class SourceSyntaxCache : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_activeGenerations.Contains(generation))
+            {
+                throw new InvalidOperationException(
+                    "The syntax reuse generation ended while a cached file was being parsed.");
+            }
+
             _entries[filePath] = new CacheEntry(
                 source,
                 syntax,
@@ -173,7 +215,7 @@ internal sealed class SourceSyntaxCache : IDisposable
                 ownedRawBytes,
                 isJson,
                 experimentalDecorators,
-                _nextGeneration);
+                generation);
         }
 
         Interlocked.Increment(ref _misses);
@@ -213,12 +255,37 @@ internal sealed class SourceSyntaxCache : IDisposable
         internal bool ExperimentalDecorators { get; } = experimentalDecorators;
         internal long LastUsedGeneration { get; set; } = lastUsedGeneration;
     }
+
+    internal sealed class GenerationScope : IDisposable
+    {
+        private SourceSyntaxCache? _owner;
+        private readonly long _generation;
+        private readonly long _previousGeneration;
+
+        internal GenerationScope(
+            SourceSyntaxCache owner,
+            long generation,
+            long previousGeneration)
+        {
+            _owner = owner;
+            _generation = generation;
+            _previousGeneration = previousGeneration;
+        }
+
+        internal long Generation => _generation;
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?.EndGeneration(_generation, _previousGeneration);
+        }
+    }
 }
 
 /// <summary>
-/// Explicit owner for an opt-in syntax reuse experiment. Disposing the owner drops all cached
-/// syntax and source references. Callers must still merge the D2 per-program semantic isolation
-/// before relying on cached SourceText/Syntax instances across live programs.
+/// Explicit owner for opt-in syntax reuse. Disposing the owner drops all cached syntax and source
+/// references. Every compilation still builds fresh SourceModule, SemanticProgramContext, binder,
+/// checker, symbols, diagnostics, and emit.
 /// </summary>
 internal sealed class SyntaxReuseSession : IDisposable
 {
@@ -227,71 +294,68 @@ internal sealed class SyntaxReuseSession : IDisposable
     internal SourceSyntaxCache Cache => _cache;
 
     internal ProjectSnapshot CreateSnapshot(string projectPath, FileOverlay? overlay = null)
-    {
-        var generation = _cache.BeginGeneration();
-        try
-        {
-            using (CompilationFileSystem.UseSyntaxCache(_cache))
-            {
-                return ProjectSnapshot.Create(projectPath, overlay);
-            }
-        }
-        finally
-        {
-            _cache.EndGeneration(generation);
-        }
-    }
+        => RunInGeneration(() => ProjectSnapshot.Create(projectPath, overlay));
 
     internal ProjectSnapshot UpdateSnapshot(ProjectSnapshot previous, FileOverlay? overlay = null)
-    {
-        var generation = _cache.BeginGeneration();
-        try
-        {
-            using (CompilationFileSystem.UseSyntaxCache(_cache))
-            {
-                return previous.Update(overlay);
-            }
-        }
-        finally
-        {
-            _cache.EndGeneration(generation);
-        }
-    }
+        => RunInGeneration(() => previous.Update(overlay));
+
+    internal ProjectSnapshotCompilation CreateForDiagnostics(
+        string projectPath,
+        FileOverlay? overlay = null)
+        => RunInGeneration(() => ProjectSnapshot.CreateForDiagnostics(projectPath, overlay));
+
+    internal Task<ProjectSnapshotCompilation> CreateForDiagnosticsAsync(
+        string projectPath,
+        FileOverlay? overlay = null,
+        CancellationToken cancellationToken = default)
+        => RunInGenerationAsync(
+            () => ProjectSnapshot.CreateForDiagnosticsAsync(projectPath, overlay, cancellationToken));
+
+    internal ProjectSnapshotCompilation UpdateForDiagnostics(
+        ProjectSnapshot previous,
+        FileOverlay? overlay = null,
+        CancellationToken cancellationToken = default)
+        => RunInGeneration(() => previous.UpdateForDiagnostics(overlay, cancellationToken));
+
+    internal ProjectSnapshotCompilation RefreshForDiagnostics(
+        ProjectSnapshot previous,
+        FileOverlay? overlay = null)
+        => RunInGeneration(() => previous.RefreshForDiagnostics(overlay));
+
+    internal Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
+        ProjectSnapshot previous,
+        FileOverlay? overlay = null,
+        CancellationToken cancellationToken = default)
+        => RunInGenerationAsync(
+            () => previous.RefreshForDiagnosticsAsync(overlay, cancellationToken));
 
     internal CompilationResult CompileSnapshot(ProjectSnapshot snapshot, bool emit = false)
-    {
-        var generation = _cache.BeginGeneration();
-        try
-        {
-            using (CompilationFileSystem.UseSyntaxCache(_cache))
-            {
-                return snapshot.CompileSnapshot(emit: emit);
-            }
-        }
-        finally
-        {
-            _cache.EndGeneration(generation);
-        }
-    }
+        => RunInGeneration(() => snapshot.CompileSnapshot(emit: emit));
 
     internal async Task<CompilationResult> CompileAsync(
         ProjectSnapshot snapshot,
         bool emit = false,
         CancellationToken cancellationToken = default)
     {
-        var generation = _cache.BeginGeneration();
-        try
-        {
-            using (CompilationFileSystem.UseSyntaxCache(_cache))
-            {
-                return await snapshot.CompileAsync(emit, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            _cache.EndGeneration(generation);
-        }
+        return await RunInGenerationAsync(
+            () => snapshot.CompileAsync(emit, cancellationToken)).ConfigureAwait(false);
     }
 
     public void Dispose() => _cache.Dispose();
+
+    private T RunInGeneration<T>(Func<T> operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        using var generation = _cache.BeginGeneration();
+        using var cacheScope = CompilationFileSystem.UseSyntaxCache(_cache);
+        return operation();
+    }
+
+    private async Task<T> RunInGenerationAsync<T>(Func<Task<T>> operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        using var generation = _cache.BeginGeneration();
+        using var cacheScope = CompilationFileSystem.UseSyntaxCache(_cache);
+        return await operation().ConfigureAwait(false);
+    }
 }

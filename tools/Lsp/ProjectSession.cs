@@ -27,6 +27,7 @@ internal sealed class ProjectSession
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
+    private readonly SyntaxReuseSession _syntaxReuse;
     private readonly Task _worker;
     private CancellationTokenSource? _currentCts;
     private ProjectSnapshot? _snapshot;
@@ -51,7 +52,16 @@ internal sealed class ProjectSession
         _onCompiled = onCompiled ?? throw new ArgumentNullException(nameof(onCompiled));
         _onFailed = onFailed ?? throw new ArgumentNullException(nameof(onFailed));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _worker = Task.Run(ProcessLoopAsync);
+        _syntaxReuse = new SyntaxReuseSession();
+        try
+        {
+            _worker = Task.Run(ProcessLoopAsync);
+        }
+        catch
+        {
+            _syntaxReuse.Dispose();
+            throw;
+        }
     }
 
     public string ProjectPath { get; }
@@ -63,6 +73,8 @@ internal sealed class ProjectSession
     public HashSet<string> PublishedDiagnosticPaths { get; set; } = new(PathComparer);
 
     public Task Completion => _worker;
+
+    internal SourceSyntaxCacheStats SyntaxReuseStats => _syntaxReuse.Cache.Stats;
 
     public long LatestSequence
     {
@@ -332,8 +344,15 @@ internal sealed class ProjectSession
                 _stopping = true;
                 _analysisSequence = -1;
                 SignalPublicationLocked();
-                snapshot?.Dispose();
-                analysis?.Dispose();
+                try
+                {
+                    snapshot?.Dispose();
+                    analysis?.Dispose();
+                }
+                finally
+                {
+                    _syntaxReuse.Dispose();
+                }
             }
         }
     }
@@ -361,14 +380,17 @@ internal sealed class ProjectSession
                 ProjectSnapshotCompilation compilation;
                 if (_snapshot is null || request.ForceCreate)
                 {
-                    compilation = await ProjectSnapshot.CreateForDiagnosticsAsync(
+                    compilation = await _syntaxReuse.CreateForDiagnosticsAsync(
                         ProjectPath,
                         request.Overlay,
                         cts.Token).ConfigureAwait(false);
                 }
                 else
                 {
-                    compilation = _snapshot.UpdateForDiagnostics(request.Overlay, cts.Token);
+                    compilation = _syntaxReuse.UpdateForDiagnostics(
+                        _snapshot,
+                        request.Overlay,
+                        cts.Token);
                 }
 
                 newSnapshot = compilation.Snapshot;

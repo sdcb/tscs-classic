@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
@@ -53,6 +54,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
     {
         var fileSystem = new MemoryFileSystem();
         using var cache = new SourceSyntaxCache();
+        using var generation = cache.BeginGeneration();
 
         const string text = "export const value: string = \"é\";\n";
         var expectedBytes = Encoding.UTF8.GetBytes(text);
@@ -150,6 +152,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
     {
         var fileSystem = new MemoryFileSystem();
         using var cache = new SourceSyntaxCache();
+        using var generation = cache.BeginGeneration();
         var path = Path.Combine(Path.GetTempPath(), "tscs-d2-reuse-verifier-virtual", "missing.ts");
         var bytes = Encoding.UTF8.GetBytes("export const ok = 1;\n");
         fileSystem.SetFile(path, bytes);
@@ -181,6 +184,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
         var fileSystem = new MemoryFileSystem(returnSharedArrays: true);
         fileSystem.SetOwnedBuffer(path, mutableBuffer);
         using var cache = new SourceSyntaxCache();
+        using var generation = cache.BeginGeneration();
 
         var first = ParseWithCache(cache, fileSystem, path);
         Assert.False(first.Hit);
@@ -484,25 +488,158 @@ public sealed class IncrementalSyntaxReuseVerifierTests
         fileSystem.SetFile(b, Encoding.UTF8.GetBytes("export const b = 2;\n"));
         using var cache = new SourceSyntaxCache();
 
-        var seedGeneration = cache.BeginGeneration();
-        Assert.False(ParseWithCache(cache, fileSystem, a).Hit);
-        Assert.False(ParseWithCache(cache, fileSystem, b).Hit);
-        cache.EndGeneration(seedGeneration);
+        using (cache.BeginGeneration())
+        {
+            Assert.False(ParseWithCache(cache, fileSystem, a).Hit);
+            Assert.False(ParseWithCache(cache, fileSystem, b).Hit);
+        }
+
         Assert.Equal(2, cache.EntryCount);
 
-        var outerGeneration = cache.BeginGeneration();
-        Assert.True(ParseWithCache(cache, fileSystem, a).Hit);
+        using (cache.BeginGeneration())
+        {
+            Assert.True(ParseWithCache(cache, fileSystem, a).Hit);
 
-        var innerGeneration = cache.BeginGeneration();
-        Assert.True(ParseWithCache(cache, fileSystem, b).Hit);
-        cache.EndGeneration(innerGeneration);
+            using (cache.BeginGeneration())
+            {
+                Assert.True(ParseWithCache(cache, fileSystem, b).Hit);
+            }
 
-        var outerStillActive = ParseWithCache(cache, fileSystem, a);
-        Assert.True(
-            outerStillActive.Hit,
-            "An inner EndGeneration pruned an entry touched by another still-active generation.");
-        cache.EndGeneration(outerGeneration);
+            var outerStillActive = ParseWithCache(cache, fileSystem, a);
+            Assert.True(
+                outerStillActive.Hit,
+                "An inner generation pruned an entry touched by another still-active generation.");
+        }
+
         Assert.Equal(2, cache.EntryCount);
+
+        using (cache.BeginGeneration())
+        {
+            Assert.True(ParseWithCache(cache, fileSystem, a).Hit);
+        }
+
+        Assert.Equal(1, cache.EntryCount);
+    }
+
+    [Fact]
+    public void SourceSyntaxCache_RequiresActiveGenerationForLookups()
+    {
+        var fileSystem = new MemoryFileSystem();
+        var path = Path.Combine(Path.GetTempPath(), "tscs-d2-reuse-verifier-virtual", "unguarded.ts");
+        fileSystem.SetFile(path, Encoding.UTF8.GetBytes("export const value = 1;\n"));
+        using var cache = new SourceSyntaxCache();
+        using var fileScope = CompilationFileSystem.Use(fileSystem);
+        using var cacheScope = CompilationFileSystem.UseSyntaxCache(cache);
+        var diagnostics = new DiagnosticBag();
+
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            cache.TryParseModule(path, false, false, diagnostics, out _, out _);
+        });
+        Assert.Equal(0, cache.EntryCount);
+        Assert.Equal(0, cache.MissCount);
+
+        using (cache.BeginGeneration())
+        {
+            Assert.False(ParseWithCache(cache, fileSystem, path).Hit);
+        }
+
+        Assert.Equal(1, cache.EntryCount);
+    }
+
+    [Fact]
+    public async Task SyntaxReuseSession_DiagnosticCaptureUpdateRefreshReuseSyntaxAndMatchColdFullCompile()
+    {
+        using var workspace = new TempWorkspace("d2-reuse-verifier-diagnostic-entries");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        workspace.Write("src/shared.ts", "export const shared: number = 1;\n");
+        workspace.Write("src/extra.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/main.ts",
+            "import { shared } from \"./shared\";\nimport { value } from \"./extra\";\nexport const total: number = shared + value;\n");
+
+        using var session = new SyntaxReuseSession();
+        var captured0 = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        using var snapshot0 = captured0.Snapshot;
+        var stats0 = session.Cache.Stats;
+        Assert.Equal(3, stats0.Misses);
+        Assert.Equal(3, stats0.EntryCount);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+        Assert.DoesNotContain(captured0.Result.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        var initialMain = FindFile(captured0.Result, "main.ts");
+        var initialShared = FindFile(captured0.Result, "shared.ts");
+        var initialExtra = FindFile(captured0.Result, "extra.ts");
+
+        var overlay = FileOverlay.Create(workspace.Root)
+            .WithFile("src/extra.ts", "export const value: string = \"bad\";\n");
+        var captured1 = session.UpdateForDiagnostics(snapshot0, overlay);
+        using var snapshot1 = captured1.Snapshot;
+        var updatedMain = FindFile(captured1.Result, "main.ts");
+        var updatedShared = FindFile(captured1.Result, "shared.ts");
+        var updatedExtra = FindFile(captured1.Result, "extra.ts");
+        Assert.Same(initialMain.Syntax, updatedMain.Syntax);
+        Assert.Same(initialShared.Syntax, updatedShared.Syntax);
+        Assert.NotSame(initialExtra.Syntax, updatedExtra.Syntax);
+        Assert.Contains(
+            captured1.Result.Diagnostics,
+            static diagnostic => diagnostic.Code == 2322 && diagnostic.FilePath.EndsWith("main.ts", StringComparison.Ordinal));
+
+        using var cold1 = ProjectSnapshot.Create(workspace.Root, overlay);
+        AssertDiagnosticParity(
+            await cold1.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30)),
+            captured1.Result,
+            "diagnostics-only overlay update");
+        var stats1 = session.Cache.Stats;
+        Assert.Equal(3, stats1.EntryCount);
+        Assert.Equal(stats0.Misses + 1, stats1.Misses);
+        Assert.True(stats1.Hits >= stats0.Hits + 2, $"Expected unchanged syntax hits after update; stats={stats1}.");
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+
+        workspace.Write("src/shared.ts", "export const shared: number = 2;\n");
+        var captured2 = await session.RefreshForDiagnosticsAsync(snapshot1).WaitAsync(TimeSpan.FromSeconds(30));
+        using var snapshot2 = captured2.Snapshot;
+        Assert.Same(initialMain.Syntax, FindFile(captured2.Result, "main.ts").Syntax);
+        Assert.NotSame(updatedShared.Syntax, FindFile(captured2.Result, "shared.ts").Syntax);
+        Assert.NotSame(updatedExtra.Syntax, FindFile(captured2.Result, "extra.ts").Syntax);
+        Assert.DoesNotContain(captured2.Result.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        using var cold2 = ProjectSnapshot.Create(workspace.Root);
+        AssertDiagnosticParity(
+            await cold2.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30)),
+            captured2.Result,
+            "diagnostics-only disk refresh");
+        var stats2 = session.Cache.Stats;
+        Assert.Equal(3, stats2.EntryCount);
+        Assert.Equal(stats1.Misses + 2, stats2.Misses);
+        Assert.True(stats2.Hits >= stats1.Hits + 1, $"Expected unchanged syntax hit after refresh; stats={stats2}.");
+
+        var oldAgain = session.CompileSnapshot(snapshot0, emit: false);
+        AssertDiagnosticParity(captured0.Result, oldAgain, "old diagnostics-only snapshot after refresh");
+        Assert.DoesNotContain(oldAgain.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+
+        session.Dispose();
+        Assert.Equal(0, session.Cache.EntryCount);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+    }
+
+    [Fact]
+    public void SyntaxReuseSession_DisposeReleasesCachedSyntaxReferences()
+    {
+        using var workspace = new TempWorkspace("d2-reuse-verifier-dispose-gc");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        workspace.Write("src/main.ts", "export const value: number = 1;\n");
+
+        var reference = CaptureCachedSyntaxThenDispose(workspace.Root);
+        for (var attempt = 0; attempt < 10 && reference.IsAlive; attempt++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        }
+
+        Assert.False(reference.IsAlive, "Disposed syntax reuse session retained a cached syntax tree.");
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
     }
 
     [Fact]
@@ -719,6 +856,18 @@ public sealed class IncrementalSyntaxReuseVerifierTests
             out var source,
             out var syntax);
         return new ParsedModule(hit, source, syntax, diagnostics.Diagnostics.ToArray());
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CaptureCachedSyntaxThenDispose(string projectRoot)
+    {
+        var session = new SyntaxReuseSession();
+        var compilation = session.CreateForDiagnostics(projectRoot);
+        var syntax = FindFile(compilation.Result, "main.ts").Syntax;
+        var reference = new WeakReference(syntax);
+        compilation.Snapshot.Dispose();
+        session.Dispose();
+        return reference;
     }
 
     private static byte[] Prepend(byte[] body, byte[] prefix)
