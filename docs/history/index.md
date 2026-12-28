@@ -6,7 +6,7 @@ to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
 - **Current remaining gaps:** [`feature-audit-status.md`](../research/feature-audit-status.md)
-- **Latest wave record:** [`Experiment 0025`](experiments/0025-d2-isolation-zod-hono-harness.md)
+- **Latest wave record:** [`Experiment 0026`](experiments/0026-d2-graph-only-hono-harness-wave.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
@@ -29,6 +29,7 @@ are Asia/Shanghai.
 | 9 | 2026-12-27 | Session C+D, LSP query leases, snapshot diff, post-c9 hardening, and resource hardening | [Experiment 0022](experiments/0022-project-snapshot-dry-run-emit-capture.md); [Experiment 0023](experiments/0023-session-cd-lsp-watch-hardening.md) | Capture graph/validate reuse and diagnostics-only LSP/Watch snapshots; snapshot-bound hover/definition/typeDefinition/references/rename with completion disabled; D1 shadow-only with D2 hard-off; post-c9 parser/loader/checker/LSP/Watch hardening, final freeze `17d4666-a1`, A/B performance **HOLD**, and unresolved GitHub Actions Ubuntu red recorded; `v0.4.0` remains pre-release |
 | 10 | 2026-12-27/28 | GitHub CI recovery, deterministic test tiers, and nightly hardening | [Experiment 0024](experiments/0024-nightly-ci-and-test-tier-hardening.md) | Closed Ubuntu snapshot-contract, Windows OOM-classification, cancellation-race, and Job memory-probe CI failures; added Unit/Integration/Full tiers and standalone intersection perf; 3,594→3,598 cases preserved by `testId`; product freeze `cd8e857-a1`, final test/config `9032e61` CI four-job green, performance remains HOLD |
 | 11 | 2026-12-28 | D2 semantic isolation/reuse, reentry guards, zod/Hono correctness, Harness calibration, fresh freeze, and wave-3 closeout | [Experiment 0025](experiments/0025-d2-isolation-zod-hono-harness.md) | Per-program `SemanticProgramContext`, opt-in syntax reuse wired into LSP/Watch, zod/class-expression/TS7015 fixes, Hono OOM removed with retained correctness backlog, DisplayName/nested-cycle safety guards; 9/31 Harness A/B and fresh freeze `d7a8bf0-a1` (AOT `A42D6A57…F0E4`, TRX 3,682/3,682); final docs `8d03760` CI [52219527173](https://github.com/sdcb/tscs/actions/runs/52219527173) four-job green; wave-3 addendum records scoped PASS, INCOMPLETE, carry-over and HOLD without merging candidates |
+| 12 | 2026-12-28 14:21–21:00 | Goodall Hono stack, raw-CI v2 Harness, final freeze/A-B, and D2 graph-only closeout | [Experiment 0026](experiments/0026-d2-graph-only-hono-harness-wave.md) | Goodall Hono 116→82 merged; raw-CI v2 31+9/4-NoiseControl/paired-bootstrap merged; product tree `bc51612`, freeze `bc51612-a1` (AOT `E1B30E71…9C4C7`, 3,766/3,766, manifest `passed=false` with fixture gaps retained), final A/B vs 74 +3.98%/+3.63%/+8.98% => **performance HOLD**; D2 prototype/graph-only isolated (P1 fixes reverified, isolated 3,765/3,765+AOT, not merged/default); 8 attribution variants only VCTX/VS-a2 noise-valid, neutral, next phase profiling; docs-only closeout exact final HEAD/CI recorded in the final report |
 
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented

@@ -4,7 +4,7 @@ Date: 2026-12-28 14:21–21:00 (Asia/Shanghai)
 
 - Starting baseline: main `8d03760` (product `d7a8bf0`), prior freeze `d7a8bf0-a1`.
 - Merged main: `b84a2e2` (bounded Goodall Hono stack), `bc51612` (raw-CI v2 Harness/toolchain); `20b23fe` already synced the wave-3 closeout into Experiment 0025.
-- Product tree: `bc516125287f4c093e0c57081d26e1d91e1ea1c7`; the docs-only closeout commit leaves product files unchanged, and its exact HEAD/CI are recorded in `artifacts/goal-20261228-2100/final-report-2100.md`.
+- Product tree: `bc516125287f4c093e0c57081d26e1d91e1ea1c7`; docs-only closeout commits `ee081e01276287f1e29a23974c89df03fa252ab8` and correction `071ddbf657d5bc521c39931efefba3f2f13be290` leave product files unchanged; exact final HEAD/CI are recorded in `artifacts/goal-20261228-2100/final-report-2100.md`.
 - Release boundary: no tag/Release/version/README/STATE/docs-releases/assets/packaging/release.yml changes; `v0.4.0` and all five Releases remain prerelease, no latest.
 
 ## Outcome
@@ -38,13 +38,13 @@ The Goodall Hono stack was independently verified and merged (real Hono extra di
 
 - Fresh freeze `bc51612-a1` manifest SHA `81E79F4D…3DA6`; AOT `E1B30E71…9C4C7` (17,304,064 B, PE CUI 3, Version 0.4.0); independent serial TRX `0887A1F0…14BF` 3,766/3,766, 0 failed/skipped. Passed executable steps include clean/build/AOT, LSP/Watch/selfcheck, curated, held-out v1–v9, robustness 16 seeds, strict 20261223 4/4, LINQPad 6/6 with external state restored, residual 0. Curated/held-out "pass" is the frozen 0-regression/0-new-skip gate, not an all-sample pass: curated retains 27 fail + 3 skip and held-out retains 44 fail + 127 skip.
 - Manifest `passed=false` / wrapper exit 1 is retained known strict failure: VSCode pinned checkout missing; r3–r5 missing 6/15/3/164 tracked files and ignored node_modules; r6 Vue 148/Hono 82/routing 14 extras (ts-essentials exact pass). Independent audit confirmed 52 derived failures are these root causes, not independent faults. Freeze scripts after still archive old 1400 ab-* v1; final A/B used current merged `eng/ab-*` v2 with fresh Harness pins.
-- GitHub Actions at product HEAD `bc51612`: run 52252373300, packages/native-aot/Windows/Ubuntu four success. This docs-only closeout commit changes no product files; its exact final HEAD/CI are recorded in `artifacts/goal-20261228-2100/final-report-2100.md`.
+- GitHub Actions at product HEAD `bc51612`: run 52252373300, packages/native-aot/Windows/Ubuntu four success. Docs-only commits `ee081e0`→`071ddbf` change no product files; their exact final HEAD/CI are recorded in `artifacts/goal-20261228-2100/final-report-2100.md`.
 - `sdcb/tscs-oracle` created PUBLIC at https://github.com/sdcb/tscs-oracle, initial commit `c7fc2cabd899cbec473d8291fc4357689eeebc48`, six minimal files, selftest 10/10 and offline verification using official checkout + `artifacts/tools/tsgo.exe` PASS; no vendored upstream source/binaries/secrets.
 
 ## Carry-over and next wave
 
 - D2 P1 fixes were independently reverified (P0=0/open P1=0) and the isolated candidate passed clean Release, serial full xUnit 3,765/3,765 and Native AOT; remaining work is curated/held-out/LINQPad/performance gates, P2-2 public-enum API review, and resolution of binder/emit-write fixed costs. No merge/default enable.
-- Performance remains HOLD. In the completed nine-run attribution matrix only VCTX and VS-a2 were noise-valid blocks, both neutral/inconclusive; no tested hunk delivered a consistent >=1.5% recovery of the 74 declarations/huge gap. Next wave should use phase profiling and broader 129e523/AOT-layout analysis; none of the attribution variants is mergeable.
+- Performance remains HOLD. Of the eight attribution variants, only VCTX and VS-a2 were noise-valid blocks, both neutral/inconclusive; the d7 anchor reference also passed NoiseControl but failed the product performance gate and is not counted as a variant. No tested hunk delivered a consistent >=1.5% recovery of the 74 declarations/huge gap. Next wave should use phase profiling and broader 129e523/AOT-layout analysis; none of the attribution variants is mergeable.
 - Remaining Hono 82/Vue 148/routing 14/curated-held-out retained discrepancies and fixture gaps remain for bounded future work; restore fixtures only separately without resetting user data.
 - `tscs-oracle` consumption in tscs remains a separate small follow-up.
 
