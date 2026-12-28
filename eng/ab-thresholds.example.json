@@ -1,0 +1,35 @@
+{
+  "_comment": "Formal hold-compatible configuration for ab-analyze.ps1 (kept at the legacy example filename so existing freeze pins cover it). The three 1.02 pair limits are also enforced by the analyzer default and cannot be loosened. CLI parameters override scalar values; a zero noise threshold disables that noise check.",
+  "expectedSamples": 31,
+  "expectedWarmups": 9,
+  "maxFoldedRatio": 1.05,
+  "maxForwardReverseDivergence": 0.05,
+  "maxNoiseP95Relative": 0.20,
+  "maxNoiseP95AbsoluteMs": 0.0,
+  "bootstrapIterations": 100000,
+  "bootstrapSeed": 20261228,
+  "maxFoldedRatioByBaseline": {
+    "74": 1.05
+  },
+  "maxFoldedRatioByWorkload": {
+    "huge-file": 1.05
+  },
+  "maxFoldedRatioByPair": {
+    "74|huge-file": 1.02,
+    "74|declarations": 1.02,
+    "d6|medium": 1.02
+  },
+  "maxNoiseP95RelativeByGroup": {
+    "version": 0.20,
+    "medium": 0.20,
+    "declarations": 0.20,
+    "huge-file": 0.20
+  },
+  "maxNoiseP95AbsoluteMsByGroup": {
+    "version": 0.0,
+    "medium": 0.0,
+    "declarations": 0.0,
+    "huge-file": 0.0
+  }
+}
+

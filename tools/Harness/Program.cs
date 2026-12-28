@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -59,6 +60,7 @@ internal static class Program
 
         var oracleBefore = RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false);
         var candidateBefore = RobustnessRunner.CreateToolInfo(options.CandidateExecutable, options.CandidateUsesDotnet);
+        var harnessIdentityBefore = HarnessIdentity.Capture();
 
         var workRoot = Path.GetFullPath(options.OutputDirectory);
         Directory.CreateDirectory(workRoot);
@@ -79,11 +81,25 @@ internal static class Program
         try
         {
             var budget = new RuntimeBudget(options, totalStopwatch);
-            noiseControl = await RunNoiseControlAsync(options, workRoot, budget);
-            Console.WriteLine(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Noise control (Go vs Go): version p95 {noiseControl.Version.P95RelativeDifference * 100:F1}%, medium p95 {noiseControl.Medium.P95RelativeDifference * 100:F1}%"));
+            noiseControl = await RunNoiseControlAsync(options, workRoot, budget, oracleBefore.ExecutableSha256);
+            var noiseParts = new List<string>();
+            foreach (var noiseSpec in new[]
+            {
+                ("version", noiseControl.Version),
+                ("medium", noiseControl.Medium),
+                ("declarations", noiseControl.Declarations),
+                ("huge-file", noiseControl.HugeFile),
+            })
+            {
+                if (noiseSpec.Item2.Samples > 0)
+                {
+                    noiseParts.Add(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{noiseSpec.Item1} p95 {noiseSpec.Item2.P95RelativeDifference * 100:F1}%"));
+                }
+            }
+
+            Console.WriteLine("Noise control (oracle vs itself): " + string.Join(", ", noiseParts));
             foreach (var workload in workloads)
             {
                 Console.WriteLine($"Preparing {workload.Name}...");
@@ -91,6 +107,8 @@ internal static class Program
                 FixtureBuilder.Prepare(workload, workloadDirectory);
                 var workMetrics = await RunWorkMetricsGateAsync(workload, options, workloadDirectory, budget);
                 var observations = new List<RunObservation>();
+                var rawSamples = new List<WorkloadPairSample>();
+                var warmupSamples = new List<WorkloadPairSample>();
                 var totalRuns = options.Warmups + options.Samples;
                 for (var iteration = 0; iteration < totalRuns; iteration++)
                 {
@@ -115,15 +133,28 @@ internal static class Program
                         options.CandidateUsesDotnet && second == "candidate",
                         options,
                         budget);
-                    EnsureEquivalent(workload, firstObservation, secondObservation);
+                    var pairEquivalent = EnsureEquivalent(workload, firstObservation, secondObservation);
+                    var warmup = iteration < options.Warmups;
+                    var pair = CreateWorkloadPairSample(
+                        warmup ? iteration : iteration - options.Warmups,
+                        warmup,
+                        oracleFirst,
+                        firstObservation,
+                        secondObservation,
+                        pairEquivalent);
                     if (iteration >= options.Warmups)
                     {
                         observations.Add(firstObservation);
                         observations.Add(secondObservation);
+                        rawSamples.Add(pair);
+                    }
+                    else
+                    {
+                        warmupSamples.Add(pair);
                     }
                 }
 
-                var summary = Summarize(workload, observations, workMetrics);
+                var summary = Summarize(workload, observations, workMetrics, rawSamples, warmupSamples);
                 summaries.Add(summary);
                 PrintSummary(summary);
             }
@@ -145,6 +176,15 @@ internal static class Program
         }
 
         totalStopwatch.Stop();
+        var harnessIdentityAfter = HarnessIdentity.Capture();
+        var harnessIdentityUnchanged = harnessIdentityBefore.Matches(harnessIdentityAfter);
+        if (!harnessIdentityUnchanged)
+        {
+            const string harnessFailure = "Harness files changed during run.";
+            failure = string.IsNullOrEmpty(failure) ? harnessFailure : $"{failure} {harnessFailure}";
+            Console.Error.WriteLine(harnessFailure);
+        }
+
         var oraclePayloadUnchanged = string.Equals(
             oracleBefore.PayloadDigest,
             RobustnessRunner.CreateToolInfo(options.OracleExecutable, usesDotnet: false).PayloadDigest,
@@ -164,6 +204,22 @@ internal static class Program
         var report = new HarnessReport
         {
             TimestampUtc = DateTimeOffset.UtcNow,
+            HarnessSchemaVersion = HarnessIdentity.SchemaVersion,
+            TimingProtocolVersion = HarnessIdentity.TimingProtocolVersion,
+            HarnessExecutableSha256 = harnessIdentityBefore.ExecutableSha256,
+            HarnessDllSha256 = harnessIdentityBefore.DllSha256,
+            HarnessDepsSha256 = harnessIdentityBefore.DepsSha256,
+            HarnessRuntimeConfigSha256 = harnessIdentityBefore.RuntimeConfigSha256,
+            HarnessExecutableBytes = harnessIdentityBefore.ExecutableBytes,
+            HarnessDllBytes = harnessIdentityBefore.DllBytes,
+            HarnessDepsBytes = harnessIdentityBefore.DepsBytes,
+            HarnessRuntimeConfigBytes = harnessIdentityBefore.RuntimeConfigBytes,
+            HarnessAssemblyMvid = harnessIdentityBefore.AssemblyMvid,
+            HarnessSourceCommit = harnessIdentityBefore.SourceCommit,
+            HarnessInformationalVersion = harnessIdentityBefore.InformationalVersion,
+            HarnessAssemblyVersion = harnessIdentityBefore.AssemblyVersion,
+            HarnessIdentityUnchangedDuringRun = harnessIdentityUnchanged,
+            StopwatchFrequencyHz = harnessIdentityBefore.StopwatchFrequencyHz,
             OracleExecutable = Path.GetFullPath(options.OracleExecutable),
             CandidateExecutable = Path.GetFullPath(options.CandidateExecutable),
             OracleExecutableBytes = oracleBefore.ExecutableBytes,
@@ -218,22 +274,34 @@ internal static class Program
     private static async Task<NoiseControlSummary> RunNoiseControlAsync(
         HarnessOptions options,
         string workRoot,
-        RuntimeBudget budget)
+        RuntimeBudget budget,
+        string oracleExecutableSha256)
     {
-        var versionResult = await RunNoiseGroupAsync(
-            Workload.All.Single(static workload => workload.Name == "version"),
-            options,
-            Path.Combine(workRoot, "_noise-control", "version"),
-            budget);
-        var mediumResult = await RunNoiseGroupAsync(
-            Workload.All.Single(static workload => workload.Name == "medium"),
-            options,
-            Path.Combine(workRoot, "_noise-control", "medium"),
-            budget);
+        var results = new Dictionary<string, NoiseGroupSummary>(StringComparer.Ordinal);
+        foreach (var workload in Workload.All)
+        {
+            if (!options.Filter.IsMatch(workload.Name))
+            {
+                continue;
+            }
+
+            results[workload.Name] = await RunNoiseGroupAsync(
+                workload,
+                options,
+                Path.Combine(workRoot, "_noise-control", workload.Name),
+                budget,
+                oracleExecutableSha256);
+        }
+
+        static NoiseGroupSummary GetOrDefault(IReadOnlyDictionary<string, NoiseGroupSummary> source, string name) =>
+            source.TryGetValue(name, out var value) ? value : NoiseGroupSummary.CreateEmpty();
+
         return new NoiseControlSummary
         {
-            Version = versionResult,
-            Medium = mediumResult,
+            Version = GetOrDefault(results, "version"),
+            Medium = GetOrDefault(results, "medium"),
+            Declarations = GetOrDefault(results, "declarations"),
+            HugeFile = GetOrDefault(results, "huge-file"),
         };
     }
 
@@ -241,10 +309,12 @@ internal static class Program
         Workload workload,
         HarnessOptions options,
         string directory,
-        RuntimeBudget budget)
+        RuntimeBudget budget,
+        string oracleExecutableSha256)
     {
         FixtureBuilder.Prepare(workload, directory);
         var pairSamples = new List<NoisePairSample>();
+        var warmupSamples = new List<NoisePairSample>();
         for (var iteration = 0; iteration < options.Warmups + options.Samples; iteration++)
         {
             var oracleFirst = (iteration & 1) == 0;
@@ -269,33 +339,128 @@ internal static class Program
                 options,
                 budget);
             EnsureEquivalent(workload, first, second);
-            if (iteration < options.Warmups)
+            var warmup = iteration < options.Warmups;
+            var sample = CreateNoisePairSample(
+                warmup ? iteration : iteration - options.Warmups,
+                warmup,
+                oracleFirst,
+                first,
+                second);
+            if (warmup)
             {
-                continue;
+                warmupSamples.Add(sample);
             }
-
-            var absoluteDifference = Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds);
-            var relativeDifference = absoluteDifference / Math.Max(first.ElapsedMilliseconds, 0.001);
-            pairSamples.Add(new NoisePairSample
+            else
             {
-                Iteration = iteration - options.Warmups,
-                Order = oracleFirst ? "oracle-first" : "control-first",
-                FirstElapsedMs = first.ElapsedMilliseconds,
-                SecondElapsedMs = second.ElapsedMilliseconds,
-                FirstCpuMs = first.ProcessorMilliseconds,
-                SecondCpuMs = second.ProcessorMilliseconds,
-                FirstPeakWorkingSetBytes = first.PeakWorkingSetBytes,
-                SecondPeakWorkingSetBytes = second.PeakWorkingSetBytes,
-                FirstJobAttachMs = first.JobAttachMilliseconds,
-                SecondJobAttachMs = second.JobAttachMilliseconds,
-                FirstPostExitCleanupMs = first.PostExitCleanupMilliseconds,
-                SecondPostExitCleanupMs = second.PostExitCleanupMilliseconds,
-                AbsoluteDifferenceMs = absoluteDifference,
-                RelativeDifference = relativeDifference,
-            });
+                pairSamples.Add(sample);
+            }
         }
 
-        return NoiseGroupSummary.From(pairSamples);
+        return NoiseGroupSummary.From(pairSamples, warmupSamples, "oracle", oracleExecutableSha256);
+    }
+
+    private static NoisePairSample CreateNoisePairSample(
+        int iteration,
+        bool warmup,
+        bool oracleFirst,
+        RunObservation first,
+        RunObservation second)
+    {
+        var absoluteDifference = Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds);
+        var relativeDifference = absoluteDifference / Math.Max(first.ElapsedMilliseconds, 0.001);
+        return new NoisePairSample
+        {
+            Iteration = iteration,
+            Phase = warmup ? "warmup" : "measured",
+            Order = oracleFirst ? "oracle-first" : "control-first",
+            FirstBackend = first.Backend,
+            SecondBackend = second.Backend,
+            FirstElapsedMs = first.ElapsedMilliseconds,
+            SecondElapsedMs = second.ElapsedMilliseconds,
+            FirstCpuMs = first.ProcessorMilliseconds,
+            SecondCpuMs = second.ProcessorMilliseconds,
+            FirstPeakWorkingSetBytes = first.PeakWorkingSetBytes,
+            SecondPeakWorkingSetBytes = second.PeakWorkingSetBytes,
+            FirstJobAttachMs = first.JobAttachMilliseconds,
+            SecondJobAttachMs = second.JobAttachMilliseconds,
+            FirstPostExitCleanupMs = first.PostExitCleanupMilliseconds,
+            SecondPostExitCleanupMs = second.PostExitCleanupMilliseconds,
+            AbsoluteDifferenceMs = absoluteDifference,
+            RelativeDifference = relativeDifference,
+        };
+    }
+
+    private static WorkloadPairSample CreateWorkloadPairSample(
+        int iteration,
+        bool warmup,
+        bool oracleFirst,
+        RunObservation first,
+        RunObservation second,
+        bool pairEquivalent)
+    {
+        return new WorkloadPairSample
+        {
+            Iteration = iteration,
+            Phase = warmup ? "warmup" : "measured",
+            Order = oracleFirst ? "oracle-first" : "candidate-first",
+            FirstBackend = first.Backend,
+            SecondBackend = second.Backend,
+            FirstExitCode = first.ExitCode,
+            SecondExitCode = second.ExitCode,
+            FirstElapsedMs = first.ElapsedMilliseconds,
+            SecondElapsedMs = second.ElapsedMilliseconds,
+            FirstCpuMs = first.ProcessorMilliseconds,
+            SecondCpuMs = second.ProcessorMilliseconds,
+            FirstPeakWorkingSetBytes = first.PeakWorkingSetBytes,
+            SecondPeakWorkingSetBytes = second.PeakWorkingSetBytes,
+            FirstJobAttachMs = first.JobAttachMilliseconds,
+            SecondJobAttachMs = second.JobAttachMilliseconds,
+            FirstPostExitCleanupMs = first.PostExitCleanupMilliseconds,
+            SecondPostExitCleanupMs = second.PostExitCleanupMilliseconds,
+            FirstOutputFingerprint = first.OutputFingerprint,
+            SecondOutputFingerprint = second.OutputFingerprint,
+            FirstStdoutSha256 = DigestUtf8(first.StandardOutput),
+            SecondStdoutSha256 = DigestUtf8(second.StandardOutput),
+            FirstStderrSha256 = DigestUtf8(first.StandardError),
+            SecondStderrSha256 = DigestUtf8(second.StandardError),
+            FirstArtifactsDigest = DigestArtifacts(first.Artifacts),
+            SecondArtifactsDigest = DigestArtifacts(second.Artifacts),
+            OracleElapsedMs = GetBackendElapsedMilliseconds(first, second, "oracle"),
+            CandidateElapsedMs = GetBackendElapsedMilliseconds(first, second, "candidate"),
+            PairEquivalent = pairEquivalent,
+        };
+    }
+
+    private static double GetBackendElapsedMilliseconds(RunObservation first, RunObservation second, string backend)
+    {
+        if (string.Equals(first.Backend, backend, StringComparison.Ordinal))
+        {
+            return first.ElapsedMilliseconds;
+        }
+
+        if (string.Equals(second.Backend, backend, StringComparison.Ordinal))
+        {
+            return second.ElapsedMilliseconds;
+        }
+
+        throw new InvalidOperationException($"Pair does not contain backend '{backend}'.");
+    }
+
+    private static string DigestUtf8(string text) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    private static string DigestArtifacts(IReadOnlyDictionary<string, string> artifacts)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var artifact in artifacts)
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(artifact.Key));
+            hash.AppendData("\0"u8);
+            hash.AppendData(Encoding.UTF8.GetBytes(artifact.Value));
+            hash.AppendData("\n"u8);
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private static string GetExecutable(HarnessOptions options, string backend) => backend == "oracle" ? options.OracleExecutable : options.CandidateExecutable;
@@ -963,7 +1128,7 @@ internal static class Program
         return metrics;
     }
 
-    private static void EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)
+    private static bool EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)
     {
         if (first.ExitCode != second.ExitCode)
         {
@@ -988,12 +1153,21 @@ internal static class Program
                 .Where(path => !first.Artifacts.TryGetValue(path, out var left) || !second.Artifacts.TryGetValue(path, out var right) || left != right);
             throw new InvalidOperationException($"{workload.Name}: emitted artifacts differ ({first.Backend}: [{firstKeys}], {second.Backend}: [{secondKeys}]). Different paths: {string.Join(", ", different)}");
         }
+
+        if (!string.Equals(first.OutputFingerprint, second.OutputFingerprint, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{workload.Name}: output fingerprints differ between {first.Backend} and {second.Backend}.");
+        }
+
+        return true;
     }
 
     private static WorkloadSummary Summarize(
         Workload workload,
         IReadOnlyList<RunObservation> observations,
-        WorkMetricsSummary? workMetrics)
+        WorkMetricsSummary? workMetrics,
+        IReadOnlyList<WorkloadPairSample> rawSamples,
+        IReadOnlyList<WorkloadPairSample> warmupSamples)
     {
         var oracle = observations.Where(static item => item.Backend == "oracle").ToArray();
         var candidate = observations.Where(static item => item.Backend == "candidate").ToArray();
@@ -1010,6 +1184,8 @@ internal static class Program
                             MetricSummary.From(oracle.Select(static item => item.ElapsedMilliseconds)).Median,
             OutputFingerprint = oracle[0].OutputFingerprint,
             WorkMetrics = workMetrics,
+            RawSamples = rawSamples.ToList(),
+            WarmupSamples = warmupSamples.ToList(),
         };
     }
 
@@ -1082,7 +1258,7 @@ internal static class Program
         Console.WriteLine("Performance:");
         Console.WriteLine("  tscs-harness --oracle <tsgo> --candidate <tscs> [options]");
         Console.WriteLine("  --samples <n>   Measured paired samples (default 5).");
-        Console.WriteLine("  --warmups <n>   Unrecorded warmup pairs (default 3).");
+        Console.WriteLine("  --warmups <n>   Warmup pairs persisted in WarmupSamples (default 3).");
         Console.WriteLine("  --output <dir>  Fixture, raw artifact, and summary directory.");
         Console.WriteLine("  --filter <re>   Workload regex (version, medium, declarations, huge-file).");
         Console.WriteLine("  --server-gc     Request Server GC from .NET executables.");
@@ -1104,6 +1280,100 @@ internal static class Program
         Console.WriteLine("  --output <dir>          Generated corpus and robustness.json directory.");
         Console.WriteLine("  --candidate-dotnet      Run --candidate as a managed DLL with dotnet.");
     }
+}
+
+internal static class HarnessIdentity
+{
+    public const int SchemaVersion = 2;
+    public const int TimingProtocolVersion = 2;
+
+    public static HarnessIdentitySnapshot Capture()
+    {
+        var assembly = typeof(Program).Assembly;
+        var baseDirectory = AppContext.BaseDirectory;
+        var executablePath = Path.Combine(baseDirectory, OperatingSystem.IsWindows() ? "tscs-harness.exe" : "tscs-harness");
+        var dllPath = string.IsNullOrEmpty(assembly.Location)
+            ? Path.Combine(baseDirectory, "tscs-harness.dll")
+            : assembly.Location;
+        var depsPath = Path.ChangeExtension(dllPath, ".deps.json");
+        var runtimeConfigPath = Path.ChangeExtension(dllPath, ".runtimeconfig.json");
+        var (executableSha256, executableBytes) = GetFileIdentity(executablePath);
+        var (dllSha256, dllBytes) = GetFileIdentity(dllPath);
+        var (depsSha256, depsBytes) = GetFileIdentity(depsPath);
+        var (runtimeConfigSha256, runtimeConfigBytes) = GetFileIdentity(runtimeConfigPath);
+        var informationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty;
+        return new HarnessIdentitySnapshot
+        {
+            ExecutableSha256 = executableSha256,
+            ExecutableBytes = executableBytes,
+            DllSha256 = dllSha256,
+            DllBytes = dllBytes,
+            DepsSha256 = depsSha256,
+            DepsBytes = depsBytes,
+            RuntimeConfigSha256 = runtimeConfigSha256,
+            RuntimeConfigBytes = runtimeConfigBytes,
+            AssemblyMvid = assembly.ManifestModule.ModuleVersionId.ToString("D"),
+            SourceCommit = ExtractSourceCommit(informationalVersion),
+            InformationalVersion = informationalVersion,
+            AssemblyVersion = assembly.GetName().Version?.ToString() ?? string.Empty,
+            StopwatchFrequencyHz = Stopwatch.Frequency,
+        };
+    }
+
+    private static (string Sha256, long Bytes) GetFileIdentity(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return (string.Empty, 0);
+        }
+
+        var length = new FileInfo(path).Length;
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return (Convert.ToHexString(SHA256.HashData(stream)), length);
+    }
+
+    private static string ExtractSourceCommit(string informationalVersion)
+    {
+        var delimiter = informationalVersion.IndexOf('+');
+        if (delimiter >= 0 && delimiter + 1 < informationalVersion.Length)
+        {
+            return informationalVersion[(delimiter + 1)..].Trim();
+        }
+
+        return "unknown";
+    }
+}
+
+internal sealed class HarnessIdentitySnapshot
+{
+    public required string ExecutableSha256 { get; init; }
+    public required long ExecutableBytes { get; init; }
+    public required string DllSha256 { get; init; }
+    public required long DllBytes { get; init; }
+    public required string DepsSha256 { get; init; }
+    public required long DepsBytes { get; init; }
+    public required string RuntimeConfigSha256 { get; init; }
+    public required long RuntimeConfigBytes { get; init; }
+    public required string AssemblyMvid { get; init; }
+    public required string SourceCommit { get; init; }
+    public required string InformationalVersion { get; init; }
+    public required string AssemblyVersion { get; init; }
+    public required long StopwatchFrequencyHz { get; init; }
+
+    public bool Matches(HarnessIdentitySnapshot other) =>
+        string.Equals(ExecutableSha256, other.ExecutableSha256, StringComparison.Ordinal) &&
+        ExecutableBytes == other.ExecutableBytes &&
+        string.Equals(DllSha256, other.DllSha256, StringComparison.Ordinal) &&
+        DllBytes == other.DllBytes &&
+        string.Equals(DepsSha256, other.DepsSha256, StringComparison.Ordinal) &&
+        DepsBytes == other.DepsBytes &&
+        string.Equals(RuntimeConfigSha256, other.RuntimeConfigSha256, StringComparison.Ordinal) &&
+        RuntimeConfigBytes == other.RuntimeConfigBytes &&
+        string.Equals(AssemblyMvid, other.AssemblyMvid, StringComparison.Ordinal) &&
+        string.Equals(SourceCommit, other.SourceCommit, StringComparison.Ordinal) &&
+        string.Equals(InformationalVersion, other.InformationalVersion, StringComparison.Ordinal) &&
+        string.Equals(AssemblyVersion, other.AssemblyVersion, StringComparison.Ordinal) &&
+        StopwatchFrequencyHz == other.StopwatchFrequencyHz;
 }
 
 internal sealed class HarnessOptions
@@ -1474,6 +1744,22 @@ internal sealed class RunObservation
 internal sealed class HarnessReport
 {
     public required DateTimeOffset TimestampUtc { get; init; }
+    public required int HarnessSchemaVersion { get; init; }
+    public required int TimingProtocolVersion { get; init; }
+    public required string HarnessExecutableSha256 { get; init; }
+    public required string HarnessDllSha256 { get; init; }
+    public required string HarnessDepsSha256 { get; init; }
+    public required string HarnessRuntimeConfigSha256 { get; init; }
+    public required long HarnessExecutableBytes { get; init; }
+    public required long HarnessDllBytes { get; init; }
+    public required long HarnessDepsBytes { get; init; }
+    public required long HarnessRuntimeConfigBytes { get; init; }
+    public required string HarnessAssemblyMvid { get; init; }
+    public required string HarnessSourceCommit { get; init; }
+    public required string HarnessInformationalVersion { get; init; }
+    public required string HarnessAssemblyVersion { get; init; }
+    public required bool HarnessIdentityUnchangedDuringRun { get; init; }
+    public required long StopwatchFrequencyHz { get; init; }
     public required string OracleExecutable { get; init; }
     public required string CandidateExecutable { get; init; }
     public required long OracleExecutableBytes { get; init; }
@@ -1509,11 +1795,15 @@ internal sealed class NoiseControlSummary
 {
     public required NoiseGroupSummary Version { get; init; }
     public required NoiseGroupSummary Medium { get; init; }
+    public required NoiseGroupSummary Declarations { get; init; }
+    public required NoiseGroupSummary HugeFile { get; init; }
 
     public static NoiseControlSummary CreateEmpty() => new()
     {
         Version = NoiseGroupSummary.CreateEmpty(),
         Medium = NoiseGroupSummary.CreateEmpty(),
+        Declarations = NoiseGroupSummary.CreateEmpty(),
+        HugeFile = NoiseGroupSummary.CreateEmpty(),
     };
 }
 
@@ -1526,6 +1816,9 @@ internal sealed class NoiseGroupSummary
     public required double MedianAbsoluteDifferenceMs { get; init; }
     public required double MaxAbsoluteDifferenceMs { get; init; }
     public List<NoisePairSample>? RawSamples { get; init; }
+    public List<NoisePairSample>? WarmupSamples { get; init; }
+    public string? ControlRole { get; init; }
+    public string? ExecutableSha256 { get; init; }
 
     public static NoiseGroupSummary CreateEmpty() => new()
     {
@@ -1536,9 +1829,16 @@ internal sealed class NoiseGroupSummary
         MedianAbsoluteDifferenceMs = 0,
         MaxAbsoluteDifferenceMs = 0,
         RawSamples = null,
+        WarmupSamples = null,
+        ControlRole = null,
+        ExecutableSha256 = null,
     };
 
-    public static NoiseGroupSummary From(IReadOnlyList<NoisePairSample> samples)
+    public static NoiseGroupSummary From(
+        IReadOnlyList<NoisePairSample> samples,
+        IReadOnlyList<NoisePairSample>? warmupSamples = null,
+        string? controlRole = null,
+        string? executableSha256 = null)
     {
         if (samples.Count == 0)
         {
@@ -1559,6 +1859,9 @@ internal sealed class NoiseGroupSummary
             MedianAbsoluteDifferenceMs = Median(sortedAbsolute),
             MaxAbsoluteDifferenceMs = sortedAbsolute[^1],
             RawSamples = samples.ToList(),
+            WarmupSamples = warmupSamples?.ToList(),
+            ControlRole = controlRole,
+            ExecutableSha256 = executableSha256,
         };
     }
 
@@ -1575,6 +1878,9 @@ internal sealed class NoisePairSample
 {
     public required int Iteration { get; init; }
     public required string Order { get; init; }
+    public string? Phase { get; init; }
+    public string? FirstBackend { get; init; }
+    public string? SecondBackend { get; init; }
     public required double FirstElapsedMs { get; init; }
     public required double SecondElapsedMs { get; init; }
     public required double FirstCpuMs { get; init; }
@@ -1587,6 +1893,38 @@ internal sealed class NoisePairSample
     public double? SecondPostExitCleanupMs { get; init; }
     public required double AbsoluteDifferenceMs { get; init; }
     public required double RelativeDifference { get; init; }
+}
+
+internal sealed class WorkloadPairSample
+{
+    public required int Iteration { get; init; }
+    public required string Phase { get; init; }
+    public required string Order { get; init; }
+    public required string FirstBackend { get; init; }
+    public required string SecondBackend { get; init; }
+    public required int FirstExitCode { get; init; }
+    public required int SecondExitCode { get; init; }
+    public required double FirstElapsedMs { get; init; }
+    public required double SecondElapsedMs { get; init; }
+    public required double FirstCpuMs { get; init; }
+    public required double SecondCpuMs { get; init; }
+    public required long FirstPeakWorkingSetBytes { get; init; }
+    public required long SecondPeakWorkingSetBytes { get; init; }
+    public required double FirstJobAttachMs { get; init; }
+    public required double SecondJobAttachMs { get; init; }
+    public required double FirstPostExitCleanupMs { get; init; }
+    public required double SecondPostExitCleanupMs { get; init; }
+    public required string FirstOutputFingerprint { get; init; }
+    public required string SecondOutputFingerprint { get; init; }
+    public required string FirstStdoutSha256 { get; init; }
+    public required string SecondStdoutSha256 { get; init; }
+    public required string FirstStderrSha256 { get; init; }
+    public required string SecondStderrSha256 { get; init; }
+    public required string FirstArtifactsDigest { get; init; }
+    public required string SecondArtifactsDigest { get; init; }
+    public required double OracleElapsedMs { get; init; }
+    public required double CandidateElapsedMs { get; init; }
+    public required bool PairEquivalent { get; init; }
 }
 
 internal sealed class MachineInfo
@@ -1610,6 +1948,8 @@ internal sealed class WorkloadSummary
     public required double ElapsedRatio { get; init; }
     public required string OutputFingerprint { get; init; }
     public WorkMetricsSummary? WorkMetrics { get; init; }
+    public List<WorkloadPairSample>? RawSamples { get; init; }
+    public List<WorkloadPairSample>? WarmupSamples { get; init; }
 }
 
 internal sealed class WorkMetricsSummary
