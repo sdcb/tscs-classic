@@ -7,7 +7,7 @@
 
 ## Performance mode timing and noise controls
 
-Measured process elapsed time starts immediately before `Process.Start` and stops when the root exit is observed through the synchronous `Exited` handler (with event-driven `WaitForExitAsync` as fallback). This is the natural process lifetime: Job Object attachment and memory-limit watchdog polling that happen while the process is still running are included. Timeout/max-runtime killing, the final Job limit poll, descendant termination, output draining, metric collection, and cleanup run after the root exit and are excluded from measured elapsed while still enforcing the configured timeout, max-runtime, and memory limits.
+Measured process elapsed time starts immediately before `Process.Start` and stops when the root exit is observed through the synchronous `Exited` handler (with event-driven `WaitForExitAsync` as fallback). This is the natural process lifetime: Job Object attachment and memory-limit watchdog polling that happen while the process is still running are included, and on timeout/max-runtime/OOM the termination delay until the root actually exits is also included. After root exit, the final Job limit poll, descendant termination, output draining, metric collection, and cleanup are excluded from measured elapsed while still enforcing the configured timeout, max-runtime, and memory limits.
 
 `--samples <n>` controls the number of measured pairs in both workload summaries and the version/medium `NoiseControl` groups. Use at least 31 samples with 9 warmups when evaluating p95 noise; with only 15 samples the nearest-rank p95 is simply the largest pair.
 

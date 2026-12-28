@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using TypeScriptCS.Harness;
+using TypeScriptCS.Processes;
 
 namespace TypeScriptCS.Tests;
 
@@ -170,6 +171,21 @@ public sealed class HarnessSafetyTests
             memoryLimitsRequested: true,
             exitCode: 1,
             standardError: "ordinary failure"));
+
+        var options = HarnessOptions.Parse(BaseArguments);
+        var previousProcessLimit = ProcessTreeJob.DefaultProcessMemoryLimitBytes;
+        var previousJobLimit = ProcessTreeJob.DefaultJobMemoryLimitBytes;
+        try
+        {
+            ProcessTreeJob.DefaultProcessMemoryLimitBytes = 128L * 1024 * 1024;
+            ProcessTreeJob.DefaultJobMemoryLimitBytes = 0;
+            Assert.True(TypeScriptCS.Harness.Program.HasRequestedMemoryLimits(options));
+        }
+        finally
+        {
+            ProcessTreeJob.DefaultProcessMemoryLimitBytes = previousProcessLimit;
+            ProcessTreeJob.DefaultJobMemoryLimitBytes = previousJobLimit;
+        }
     }
 
     [Trait("Category", "Integration")]

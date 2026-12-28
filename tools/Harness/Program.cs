@@ -428,7 +428,7 @@ internal static class Program
                     $"{description}: failed to attach a process-tree Job Object for requested memory limits (Windows Job Objects are unavailable on non-Windows hosts; nonzero limits fail closed).");
             }
 
-            var memoryLimitsRequested = options.HasMemoryLimits;
+            var memoryLimitsRequested = HasRequestedMemoryLimits(options);
             var memoryLimitsActive = job is { HasMemoryLimits: true };
             var waitOutcome = await WaitForProcessAsync(
                 process,
@@ -612,6 +612,11 @@ internal static class Program
             ? job.ClassifyMemoryLimitFailure(exitCode, standardError)
             : ProcessTreeJob.IsConfirmedOutOfMemoryExit(exitCode, standardError);
     }
+
+    internal static bool HasRequestedMemoryLimits(HarnessOptions options) =>
+        options.HasMemoryLimits ||
+        ProcessTreeJob.DefaultProcessMemoryLimitBytes > 0 ||
+        ProcessTreeJob.DefaultJobMemoryLimitBytes > 0;
 
     private static async Task ObserveProcessExitAsync(Process process, ProcessElapsedTimer elapsedTimer)
     {
