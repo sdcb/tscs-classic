@@ -7861,19 +7861,33 @@ public sealed class TypeResolver
             expression.HeritageClauses,
             expression.Members);
         var environment = CreateMethodEnvironment(outerEnvironment ?? EmptyEnvironment, expression.TypeParameters);
-        var members = ResolveClassMembersCore(declaration, environment);
-        var stringIndex = members.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
+        ResolvedObjectMembers? resolvedMembers = null;
+        ResolvedObjectMembers GetMembers()
+        {
+            if (resolvedMembers is not null)
+            {
+                return resolvedMembers;
+            }
+
+            var members = ResolveClassMembersCore(declaration, environment);
+            if (members.IsProvisional)
+            {
+                return members;
+            }
+
+            return resolvedMembers = members;
+        }
+
         var arrayElementType = ResolveClassArrayElementTypeCore(declaration, environment);
         return new ObjectType(
             expression.Name?.Value ?? inferredName,
-            () => members.Properties,
+            () => GetMembers().Properties,
             environment,
-            indexValueType: stringIndex,
-            constructSignatures: members.ConstructSignatures,
-            callSignatures: members.CallSignatures,
             arrayElementType: arrayElementType,
             isArrayDerived: arrayElementType is not null,
-            indexSignatures: members.IndexSignatures);
+            indexSignatureResolver: () => GetMembers().IndexSignatures,
+            callSignatureResolver: () => GetMembers().CallSignatures,
+            constructSignatureResolver: () => GetMembers().ConstructSignatures);
     }
 
     internal ConstructorType ResolveClassExpressionConstructor(

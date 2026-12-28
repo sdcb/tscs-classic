@@ -151,6 +151,49 @@ public sealed class ZodCorrectnessRegressionTests
         Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true, exactOptionalPropertyTypes: true));
     }
 
+    [Fact]
+    public void SelfExtendingClassExpressionReturnedFromMethodRetainsSolvedMembers()
+    {
+        const string source = """
+            class Base {
+              baseValue = 1;
+              make() {
+                return class extends Base {
+                  z = 3;
+                };
+              }
+            }
+
+            const ctor = new Base().make();
+            const inner = new ctor();
+            const baseValue: number = inner.baseValue;
+            const z: number = inner.z;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
+    [Fact]
+    public void SelfExtendingClassExpressionFieldInitializerRetainsSolvedMembers()
+    {
+        const string source = """
+            class Base {
+              baseValue = 1;
+              inner = class extends Base {
+                z = 3;
+              };
+            }
+
+            const b = new Base();
+            const ctor = b.inner;
+            const inner = new ctor();
+            const baseValue: number = inner.baseValue;
+            const z: number = inner.z;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;
