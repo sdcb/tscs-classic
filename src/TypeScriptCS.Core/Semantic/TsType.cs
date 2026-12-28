@@ -2910,6 +2910,9 @@ public static class TypeRelations
     [ThreadStatic]
     private static int t_varianceProbeDepth;
 
+    [ThreadStatic]
+    private static bool t_varianceProbeAllowsStructuralFallback;
+
     private const int MaxRelationFamilyDepth = 5;
     private const int MaxRelationRecursionDepth = 100;
 
@@ -3909,6 +3912,17 @@ public static class TypeRelations
 
         var sourceMapped = source as MappedType ?? (source as ObjectType)?.SourceMappedType;
         var targetMapped = target as MappedType ?? (target as ObjectType)?.SourceMappedType;
+        if (t_varianceProbeDepth > 0 &&
+            (sourceMapped is not null ||
+             targetMapped is not null ||
+             source is ObjectType { IsMaterializedMappedType: true } ||
+             target is ObjectType { IsMaterializedMappedType: true }))
+        {
+            // Provenance: pinned typescript-go internal/checker/relater.go mappedTypeRelatedTo
+            // reports markers observed via reportUnreliableMapper as VarianceFlagsUnreliable.
+            t_varianceProbeAllowsStructuralFallback = true;
+        }
+
         if (sourceMapped is not null && targetMapped is not null)
         {
             if (TryRelateHomomorphicMappedTypes(sourceMapped, targetMapped, active, out var related, out failure))
@@ -4400,6 +4414,13 @@ public static class TypeRelations
 
             if (target is TemplateLiteralType targetTemplateLiteral)
             {
+                if (t_varianceProbeDepth > 0 && source is TemplateLiteralType)
+                {
+                    // Provenance: pinned typescript-go internal/checker/relater.go
+                    // relater reports markers reached through template placeholders as unreliable.
+                    t_varianceProbeAllowsStructuralFallback = true;
+                }
+
                 if (source is TemplateLiteralType or LiteralType &&
                     TemplateLiteralTypes.IsTypeMatchedByTemplateLiteralType(
                         source,
@@ -9976,6 +9997,7 @@ public static class TypeRelations
         // variance is unavailable, fall through to the structural object relation.
         var cycleHitsBefore = t_varianceCycleHits;
         var variances = new InferredVariance[parameters.Count];
+        var allowsStructuralFallback = false;
         for (var index = 0; index < parameters.Count; index++)
         {
             var modifiers = parameters[index].Modifiers &
@@ -9989,7 +10011,8 @@ public static class TypeRelations
                         : (modifiers & SyntaxModifiers.In) != 0
                             ? InferredVariance.Contravariant
                             : InferredVariance.Covariant;
-                hasInvariantVariance |= variances[index] == InferredVariance.Invariant;
+                hasInvariantVariance |=
+                    (variances[index] & InferredVariance.VarianceMask) == InferredVariance.Invariant;
                 continue;
             }
 
@@ -10021,7 +10044,17 @@ public static class TypeRelations
                 return false;
             }
 
-            hasInvariantVariance |= variances[index] == InferredVariance.Invariant;
+            var normalizedVariance = variances[index] & InferredVariance.VarianceMask;
+            hasInvariantVariance |= normalizedVariance == InferredVariance.Invariant;
+            allowsStructuralFallback |=
+                (variances[index] & InferredVariance.AllowsStructuralFallback) != 0;
+        }
+
+        if (t_varianceProbeDepth > 0 && allowsStructuralFallback)
+        {
+            // Unreliable variance propagates through nested marker probes, matching the pinned
+            // checker's varianceStack reliability propagation.
+            t_varianceProbeAllowsStructuralFallback = true;
         }
 
         for (var index = 0; index < parameters.Count; index++)
@@ -10029,13 +10062,18 @@ public static class TypeRelations
             var sourceArgument = sourceArguments[index];
             var targetArgument = targetArguments[index];
             RelationFailure? argumentFailure;
-            switch (variances[index])
+            switch (variances[index] & InferredVariance.VarianceMask)
             {
                 case InferredVariance.Independent:
                     break;
                 case InferredVariance.Covariant:
                     if (!IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure))
                     {
+                        if (allowsStructuralFallback)
+                        {
+                            return false;
+                        }
+
                         failure = CreateVarianceFailure(source, target, argumentFailure);
                         return true;
                     }
@@ -10044,6 +10082,11 @@ public static class TypeRelations
                 case InferredVariance.Contravariant:
                     if (!IsAssignableTo(targetArgument, sourceArgument, active, out argumentFailure))
                     {
+                        if (allowsStructuralFallback)
+                        {
+                            return false;
+                        }
+
                         failure = CreateVarianceFailure(source, target, argumentFailure);
                         return true;
                     }
@@ -10053,6 +10096,11 @@ public static class TypeRelations
                     if (!IsAssignableTo(targetArgument, sourceArgument, active, out _) &&
                         !IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure))
                     {
+                        if (allowsStructuralFallback)
+                        {
+                            return false;
+                        }
+
                         failure = CreateVarianceFailure(source, target, argumentFailure);
                         return true;
                     }
@@ -10062,6 +10110,11 @@ public static class TypeRelations
                     if (!IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure) ||
                         !IsAssignableTo(targetArgument, sourceArgument, active, out argumentFailure))
                     {
+                        if (allowsStructuralFallback)
+                        {
+                            return false;
+                        }
+
                         failure = CreateVarianceFailure(source, target, argumentFailure);
                         return true;
                     }
@@ -10156,6 +10209,9 @@ public static class TypeRelations
         Bivariant = Covariant | Contravariant,
         Independent = 4,
         Unknown = 8,
+        Unreliable = 16,
+        VarianceMask = Covariant | Contravariant | Independent,
+        AllowsStructuralFallback = Unreliable,
     }
 
     private enum VariancePolarity : byte
@@ -10221,7 +10277,9 @@ public static class TypeRelations
 
             // The pinned checker restores the structural error chain whenever an invariant or
             // unmeasurable parameter makes the variance result unsuitable for error reporting.
-            if (variances[i] is InferredVariance.Invariant or InferredVariance.Unknown)
+            if ((variances[i] & InferredVariance.VarianceMask) == InferredVariance.Invariant ||
+                variances[i] == InferredVariance.Unknown ||
+                (variances[i] & InferredVariance.AllowsStructuralFallback) != 0)
             {
                 return structuralFailure;
             }
@@ -10231,7 +10289,7 @@ public static class TypeRelations
         {
             var sourceArgument = sourceArguments[i];
             var targetArgument = targetArguments[i];
-            switch (variances[i])
+            switch (variances[i] & InferredVariance.VarianceMask)
             {
                 case InferredVariance.Covariant:
                     if (!IsAssignableTo(sourceArgument, targetArgument, active, out var covariantFailure))
@@ -10547,6 +10605,13 @@ public static class TypeRelations
         markerRoots.Add(superInstantiation);
         markerRoots.Add(subInstantiation);
         ObjectType? otherInstantiation = null;
+        var topLevelProbe = t_varianceProbeDepth == 0;
+        var previousAllowsStructuralFallback = t_varianceProbeAllowsStructuralFallback;
+        if (topLevelProbe)
+        {
+            t_varianceProbeAllowsStructuralFallback = false;
+        }
+
         t_varianceProbeDepth++;
         try
         {
@@ -10569,12 +10634,22 @@ public static class TypeRelations
                 }
             }
 
+            if (t_varianceProbeAllowsStructuralFallback)
+            {
+                measured |= InferredVariance.Unreliable;
+            }
+
             variance = measured;
             return true;
         }
         finally
         {
             t_varianceProbeDepth--;
+            if (topLevelProbe)
+            {
+                t_varianceProbeAllowsStructuralFallback = previousAllowsStructuralFallback;
+            }
+
             markerRoots.Remove(superInstantiation);
             markerRoots.Remove(subInstantiation);
             if (otherInstantiation is not null)
@@ -11326,7 +11401,13 @@ public static class TypeRelations
                             targetNestedArguments[i],
                             out var nestedVariance))
                     {
-                        switch (nestedVariance)
+                        if ((nestedVariance & InferredVariance.AllowsStructuralFallback) != 0 &&
+                            t_varianceProbeDepth > 0)
+                        {
+                            t_varianceProbeAllowsStructuralFallback = true;
+                        }
+
+                        switch (nestedVariance & InferredVariance.VarianceMask)
                         {
                             case InferredVariance.Independent:
                                 continue;
