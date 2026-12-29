@@ -9409,9 +9409,12 @@ public sealed partial class Checker
             (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(keyType)) & TypeFlags.ESSymbolLike) !=
             TypeFlags.None)
         {
-            // Match TypeResolver's ResolvePropertyKey for non-literal symbol-like computed
-            // keys (for example `[Symbol.iterator]`): keep a named well-known symbol key
-            // instead of downgrading it to a dynamic symbol index signature.
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // checkObjectLiteral treats literal and unique-symbol computed names as named
+            // properties while ordinary `symbol` computed names contribute a dynamic symbol
+            // index signature. This resolver preserves that distinction for the bundled
+            // well-known SymbolConstructor members whose unique declaration types are erased
+            // to plain symbol by TypeResolver's property-type representation.
             var symbolPropertyName = GetPropertyName(name);
             return new ObjectLiteralResolvedKey(
                 symbolPropertyName,
@@ -9436,17 +9439,39 @@ public sealed partial class Checker
             TsPropertyKey.Named(fallbackName));
     }
 
-    private static bool IsWellKnownSymbolPropertyExpression(ExpressionSyntax expression)
+    private bool IsWellKnownSymbolPropertyExpression(ExpressionSyntax expression)
     {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        expression = UnwrapParentheses(expression);
+        if (expression is not PropertyAccessExpressionSyntax
+            {
+                Expression: var receiver,
+                Name: IdentifierNameSyntax memberName,
+            } ||
+            UnwrapParentheses(receiver) is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbolValue) ||
+            !TryGetPropertyMetadataForWrite(symbolValue.Type, memberName.Value, out var property))
         {
-            expression = parenthesized.Expression;
+            return false;
         }
 
-        return expression is PropertyAccessExpressionSyntax
+        if (TypeRelations.Materialize(property.Type) is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            })
         {
-            Expression: IdentifierExpressionSyntax { Value: "Symbol" },
-            Name: IdentifierNameSyntax,
+            return true;
+        }
+
+        return property.Declaration switch
+        {
+            PropertySignatureSyntax { Type: { } propertyType } =>
+                TryGetDirectUniqueSymbolType(propertyType, out var signatureOperator) &&
+                IsSymbolKeywordType(signatureOperator.Type),
+            PropertyDeclarationSyntax { Type: { } propertyType } =>
+                TryGetDirectUniqueSymbolType(propertyType, out var declarationOperator) &&
+                IsSymbolKeywordType(declarationOperator.Type),
+            _ => false,
         };
     }
 

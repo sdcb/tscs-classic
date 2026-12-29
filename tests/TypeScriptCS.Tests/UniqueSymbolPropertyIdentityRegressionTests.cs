@@ -905,6 +905,76 @@ public sealed class UniqueSymbolPropertyIdentityRegressionTests
     }
 
     [Fact]
+    public void ShadowedOrAugmentedPlainSymbolMembersRetainDynamicSymbolIndex()
+    {
+        var shadowed = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            declare const Symbol: { foo: symbol };
+            const o = { [Symbol.foo]: 1 };
+            const bad: string = o[Symbol.foo];
+            """));
+        Assert.Equal((4, 7, 2322), (shadowed.Line, shadowed.Column, shadowed.Code));
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", shadowed.Message);
+
+        var shadowedIterator = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            declare const Symbol: { iterator: symbol };
+            const o = { [Symbol.iterator]: 1 };
+            const bad: string = o[Symbol.iterator];
+            """));
+        Assert.Equal((4, 7, 2322), (shadowedIterator.Line, shadowedIterator.Column, shadowedIterator.Code));
+
+        var augmented = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            declare global {
+              interface SymbolConstructor {
+                readonly foo: symbol;
+              }
+            }
+            const o = { [Symbol.foo]: 1 };
+            const bad: string = o[Symbol.foo];
+            """));
+        Assert.Equal((8, 7, 2322), (augmented.Line, augmented.Column, augmented.Code));
+    }
+
+    [Fact]
+    public void DeclaredUniqueSymbolMembersRemainNamedObjectKeys()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            const iterable: Iterable<number> = {
+              *[Symbol.iterator](): Generator<number> {
+                yield 1;
+              },
+            };
+            """));
+
+        var globalWellKnown = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            const o = { [Symbol.iterator]: 1, [Symbol.iterator]: 2 };
+            """));
+        Assert.Equal((2, 35, 1117), (globalWellKnown.Line, globalWellKnown.Column, globalWellKnown.Code));
+
+        var shadowedUnique = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            declare const Symbol: { readonly foo: unique symbol };
+            const o = { [Symbol.foo]: 1, [Symbol.foo]: 2 };
+            """));
+        Assert.Equal((3, 30, 1117), (shadowedUnique.Line, shadowedUnique.Column, shadowedUnique.Code));
+
+        var augmentedUnique = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            export {};
+            declare global {
+              interface SymbolConstructor {
+                readonly foo: unique symbol;
+              }
+            }
+            const o = { [Symbol.foo]: 1, [Symbol.foo]: 2 };
+            """));
+        Assert.Equal((7, 30, 1117), (augmentedUnique.Line, augmentedUnique.Column, augmentedUnique.Code));
+    }
+
+    [Fact]
     public void NestedDestructuringRestKeepsOuterExcessPropertyCheck()
     {
         const string source = """
