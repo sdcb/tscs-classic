@@ -79,4 +79,3 @@ The strict r6 v2 report is retained as a diagnostic and exits 1 only because the
 - Blind 105, Official 949, r6 raw evidence and comparisons: artifacts/plan-b/dawn6/final2/{blind-13x6,official949,r6-check-default,r6-emit-default,comparisons}/.
 - Per-item migration/targeted evidence: artifacts/plan-b/dawn6/item-{field2,keys3,union2}/.
 - Repair checks and retained failed/superseded rounds: artifacts/plan-b/dawn6/{repair,repair2,test-results,work}/, artifacts/plan-b/dawn6/final/ (first completed round before the well-known symbol fix), artifacts/plan-b/dawn6/final2/ (accepted final).
-

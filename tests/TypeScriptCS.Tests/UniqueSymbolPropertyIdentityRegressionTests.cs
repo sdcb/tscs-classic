@@ -1059,4 +1059,3 @@ public sealed class UniqueSymbolPropertyIdentityRegressionTests
         public void Dispose() => System.IO.Directory.Delete(Directory, recursive: true);
     }
 }
-
