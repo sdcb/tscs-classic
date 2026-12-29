@@ -1471,7 +1471,15 @@ public sealed partial class JavaScriptEmitter
             switch (property)
             {
                 case JsxAttributeSyntax attribute:
-                    _writer.WriteUtf8(attribute.Name.Source.Slice(attribute.Name.Span));
+                    if (attribute.Name is IdentifierNameSyntax attributeIdentifier)
+                    {
+                        WriteJsxAttributeIdentifier(attributeIdentifier, preserveSourceText: true);
+                    }
+                    else
+                    {
+                        _writer.WriteUtf8(attribute.Name.Source.Slice(attribute.Name.Span));
+                    }
+
                     if (attribute.Initializer is not null)
                     {
                         _writer.Write('=');
@@ -1534,12 +1542,12 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!_suppressClassAliasSubstitution &&
-            _currentClassPlan?.SubstituteClassReferences == true &&
-            _currentClassPlan.ConstructorTempName is not null &&
-            identifier.Value == _currentClassPlan.ClassName)
+        var classAlias = GetClassAliasTempName(identifier.Span.Start, identifier.Value);
+        if (classAlias is not null)
         {
-            _writer.Write(_currentClassPlan.ConstructorTempName);
+            MapSourcePosition(identifier.Span.Start);
+            _writer.Write(classAlias);
+            MapSourcePosition(identifier.Span.End);
             return;
         }
 

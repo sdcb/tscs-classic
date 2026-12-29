@@ -1030,7 +1030,7 @@ public sealed partial class JavaScriptEmitter
                             WriteStaticBlockSuperAssignmentTarget(assignment.Initializer);
                             break;
                         case ShorthandPropertyAssignmentSyntax shorthand:
-                            WriteIdentifier(shorthand.Name);
+                            WriteClassReferenceIdentifier(shorthand.Name);
                             break;
                         case SpreadAssignmentSyntax spread:
                             _writer.Write("...");

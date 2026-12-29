@@ -1,5 +1,6 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using TypeScriptCS.Emit.SourceMap;
 
 namespace TypeScriptCS.Emit;
 
@@ -104,15 +105,43 @@ public sealed partial class JavaScriptEmitter
 
     // Scan comments in a range bounded by adjacent AST nodes or container tokens.
     // Strings are skipped so parameter/type-argument ranges cannot be mistaken for comments.
-    private static IReadOnlyList<SourceComment> ScanCommentsInRange(SourceText source, int start, int end)
+    // Parser-confirmed regular-expression spans are skipped so comment-like bytes inside
+    // a regex literal are never rediscovered as source comments.
+    // A comment that starts inside the range is consumed through its full end in the
+    // source, matching the pinned printer's whole-comment emission (scanner comment
+    // ranges include the complete /*...*/ or //... text rather than a range slice).
+    private IReadOnlyList<SourceComment> ScanCommentsInRange(SourceText source, int start, int end)
     {
         var bytes = source.Bytes;
         var lower = Math.Clamp(start, 0, bytes.Length);
         var upper = Math.Clamp(end, lower, bytes.Length);
+        var regularExpressionSpans = _sourceFile is { } sourceFile &&
+            ReferenceEquals(sourceFile.Source, source)
+                ? sourceFile.RegularExpressionSpans
+                : Array.Empty<TextSpan>();
+        var regularExpressionIndex = 0;
         List<SourceComment>? comments = null;
         var position = lower;
         while (position + 1 < upper)
         {
+            while (regularExpressionIndex < regularExpressionSpans.Count &&
+                   position >= regularExpressionSpans[regularExpressionIndex].End)
+            {
+                regularExpressionIndex++;
+            }
+
+            if (regularExpressionIndex < regularExpressionSpans.Count &&
+                position >= regularExpressionSpans[regularExpressionIndex].Start)
+            {
+                // Provenance: pinned typescript-go internal/parser/parser.go
+                // parsePrimaryExpression accepts a slash as a regex only through
+                // reScanSlashToken. Skip those parser-confirmed spans so quoted or
+                // comment-like bytes inside a regex literal are never scanned as comments.
+                position = regularExpressionSpans[regularExpressionIndex].End;
+                regularExpressionIndex++;
+                continue;
+            }
+
             if (bytes[position] is (byte)'\'' or (byte)'"' or (byte)'`')
             {
                 var quote = bytes[position++];
@@ -143,7 +172,7 @@ public sealed partial class JavaScriptEmitter
             if (bytes[position + 1] == (byte)'/')
             {
                 position += 2;
-                while (position < upper && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                while (position < bytes.Length && bytes[position] is not (byte)'\r' and not (byte)'\n')
                 {
                     position++;
                 }
@@ -153,12 +182,12 @@ public sealed partial class JavaScriptEmitter
             }
 
             position += 2;
-            while (position + 1 < upper && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+            while (position + 1 < bytes.Length && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
             {
                 position++;
             }
 
-            position = Math.Min(upper, position + 2);
+            position = Math.Min(bytes.Length, position + 2);
             (comments ??= []).Add(new SourceComment(commentStart, position, IsLine: false));
         }
 
@@ -346,22 +375,19 @@ public sealed partial class JavaScriptEmitter
     // Delimited single-line lists write a space after each comma before leading
     // comments of the next sibling. If those comments start on a later line, the
     // oracle preserves that space before the forced line break.
-    private bool EmitCommentsInSiblingGap(SourceText source, int start, int end)
+    private bool EmitCommentsInSiblingGap(
+        SourceText source,
+        int start,
+        int end,
+        bool pendingBlockSpace = true,
+        bool preserveTrailingBlockCommentLineBreak = true)
     {
         if (!_sourceMayHaveComments)
         {
             return false;
         }
 
-        SourceComment? firstComment = null;
-        foreach (var comment in ScanCommentsInRange(source, start, end))
-        {
-            if (!_emittedLeadingComments.Contains(comment.Start))
-            {
-                firstComment = comment;
-                break;
-            }
-        }
+        var firstComment = FirstUnemittedComment(source, start, end);
 
         if (firstComment is { } commentToEmit &&
             !_writer.IsAtStartOfLine &&
@@ -370,7 +396,127 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(' ');
         }
 
-        return EmitCommentsInRange(source, start, end);
+        return EmitCommentsInRange(
+            source,
+            start,
+            end,
+            pendingBlockSpace: pendingBlockSpace,
+            preserveTrailingBlockCommentLineBreak: preserveTrailingBlockCommentLineBreak);
+    }
+
+    private SourceComment? FirstUnemittedComment(SourceText source, int start, int end)
+    {
+        foreach (var comment in ScanCommentsInRange(source, start, end))
+        {
+            if (!_emittedLeadingComments.Contains(comment.Start))
+            {
+                return comment;
+            }
+        }
+
+        return null;
+    }
+
+    // Mirrors internal/printer/printer.go emitListItems: comments at the end of the
+    // previous sibling are emitted before the delimiter, while comments after the
+    // delimiter belong to the next sibling. Call and parameter lists do not carry
+    // LFAllowTrailingComma, so a trailing comma and comments after it are omitted.
+    private void WriteDelimitedListGap(SourceText source, int previousEnd, int nextStart)
+    {
+        if (!_sourceMayHaveComments)
+        {
+            _writer.Write(", ");
+            return;
+        }
+
+        var commaPosition = FindFirstByteOutsideComments(source, previousEnd, nextStart, (byte)',');
+        if (commaPosition < 0)
+        {
+            _writer.Write(',');
+            var wroteGapComments = EmitCommentsInSiblingGap(
+                source,
+                previousEnd,
+                nextStart,
+                pendingBlockSpace: true,
+                preserveTrailingBlockCommentLineBreak: false);
+            if (!wroteGapComments && !_writer.IsAtStartOfLine)
+            {
+                _writer.Write(' ');
+            }
+
+            return;
+        }
+
+        EmitCommentsInRange(
+            source,
+            previousEnd,
+            commaPosition,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: true,
+            preserveTrailingBlockCommentLineBreak: false);
+        _writer.Write(',');
+        var firstAfterCommaComment = FirstUnemittedComment(source, commaPosition + 1, nextStart);
+        var preserveAfterCommaBlockLineBreak = firstAfterCommaComment is { IsLine: false } afterCommaComment &&
+            HasLineBreakBetween(source, commaPosition + 1, afterCommaComment.Start);
+        var wroteAfterComma = EmitCommentsInSiblingGap(
+            source,
+            commaPosition + 1,
+            nextStart,
+            pendingBlockSpace: true,
+            preserveTrailingBlockCommentLineBreak: preserveAfterCommaBlockLineBreak);
+        if (!wroteAfterComma && !_writer.IsAtStartOfLine)
+        {
+            _writer.Write(' ');
+        }
+    }
+
+    private void EmitListTrailingComments(SourceText source, int lastItemEnd, int closeDelimiterPosition)
+    {
+        if (!_sourceMayHaveComments || closeDelimiterPosition < lastItemEnd)
+        {
+            return;
+        }
+
+        var trailingCommaPosition = FindFirstByteOutsideComments(
+            source,
+            lastItemEnd,
+            closeDelimiterPosition,
+            (byte)',');
+        var commentsEnd = trailingCommaPosition >= 0 ? trailingCommaPosition : closeDelimiterPosition;
+        EmitCommentsInRange(
+            source,
+            lastItemEnd,
+            commentsEnd,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: true,
+            preserveTrailingBlockCommentLineBreak: false);
+    }
+
+    private void EmitErasedAssertionComments(SourceText source, int expressionEnd, AsExpressionSyntax? assertion)
+    {
+        if (assertion is null || _options.RemoveComments || !_sourceMayHaveComments ||
+            assertion.Kind == SyntaxKind.SatisfiesExpression)
+        {
+            return;
+        }
+
+        var asPosition = SourceMapRanges.FindToken(
+            source,
+            expressionEnd,
+            assertion.Type.Span.Start,
+            "as");
+        if (asPosition <= expressionEnd)
+        {
+            return;
+        }
+
+        EmitCommentsInRange(
+            source,
+            expressionEnd,
+            asPosition,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: true,
+            preserveTrailingBlockCommentLineBreak: false);
     }
 
     private bool EmitInlineCommentsInRange(SourceText source, int start, int end)
@@ -415,7 +561,7 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
-    private static int FindLastByteOutsideComments(SourceText source, int start, int end, byte value)
+    private int FindLastByteOutsideComments(SourceText source, int start, int end, byte value)
     {
         var bytes = source.Bytes;
         var lower = Math.Clamp(start, 0, bytes.Length);
@@ -432,7 +578,7 @@ public sealed partial class JavaScriptEmitter
         return -1;
     }
 
-    private static int FindFirstByteOutsideComments(SourceText source, int start, int end, byte value)
+    private int FindFirstByteOutsideComments(SourceText source, int start, int end, byte value)
     {
         var bytes = source.Bytes;
         var lower = Math.Clamp(start, 0, bytes.Length);
@@ -447,5 +593,73 @@ public sealed partial class JavaScriptEmitter
         }
 
         return -1;
+    }
+
+    // Mirrors internal/scanner/scanner.go iterateCommentRanges(text, pos, trailing=true):
+    // collect comments before the first line break outside a comment and stop at any
+    // non-trivia byte. A block comment is consumed through its closing */ even when
+    // its own body contains line breaks; later comments on that closing line remain
+    // trailing comments, while comments starting on a following line do not.
+    private static int FindTrailingCommentEnd(SourceText source, int start, int limit)
+    {
+        var bytes = source.Bytes;
+        var position = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(limit, position, bytes.Length);
+        var commentEnd = -1;
+        while (position < upper)
+        {
+            var value = bytes[position];
+            if (value is (byte)' ' or (byte)'\t' or (byte)'\f' or (byte)'\v')
+            {
+                position++;
+                continue;
+            }
+
+            if (value is (byte)'\r' or (byte)'\n')
+            {
+                break;
+            }
+
+            if (value == (byte)'/' && position + 1 < upper && bytes[position + 1] == (byte)'/')
+            {
+                position += 2;
+                while (position < upper && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                {
+                    position++;
+                }
+
+                commentEnd = position;
+                break;
+            }
+
+            if (value == (byte)'/' && position + 1 < upper && bytes[position + 1] == (byte)'*')
+            {
+                position += 2;
+                var closed = false;
+                while (position + 1 < upper)
+                {
+                    if (bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/')
+                    {
+                        position += 2;
+                        closed = true;
+                        break;
+                    }
+
+                    position++;
+                }
+
+                if (!closed)
+                {
+                    break;
+                }
+
+                commentEnd = position;
+                continue;
+            }
+
+            break;
+        }
+
+        return commentEnd;
     }
 }

@@ -1165,6 +1165,10 @@ public sealed partial class JavaScriptEmitter
             case ExpressionStatementSyntax expression:
                 _writer.Write(string.Empty);
                 WriteExpression(expression.Expression, needsValue: false);
+                EmitCommentsBeforeTrailingSemicolon(
+                    expression.Source,
+                    SourceMapRanges.GetEnd(expression.Expression),
+                    expression.Span.End);
                 _writer.Write(';');
                 ExitNode(expression);
                 _writer.WriteLine();
@@ -1175,6 +1179,10 @@ public sealed partial class JavaScriptEmitter
                 {
                     _writer.Write(" ");
                     WriteExpression(returnStatement.Expression, parenthesizePrivateUpdateResult: false);
+                    EmitCommentsBeforeTrailingSemicolon(
+                        returnStatement.Source,
+                        SourceMapRanges.GetEnd(returnStatement.Expression),
+                        returnStatement.Span.End);
                 }
 
                 _writer.Write(';');
@@ -1219,7 +1227,7 @@ public sealed partial class JavaScriptEmitter
                 EmitTryStatement(tryStatement);
                 break;
             case LabeledStatementSyntax labeled:
-                WriteIdentifier(labeled.Label);
+                WriteClassReferenceIdentifier(labeled.Label);
                 _writer.Write(": ");
                 EmitStatement(labeled.Statement);
                 break;
@@ -1240,6 +1248,10 @@ public sealed partial class JavaScriptEmitter
             case ThrowStatementSyntax throwStatement:
                 _writer.Write("throw ");
                 WriteExpression(throwStatement.Expression);
+                EmitCommentsBeforeTrailingSemicolon(
+                    throwStatement.Source,
+                    SourceMapRanges.GetEnd(throwStatement.Expression),
+                    throwStatement.Span.End);
                 _writer.Write(';');
                 ExitNode(throwStatement);
                 _writer.WriteLine();
@@ -1249,7 +1261,11 @@ public sealed partial class JavaScriptEmitter
                 if (breakStatement.Label is not null)
                 {
                     _writer.Write(" ");
-                    WriteIdentifier(breakStatement.Label);
+                    WriteClassReferenceIdentifier(breakStatement.Label);
+                    EmitCommentsBeforeTrailingSemicolon(
+                        breakStatement.Source,
+                        SourceMapRanges.GetEnd(breakStatement.Label),
+                        breakStatement.Span.End);
                 }
 
                 _writer.Write(';');
@@ -1261,7 +1277,11 @@ public sealed partial class JavaScriptEmitter
                 if (continueStatement.Label is not null)
                 {
                     _writer.Write(" ");
-                    WriteIdentifier(continueStatement.Label);
+                    WriteClassReferenceIdentifier(continueStatement.Label);
+                    EmitCommentsBeforeTrailingSemicolon(
+                        continueStatement.Source,
+                        SourceMapRanges.GetEnd(continueStatement.Label),
+                        continueStatement.Span.End);
                 }
 
                 _writer.Write(';');
@@ -1308,6 +1328,10 @@ public sealed partial class JavaScriptEmitter
                     {
                         _writer.Write("export default ");
                         WriteExpression(assignment.Expression);
+                        EmitCommentsBeforeTrailingSemicolon(
+                            assignment.Source,
+                            SourceMapRanges.GetEnd(assignment.Expression),
+                            assignment.Span.End);
                         _writer.Write(';');
                         ExitNode(assignment);
                         _writer.WriteLine();
@@ -1357,6 +1381,14 @@ public sealed partial class JavaScriptEmitter
         EmitVariableDeclarationEntries(variable.DeclarationList.Declarations);
 
         ExitNode(variable.DeclarationList);
+        if (variable.DeclarationList.Declarations.Count > 0)
+        {
+            EmitCommentsBeforeTrailingSemicolon(
+                variable.Source,
+                SourceMapRanges.GetEnd(variable.DeclarationList.Declarations[^1]),
+                variable.Span.End);
+        }
+
         _writer.Write(';');
         ExitNode(variable);
         _writer.WriteLine();
@@ -1553,7 +1585,14 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        WriteIdentifier(name);
+        if (name is IdentifierNameSyntax identifier)
+        {
+            WriteClassReferenceIdentifier(identifier);
+        }
+        else
+        {
+            WriteIdentifier(name);
+        }
     }
 
     private void WriteComputedPropertyNameExpression(ExpressionSyntax expression)
@@ -3065,7 +3104,7 @@ public sealed partial class JavaScriptEmitter
                 if (breakStatement.Label is not null)
                 {
                     _writer.Write(' ');
-                    WriteIdentifier(breakStatement.Label);
+                    WriteClassReferenceIdentifier(breakStatement.Label);
                 }
 
                 _writer.Write(';');
@@ -3076,7 +3115,7 @@ public sealed partial class JavaScriptEmitter
                 if (continueStatement.Label is not null)
                 {
                     _writer.Write(' ');
-                    WriteIdentifier(continueStatement.Label);
+                    WriteClassReferenceIdentifier(continueStatement.Label);
                 }
 
                 _writer.Write(';');
@@ -3172,19 +3211,20 @@ public sealed partial class JavaScriptEmitter
                 {
                     _writer.Write(": ");
                 }
-                else if (inlineClauseHeaderComment)
-                {
-                    _writer.Write(':');
-                }
                 else
                 {
                     _writer.Write(':');
+                    // Pinned printer emits the empty clause's source-map end before its trailing
+                    // comments (internal/printer/printer.go emitCaseClause -> exitNode).
                     if (clause.Statements.Count == 0 && colonPosition >= 0)
                     {
                         MapSourcePosition(colonPosition + 1);
                     }
 
-                    _writer.WriteLine();
+                    if (!inlineClauseHeaderComment)
+                    {
+                        _writer.WriteLine();
+                    }
                 }
             }
             else
@@ -3193,13 +3233,20 @@ public sealed partial class JavaScriptEmitter
                 {
                     _writer.Write("default: ");
                 }
-                else if (inlineClauseHeaderComment)
-                {
-                    _writer.Write("default:");
-                }
                 else
                 {
-                    _writer.WriteLine("default:");
+                    _writer.Write("default:");
+                    // Mirrors emitDefaultClause -> emitCaseOrDefaultClauseStatements and the
+                    // source-map end emitted by exitNode before trailing clause comments.
+                    if (clause.Statements.Count == 0 && colonPosition >= 0)
+                    {
+                        MapSourcePosition(colonPosition + 1);
+                    }
+
+                    if (!inlineClauseHeaderComment)
+                    {
+                        _writer.WriteLine();
+                    }
                 }
             }
 
@@ -3360,7 +3407,7 @@ public sealed partial class JavaScriptEmitter
                     (byte)'}');
                 var objectGapEnd = objectClosePosition >= 0 ? objectClosePosition : objectPattern.Span.End;
                 _writer.Write('{');
-                EmitCommentsInRange(
+                EmitCommentsInSiblingGap(
                     objectPattern.Source,
                     objectPattern.Span.Start + 1,
                     objectPattern.Elements[0].Span.Start,
@@ -3388,7 +3435,7 @@ public sealed partial class JavaScriptEmitter
 
                     if (element.PropertyName is not null)
                     {
-                        EmitBindingName(element.PropertyName);
+                        WriteBindingPropertyName(element.PropertyName);
                         _writer.Write(": ");
                     }
 
@@ -3438,11 +3485,12 @@ public sealed partial class JavaScriptEmitter
                             commaPosition,
                             pendingBlockSpace: false);
                         _writer.Write(',');
-                        var wroteAfterComma = EmitCommentsInRange(
+                        var wroteAfterComma = EmitCommentsInSiblingGap(
                             objectPattern.Source,
                             commaPosition + 1,
                             nextBoundary,
-                            pendingBlockSpace: true);
+                            pendingBlockSpace: true,
+                            preserveTrailingBlockCommentLineBreak: false);
                         if (!isLastElement)
                         {
                             needSpaceBeforeObjectElement = !wroteAfterComma;
@@ -3508,6 +3556,15 @@ public sealed partial class JavaScriptEmitter
                     if (DeclaredBindingPattern.IsOmittedArrayElement(element))
                     {
                         MapSourcePosition(SourceMapRanges.GetStart(element));
+                        // Pinned parseArrayBindingElement creates the nameless element at
+                        // TokenFullStart, and emitSourceMapsAfterNode maps that full-start at the
+                        // same generated column when the empty element has no range.
+                        var omittedFullStart = i == 0
+                            ? arrayPattern.Span.Start + 1
+                            : DeclaredBindingPattern.IsOmittedArrayElement(arrayPattern.Elements[i - 1])
+                                ? arrayPattern.Elements[i - 1].Span.End
+                                : FindArrayBindingSeparatorEnd(arrayPattern, i, element);
+                        MapSourcePosition(omittedFullStart);
                     }
                     else
                     {
@@ -3585,6 +3642,19 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private static int FindArrayBindingSeparatorEnd(
+        ArrayBindingPatternSyntax arrayPattern,
+        int elementIndex,
+        BindingElementSyntax element)
+    {
+        var separator = SourceMapRanges.FindToken(
+            arrayPattern.Source,
+            arrayPattern.Elements[elementIndex - 1].Span.End,
+            element.Span.Start,
+            ",");
+        return separator >= 0 ? separator + 1 : element.Span.Start;
+    }
+
     private void WriteBindingElementInitializer(BindingElementSyntax element)
     {
         var initializer = element.Initializer!;
@@ -3648,7 +3718,7 @@ public sealed partial class JavaScriptEmitter
     private void EmitIfStatement(IfStatementSyntax ifStatement)
     {
         _writer.Write("if (");
-        var openParen = SourceMapRanges.FindLastByte(
+        var openParen = FindLastByteOutsideComments(
             ifStatement.Source,
             ifStatement.Span.Start,
             ifStatement.Condition.Span.Start,
@@ -3964,11 +4034,84 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
+    private static bool ContainsAssertionForParenthesisElision(ExpressionSyntax expression) => expression switch
+    {
+        AsExpressionSyntax or TypeAssertionExpressionSyntax => true,
+        ParenthesizedExpressionSyntax nested => ContainsAssertionForParenthesisElision(nested.Expression),
+        _ => false,
+    };
+
+    private static bool TryUnwrapAssertionExpression(
+        ExpressionSyntax expression,
+        out ExpressionSyntax assertionBase,
+        out AsExpressionSyntax? innermostAsAssertion)
+    {
+        assertionBase = expression;
+        innermostAsAssertion = null;
+        var unwrappedAssertion = false;
+        while (true)
+        {
+            if (assertionBase is AsExpressionSyntax asAssertion)
+            {
+                innermostAsAssertion = asAssertion;
+                assertionBase = asAssertion.Expression;
+                unwrappedAssertion = true;
+            }
+            else if (assertionBase is TypeAssertionExpressionSyntax angleAssertion)
+            {
+                assertionBase = angleAssertion.Expression;
+                unwrappedAssertion = true;
+            }
+            else if (unwrappedAssertion && assertionBase is NonNullExpressionSyntax nonNullAssertion)
+            {
+                assertionBase = nonNullAssertion.Expression;
+            }
+            else if (assertionBase is ParenthesizedExpressionSyntax nestedParenthesized &&
+                     ContainsAssertionForParenthesisElision(nestedParenthesized.Expression))
+            {
+                assertionBase = nestedParenthesized.Expression;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return unwrappedAssertion;
+    }
+
+    private static bool ParenthesizedAssertionUnwrapsToPrefixUnary(ExpressionSyntax expression) =>
+        expression is ParenthesizedExpressionSyntax parenthesized &&
+        TryUnwrapAssertionExpression(parenthesized.Expression, out var assertionBase, out _) &&
+        assertionBase is PrefixUnaryExpressionSyntax;
+
     private static bool HasHighPrecedenceForAssertionParentheses(ExpressionSyntax expression) => expression is
         IdentifierExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or LiteralExpressionSyntax or
         PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax or NewExpressionSyntax or
         ParenthesizedExpressionSyntax or ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax or
         PrefixUnaryExpressionSyntax or TemplateExpressionSyntax;
+
+    // Provenance: pinned typescript-go internal/ast/precedence.go and
+    // internal/transformers/tstransforms/typeeraser.go: erasing an assertion turns
+    // its outer parentheses into partially emitted expressions; the printer then
+    // keeps parentheses only when the underlying expression is below member
+    // precedence (or is an optional chain/new without an argument list).
+    private bool HasMemberPrecedenceForAssertionParentheses(ExpressionSyntax expression) => expression switch
+    {
+        IdentifierExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or LiteralExpressionSyntax or
+        RegularExpressionLiteralSyntax or ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax or
+        FunctionExpressionSyntax or ClassExpressionSyntax or TemplateExpressionSyntax or OmittedExpressionSyntax or
+        ParenthesizedExpressionSyntax or JsxElementSyntax or JsxSelfClosingElementSyntax or JsxFragmentSyntax or
+        JsxExpressionSyntax or
+        PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax =>
+            expression is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax) ||
+            !IsOptionalChainParticipant(expression),
+        NewExpressionSyntax newExpression =>
+            newExpression.Span.End > newExpression.Expression.Span.End &&
+            newExpression.Source.Bytes[newExpression.Span.End - 1] == (byte)')',
+        TaggedTemplateExpressionSyntax or MetaPropertySyntax or InstantiationExpressionSyntax => true,
+        _ => false,
+    };
 
     private void WriteExpression(
         ExpressionSyntax expression,
@@ -4009,6 +4152,9 @@ public sealed partial class JavaScriptEmitter
             expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.QuestionQuestionToken } &&
             legacy2020Plan is not null &&
             Legacy2020PlanStartsWithAssignment(legacy2020Plan);
+        var suppressLoweredLogicalAssignmentEndMapping =
+            expression is AssignmentExpressionSyntax loweredAssignment &&
+            ShouldLowerLogicalAssignment(loweredAssignment);
         if (!suppressLegacyStartMapping && _sourceMap is not null)
         {
             EnterNode(expression);
@@ -4082,7 +4228,10 @@ public sealed partial class JavaScriptEmitter
 
                 if (!TryWriteCjsCallCalleeWithMappings(taggedTemplate.Tag))
                 {
-                    WriteExpressionForContext(taggedTemplate.Tag, parenthesizeLoweredConditional: true);
+                    WriteExpressionForContext(
+                        taggedTemplate.Tag,
+                        parenthesizeLoweredConditional: true,
+                        requireMemberPrecedenceForAssertion: true);
                 }
 
                 _writer.Write(' ');
@@ -4188,21 +4337,21 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                var assertionBase = parenthesized.Expression;
-                while (assertionBase is AsExpressionSyntax asAssertion)
-                {
-                    assertionBase = asAssertion.Expression;
-                }
+                var unwrappedAssertion = TryUnwrapAssertionExpression(
+                    parenthesized.Expression,
+                    out var assertionBase,
+                    out var innermostAsAssertion);
 
-                while (assertionBase is TypeAssertionExpressionSyntax angleAssertion)
-                {
-                    assertionBase = angleAssertion.Expression;
-                }
-
-                if (!ReferenceEquals(assertionBase, parenthesized.Expression) &&
-                    HasHighPrecedenceForAssertionParentheses(assertionBase))
+                if (unwrappedAssertion &&
+                    (HasMemberPrecedenceForAssertionParentheses(assertionBase) ||
+                     assertionBase is PrefixUnaryExpressionSyntax ||
+                     ExpressionEmitsLoweredConditional(assertionBase)))
                 {
                     WriteExpression(assertionBase, needsValue, parenthesizePrivateUpdateResult);
+                    EmitErasedAssertionComments(
+                        parenthesized.Source,
+                        SourceMapRanges.GetEnd(assertionBase),
+                        innermostAsAssertion);
                 }
                 else
                 {
@@ -4322,6 +4471,17 @@ public sealed partial class JavaScriptEmitter
                     HasLineBreakBetween(conditional.Source, SourceMapRanges.GetEnd(conditional.WhenTrue), colonPos);
                 var lineBreakAfterColon = colonPos >= 0 &&
                     HasLineBreakBetween(conditional.Source, colonPos + 1, conditional.WhenFalse.Span.Start);
+                if (questionPos > conditionEnd)
+                {
+                    EmitCommentsInRange(
+                        conditional.Source,
+                        conditionEnd,
+                        questionPos,
+                        pendingBlockSpace: false,
+                        spaceBeforeInlineComment: true,
+                        preserveTrailingBlockCommentLineBreak: false);
+                }
+
                 if (lineBreakBeforeQuestion)
                 {
                     _writer.WriteLine();
@@ -4352,7 +4512,7 @@ public sealed partial class JavaScriptEmitter
                     EmitCommentsInRange(conditional.Source, questionPos + 1, conditional.WhenTrue.Span.Start);
                 if (lineBreakAfterQuestion)
                 {
-                    if (!_writer.IsAtStartOfLine)
+                    if (!wroteQuestionComments && !_writer.IsAtStartOfLine)
                     {
                         _writer.WriteLine();
                     }
@@ -4364,6 +4524,18 @@ public sealed partial class JavaScriptEmitter
 
                 WriteExpression(conditional.WhenTrue);
                 WriteTrailingLineComment(conditional.WhenTrue);
+                var whenTrueEnd = SourceMapRanges.GetEnd(conditional.WhenTrue);
+                if (colonPos > whenTrueEnd)
+                {
+                    EmitCommentsInRange(
+                        conditional.Source,
+                        whenTrueEnd,
+                        colonPos,
+                        pendingBlockSpace: false,
+                        spaceBeforeInlineComment: true,
+                        preserveTrailingBlockCommentLineBreak: false);
+                }
+
                 if (lineBreakAfterQuestion)
                 {
                     _writer.Unindent();
@@ -4404,7 +4576,7 @@ public sealed partial class JavaScriptEmitter
                     EmitCommentsInRange(conditional.Source, colonPos + 1, conditional.WhenFalse.Span.Start);
                 if (lineBreakAfterColon)
                 {
-                    if (!_writer.IsAtStartOfLine)
+                    if (!wroteColonComments && !_writer.IsAtStartOfLine)
                     {
                         _writer.WriteLine();
                     }
@@ -4449,7 +4621,10 @@ public sealed partial class JavaScriptEmitter
 
                 if (!TryWriteCjsCallCalleeWithMappings(call.Expression))
                 {
-                    WriteExpressionForContext(call.Expression, parenthesizeLoweredConditional: true);
+                    WriteExpressionForContext(
+                        call.Expression,
+                        parenthesizeLoweredConditional: true,
+                        requireMemberPrecedenceForAssertion: true);
                 }
 
                 WriteCallOpening(call);
@@ -4474,7 +4649,10 @@ public sealed partial class JavaScriptEmitter
 
                 if (!TryWritePrivateFieldAccess(access))
                 {
-                    WriteExpressionForContext(access.Expression, parenthesizeLoweredConditional: true);
+                    WriteExpressionForContext(
+                        access.Expression,
+                        parenthesizeLoweredConditional: true,
+                        requireMemberPrecedenceForAssertion: true);
                     WritePropertyAccessTail(access);
                 }
 
@@ -4485,14 +4663,20 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                WriteExpressionForContext(element.Expression, parenthesizeLoweredConditional: true);
+                WriteExpressionForContext(
+                    element.Expression,
+                    parenthesizeLoweredConditional: true,
+                    requireMemberPrecedenceForAssertion: true);
                 WriteElementAccessOpening(element);
                 WriteExpression(element.ArgumentExpression);
                 _writer.Write(']');
                 break;
             case NewExpressionSyntax newExpression:
                 _writer.Write("new ");
-                WriteExpressionForContext(newExpression.Expression, parenthesizeLoweredConditional: true);
+                WriteExpressionForContext(
+                    newExpression.Expression,
+                    parenthesizeLoweredConditional: true,
+                    requireMemberPrecedenceForAssertion: true);
                 _writer.Write('(');
                 WriteExpressionList(newExpression.Arguments, newExpression);
                 _writer.Write(')');
@@ -4596,17 +4780,6 @@ public sealed partial class JavaScriptEmitter
                         arrow.Source,
                         arrowTokenPosition + 2,
                         arrowBodyExpression.Span.Start);
-                    if (leadingBodyComments.Count > 0)
-                    {
-                        _writer.WriteLine();
-                        foreach (var comment in leadingBodyComments)
-                        {
-                            if (WriteSourceComment(arrow.Source, comment))
-                            {
-                                _writer.WriteLine();
-                            }
-                        }
-                    }
                 }
 
                 PushCjsShadowScope(arrow.Parameters);
@@ -4638,6 +4811,18 @@ public sealed partial class JavaScriptEmitter
                         var hasObjectRestHoistedTemps = objectRestHoistedTemps is { Count: > 0 };
                         if (hasObjectRestPrologues || hasObjectRestHoistedTemps)
                         {
+                            if (leadingBodyComments.Count > 0)
+                            {
+                                _writer.WriteLine();
+                                foreach (var comment in leadingBodyComments)
+                                {
+                                    if (WriteSourceComment(arrow.Source, comment))
+                                    {
+                                        _writer.WriteLine();
+                                    }
+                                }
+                            }
+
                             _writer.WriteLine("{");
                             _writer.Indent();
                             ObjectRestTempScope? arrowScope = null;
@@ -4689,30 +4874,98 @@ public sealed partial class JavaScriptEmitter
                                     ? arrowExpression.Span.End - 1
                                     : arrowExpression.Span.Start;
                                 var endLine = arrowExpression.Source.GetLinePosition(Math.Max(0, endOffset)).Line;
-                                var compact = startLine == endLine && leadingBodyComments.Count == 0;
+                                var commentsStartOnNewLine = arrowTokenPosition >= 0 &&
+                                    leadingBodyComments.Count > 0 &&
+                                    HasLineBreakBetween(
+                                        arrow.Source,
+                                        arrowTokenPosition + 2,
+                                        leadingBodyComments[0].Start);
+                                var lineOnlyCommentsOnNewLine = leadingBodyComments.Count > 0 &&
+                                    commentsStartOnNewLine &&
+                                    leadingBodyComments.All(static comment => comment.IsLine);
+                                var inlineBlockComments = leadingBodyComments.Count > 0 &&
+                                    !commentsStartOnNewLine &&
+                                    leadingBodyComments.All(static comment => !comment.IsLine);
+                                if (inlineBlockComments && arrowTokenPosition >= 0)
+                                {
+                                    EmitCommentsInRange(
+                                        arrow.Source,
+                                        arrowTokenPosition + 2,
+                                        arrowExpression.Span.Start,
+                                        pendingBlockSpace: true,
+                                        spaceBeforeInlineComment: false,
+                                        preserveTrailingBlockCommentLineBreak: false);
+                                }
+
+                                var compact = startLine == endLine &&
+                                    (leadingBodyComments.Count == 0 || lineOnlyCommentsOnNewLine || inlineBlockComments);
+                                var suppressLegacyBoundaryMaps = SuppressLegacyArrowBodyBoundaryMaps(arrowExpression);
                                 if (compact)
                                 {
                                     _writer.Write("{ ");
                                     EmitScopeTempDeclarations(arrow, singleLine: true);
                                     EmitHoistedParameterPrologues(arrow, singleLine: true);
-                                    MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
+                                    if (lineOnlyCommentsOnNewLine)
+                                    {
+                                        // Mirrors internal/printer/printer.go single-line function body
+                                        // list: the leading comments of the return expression follow the
+                                        // hoisted temps and precede the return statement.
+                                        _writer.WriteLine();
+                                        foreach (var comment in leadingBodyComments)
+                                        {
+                                            if (WriteSourceComment(arrow.Source, comment))
+                                            {
+                                                _writer.WriteLine();
+                                            }
+                                        }
+                                    }
+
+                                    if (!suppressLegacyBoundaryMaps)
+                                    {
+                                        MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
+                                    }
+
                                     _writer.Write("return ");
                                     WriteArrowExpressionBody(arrowExpression);
-                                    var expressionEnd = SourceMapRanges.GetEnd(arrowExpression);
-                                    _writer.Write(';');
-                                    MapSourcePosition(expressionEnd);
-                                    _writer.Write(' ');
-                                    MapSourcePosition(expressionEnd);
-                                    _writer.Write('}');
-                                    MapSourcePosition(expressionEnd + 1);
+                                    if (suppressLegacyBoundaryMaps)
+                                    {
+                                        _writer.Write("; }");
+                                    }
+                                    else
+                                    {
+                                        var expressionEnd = SourceMapRanges.GetEnd(arrowExpression);
+                                        _writer.Write(';');
+                                        MapSourcePosition(expressionEnd);
+                                        _writer.Write(' ');
+                                        var blockClosePosition = SourceMapRanges.SkipTrivia(arrow.Source, expressionEnd);
+                                        MapSourcePosition(blockClosePosition);
+                                        _writer.Write('}');
+                                        MapSourcePositionAllowPastEnd(blockClosePosition + 1);
+                                    }
                                 }
                                 else
                                 {
+                                    if (leadingBodyComments.Count > 0 && !inlineBlockComments)
+                                    {
+                                        _writer.WriteLine();
+                                        foreach (var comment in leadingBodyComments)
+                                        {
+                                            if (WriteSourceComment(arrow.Source, comment))
+                                            {
+                                                _writer.WriteLine();
+                                            }
+                                        }
+                                    }
+
                                     _writer.WriteLine("{");
                                     _writer.Indent();
                                     EmitScopeTempDeclarations(arrow);
                                     EmitHoistedParameterPrologues(arrow);
-                                    MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
+                                    if (!suppressLegacyBoundaryMaps)
+                                    {
+                                        MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
+                                    }
+
                                     _writer.Write("return ");
                                     WriteArrowExpressionBody(arrowExpression);
                                     _writer.WriteLine(";");
@@ -4736,6 +4989,16 @@ public sealed partial class JavaScriptEmitter
 
                             try
                             {
+                                if (arrowTokenPosition >= 0)
+                                {
+                                    EmitCommentsInRange(
+                                        arrow.Source,
+                                        arrowTokenPosition + 2,
+                                        arrowExpression.Span.Start,
+                                        pendingBlockSpace: true,
+                                        spaceBeforeInlineComment: false);
+                                }
+
                                 WriteArrowExpressionBody(arrowExpression);
                             }
                             finally
@@ -4756,12 +5019,36 @@ public sealed partial class JavaScriptEmitter
                 break;
             case AsExpressionSyntax assertion:
                 WriteExpression(assertion.Expression, needsValue);
+                EmitErasedAssertionComments(
+                    assertion.Source,
+                    SourceMapRanges.GetEnd(assertion.Expression),
+                    assertion);
                 break;
             case TypeAssertionExpressionSyntax typeAssertion:
                 WriteExpression(typeAssertion.Expression, needsValue);
                 break;
             case NonNullExpressionSyntax nonNull:
                 WriteExpression(nonNull.Expression, needsValue);
+                if (_sourceMayHaveComments)
+                {
+                    var expressionEnd = SourceMapRanges.GetEnd(nonNull.Expression);
+                    var bangPosition = FindFirstByteOutsideComments(
+                        nonNull.Source,
+                        expressionEnd,
+                        nonNull.Span.End,
+                        (byte)'!');
+                    if (bangPosition > expressionEnd)
+                    {
+                        EmitCommentsInRange(
+                            nonNull.Source,
+                            expressionEnd,
+                            bangPosition,
+                            pendingBlockSpace: false,
+                            spaceBeforeInlineComment: true,
+                            preserveTrailingBlockCommentLineBreak: false);
+                    }
+                }
+
                 break;
             case InstantiationExpressionSyntax instantiation:
                 if (IsTargetAtLeast(2020) && IsOptionalChainParticipant(instantiation.Expression))
@@ -4772,7 +5059,10 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    WriteExpressionForContext(instantiation.Expression, parenthesizeLoweredConditional: true);
+                    WriteExpressionForContext(
+                        instantiation.Expression,
+                        parenthesizeLoweredConditional: true,
+                        requireMemberPrecedenceForAssertion: true);
                 }
 
                 break;
@@ -4844,7 +5134,7 @@ public sealed partial class JavaScriptEmitter
                 break;
         }
 
-        if (_sourceMap is not null)
+        if (_sourceMap is not null && !suppressLoweredLogicalAssignmentEndMapping)
         {
             ExitNode(expression);
         }
@@ -5050,14 +5340,7 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 var property = (PropertyAssignmentSyntax)properties[i];
-                if (property.Name is ComputedPropertyNameSyntax)
-                {
-                    WritePropertyName(property.Name);
-                }
-                else
-                {
-                    WriteIdentifier(property.Name);
-                }
+                WriteObjectLiteralPropertyName(property.Name);
 
                 _writer.Write(": ");
                 WriteExpression(property.Initializer);
@@ -5102,7 +5385,7 @@ public sealed partial class JavaScriptEmitter
                     }
                     else
                     {
-                        WriteIdentifier(shorthand.Name);
+                        WriteClassReferenceIdentifier(shorthand.Name);
                         if (shorthand.Initializer is not null)
                         {
                             _writer.Write(" = ");
@@ -5255,7 +5538,7 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    WriteIdentifier(shorthand.Name);
+                    WriteClassReferenceIdentifier(shorthand.Name);
                 }
 
                 if (shorthand.Initializer is not null)
@@ -5277,19 +5560,19 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 WritePropertyName(method.Name);
-                WriteObjectMethodBody(method.Parameters, method.Body);
+                WriteObjectMethodBody(method.Parameters, method.Body, method);
                 break;
             case GetAccessorDeclarationSyntax getter:
                 WriteMemberModifiers(getter, getter.Modifiers);
                 _writer.Write("get ");
                 WritePropertyName(getter.Name);
-                WriteObjectMethodBody(getter.Parameters, getter.Body);
+                WriteObjectMethodBody(getter.Parameters, getter.Body, getter);
                 break;
             case SetAccessorDeclarationSyntax setter:
                 WriteMemberModifiers(setter, setter.Modifiers);
                 _writer.Write("set ");
                 WritePropertyName(setter.Name);
-                WriteObjectMethodBody(setter.Parameters, setter.Body);
+                WriteObjectMethodBody(setter.Parameters, setter.Body, setter);
                 break;
             case SpreadAssignmentSyntax spread:
                 EnterNode(spread);
@@ -5381,7 +5664,7 @@ public sealed partial class JavaScriptEmitter
                     }
                     else
                     {
-                        WriteIdentifier(shorthand.Name);
+                        WriteClassReferenceIdentifier(shorthand.Name);
                         if (shorthand.Initializer is not null)
                         {
                             _writer.Write(" = ");
@@ -5466,7 +5749,7 @@ public sealed partial class JavaScriptEmitter
                     WriteObjectLiteralPropertyAssignment(assignment);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    WriteIdentifier(shorthand.Name);
+                    WriteClassReferenceIdentifier(shorthand.Name);
                     if (shorthand.Initializer is not null)
                     {
                         _writer.Write(" = ");
@@ -5490,19 +5773,19 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     WritePropertyName(method.Name);
-                    WriteObjectMethodBody(method.Parameters, method.Body);
+                    WriteObjectMethodBody(method.Parameters, method.Body, method);
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     WriteMemberModifiers(getter, getter.Modifiers);
                     _writer.Write("get ");
                     WritePropertyName(getter.Name);
-                    WriteObjectMethodBody(getter.Parameters, getter.Body);
+                    WriteObjectMethodBody(getter.Parameters, getter.Body, getter);
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     WriteMemberModifiers(setter, setter.Modifiers);
                     _writer.Write("set ");
                     WritePropertyName(setter.Name);
-                    WriteObjectMethodBody(setter.Parameters, setter.Body);
+                    WriteObjectMethodBody(setter.Parameters, setter.Body, setter);
                     break;
             }
 
@@ -5525,9 +5808,12 @@ public sealed partial class JavaScriptEmitter
         _writer.Write('}');
     }
 
-    private void WriteObjectMethodBody(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax? body)
+    private void WriteObjectMethodBody(
+        IReadOnlyList<ParameterSyntax> parameters,
+        BlockSyntax? body,
+        SyntaxNode? owner = null)
     {
-        WriteParameterListPreservingDecorators(parameters);
+        WriteParameterListPreservingDecorators(parameters, owner);
         _writer.Write(' ');
         PushCjsShadowScope(parameters);
         if (body is not null)
@@ -5553,6 +5839,7 @@ public sealed partial class JavaScriptEmitter
                 interpolationStart,
                 span.Expression.Span.Start,
                 pendingBlockSpace: false);
+            MapSourcePosition(SourceMapRanges.GetStart(span));
             WriteExpression(span.Expression);
             EmitCommentsInRange(
                 template.Source,
@@ -5594,7 +5881,10 @@ public sealed partial class JavaScriptEmitter
             break;
         }
 
-        WriteExpressionForContext(nodes[^1].Expression, parenthesizeLoweredConditional: true);
+        WriteExpressionForContext(
+            nodes[^1].Expression,
+            parenthesizeLoweredConditional: true,
+            requireMemberPrecedenceForAssertion: true);
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             var node = nodes[i];
@@ -5643,7 +5933,10 @@ public sealed partial class JavaScriptEmitter
             break;
         }
 
-        WriteExpressionForContext(nodes[^1].Expression, parenthesizeLoweredConditional: true);
+        WriteExpressionForContext(
+            nodes[^1].Expression,
+            parenthesizeLoweredConditional: true,
+            requireMemberPrecedenceForAssertion: true);
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             WritePropertyAccessTail(nodes[i]);
@@ -5996,6 +6289,17 @@ public sealed partial class JavaScriptEmitter
             }
             else
             {
+                if (operatorPosition > binary.Left.Span.End)
+                {
+                    EmitCommentsInRange(
+                        binary.Source,
+                        SourceMapRanges.GetEnd(binary.Left),
+                        operatorPosition,
+                        pendingBlockSpace: false,
+                        spaceBeforeInlineComment: true,
+                        preserveTrailingBlockCommentLineBreak: false);
+                }
+
                 _writer.Write(' ');
                 _writer.Write(operatorText);
                 WriteBinaryRightOperand(
@@ -6007,9 +6311,37 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        var flatOperatorText = binary.OperatorToken.GetText();
+        var flatOperatorPosition = SourceMapRanges.FindToken(
+            binary.Source,
+            binary.Left.Span.End,
+            binary.Right.Span.Start,
+            flatOperatorText);
+        if (flatOperatorPosition > SourceMapRanges.GetEnd(binary.Left))
+        {
+            EmitCommentsInRange(
+                binary.Source,
+                SourceMapRanges.GetEnd(binary.Left),
+                flatOperatorPosition,
+                pendingBlockSpace: false,
+                spaceBeforeInlineComment: true,
+                preserveTrailingBlockCommentLineBreak: false);
+        }
+
         _writer.Write(' ');
-        _writer.Write(binary.OperatorToken.GetText());
+        _writer.Write(flatOperatorText);
         _writer.Write(' ');
+        if (flatOperatorPosition >= 0)
+        {
+            EmitCommentsInRange(
+                binary.Source,
+                flatOperatorPosition + flatOperatorText.Length,
+                binary.Right.Span.Start,
+                pendingBlockSpace: true,
+                spaceBeforeInlineComment: false,
+                preserveTrailingBlockCommentLineBreak: false);
+        }
+
         WriteExpressionForContext(
             binary.Right,
             parenthesizeLoweredConditional: true,
@@ -6210,31 +6542,24 @@ public sealed partial class JavaScriptEmitter
 
             if (i + 1 < expressions.Count)
             {
-                _writer.Write(',');
-                var wroteComment = EmitCommentsInSiblingGap(
+                WriteDelimitedListGap(
                     source,
-                    expressions[i].Span.End,
+                    SourceMapRanges.GetEnd(expressions[i]),
                     expressions[i + 1].Span.Start);
-                if (!wroteComment && !_writer.IsAtStartOfLine)
-                {
-                    _writer.Write(' ');
-                }
             }
             else
             {
                 var closeParen = FindLastByteOutsideComments(
                     source,
-                    expressions[i].Span.End,
+                    SourceMapRanges.GetEnd(expressions[i]),
                     container.Span.End,
                     (byte)')');
                 if (closeParen >= 0)
                 {
-                    EmitCommentsInRange(
+                    EmitListTrailingComments(
                         source,
-                        expressions[i].Span.End,
-                        closeParen,
-                        pendingBlockSpace: false,
-                        preserveTrailingBlockCommentLineBreak: false);
+                        SourceMapRanges.GetEnd(expressions[i]),
+                        closeParen);
                 }
             }
         }
@@ -6851,6 +7176,27 @@ public sealed partial class JavaScriptEmitter
             linePosition.Character);
     }
 
+    // Mirrors internal/sourcemap/generator.go mapping of the token-end position after a
+    // synthesized closing brace: Go advances the skipped-trivia position by one even when
+    // that lands one byte past EOF (for example, the empty line after a trailing CRLF).
+    private void MapSourcePositionAllowPastEnd(int position)
+    {
+        if (_sourceMap is null || _sourceFile is null)
+        {
+            return;
+        }
+
+        var source = _sourceFile.Source;
+        var linePosition = source.GetLinePosition(Math.Min(position, source.Length));
+        var character = linePosition.Character + Math.Max(0, position - source.Length);
+        _sourceMap.AddMapping(
+            _writer.CurrentLine,
+            _writer.NextWriteColumn,
+            _sourceIndex,
+            linePosition.Line,
+            character);
+    }
+
     private void MapSourcePositionAt(int generatedLine, int generatedColumn, int position)
     {
         if (_sourceMap is null || _sourceFile is null)
@@ -6962,6 +7308,44 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void EmitCommentsBeforeTrailingSemicolon(SourceText source, int contentEnd, int statementEnd)
+    {
+        if (_options.RemoveComments || !_sourceMayHaveComments || statementEnd <= contentEnd)
+        {
+            return;
+        }
+
+        var semicolonPosition = FindFirstByteOutsideComments(
+            source,
+            contentEnd,
+            statementEnd,
+            (byte)';');
+        if (semicolonPosition < 0)
+        {
+            return;
+        }
+
+        var trailingCommentEnd = FindTrailingCommentEnd(source, contentEnd, semicolonPosition);
+        if (trailingCommentEnd <= contentEnd)
+        {
+            // A comment on a following line before an ASI-attached leading semicolon is
+            // not retained by the pinned printer; only same-line trailing comments keep
+            // their position ahead of the delayed semicolon.
+            return;
+        }
+
+        // Mirrors internal/printer/printer.go writeTrailingSemicolon ordering: comments
+        // between the final expression and a source semicolon are emitted before the
+        // delayed semicolon, retaining their original placement.
+        EmitCommentsInRange(
+            source,
+            contentEnd,
+            trailingCommentEnd,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: true,
+            preserveTrailingBlockCommentLineBreak: false);
+    }
+
     private void WriteTrailingLineComment(SyntaxNode statement, bool skipSemicolon = false)
     {
         if (_options.RemoveComments || !_sourceMayHaveComments)
@@ -6990,25 +7374,68 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        if (position + 1 >= bytes.Length || bytes[position] != '/' || bytes[position + 1] != '/')
+        var trailingComments = new List<(int Start, int End, string Text)>();
+        if (position + 1 < bytes.Length && bytes[position] == (byte)'/' && bytes[position + 1] == (byte)'/')
+        {
+            if (_emittedLeadingComments.Contains(position))
+            {
+                return;
+            }
+
+            var end = position + 2;
+            while (end < bytes.Length && bytes[end] is not (byte)'\r' and not (byte)'\n')
+            {
+                end++;
+            }
+
+            _emittedLeadingComments.Add(position);
+            trailingComments.Add((position, end, statement.Source.ToString(position, end - position)));
+        }
+        else if (position + 1 < bytes.Length && bytes[position] == (byte)'/' && bytes[position + 1] == (byte)'*')
+        {
+            // A trailing block comment on the same line is emitted after the generated
+            // semicolon, matching writeTrailingSemicolon followed by node trailing comments.
+            while (position + 1 < bytes.Length && bytes[position] == (byte)'/' && bytes[position + 1] == (byte)'*')
+            {
+                if (_emittedLeadingComments.Contains(position))
+                {
+                    break;
+                }
+
+                var end = position + 2;
+                var closed = false;
+                while (end + 1 < bytes.Length && bytes[end] is not (byte)'\r' and not (byte)'\n')
+                {
+                    if (bytes[end] == (byte)'*' && bytes[end + 1] == (byte)'/')
+                    {
+                        end += 2;
+                        closed = true;
+                        break;
+                    }
+
+                    end++;
+                }
+
+                if (!closed)
+                {
+                    break;
+                }
+
+                _emittedLeadingComments.Add(position);
+                trailingComments.Add((position, end, statement.Source.ToString(position, end - position)));
+                position = end;
+                while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
+                {
+                    position++;
+                }
+            }
+        }
+
+        if (trailingComments.Count == 0)
         {
             return;
         }
 
-        if (_emittedLeadingComments.Contains(position))
-        {
-            return;
-        }
-
-        _emittedLeadingComments.Add(position);
-
-        var end = position + 2;
-        while (end < bytes.Length && bytes[end] is not (byte)'\r' and not (byte)'\n')
-        {
-            end++;
-        }
-
-        var comment = statement.Source.ToString(position, end - position);
         if (_sourceMap is not null && _sourceFile is not null)
         {
             var generated = _writer.ToString();
@@ -7027,12 +7454,23 @@ public sealed partial class JavaScriptEmitter
                 previousLineLength = _writer.NextWriteColumn;
             }
 
-            var commentStartColumn = previousLineLength + 1;
-            MapDeferredSourcePosition(generatedLine, commentStartColumn, position);
-            MapDeferredSourcePosition(generatedLine, commentStartColumn + comment.Length, end);
+            var columnOffset = 1;
+            foreach (var (start, end, text) in trailingComments)
+            {
+                var commentStartColumn = previousLineLength + columnOffset;
+                MapDeferredSourcePosition(generatedLine, commentStartColumn, start);
+                MapDeferredSourcePosition(generatedLine, commentStartColumn + text.Length, end);
+                columnOffset += text.Length + 1;
+            }
         }
 
-        _writer.AppendBeforeTrailingNewLine(" " + comment);
+        var suffix = new StringBuilder();
+        foreach (var (_, _, text) in trailingComments)
+        {
+            suffix.Append(' ').Append(text);
+        }
+
+        _writer.AppendBeforeTrailingNewLine(suffix.ToString());
     }
 
     private void WriteLeadingLineComments(SyntaxNode node, bool referenceDirectivesOnly = false)

@@ -35,6 +35,7 @@ public sealed class Parser
     private readonly bool _isNoCheck;
     private readonly bool _experimentalDecorators;
     private List<ImportTypeSyntax>? _importTypes;
+    private List<TextSpan>? _regularExpressionSpans;
     private static readonly ConditionalWeakTable<StatementSyntax, CombinedDeclareAsyncModifierSpans>
         CombinedDeclareAsyncModifierSpansByStatement = new();
 
@@ -147,6 +148,7 @@ public sealed class Parser
 
                 var startPosition = _current.Start;
                 var importTypeCountBeforeStatement = _importTypes?.Count ?? 0;
+                var regularExpressionCountBeforeStatement = _regularExpressionSpans?.Count ?? 0;
                 StatementSyntax statement;
                 try
                 {
@@ -155,6 +157,7 @@ public sealed class Parser
                 catch (InsufficientExecutionStackException)
                 {
                     TrimImportTypes(importTypeCountBeforeStatement);
+                    TrimRegularExpressionSpans(regularExpressionCountBeforeStatement);
                     _diagnostics.ReportError(
                         _source,
                         _current.Span,
@@ -190,6 +193,13 @@ public sealed class Parser
             importTypes = parsedImportTypes.ToArray();
         }
 
+        IReadOnlyList<TextSpan> regularExpressionSpans = [];
+        if (_regularExpressionSpans is { Count: > 0 } parsedRegularExpressionSpans)
+        {
+            parsedRegularExpressionSpans.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+            regularExpressionSpans = parsedRegularExpressionSpans.ToArray();
+        }
+
         return new SourceFileSyntax(
             _source,
             statements,
@@ -199,6 +209,7 @@ public sealed class Parser
             _isNoCheck)
         {
             ImportTypes = importTypes,
+            RegularExpressionSpans = regularExpressionSpans,
         };
     }
 
@@ -6898,6 +6909,10 @@ public sealed class Parser
             if (ReScanSlashToken() == SyntaxKind.RegularExpressionLiteral)
             {
                 var token = ConsumeToken();
+                // Mirrors pinned typescript-go internal/parser/parser.go parsePrimaryExpression:
+                // only a slash accepted here by reScanSlashToken is a regex literal. Expose
+                // those parser-confirmed spans to comment emission.
+                (_regularExpressionSpans ??= new List<TextSpan>(4)).Add(token.Span);
                 return new RegularExpressionLiteralSyntax(_source, token.Span);
             }
         }
@@ -8947,7 +8962,12 @@ public sealed class Parser
     {
         _diagnostics.BeginSpeculative();
         commentState = _scanner.CaptureCommentState();
-        return new(_scanner.CaptureLeanState(), _current, _lastEnd, _importTypes?.Count ?? 0);
+        return new(
+            _scanner.CaptureLeanState(),
+            _current,
+            _lastEnd,
+            _importTypes?.Count ?? 0,
+            _regularExpressionSpans?.Count ?? 0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8965,6 +8985,7 @@ public sealed class Parser
         _current = state.Current;
         _lastEnd = state.LastEnd;
         TrimImportTypes(state.ImportTypeCount);
+        TrimRegularExpressionSpans(state.RegularExpressionCount);
         _diagnostics.EndSpeculative();
     }
 
@@ -8973,6 +8994,14 @@ public sealed class Parser
         if (_importTypes is { } importTypes && importTypes.Count > count)
         {
             importTypes.RemoveRange(count, importTypes.Count - count);
+        }
+    }
+
+    private void TrimRegularExpressionSpans(int count)
+    {
+        if (_regularExpressionSpans is { } regularExpressionSpans && regularExpressionSpans.Count > count)
+        {
+            regularExpressionSpans.RemoveRange(count, regularExpressionSpans.Count - count);
         }
     }
 
@@ -9047,7 +9076,12 @@ public sealed class Parser
         _ => -1,
     };
 
-    private readonly record struct ParserState(ScannerLeanState ScannerState, Token Current, int LastEnd, int ImportTypeCount);
+    private readonly record struct ParserState(
+        ScannerLeanState ScannerState,
+        Token Current,
+        int LastEnd,
+        int ImportTypeCount,
+        int RegularExpressionCount);
 
     private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
 

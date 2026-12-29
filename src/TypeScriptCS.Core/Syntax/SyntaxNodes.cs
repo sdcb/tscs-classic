@@ -343,6 +343,9 @@ public sealed class SourceFileSyntax(
     public IReadOnlyList<CommentDirective> CommentDirectives { get; } = commentDirectives ?? [];
     public bool IsNoCheck { get; } = isNoCheck;
     internal IReadOnlyList<ImportTypeSyntax> ImportTypes { get; init; } = [];
+    // Parser-confirmed spans used by comment emission to skip regex contents without
+    // re-deriving parser context from raw bytes.
+    internal IReadOnlyList<TextSpan> RegularExpressionSpans { get; init; } = [];
 }
 
 public sealed class TypeParameterSyntax(

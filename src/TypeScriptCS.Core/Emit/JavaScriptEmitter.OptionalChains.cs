@@ -1,3 +1,4 @@
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -28,7 +29,8 @@ public sealed partial class JavaScriptEmitter
     private sealed record ConditionalLegacy2020Ir(
         Legacy2020Ir Condition,
         Legacy2020Ir WhenTrue,
-        Legacy2020Ir WhenFalse) : Legacy2020Ir
+        Legacy2020Ir WhenFalse,
+        int SourceStart = -1) : Legacy2020Ir
     {
         public override bool ProducesConditional => true;
     }
@@ -632,9 +634,23 @@ public sealed partial class JavaScriptEmitter
         ExpressionSyntax expression,
         bool parenthesizeLoweredConditional,
         bool needsValue = true,
-        bool parenthesizePrivateUpdateResult = true)
+        bool parenthesizePrivateUpdateResult = true,
+        bool requireMemberPrecedenceForAssertion = false)
     {
         if (parenthesizeLoweredConditional && ExpressionEmitsLoweredConditional(expression))
+        {
+            _writer.Write('(');
+            WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult);
+            _writer.Write(')');
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/printer/printer.go
+        // emitExpression(parenthesized-expression) prints a type-erased prefix unary
+        // expression without parentheses in value position, but reprovides them when
+        // the surrounding receiver/callee requires member precedence.
+        if (requireMemberPrecedenceForAssertion &&
+            ParenthesizedAssertionUnwrapsToPrefixUnary(expression))
         {
             _writer.Write('(');
             WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult);
@@ -667,6 +683,11 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case ConditionalLegacy2020Ir conditional:
+                if (conditional.SourceStart >= 0)
+                {
+                    MapSourcePosition(conditional.SourceStart);
+                }
+
                 WriteLegacy2020Ir(conditional.Condition);
                 _writer.Write(" ? ");
                 WriteLegacy2020Ir(conditional.WhenTrue);
@@ -726,6 +747,15 @@ public sealed partial class JavaScriptEmitter
     private static bool Legacy2020PlanStartsWithAssignment(Legacy2020Ir expression) =>
         expression is ConditionalLegacy2020Ir conditional &&
         Legacy2020ConditionStartsWithAssignment(conditional.Condition);
+
+    // Pinned internal/transformers/estransforms/nullishcoalescing.go returns a synthesized
+    // conditional without copying the binary's Loc. When that node is an arrow's concise body,
+    // EmitContext.ConvertToFunctionBlock therefore gives the synthetic return/block no source-map
+    // boundary; retain the explicit arrow boundaries only when the transformed body still has its
+    // original location.
+    private bool SuppressLegacyArrowBodyBoundaryMaps(ExpressionSyntax expression) =>
+        expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.QuestionQuestionToken } &&
+        _legacy2020ExpressionPlansStorage?.ContainsKey(expression) == true;
 
     private static bool Legacy2020ConditionStartsWithAssignment(Legacy2020Ir expression) =>
         expression switch
@@ -1663,9 +1693,10 @@ public sealed partial class JavaScriptEmitter
         }
 
         var condition = MakeNotNullCondition(leftExpression, capturedLeft, invert: true);
+        var sourceStart = SourceMapRanges.GetStart(node);
         var target = isDelete
-            ? new ConditionalLegacy2020Ir(condition, new TokenLegacy2020Ir("true"), new DeleteLegacy2020Ir(rightExpression))
-            : new ConditionalLegacy2020Ir(condition, new TokenLegacy2020Ir("void 0"), rightExpression);
+            ? new ConditionalLegacy2020Ir(condition, new TokenLegacy2020Ir("true"), new DeleteLegacy2020Ir(rightExpression), sourceStart)
+            : new ConditionalLegacy2020Ir(condition, new TokenLegacy2020Ir("void 0"), rightExpression, sourceStart);
         return new PlannedLegacy2020Value(target, thisArg);
     }
 

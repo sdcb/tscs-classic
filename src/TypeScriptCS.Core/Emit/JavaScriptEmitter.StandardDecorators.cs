@@ -737,7 +737,7 @@ public sealed partial class JavaScriptEmitter
                 if (breakStatement.Label is not null)
                 {
                     _writer.Write(' ');
-                    WriteIdentifier(breakStatement.Label);
+                    WriteClassReferenceIdentifier(breakStatement.Label);
                 }
 
                 _writer.Write(';');
@@ -747,7 +747,7 @@ public sealed partial class JavaScriptEmitter
                 if (continueStatement.Label is not null)
                 {
                     _writer.Write(' ');
-                    WriteIdentifier(continueStatement.Label);
+                    WriteClassReferenceIdentifier(continueStatement.Label);
                 }
 
                 _writer.Write(';');

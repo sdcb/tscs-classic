@@ -1024,7 +1024,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write("= ");
                 if (equalsPosition >= 0 && declaration.Initializer.Span.Start > equalsPosition + 1)
                 {
-                    var hasPostEqualsComment = false;
+                    SourceComment? firstPostEqualsComment = null;
                     foreach (var comment in ScanCommentsInRange(
                                  declaration.Source,
                                  equalsPosition + 1,
@@ -1032,20 +1032,41 @@ public sealed partial class JavaScriptEmitter
                     {
                         if (!_emittedLeadingComments.Contains(comment.Start))
                         {
-                            hasPostEqualsComment = true;
+                            firstPostEqualsComment = comment;
                             break;
                         }
                     }
 
-                    if (hasPostEqualsComment)
+                    if (firstPostEqualsComment is { } firstComment)
                     {
+                        var inlineLineComment = firstComment.IsLine &&
+                            !HasLineBreakBetween(declaration.Source, equalsPosition + 1, firstComment.Start);
+                        var preserveBlockCommentLineBreak = false;
+                        if (!firstComment.IsLine)
+                        {
+                            var commentText = declaration.Source.ToString(
+                                firstComment.Start,
+                                firstComment.End - firstComment.Start);
+                            preserveBlockCommentLineBreak =
+                                commentText.Contains("@__PURE__", StringComparison.Ordinal) ||
+                                commentText.Contains("#__PURE__", StringComparison.Ordinal);
+                        }
+
                         EmitCommentsInRange(
                             declaration.Source,
                             equalsPosition + 1,
                             declaration.Initializer.Span.Start,
                             pendingBlockSpace: false,
-                            spaceBeforeInlineComment: false);
-                        if (!_writer.IsAtStartOfLine)
+                            spaceBeforeInlineComment: false,
+                            preserveTrailingBlockCommentLineBreak: preserveBlockCommentLineBreak);
+                        if (inlineLineComment && _writer.IsAtStartOfLine)
+                        {
+                            // The pinned printer emits the post-equals block inline and retains
+                            // a leading space when an inline line comment forces the initializer
+                            // onto the next line.
+                            _writer.Write(' ');
+                        }
+                        else if (!_writer.IsAtStartOfLine)
                         {
                             _writer.Write(' ');
                         }
@@ -1199,7 +1220,7 @@ public sealed partial class JavaScriptEmitter
 
         if (element.PropertyName is not null)
         {
-            EmitBindingName(element.PropertyName);
+            WriteBindingPropertyName(element.PropertyName);
             _writer.Write(": ");
         }
 

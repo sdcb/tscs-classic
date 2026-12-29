@@ -1153,7 +1153,7 @@ public sealed partial class JavaScriptEmitter
                     WriteExpression(assignment.Initializer);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    WriteIdentifier(shorthand.Name);
+                    WriteClassReferenceIdentifier(shorthand.Name);
                     if (shorthand.Initializer is not null)
                     {
                         _writer.Write(" = ");
@@ -1352,7 +1352,7 @@ public sealed partial class JavaScriptEmitter
                     var propertyName = element.PropertyName ?? element.Name;
                     if (element.PropertyName is null && element.Name is IdentifierNameSyntax)
                     {
-                        EmitBindingName(propertyName);
+                        WriteBindingPropertyName(propertyName);
                         _writer.Write(": ");
                         WriteObjectRestCjsExportBindingName(element.Name);
                     }
@@ -1360,7 +1360,7 @@ public sealed partial class JavaScriptEmitter
                     {
                         if (element.PropertyName is not null)
                         {
-                            EmitBindingName(element.PropertyName);
+                            WriteBindingPropertyName(element.PropertyName);
                             _writer.Write(": ");
                         }
 
@@ -1439,7 +1439,7 @@ public sealed partial class JavaScriptEmitter
             var propertyName = element.PropertyName ?? element.Name;
             if (element.PropertyName is null && element.Name is IdentifierNameSyntax)
             {
-                EmitBindingName(propertyName);
+                WriteBindingPropertyName(propertyName);
                 _writer.Write(": ");
                 WriteObjectRestCjsExportBindingName(element.Name);
             }
@@ -1447,7 +1447,7 @@ public sealed partial class JavaScriptEmitter
             {
                 if (element.PropertyName is not null)
                 {
-                    EmitBindingName(element.PropertyName);
+                    WriteBindingPropertyName(element.PropertyName);
                     _writer.Write(": ");
                 }
 

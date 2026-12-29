@@ -126,11 +126,7 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryWriteLoweredLogicalAssignment(AssignmentExpressionSyntax assignment)
     {
-        if (IsTargetAtLeast(2021) ||
-            assignment.OperatorToken is not (
-                SyntaxKind.AmpersandAmpersandEqualsToken or
-                SyntaxKind.BarBarEqualsToken or
-                SyntaxKind.QuestionQuestionEqualsToken))
+        if (!ShouldLowerLogicalAssignment(assignment))
         {
             return false;
         }
@@ -138,6 +134,13 @@ public sealed partial class JavaScriptEmitter
         WriteLoweredLogicalAssignment(assignment);
         return true;
     }
+
+    private bool ShouldLowerLogicalAssignment(AssignmentExpressionSyntax assignment) =>
+        !IsTargetAtLeast(2021) &&
+        assignment.OperatorToken is
+            SyntaxKind.AmpersandAmpersandEqualsToken or
+            SyntaxKind.BarBarEqualsToken or
+            SyntaxKind.QuestionQuestionEqualsToken;
 
     private void WriteLoweredLogicalAssignment(AssignmentExpressionSyntax assignment)
     {

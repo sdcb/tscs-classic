@@ -435,19 +435,21 @@ public sealed partial class JavaScriptEmitter
             {
                 if (i > 0)
                 {
-                    _writer.Write(',');
                     if (emittedParameters[i].HasDecorators)
                     {
+                        _writer.Write(',');
                         _writer.WriteLine();
+                    }
+                    else if (source is not null)
+                    {
+                        WriteDelimitedListGap(
+                            source,
+                            SourceMapRanges.GetEnd(emittedParameters[i - 1]),
+                            emittedParameters[i].Span.Start);
                     }
                     else
                     {
-                        var wroteComment = source is not null &&
-                            EmitCommentsInSiblingGap(source, emittedParameters[i - 1].Span.End, emittedParameters[i].Span.Start);
-                        if (!wroteComment && !_writer.IsAtStartOfLine)
-                        {
-                            _writer.Write(' ');
-                        }
+                        _writer.Write(", ");
                     }
                 }
 
@@ -461,12 +463,16 @@ public sealed partial class JavaScriptEmitter
             {
                 if (i > 0)
                 {
-                    _writer.Write(',');
-                    var wroteComment = source is not null &&
-                        EmitCommentsInSiblingGap(source, emittedParameters[i - 1].Span.End, emittedParameters[i].Span.Start);
-                    if (!wroteComment && !_writer.IsAtStartOfLine)
+                    if (source is not null)
                     {
-                        _writer.Write(' ');
+                        WriteDelimitedListGap(
+                            source,
+                            SourceMapRanges.GetEnd(emittedParameters[i - 1]),
+                            emittedParameters[i].Span.Start);
+                    }
+                    else
+                    {
+                        _writer.Write(", ");
                     }
                 }
 
@@ -476,12 +482,10 @@ public sealed partial class JavaScriptEmitter
 
         if (source is not null && closeParen >= 0)
         {
-            EmitCommentsInRange(
+            EmitListTrailingComments(
                 source,
-                emittedParameters[^1].Span.End,
-                closeParen,
-                pendingBlockSpace: false,
-                preserveTrailingBlockCommentLineBreak: false);
+                SourceMapRanges.GetEnd(emittedParameters[^1]),
+                closeParen);
         }
 
         _writer.Write(')');

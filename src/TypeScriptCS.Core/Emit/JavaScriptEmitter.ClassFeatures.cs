@@ -57,6 +57,8 @@ public sealed partial class JavaScriptEmitter
 
         public bool SubstituteClassReferences { get; set; }
 
+        public HashSet<int>? SubstitutedClassReferenceStarts { get; set; }
+
         public bool HasStandardDecorators { get; init; }
 
         public bool HasPrivateMember { get; init; }
@@ -154,6 +156,7 @@ public sealed partial class JavaScriptEmitter
 
         _nextTempIndex = 0;
         _nextGeneratedPrivateStorageIndex = 0;
+        _activeClassReferencePlans.Clear();
         _deferredClassPostStatements = null;
         _needsAwaiterHelper = false;
         _asyncArgumentsIndex = 1;
@@ -824,6 +827,21 @@ public sealed partial class JavaScriptEmitter
             needsConstructorTemp = true;
         }
 
+        // Provenance: pinned typescript-go internal/transformers/estransforms/
+        // classfields.go getClassFacts: a private instance element containing a
+        // reference to its class constructor needs a class alias even when native
+        // private elements are preserved (for example on ES2022).
+        if (!needsConstructorTemp &&
+            node is ClassDeclarationSyntax &&
+            className is not null &&
+            ClassFieldsTransformerRuns() &&
+            members.Any(member =>
+                IsPrivateInstanceMember(member) &&
+                MemberBodyContainsClassReference(member, className)))
+        {
+            needsConstructorTemp = true;
+        }
+
         plan.ClassScopeTempsDeferred = deferClassScopeTemps;
         plan.RequiresConstructorTemp = needsConstructorTemp;
         plan.RequiresSuperClassTemp = needsSuperClassTemp;
@@ -841,7 +859,7 @@ public sealed partial class JavaScriptEmitter
 
         if (className is not null && (needsConstructorTemp || classExpressionNeedsWrapper))
         {
-            plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
+            ConfigureClassReferenceSubstitution(plan, node, members, className);
         }
 
         if (classExpressionNeedsWrapper)
@@ -849,7 +867,7 @@ public sealed partial class JavaScriptEmitter
             plan.NeedsClassExpressionWrapper = true;
             if (className is not null)
             {
-                plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
+                ConfigureClassReferenceSubstitution(plan, node, members, className);
             }
             else if (classExpressionNeedsEarlyWrapper)
             {
@@ -879,7 +897,7 @@ public sealed partial class JavaScriptEmitter
 
             if (!plan.NeedsClassExpressionWrapper && plan.ConstructorTempName is not null && className is not null)
             {
-                plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
+                ConfigureClassReferenceSubstitution(plan, node, members, className);
             }
 
             ScanClassPrivateAccessHelpers(members, plan);
@@ -1026,7 +1044,7 @@ public sealed partial class JavaScriptEmitter
 
         if (className is not null && plan.ConstructorTempName is not null)
         {
-            plan.SubstituteClassReferences = ClassContainsIdentifierReference(members, className);
+            ConfigureClassReferenceSubstitution(plan, node, members, className);
         }
 
         _classPlans[node] = plan;
@@ -1748,19 +1766,6 @@ public sealed partial class JavaScriptEmitter
         return found;
     }
 
-    private static bool ClassContainsIdentifierReference(IReadOnlyList<ClassElementSyntax> members, string className)
-    {
-        foreach (var member in members)
-        {
-            if (ContainsThisOrClassReference(member, className))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private static void Walk(SyntaxNode node, Func<SyntaxNode, bool> visitor)
     {
         if (!visitor(node))
@@ -1976,13 +1981,22 @@ public sealed partial class JavaScriptEmitter
     {
         if (IsStandardDecoratedClass(node, members))
         {
-            if (_standardDecoratorsTransform)
+            _classPlans.TryGetValue(node, out var decoratedPlan);
+            if (decoratedPlan is not null) _activeClassReferencePlans.Add(decoratedPlan);
+            try
             {
-                WriteStandardTransformedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+                if (_standardDecoratorsTransform)
+                {
+                    WriteStandardTransformedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+                }
+                else
+                {
+                    WriteStandardPreservedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+                }
             }
-            else
+            finally
             {
-                WriteStandardPreservedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+                if (decoratedPlan is not null) _activeClassReferencePlans.RemoveAt(_activeClassReferencePlans.Count - 1);
             }
 
             return;
@@ -1993,6 +2007,7 @@ public sealed partial class JavaScriptEmitter
         var previousSuppressAlias = _suppressClassAliasSubstitution;
         var previousForceCompact = _forceCompactFunctionBodies;
         _classPlans.TryGetValue(node, out var plan);
+        if (plan is not null) _activeClassReferencePlans.Add(plan);
         _currentClassPlan = plan;
         _replaceThisWith = null;
         _suppressClassAliasSubstitution = false;
@@ -2111,9 +2126,7 @@ public sealed partial class JavaScriptEmitter
                 }
             }
 
-            _suppressClassAliasSubstitution = true;
             WriteHeritageClauses(heritageClauses, name?.Span.End ?? -1);
-            _suppressClassAliasSubstitution = false;
             var isDerived = heritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword);
             WriteClassBodyWithPlan(members, isDerived, plan, node);
             ExitNode(node);
@@ -2221,6 +2234,7 @@ public sealed partial class JavaScriptEmitter
         }
         finally
         {
+            if (plan is not null) _activeClassReferencePlans.RemoveAt(_activeClassReferencePlans.Count - 1);
             _currentClassPlan = previousPlan;
             _replaceThisWith = previousReplaceThis;
             _suppressClassAliasSubstitution = previousSuppressAlias;
@@ -2381,6 +2395,13 @@ public sealed partial class JavaScriptEmitter
 
     private bool ShouldEmitPropertyInClassBody(PropertyDeclarationSyntax property, ClassFieldPlan? plan)
     {
+        // Provenance: pinned typescript-go internal/transformers/tstransforms/
+        // typeeraser.go visitPropertyDeclaration elides ambient and abstract fields.
+        if ((property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+        {
+            return false;
+        }
+
         if (plan?.AutoAccessors.ContainsKey(property) == true)
         {
             return true;
@@ -2841,16 +2862,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteConstructorParameterList(ConstructorDeclarationSyntax constructor)
     {
-        var previousSuppressAliasSubstitution = _suppressClassAliasSubstitution;
-        _suppressClassAliasSubstitution = true;
-        try
-        {
-            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
-        }
-        finally
-        {
-            _suppressClassAliasSubstitution = previousSuppressAliasSubstitution;
-        }
+        WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
     }
 
     private void WriteConstructorWithPlan(
@@ -3218,7 +3230,10 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.Write(plan.ConstructorTempName);
             _writer.Write(" = ");
-            WriteIdentifier(className);
+            // Provenance: pinned typescript-go classfields.go emits the pending
+            // `_temp = ClassName` assignment as a synthesized node with no source
+            // map range.
+            _writer.WriteUtf8(className.Source.Slice(className.Span));
             wrotePendingExpression = true;
         }
 
@@ -3657,12 +3672,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!_suppressClassAliasSubstitution &&
-            _currentClassPlan?.SubstituteClassReferences == true &&
-            _currentClassPlan.ConstructorTempName is not null &&
-            identifier.Value == _currentClassPlan.ClassName)
+        if (TryWriteClassAliasReference(identifier.Span.Start, identifier.Value))
         {
-            _writer.Write(_currentClassPlan.ConstructorTempName);
             return;
         }
 
@@ -3934,7 +3945,7 @@ public sealed partial class JavaScriptEmitter
                             wroteProperty = true;
                             break;
                         case ShorthandPropertyAssignmentSyntax shorthand:
-                            WriteIdentifier(shorthand.Name);
+                            WriteClassReferenceIdentifier(shorthand.Name);
                             if (shorthand.Initializer is not null)
                             {
                                 _writer.Write(" = ");

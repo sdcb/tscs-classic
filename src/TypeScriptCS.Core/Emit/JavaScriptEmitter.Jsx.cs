@@ -808,7 +808,15 @@ public sealed partial class JavaScriptEmitter
             switch (property)
             {
                 case JsxAttributeSyntax attribute:
-                    _writer.WriteUtf8(attribute.Name.Source.Slice(attribute.Name.Span));
+                    if (attribute.Name is IdentifierNameSyntax attributeIdentifier)
+                    {
+                        WriteJsxAttributeIdentifier(attributeIdentifier, preserveSourceText: true);
+                    }
+                    else
+                    {
+                        _writer.WriteUtf8(attribute.Name.Source.Slice(attribute.Name.Span));
+                    }
+
                     if (attribute.Initializer is not null)
                     {
                         _writer.Write('=');
@@ -971,12 +979,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!_suppressClassAliasSubstitution &&
-            _currentClassPlan?.SubstituteClassReferences == true &&
-            _currentClassPlan.ConstructorTempName is not null &&
-            identifier.Value == _currentClassPlan.ClassName)
+        if (TryWriteClassAliasReference(identifier.Span.Start, identifier.Value))
         {
-            _writer.Write(_currentClassPlan.ConstructorTempName);
             return;
         }
 
@@ -1651,7 +1655,7 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    WriteIdentifier(shorthand.Name);
+                    WriteClassReferenceIdentifier(shorthand.Name);
                 }
 
                 if (shorthand.Initializer is not null)
@@ -1669,19 +1673,19 @@ public sealed partial class JavaScriptEmitter
                 WriteMemberModifiers(method, method.Modifiers);
                 if (method.IsGenerator) _writer.Write('*');
                 WritePropertyName(method.Name);
-                WriteObjectMethodBody(method.Parameters, method.Body);
+                WriteObjectMethodBody(method.Parameters, method.Body, method);
                 break;
             case GetAccessorDeclarationSyntax getter:
                 WriteMemberModifiers(getter, getter.Modifiers);
                 _writer.Write("get ");
                 WritePropertyName(getter.Name);
-                WriteObjectMethodBody(getter.Parameters, getter.Body);
+                WriteObjectMethodBody(getter.Parameters, getter.Body, getter);
                 break;
             case SetAccessorDeclarationSyntax setter:
                 WriteMemberModifiers(setter, setter.Modifiers);
                 _writer.Write("set ");
                 WritePropertyName(setter.Name);
-                WriteObjectMethodBody(setter.Parameters, setter.Body);
+                WriteObjectMethodBody(setter.Parameters, setter.Body, setter);
                 break;
         }
     }
@@ -1787,11 +1791,41 @@ public sealed partial class JavaScriptEmitter
         }
         else if (name is IdentifierNameSyntax identifier && JsxEmitHelpers.IsValidIdentifierText(identifier.Value))
         {
-            _writer.Write(identifier.Value);
+            WriteJsxAttributeIdentifier(identifier, preserveSourceText: false);
         }
         else
         {
             _writer.Write(JsxEmitHelpers.QuoteStringLiteral(UnquoteString(name.Text)));
+        }
+    }
+
+    private void WriteJsxAttributeIdentifier(IdentifierNameSyntax identifier, bool preserveSourceText)
+    {
+        var tempName = GetClassAliasTempName(identifier.Span.Start, identifier.Value);
+        if (tempName is null)
+        {
+            if (preserveSourceText)
+            {
+                _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+            }
+            else
+            {
+                _writer.Write(identifier.Value);
+            }
+
+            return;
+        }
+
+        var map = _sourceMap is not null && _sourceFile is not null && identifier.Span.Length > 0;
+        if (map)
+        {
+            EnterNode(identifier);
+        }
+
+        _writer.Write(tempName);
+        if (map)
+        {
+            ExitNode(identifier);
         }
     }
 
