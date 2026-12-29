@@ -907,7 +907,19 @@ public sealed class TypeAliasSymbol : TypeSymbol
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
                 var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
-                if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
+                if (_declaration.TypeParameters.Count == 0 &&
+                    resolved is ConditionalType conditionalAlias &&
+                    conditionalAlias.AliasDisplayName is null)
+                {
+                    conditionalAlias.AliasDisplayName = Name;
+                }
+                else if (_declaration.TypeParameters.Count == 0 &&
+                         resolved is InferenceConditionalType inferenceAlias &&
+                         inferenceAlias.AliasDisplayName is null)
+                {
+                    inferenceAlias.AliasDisplayName = Name;
+                }
+                else if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
                 {
                     if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
                     {
@@ -963,7 +975,19 @@ public sealed class TypeAliasSymbol : TypeSymbol
         stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
         try
         {
-            return _resolver.ResolveTypeAlias(_declaration, environment);
+            var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
+            if (resolved is ConditionalType conditionalInEnvironment &&
+                conditionalInEnvironment.AliasDisplayName is null)
+            {
+                conditionalInEnvironment.AliasDisplayName = Name;
+            }
+            else if (resolved is InferenceConditionalType inferenceInEnvironment &&
+                     inferenceInEnvironment.AliasDisplayName is null)
+            {
+                inferenceInEnvironment.AliasDisplayName = Name;
+            }
+
+            return resolved;
         }
         finally
         {
@@ -1098,6 +1122,19 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 if (materialized is not DeferredType)
                 {
                     result = materialized;
+                }
+            }
+
+            if (_declaration.Type is ConditionalTypeSyntax && _declaration.TypeParameters.Count > 0)
+            {
+                var aliasDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+                if (result is ConditionalType conditionalResult && conditionalResult.AliasDisplayName is null)
+                {
+                    conditionalResult.AliasDisplayName = aliasDisplayName;
+                }
+                else if (result is InferenceConditionalType inferenceResult && inferenceResult.AliasDisplayName is null)
+                {
+                    inferenceResult.AliasDisplayName = aliasDisplayName;
                 }
             }
 

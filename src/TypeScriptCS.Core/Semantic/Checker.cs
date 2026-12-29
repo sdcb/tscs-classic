@@ -7385,7 +7385,8 @@ public sealed partial class Checker
     private TsType CheckExpression(
         ExpressionSyntax expression,
         TsType? contextualType,
-        bool inConstContext = false)
+        bool inConstContext = false,
+        bool inConstraintPosition = false)
     {
         // Unwrap arbitrarily deep parenthesized chains iteratively so malformed or generated
         // inputs cannot exhaust the checker stack. Contextual-type registration already
@@ -7409,7 +7410,7 @@ public sealed partial class Checker
 
         return expression switch
         {
-            IdentifierExpressionSyntax identifier => ResolveIdentifier(identifier),
+            IdentifierExpressionSyntax identifier => ResolveIdentifier(identifier, contextualType, inConstraintPosition),
             IdentifierNameSyntax identifierName => ResolveJsxTagIdentifier(identifierName),
             LiteralExpressionSyntax literal => ResolveLiteral(literal, inConstContext),
             RegularExpressionLiteralSyntax => ResolveGlobalTypeOrAny("RegExp"),
@@ -7787,7 +7788,34 @@ public sealed partial class Checker
         return ErrorType.Instance;
     }
 
-    private TsType ResolveIdentifier(IdentifierExpressionSyntax identifier)
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getNarrowableTypeForReference / hasContextualTypeWithNoGenericTypes. A conditional
+    // reference narrowed by truthiness keeps its original conditional for non-contextual reads
+    // (so an inferred binding retains the declared conditional), while a contextual type
+    // containing no generic types reads the fact-filtered base constraint substituted by flow.
+    private TsType ApplyNarrowableReferenceType(
+        TsType type,
+        TsType? contextualType,
+        bool inConstraintPosition)
+    {
+        if (type is NarrowedConditionalType narrowed)
+        {
+            return inConstraintPosition || ShouldSubstituteConditionalBaseConstraint(contextualType)
+                ? narrowed.FilteredBase
+                : narrowed.Original;
+        }
+
+        return type;
+    }
+
+    private static bool ShouldSubstituteConditionalBaseConstraint(TsType? contextualType) =>
+        contextualType is not null &&
+        !TypeRelations.IsGenericTypeForConditionalDeferral(contextualType);
+
+    private TsType ResolveIdentifier(
+        IdentifierExpressionSyntax identifier,
+        TsType? contextualType = null,
+        bool inConstraintPosition = false)
     {
         if (identifier.Kind == SyntaxKind.PrivateIdentifier)
         {
@@ -7883,7 +7911,10 @@ public sealed partial class Checker
                 return new ArrayType(PrimitiveType.Any);
             }
 
-            var resolvedType = ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
+            var resolvedType = ApplyNarrowableReferenceType(
+                ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true),
+                contextualType,
+                inConstraintPosition);
             RecordQueryValue(
                 identifier.Span,
                 identifier.Value,
@@ -11318,7 +11349,8 @@ public sealed partial class Checker
         if (target is PropertyAccessExpressionSyntax access)
         {
             var isPrivateIdentifier = access.Name.Value.StartsWith('#');
-            var baseType = TypeRelations.Materialize(CheckExpression(access.Expression));
+            var baseType = TypeRelations.Materialize(
+                CheckExpression(access.Expression, contextualType: null, inConstraintPosition: true));
             if (baseType is PrimitiveType { DisplayName: "unknown" })
             {
                 var reportedBaseType = CheckUnknownTypeWithReporter(access.Expression, baseType);
@@ -15099,7 +15131,7 @@ public sealed partial class Checker
         _diagnosticSuppressionDepth++;
         try
         {
-            calleeType = CheckExpression(call.Expression);
+            calleeType = CheckExpression(call.Expression, contextualType: null, inConstraintPosition: true);
         }
         finally
         {
@@ -15533,6 +15565,34 @@ public sealed partial class Checker
             parameterIsFunction &&
             hasInferentialFunction &&
             argumentFunction.TypeParameters.Count > 0;
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes /
+        // getInferredType. A context-independent generic function argument contributes at
+        // InferencePriorityNone, which outranks a contextual-return provisional at
+        // InferencePriorityReturnType for a callback result type parameter that occurs only
+        // in the callback return position. Keep parameter-position provisionals intact for
+        // composition calls such as combine(identity, ...).
+        HashSet<object>? returnOnlyCallbackProvisionals = null;
+        if (hasSingleGenericFunctionArgument &&
+            argumentIsContextIndependent &&
+            materializedParameterType is FunctionType callbackParameterFunction)
+        {
+            foreach (var pair in mapping)
+            {
+                if (contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                    ReferenceEquals(pair.Value, provisional) &&
+                    IsReturnOnlyInferenceParameter(callbackParameterFunction, pair.Key) &&
+                    !ContainsUnmappedOtherCallbackParameter(
+                        callbackParameterFunction,
+                        pair.Key,
+                        typeParameters,
+                        mapping))
+                {
+                    (returnOnlyCallbackProvisionals ??= []).Add(pair.Key);
+                }
+            }
+        }
+
+        var hasReturnOnlyCallbackProvisional = returnOnlyCallbackProvisionals is { Count: > 0 };
         var directParameterIdentity = materializedParameterType is TypeParameterType directSignatureParameter
             ? directSignatureParameter.Identity
             : null;
@@ -15634,7 +15694,7 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional && !hasReturnOnlyCallbackProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -15643,8 +15703,11 @@ public sealed partial class Checker
         var argumentMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         foreach (var pair in mapping)
         {
-            if (!contextualReturnMapping.TryGetValue(pair.Key, out var provisional) ||
-                !ReferenceEquals(pair.Value, provisional))
+            var isContextualProvisional = contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(pair.Value, provisional);
+            if (!isContextualProvisional ||
+                returnOnlyCallbackProvisionals is not null &&
+                !returnOnlyCallbackProvisionals.Contains(pair.Key))
             {
                 argumentMapping[pair.Key] = pair.Value;
             }
@@ -15702,8 +15765,15 @@ public sealed partial class Checker
                         0);
                 var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
                 var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
+                var isReturnOnlyCallbackProvisional =
+                    returnOnlyCallbackProvisionals?.Contains(pair.Key) == true;
+                var hasReadyReturnOnlyCallbackCandidate =
+                    isReturnOnlyCallbackProvisional &&
+                    TypeRelations.Materialize(pair.Value) is not PrimitiveType { DisplayName: "unknown" } and not ErrorType &&
+                    !ContainsUnmappedInvocationTypeParameter(pair.Value, typeParameters, mapping);
                 var replaceContextIndependentArgumentProvisional =
                     argumentIsContextIndependent &&
+                    !(isReturnOnlyCallbackProvisional && !hasReadyReturnOnlyCallbackCandidate) &&
                     (!argumentIsNestedCall &&
                      (IsClosedContextualReturnProvisional(provisional) ||
                       canReplaceOpenContextIndependentProvisional &&
@@ -15717,10 +15787,11 @@ public sealed partial class Checker
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional)
+                var replaceReturnOnlyCallbackProvisional = hasReadyReturnOnlyCallbackCandidate;
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional || replaceReturnOnlyCallbackProvisional)
                 {
                     var replacement = pair.Value;
-                    if ((replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional) &&
+                    if ((replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceReturnOnlyCallbackProvisional) &&
                         TryGetClosedConstraint(typeParameters, pair.Key, mapping, out var constraint) &&
                         !IsAssignableToConsideringUnconstrainedTypeParameter(replacement, constraint) &&
                         !AreKnownIdentical(replacement, constraint))
@@ -15765,6 +15836,101 @@ public sealed partial class Checker
             static _ => true,
             new HashSet<TsType>(ReferenceEqualityComparer.Instance),
             0);
+
+    private static bool IsReturnOnlyInferenceParameter(FunctionType function, object identity)
+    {
+        bool Matches(object candidate) => ReferenceEquals(candidate, identity);
+        if (!ContainsAnyTypeParameterIdentityCore(
+                function.ReturnType,
+                Matches,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0))
+        {
+            return false;
+        }
+
+        foreach (var parameter in function.Parameters)
+        {
+            if (ContainsAnyTypeParameterIdentityCore(
+                    parameter.Type,
+                    Matches,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ContainsUnmappedInvocationTypeParameter(
+        TsType candidate,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        IReadOnlyDictionary<object, TsType> mapping)
+    {
+        HashSet<object>? unmapped = null;
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!mapping.TryGetValue(typeParameter.Identity, out var mapped) ||
+                ReferenceEquals(mapped, typeParameter) ||
+                TypeRelations.Materialize(mapped) is PrimitiveType { DisplayName: "unknown" })
+            {
+                (unmapped ??= new HashSet<object>(ReferenceEqualityComparer.Instance))
+                    .Add(typeParameter.Identity);
+            }
+        }
+
+        return unmapped is not null &&
+            ContainsAnyTypeParameterIdentityCore(
+                candidate,
+                unmapped.Contains,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0);
+    }
+
+    private static bool ContainsUnmappedOtherCallbackParameter(
+        FunctionType callbackFunction,
+        object replacedIdentity,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        IReadOnlyDictionary<object, TsType> mapping)
+    {
+        HashSet<object>? unmapped = null;
+        foreach (var typeParameter in typeParameters)
+        {
+            if (ReferenceEquals(typeParameter.Identity, replacedIdentity))
+            {
+                continue;
+            }
+
+            if (!mapping.TryGetValue(typeParameter.Identity, out var mapped) ||
+                ReferenceEquals(mapped, typeParameter) ||
+                TypeRelations.Materialize(mapped) is PrimitiveType { DisplayName: "unknown" })
+            {
+                (unmapped ??= new HashSet<object>(ReferenceEqualityComparer.Instance))
+                    .Add(typeParameter.Identity);
+            }
+        }
+
+        if (unmapped is null)
+        {
+            return false;
+        }
+
+        foreach (var parameter in callbackFunction.Parameters)
+        {
+            if (ContainsAnyTypeParameterIdentityCore(
+                    parameter.Type,
+                    unmapped.Contains,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // Used only when replacing a closed contextual-return provisional with an
     // argument-derived candidate: an invalid candidate falls back to the declared
@@ -26159,7 +26325,10 @@ public sealed partial class Checker
                 break;
             }
 
-            var chainedType = CheckExpression(nodes[^1].Expression);
+            var chainedType = CheckExpression(
+                nodes[^1].Expression,
+                contextualType: null,
+                inConstraintPosition: true);
             for (var i = nodes.Count - 1; i >= 0; i--)
             {
                 chainedType = CheckPropertyAccessWithBase(nodes[i], chainedType);
@@ -26172,7 +26341,7 @@ public sealed partial class Checker
             TryGetIdentifierSymbol(access.Expression, out var evolvingSymbol) &&
             IsCurrentEvolvingArraySymbol(evolvingSymbol)
             ? CheckExpressionWithEvolvingArrayOperationTarget(access.Expression, evolvingSymbol)
-            : CheckExpression(access.Expression);
+            : CheckExpression(access.Expression, contextualType: null, inConstraintPosition: true);
         return CheckPropertyAccessWithBase(access, expressionType);
     }
 
@@ -28232,7 +28401,10 @@ public sealed partial class Checker
         out TsType baseType,
         out TsType indexType)
     {
-        var expressionType = CheckExpression(access.Expression);
+        var expressionType = CheckExpression(
+            access.Expression,
+            contextualType: null,
+            inConstraintPosition: true);
         baseType = expressionType;
         var isOptionalUnknownBase = false;
         if (TypeRelations.Materialize(expressionType) is PrimitiveType { DisplayName: "unknown" })
@@ -29455,7 +29627,8 @@ public sealed partial class Checker
 
         var checkedCallee = CheckUnknownTypeWithReporter(
             expression.Expression,
-            TypeRelations.Materialize(CheckExpression(expression.Expression)));
+            TypeRelations.Materialize(
+                CheckExpression(expression.Expression, contextualType: null, inConstraintPosition: true)));
         var isTypeParameterCallee = checkedCallee is TypeParameterType;
         var callee = checkedCallee is TypeParameterType typeParameterCallee
             ? GetApparentTypeOfTypeParameter(typeParameterCallee)
@@ -30206,7 +30379,7 @@ public sealed partial class Checker
 
         if (expression is PropertyAccessExpressionSyntax access)
         {
-            var baseType = CheckExpression(access.Expression);
+            var baseType = CheckExpression(access.Expression, contextualType: null, inConstraintPosition: true);
             CheckPrivateIdentifierAccess(access, baseType);
             CheckClassMemberAccessibility(access, baseType);
             var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
