@@ -155,3 +155,34 @@ artifacts.
   is `logs/run-round-gates.log` (exit 0). `audits/blind105-changed-cases.json` is the
   retained first manual projection; `audits/blind105-changed-cases-v2.json` and the
   `-v2` official/r6 audits are authoritative.
+
+## Tidy9 supplement (2026-12-30)
+
+Two read-only sibling-tree reports were reviewed after the accepted round; neither was
+modified, and no product logic, build, test rerun, or prior evidence was changed for
+this supplement. The only source-tree edit in this follow-up removed one trailing blank
+line at EOF in `ConditionalSourceConstraintRegressionTests.cs` (SHA-256
+`5478A2070D40C012B56304047023AEE782BD716FF8CDAA6394977AE2200E4F22` →
+`35B59B5FD7B808385505BBEEC6FCB44A2290F95650CAED1FF1A61DFF8C44AEEF`, whitespace only);
+the hash above still describes the accepted `12a873a` round content.
+
+- **Mixed-signature probe (48 items)** —
+  `../tscs-wt-indexonly-20261230/artifacts/plan-b/mixedProbe/REPORT.md` (SHA-256
+  `01947284AA2FBBAD819EC643813BEA8F71A16CDD27AF90B55BDC69FA442C62E4`): against `dawn8`
+  and `safeTypes`, the isolated 48-item matrix has **4 improvements** (`S1T1`, `S2T1`,
+  `S6T1`, `G01`: baseline false-positive `TS2322` converted to accepted, matching fixed
+  Go) with 0 new diagnostic errors or false accepts. Go alignment is 31/48; the other
+  **17 items are inherited old boundaries** (8 false rejects, 9 false accepts)
+  identically present on `dawn8` and `safeTypes`. Those 17 old boundaries include
+  aggregated semantic differences (overall accept/reject outcome differences), not pure
+  display differences; same-site reason-text changes (`CASE1`, `G05`) and `G06`/`G08`
+  target display truncation are separate legacy display boundaries.
+- **Formal CLI A/B, `dawn8` vs `dawn3`** — `../tscs/artifacts/plan-b/cli8/report.md`
+  (SHA-256 `00616858BDC1DE71A3A42CD21DFAD3BD97872413700C12BA607A802C466E64EF`): verdict
+  **FAIL**; `huge-file` folded 1.058315 (95% CI [1.044351, 1.072961]) and `compile3`
+  1.021114 (95% CI [1.014665, 1.025631]) both exceed the 1.02 threshold at point estimate
+  and CI upper bound, while `version`, `medium`, `declarations`, and `overall4` pass.
+  This result corresponds **only to `dawn8`** (`4a2d611`, AOT `F21D1183…8835`) versus
+  `dawn3` (`f82cd8a`, AOT `681BD0E1…52C6E`) on the 3800X host; it does not cover
+  `dawn9` (`12a873a`, AOT `93B06B6D…88C2`) or any later commit, and `dawn9` makes no
+  performance claim.
