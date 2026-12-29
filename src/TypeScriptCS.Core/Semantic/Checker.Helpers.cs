@@ -7743,7 +7743,7 @@ public sealed partial class Checker
                                 !spreadProperty.IsOptional &&
                                 reportSpreadOverwriteErrors)
                             {
-                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, TypeRelations.FormatPropertyDisplayName(spreadProperty)));
+                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
                             }
 
                             directExcessSpans?.Remove(spreadProperty.Key);

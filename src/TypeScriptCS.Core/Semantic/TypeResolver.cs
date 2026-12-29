@@ -3775,6 +3775,23 @@ public sealed class TypeResolver
                     continue;
                 }
 
+                var bindingName = element.PropertyName ?? element.Name;
+                var propertyKey = TsPropertyKey.Named(propertyName);
+                var isSymbolKey = false;
+                TsType? symbolKeyType = null;
+                if (bindingName is ComputedPropertyNameSyntax computedBindingName)
+                {
+                    var keyType = EvaluateComputedPropertyExpression(
+                        computedBindingName.Expression,
+                        environment);
+                    propertyKey = ResolvePropertyKey(
+                        computedBindingName,
+                        keyType,
+                        propertyName,
+                        out isSymbolKey,
+                        out symbolKeyType);
+                }
+
                 if (element.Initializer is not null)
                 {
                     var elementType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
@@ -3787,7 +3804,12 @@ public sealed class TypeResolver
                         propertyName,
                         optionalType,
                         IsOptional: true,
-                        IsReadonly: false));
+                        IsReadonly: false,
+                        IsSymbolKey: isSymbolKey)
+                    {
+                        Key = propertyKey,
+                        SymbolKeyType = symbolKeyType,
+                    });
                 }
                 else if (element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
@@ -3795,7 +3817,12 @@ public sealed class TypeResolver
                         propertyName,
                         SynthesizeBindingPatternParameterType(element.Name, environment, valueBindings, propertyNameResolver),
                         IsOptional: false,
-                        IsReadonly: false));
+                        IsReadonly: false,
+                        IsSymbolKey: isSymbolKey)
+                    {
+                        Key = propertyKey,
+                        SymbolKeyType = symbolKeyType,
+                    });
                 }
                 else
                 {
@@ -3803,7 +3830,12 @@ public sealed class TypeResolver
                         propertyName,
                         PrimitiveType.Any,
                         IsOptional: false,
-                        IsReadonly: false));
+                        IsReadonly: false,
+                        IsSymbolKey: isSymbolKey)
+                    {
+                        Key = propertyKey,
+                        SymbolKeyType = symbolKeyType,
+                    });
                 }
             }
 
@@ -4499,8 +4531,12 @@ public sealed class TypeResolver
     {
         var objectType = ResolveType(indexed.ObjectType, environment);
         var indexType = ResolveType(indexed.IndexType, environment);
-        TsPropertyKey? uniquePropertyKey = TsPropertyKey.TryFromType(indexType, out var resolvedIndexKey)
-            ? resolvedIndexKey
+        TsPropertyKey? uniquePropertyKey = indexType is LiteralType
+        {
+            BaseType.DisplayName: "symbol",
+            UniqueSymbolIdentity: { } symbolIdentity,
+        }
+            ? TsPropertyKey.UniqueSymbol(symbolIdentity)
             : null;
         CheckPrivateIndexedAccessOnTypeParameter(indexed, objectType, indexType);
         ReportNegativeTupleIndexedAccess(indexed, objectType, indexType);

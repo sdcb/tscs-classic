@@ -2043,11 +2043,13 @@ public sealed class ObjectType : TsType
         }
 
         var found = _propertyLookup(key.Value);
-        if (found is not null &&
-            found.Key == key &&
-            !ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+        if (found is not null && found.Key == key)
         {
-            AddDynamicProperty(found);
+            if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                AddDynamicProperty(found);
+            }
+
             return found;
         }
 
@@ -2094,10 +2096,13 @@ public sealed class ObjectType : TsType
         if (property is not null &&
             (property.Key.Kind == TsPropertyKeyKind.String ||
              property.Key.Kind == TsPropertyKeyKind.Symbol) &&
-            property.Name == name &&
-            !ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+            property.Name == name)
         {
-            AddDynamicProperty(property);
+            if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                AddDynamicProperty(property);
+            }
+
             return property;
         }
 
