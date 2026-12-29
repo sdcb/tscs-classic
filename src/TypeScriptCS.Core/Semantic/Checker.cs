@@ -10588,9 +10588,7 @@ public sealed partial class Checker
                     var boundType = WithResolvedDeclaredDefaults(
                         TypeRelations.SubstituteThis(property.Type, type),
                         type);
-                    propertyType = property.IsOptional
-                        ? new UnionType([boundType, PrimitiveType.Undefined])
-                        : boundType;
+                    propertyType = TypeRelations.AddOptionalPropertyUndefined(boundType, property.IsOptional);
                     return true;
                 }
 
@@ -10610,9 +10608,7 @@ public sealed partial class Checker
                 return false;
             case MappedType mappedType when
                 TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty):
-                propertyType = mappedProperty.IsOptional
-                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
-                    : mappedProperty.Type;
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(mappedProperty.Type, mappedProperty.IsOptional);
                 return true;
             case UnionType union:
                 if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(union, propertyName) is { } unionProperty)
@@ -25994,9 +25990,19 @@ public sealed partial class Checker
                 var boundType = WithResolvedDeclaredDefaults(
                     TypeRelations.SubstituteThis(property.Type, type),
                     type);
-                return ReferenceEquals(boundType, property.Type)
+                var boundWriteType = property.WriteType is null
+                    ? null
+                    : WithResolvedDeclaredDefaults(
+                        TypeRelations.SubstituteThis(property.WriteType, type),
+                        type);
+                return ReferenceEquals(boundType, property.Type) &&
+                    ReferenceEquals(boundWriteType, property.WriteType)
                     ? property
-                    : property with { Type = boundType };
+                    : property with
+                    {
+                        Type = boundType,
+                        WriteType = boundWriteType,
+                    };
             }
 
             if (propertyName == "prototype" &&
@@ -26193,9 +26199,7 @@ public sealed partial class Checker
     private static TsType GetResolvedPropertyReadType(UnionOrIntersectionPropertyResult resolvedProperty)
     {
         var propertyType = resolvedProperty.ResolveType();
-        return resolvedProperty.Property.IsOptional
-            ? new UnionType([propertyType, PrimitiveType.Undefined])
-            : propertyType;
+        return TypeRelations.AddOptionalPropertyUndefined(propertyType, resolvedProperty.Property.IsOptional);
     }
 
     private bool HasNonPublicPropertyDeclaration(TsType type, string propertyName)
@@ -26231,7 +26235,7 @@ public sealed partial class Checker
                 var property = objectType.GetProperty(propertyName);
                 if (property is not null)
                 {
-                    propertyType = property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                    propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                     return true;
                 }
 
@@ -26609,10 +26613,7 @@ public sealed partial class Checker
         {
             IsSyntheticOverloadHolder = true,
         };
-        if (property.IsOptional)
-        {
-            result = new UnionType([result, PrimitiveType.Undefined]);
-        }
+        result = TypeRelations.AddOptionalPropertyUndefined(result, property.IsOptional);
 
         expanded = result;
         return true;
@@ -27320,9 +27321,7 @@ public sealed partial class Checker
             var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
             if (property is not null)
             {
-                propertyType = property.IsOptional
-                    ? new UnionType([property.Type, PrimitiveType.Undefined])
-                    : property.Type;
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 return true;
             }
         }
@@ -27989,14 +27988,9 @@ public sealed partial class Checker
             mapped.ValueType!,
             TypeMapper.Simple(mapped.Parameter, indexType));
         var materialized = TypeRelations.Materialize(substituted);
-        if (mapped.IsOptional && !mapped.RemoveOptional &&
-            !(materialized is UnionType existingUnion &&
-              existingUnion.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" })))
-        {
-            return UnionType.CreateFromResolvedTypes([materialized, PrimitiveType.Undefined]);
-        }
-
-        return materialized;
+        return TypeRelations.AddOptionalPropertyUndefined(
+            materialized,
+            mapped.IsOptional && !mapped.RemoveOptional);
     }
 
     private static TsType GetObjectIndexTypeForGenericAccess(TsType baseType)
@@ -28352,7 +28346,7 @@ public sealed partial class Checker
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
             if (property is not null)
             {
-                return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
             }
 
             if (TryGetExactIndexSignatureValueType(objectType, indexType, out var exactLiteralIndexType))
@@ -29350,7 +29344,25 @@ public sealed partial class Checker
 
         if (relationFailed && !hadContextualError)
         {
-            if (!TryElaborateRelationFailure(assignment.Right, rightType, target.Type!))
+            if (target.IsExactOptionalPropertyWrite && ContainsUndefined(rightType))
+            {
+                var displayedRightType = GetFreshLiteralRelationDisplayType(
+                    rightType is LiteralType ? rightType : checkedRightType,
+                    target.Type!,
+                    assignment.Right);
+                var message = DiagnosticMessages.Format(
+                    2412,
+                    displayedRightType.DisplayName,
+                    target.Type!.DisplayName);
+                if (!TypeRelations.TryCheckAssignable(displayedRightType, target.Type!, out var failure) &&
+                    failure.Chain.Count > 0)
+                {
+                    message += "\n" + string.Join("\n", failure.Chain);
+                }
+
+                Report(leftExpression.Span, 2412, message);
+            }
+            else if (!TryElaborateRelationFailure(assignment.Right, rightType, target.Type!))
             {
                 var displayedRightType = GetFreshLiteralRelationDisplayType(
                     rightType is LiteralType ? rightType : checkedRightType,
@@ -29416,7 +29428,7 @@ public sealed partial class Checker
         return rightType;
     }
 
-    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName) ResolveAssignmentTarget(
+    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName, bool IsExactOptionalPropertyWrite) ResolveAssignmentTarget(
         ExpressionSyntax expression,
         bool recordRead = false,
         bool includeIndexSignatureUndefined = false)
@@ -29439,7 +29451,8 @@ public sealed partial class Checker
                 readSymbol is null ? null : new FlowPath(readSymbol, null),
                 false,
                 default,
-                null);
+                null,
+                false);
         }
 
         if (expression is IdentifierExpressionSyntax identifier)
@@ -29460,7 +29473,7 @@ public sealed partial class Checker
                     ResolveValueSymbolType(symbol, topLevel: false);
                 }
 
-                return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null);
+                return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null, false);
             }
 
             if (identifier.Value == "let" && Strict)
@@ -29470,7 +29483,7 @@ public sealed partial class Checker
             }
 
             Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
-            return (ErrorType.Instance, null, null, false, default, null);
+            return (ErrorType.Instance, null, null, false, default, null, false);
         }
 
         if (expression is PropertyAccessExpressionSyntax access)
@@ -29480,6 +29493,7 @@ public sealed partial class Checker
             CheckClassMemberAccessibility(access, baseType);
             var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
             TsType targetType;
+            var isExactOptionalWrite = false;
             if (!hasExplicitProperty &&
                 TryGetFunctionExpandoTarget(access, out var expandoSymbol, out var expandoName))
             {
@@ -29499,6 +29513,12 @@ public sealed partial class Checker
                     GetExpressionDisplayName(access.Expression),
                     access.Expression,
                     includeIndexSignatureUndefined);
+                if (!recordRead &&
+                    TryGetExactOptionalPropertyWriteType(baseType, access.Name.Value, out var writeType))
+                {
+                    targetType = writeType;
+                    isExactOptionalWrite = true;
+                }
             }
 
             RecordQueryMemberAccess(access, baseType, targetType);
@@ -29518,7 +29538,14 @@ public sealed partial class Checker
             }
 
             FlowPath? path = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null ? flowPath : null;
-            return (targetType, null, path, isReadonlyProperty, isReadonlyProperty ? access.Name.Span : default, isReadonlyProperty ? access.Name.Value : null);
+            return (
+                targetType,
+                null,
+                path,
+                isReadonlyProperty,
+                isReadonlyProperty ? access.Name.Span : default,
+                isReadonlyProperty ? access.Name.Value : null,
+                isExactOptionalWrite);
         }
 
         if (expression is ElementAccessExpressionSyntax element)
@@ -29535,14 +29562,25 @@ public sealed partial class Checker
                 element.Span,
                 isAssignmentTarget: true,
                 indexSpan: element.ArgumentExpression.Span);
+            var materializedElementIndex = TypeRelations.Materialize(indexType);
+            string? elementPropertyName = null;
+            if (!recordRead &&
+                targetType is not ErrorType &&
+                TypeOperations.TryGetLiteralKey(materializedElementIndex, out elementPropertyName) &&
+                TryGetExactOptionalPropertyWriteType(baseType, elementPropertyName, out var writeType))
+            {
+                targetType = writeType;
+                // Upstream applyExactOptionalPropertyTypesHeadMessage applies TS2412 only
+                // to property-access assignment targets; bracket writes report TS2322.
+            }
+
             RecordPrivateElementAccessReads(
                 baseType,
                 indexType,
                 element,
                 element.Expression,
                 writeOnly: !recordRead);
-            var materializedElementIndex = TypeRelations.Materialize(indexType);
-            if (TypeOperations.TryGetLiteralKey(materializedElementIndex, out var elementPropertyName) &&
+            if (elementPropertyName is not null &&
                 TryGetPropertyMetadataForWrite(baseType, elementPropertyName, out var elementProperty))
             {
                 var constructorWritable = _constructorWritablePropertyNames is not null &&
@@ -29562,11 +29600,46 @@ public sealed partial class Checker
             }
 
             FlowPath? path = TryGetFlowPath(element, out var flowPath) && flowPath.Root is not null ? flowPath : null;
-            return (targetType, null, path, false, default, null);
+            return (targetType, null, path, false, default, null, false);
         }
 
         var fallbackType = CheckExpression(expression);
-        return (fallbackType, null, null, false, default, null);
+        return (fallbackType, null, null, false, default, null, false);
+    }
+
+    private bool TryGetExactOptionalPropertyWriteType(
+        TsType rawBaseType,
+        string propertyName,
+        out TsType writeType)
+    {
+        writeType = PrimitiveType.Any;
+        if (!ExactOptionalPropertyTypes ||
+            !TryGetPropertyMetadataForWrite(rawBaseType, propertyName, out var property) ||
+            !property.IsOptional)
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go getWriteTypeOfSymbol
+        // removes the missing-property constituent from an optional property write type when
+        // exactOptionalPropertyTypes is enabled. Read types retain that constituent, which is
+        // why assignment targets cannot reuse ResolvePropertyAccess's optional read result.
+        var declaredType = property.WriteType ?? property.Type;
+        var receiverType = TypeRelations.Materialize(rawBaseType);
+        if (receiverType is TypeParameterType { Constraint: not null } parameter)
+        {
+            receiverType = TypeRelations.Materialize(parameter.Constraint);
+        }
+
+        if (receiverType is ObjectType objectType)
+        {
+            declaredType = WithResolvedDeclaredDefaults(
+                TypeRelations.SubstituteThis(declaredType, objectType),
+                objectType);
+        }
+
+        writeType = TypeRelations.GetOptionalPropertyWriteType(declaredType, isOptional: true);
+        return true;
     }
 
     private bool TryGetFunctionExpandoTarget(
@@ -31481,9 +31554,7 @@ public sealed partial class Checker
             if (property is not null)
             {
                 var propertyType = TypeRelations.Materialize(property.Type);
-                return property.IsOptional && StrictNullChecks
-                    ? new UnionType([propertyType, PrimitiveType.Undefined])
-                    : propertyType;
+                return TypeRelations.AddOptionalPropertyUndefined(propertyType, property.IsOptional);
             }
 
             if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
@@ -31510,9 +31581,7 @@ public sealed partial class Checker
                 if (property is not null)
                 {
                     var explicitPropertyType = TypeRelations.Materialize(property.Type);
-                    propertyType = property.IsOptional && StrictNullChecks
-                        ? new UnionType([explicitPropertyType, PrimitiveType.Undefined])
-                        : explicitPropertyType;
+                    propertyType = TypeRelations.AddOptionalPropertyUndefined(explicitPropertyType, property.IsOptional);
                     return true;
                 }
 
@@ -31522,9 +31591,7 @@ public sealed partial class Checker
                 propertyName,
                 out var mappedProperty):
                 var mappedPropertyType = TypeRelations.Materialize(mappedProperty.Type);
-                propertyType = mappedProperty.IsOptional && StrictNullChecks
-                    ? new UnionType([mappedPropertyType, PrimitiveType.Undefined])
-                    : mappedPropertyType;
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(mappedPropertyType, mappedProperty.IsOptional);
                 return true;
             case TypeParameterType { Constraint: not null } parameter:
                 return TryGetExplicitObjectBindingProperty(parameter.Constraint, propertyName, out propertyType);
@@ -33860,7 +33927,7 @@ public sealed partial class Checker
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == name);
             return property is null
                 ? objectType.GetIndexValueType(PrimitiveType.String) ?? declaredType
-                : property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                : TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
         }
 
         return declaredType;

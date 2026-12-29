@@ -5926,9 +5926,7 @@ public sealed partial class Checker
     {
         if (TryGetPropertyMetadataForWrite(rawMember, propertyName, out var property))
         {
-            propertyType = property.IsOptional
-                ? AddOptionalUndefinedForDiscriminant(property.Type)
-                : property.Type;
+            propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
             return true;
         }
 
@@ -5951,18 +5949,6 @@ public sealed partial class Checker
 
         propertyType = PrimitiveType.Undefined;
         return false;
-    }
-
-    private static TsType AddOptionalUndefinedForDiscriminant(TsType rawType)
-    {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is PrimitiveType { DisplayName: "undefined" or "never" })
-        {
-            return PrimitiveType.Undefined;
-        }
-
-        var union = new UnionType([type, PrimitiveType.Undefined]);
-        return union.Types.Count == 1 ? union.Types[0] : union;
     }
 
     // Provenance: pinned typescript-go internal/checker/checker.go isLiteralType/isUnitType.
@@ -6215,7 +6201,7 @@ public sealed partial class Checker
                 if (property is not null)
                 {
                     exists = true;
-                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                    return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 }
 
                 if (obj.GetIndexValueType(PrimitiveType.String) is { } indexType)

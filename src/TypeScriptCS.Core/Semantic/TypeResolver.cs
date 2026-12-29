@@ -1219,7 +1219,7 @@ internal sealed class IntersectionAwareIndexedAccess(
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == UniqueSymbolPropertyName);
             if (property is not null)
             {
-                return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
             }
         }
 
@@ -1286,7 +1286,7 @@ internal sealed class IntersectionAwareIndexedAccess(
                 var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
                 if (property is not null)
                 {
-                    parts.Add(property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type);
+                    parts.Add(TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional));
                     continue;
                 }
 
@@ -4075,9 +4075,7 @@ public sealed class TypeResolver
             TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty))
         {
             var mappedTypeValue = TypeRelations.Materialize(mappedProperty.Type);
-            return mappedProperty.IsOptional && TypeRelations.StrictNullChecks
-                ? new UnionType([mappedTypeValue, PrimitiveType.Undefined])
-                : mappedTypeValue;
+            return TypeRelations.AddOptionalPropertyUndefined(mappedTypeValue, mappedProperty.IsOptional);
         }
 
         if (type is IntersectionType intersection)
@@ -4118,9 +4116,7 @@ public sealed class TypeResolver
             if (property is not null)
             {
                 var propertyType = TypeRelations.Materialize(property.Type);
-                return property.IsOptional && TypeRelations.StrictNullChecks
-                    ? new UnionType([propertyType, PrimitiveType.Undefined])
-                    : propertyType;
+                return TypeRelations.AddOptionalPropertyUndefined(propertyType, property.IsOptional);
             }
 
             if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
@@ -4147,9 +4143,7 @@ public sealed class TypeResolver
                 if (property is not null)
                 {
                     var explicitPropertyType = TypeRelations.Materialize(property.Type);
-                    propertyType = property.IsOptional && TypeRelations.StrictNullChecks
-                        ? new UnionType([explicitPropertyType, PrimitiveType.Undefined])
-                        : explicitPropertyType;
+                    propertyType = TypeRelations.AddOptionalPropertyUndefined(explicitPropertyType, property.IsOptional);
                     return true;
                 }
 
@@ -4158,9 +4152,7 @@ public sealed class TypeResolver
                 mappedType,
                 propertyName,
                 out var mappedProperty):
-                propertyType = mappedProperty.IsOptional && TypeRelations.StrictNullChecks
-                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
-                    : mappedProperty.Type;
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(mappedProperty.Type, mappedProperty.IsOptional);
                 return true;
             case TypeParameterType { Constraint: not null } parameter:
                 return TryGetExplicitBindingPatternProperty(parameter.Constraint, propertyName, out propertyType);
@@ -7119,29 +7111,43 @@ public sealed class TypeResolver
             if (declaration.Name.Value.Length > 0)
             {
                 var recursivePrefix = declaration.Name.Value + "<";
+                TsType WrapRecursivePropertyType(TsType rawType)
+                {
+                    var wrappedType = rawType;
+                    if (wrappedType is not DeferredType &&
+                        declaration.TypeParameters.Count > 0 &&
+                        wrappedType is ObjectType referencedType &&
+                        referencedType.Name is { } referencedName &&
+                        referencedName.StartsWith(recursivePrefix, StringComparison.Ordinal))
+                    {
+                        wrappedType = new NamedObjectReference(referencedType);
+                    }
+                    else if (wrappedType is not DeferredType &&
+                        TypeSubstitutionHelpers.ReferencesNamedType(wrappedType, declaration.Name.Value))
+                    {
+                        wrappedType = new DeferredTypeReference(wrappedType);
+                    }
+
+                    return wrappedType;
+                }
+
                 List<TsProperty>? wrappedProperties = null;
                 for (var i = 0; i < own.Properties.Count; i++)
                 {
                     var property = own.Properties[i];
-                    var propertyType = property.Type;
-                    if (propertyType is not DeferredType &&
-                        declaration.TypeParameters.Count > 0 &&
-                        propertyType is ObjectType referencedType &&
-                        referencedType.Name is { } referencedName &&
-                        referencedName.StartsWith(recursivePrefix, StringComparison.Ordinal))
-                    {
-                        propertyType = new NamedObjectReference(referencedType);
-                    }
-                    else if (propertyType is not DeferredType &&
-                        TypeSubstitutionHelpers.ReferencesNamedType(propertyType, declaration.Name.Value))
-                    {
-                        propertyType = new DeferredTypeReference(propertyType);
-                    }
-
-                    if (!ReferenceEquals(propertyType, property.Type))
+                    var propertyType = WrapRecursivePropertyType(property.Type);
+                    var propertyWriteType = property.WriteType is null
+                        ? null
+                        : WrapRecursivePropertyType(property.WriteType);
+                    if (!ReferenceEquals(propertyType, property.Type) ||
+                        !ReferenceEquals(propertyWriteType, property.WriteType))
                     {
                         wrappedProperties ??= new List<TsProperty>(own.Properties);
-                        wrappedProperties[i] = property with { Type = propertyType };
+                        wrappedProperties[i] = property with
+                        {
+                            Type = propertyType,
+                            WriteType = propertyWriteType,
+                        };
                     }
                 }
 
@@ -7161,7 +7167,14 @@ public sealed class TypeResolver
                         if (property.Type is not DeferredType &&
                             TypeSubstitutionHelpers.ReferencesNamedType(property.Type, declaration.Name.Value))
                         {
-                            properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                            properties[i] = property with
+                            {
+                                Type = new DeferredTypeReference(property.Type),
+                                WriteType = property.WriteType is not null &&
+                                    TypeSubstitutionHelpers.ReferencesNamedType(property.WriteType, declaration.Name.Value)
+                                        ? new DeferredTypeReference(property.WriteType)
+                                        : property.WriteType,
+                            };
                         }
                     }
                 }
@@ -7895,7 +7908,14 @@ public sealed class TypeResolver
                         if (property.Type is not DeferredType &&
                             TypeSubstitutionHelpers.ReferencesNamedType(property.Type, classDeclarationName.Value))
                         {
-                            properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                            properties[i] = property with
+                            {
+                                Type = new DeferredTypeReference(property.Type),
+                                WriteType = property.WriteType is not null &&
+                                    TypeSubstitutionHelpers.ReferencesNamedType(property.WriteType, classDeclarationName.Value)
+                                        ? new DeferredTypeReference(property.WriteType)
+                                        : property.WriteType,
+                            };
                         }
                     }
                 }
@@ -10098,9 +10118,7 @@ public sealed class TypeResolver
                 var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
                 if (property is not null)
                 {
-                    return property.IsOptional
-                        ? new UnionType([property.Type, PrimitiveType.Undefined])
-                        : property.Type;
+                    return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 }
 
                 return objectType.GetIndexValueType(PrimitiveType.String) ?? PrimitiveType.Any;
@@ -16387,9 +16405,7 @@ public sealed class TypeResolver
                 var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == segment);
                 if (property is not null)
                 {
-                    currentType = property.IsOptional
-                        ? new UnionType([property.Type, PrimitiveType.Undefined])
-                        : property.Type;
+                    currentType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                     continue;
                 }
 
@@ -16406,11 +16422,9 @@ public sealed class TypeResolver
                 var resolvedProperty = propertyResolver.GetPropertyOfUnionOrIntersectionType(intersectionType, segment);
                 if (resolvedProperty is not null)
                 {
-                    currentType = resolvedProperty.ResolveType();
-                    if (resolvedProperty.Property.IsOptional)
-                    {
-                        currentType = new UnionType([currentType, PrimitiveType.Undefined]);
-                    }
+                    currentType = TypeRelations.AddOptionalPropertyUndefined(
+                        resolvedProperty.ResolveType(),
+                        resolvedProperty.Property.IsOptional);
 
                     continue;
                 }
@@ -16425,9 +16439,7 @@ public sealed class TypeResolver
                     if (TypeRelations.Materialize(member) is ObjectType memberObject &&
                         memberObject.Properties.FirstOrDefault(candidate => candidate.Name == segment) is { } memberProperty)
                     {
-                        members.Add(memberProperty.IsOptional
-                            ? new UnionType([memberProperty.Type, PrimitiveType.Undefined])
-                            : memberProperty.Type);
+                        members.Add(TypeRelations.AddOptionalPropertyUndefined(memberProperty.Type, memberProperty.IsOptional));
                     }
                     else
                     {
@@ -18597,9 +18609,7 @@ public sealed class TypeResolver
                 var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == segment);
                 if (property is not null)
                 {
-                    type = property.IsOptional
-                        ? new UnionType([property.Type, PrimitiveType.Undefined])
-                        : property.Type;
+                    type = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                     continue;
                 }
 
@@ -18619,9 +18629,7 @@ public sealed class TypeResolver
                     if (TypeRelations.Materialize(member) is ObjectType memberObject &&
                         memberObject.Properties.FirstOrDefault(candidate => candidate.Name == segment) is { } memberProperty)
                     {
-                        members.Add(memberProperty.IsOptional
-                            ? new UnionType([memberProperty.Type, PrimitiveType.Undefined])
-                            : memberProperty.Type);
+                        members.Add(TypeRelations.AddOptionalPropertyUndefined(memberProperty.Type, memberProperty.IsOptional));
                     }
                     else
                     {
@@ -18717,7 +18725,7 @@ public sealed class TypeResolver
                 if (baseType is ObjectType objectType &&
                     objectType.Properties.FirstOrDefault(property => property.Name == access.Name.Value) is { } property)
                 {
-                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                    return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 }
 
                 return PrimitiveType.Any;
@@ -19069,10 +19077,18 @@ internal static class EnumLiteralWidening
                     {
                         var property = properties[i];
                         var widened = Widen(property.Type, active, depth + 1);
-                        if (!ReferenceEquals(widened, property.Type))
+                        var widenedWriteType = property.WriteType is null
+                            ? null
+                            : Widen(property.WriteType, active, depth + 1);
+                        if (!ReferenceEquals(widened, property.Type) ||
+                            !ReferenceEquals(widenedWriteType, property.WriteType))
                         {
                             mappedProperties ??= new List<TsProperty>(properties);
-                            mappedProperties[i] = property with { Type = widened };
+                            mappedProperties[i] = property with
+                            {
+                                Type = widened,
+                                WriteType = widenedWriteType,
+                            };
                         }
                     }
 

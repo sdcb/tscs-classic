@@ -1,0 +1,419 @@
+using System.Text.Json;
+using TypeScriptCS.Compilation;
+using TypeScriptCS.Project;
+
+namespace TypeScriptCS.Tests;
+
+/// <summary>
+/// Behavioral probes pinned to typescript-go addOptionalityEx / propertyRelatedTo:
+/// optional property reads gain an implicit undefined only when strictNullChecks is
+/// enabled, while optional-to-required presence remains a missing-property constraint
+/// in both strict and non-strict modes.
+/// </summary>
+public sealed class OptionalPropertyReadAndPresenceRegressionTests
+{
+    [Fact]
+    public void NonStrictOptionalReadsStayCallableAndPresenceStillFails()
+    {
+        const string source = """
+            interface Action { next?: Function; }
+            interface Required { next: Function; }
+            declare const action: Action;
+            declare const required: Required;
+            action.next();
+            action.next(1);
+            const alias = action.next;
+            alias();
+            const { next } = action;
+            next();
+            action["next"]();
+            type Indexed = Action["next"];
+            declare const indexed: Indexed;
+            indexed();
+            type Queried = typeof action.next;
+            declare const queried: Queried;
+            queried();
+            const requiredFromRequired: Required = required;
+            const optionalFromRequired: Action = required;
+            const optionalFromOptional: Action = action;
+            const requiredFromOptional: Required = action;
+            declare function acceptRequired(value: Required): void;
+            acceptRequired(action);
+            """;
+
+        var nonStrictDiagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: false);
+        Assert.Equal(
+            [(21, 2322), (23, 2345)],
+            nonStrictDiagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Type 'Action' is not assignable to type 'Required'.\n" +
+            "  Property 'next' is optional in type 'Action' but required in type 'Required'.",
+            nonStrictDiagnostics[0].Message);
+        Assert.Equal(
+            "Argument of type 'Action' is not assignable to parameter of type 'Required'.\n" +
+            "  Property 'next' is optional in type 'Action' but required in type 'Required'.",
+            nonStrictDiagnostics[1].Message);
+
+        var strictDiagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+        foreach (var line in new[] { 5, 6, 8, 10, 11, 14, 17 })
+        {
+            Assert.Contains(strictDiagnostics, diagnostic => diagnostic.Line == line);
+        }
+
+        Assert.Contains(
+            strictDiagnostics,
+            diagnostic => diagnostic.Line == 21 && diagnostic.Code == 2322);
+        Assert.Contains(
+            strictDiagnostics,
+            diagnostic => diagnostic.Line == 23 && diagnostic.Code == 2345);
+    }
+
+    [Fact]
+    public void StrictNullChecksOverridesStrictFlagForReadsAndPresence()
+    {
+        const string source = """
+            interface Action { next?: Function; }
+            interface Required { next: Function; }
+            declare const action: Action;
+            action.next();
+            const required: Required = action;
+            """;
+
+        var explicitSncDiagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: false,
+            strictNullChecks: true);
+        Assert.Equal(
+            [4, 5],
+            explicitSncDiagnostics.Select(static diagnostic => diagnostic.Line).OrderBy(static line => line).ToArray());
+        Assert.Contains(explicitSncDiagnostics, diagnostic => diagnostic.Line == 5 && diagnostic.Code == 2322 &&
+            diagnostic.Message.Contains("Type 'Function | undefined' is not assignable to type 'Function'", StringComparison.Ordinal));
+
+        var sncOffDiagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: true,
+            strictNullChecks: false);
+        var onlyPresence = Assert.Single(sncOffDiagnostics);
+        Assert.Equal((5, 2322), (onlyPresence.Line, onlyPresence.Code));
+        Assert.Equal(
+            "Type 'Action' is not assignable to type 'Required'.\n" +
+            "  Property 'next' is optional in type 'Action' but required in type 'Required'.",
+            onlyPresence.Message);
+    }
+
+    [Fact]
+    public void ExactOptionalReadsAndPresenceRemainStrict()
+    {
+        const string source = """
+            interface Action { next?: Function; }
+            interface Required { next: Function; }
+            interface Explicit { next?: Function | undefined; }
+            declare const action: Action;
+            const read: Function = action.next;
+            const required: Required = action;
+            const wrongTarget: { next: number } = action;
+            const explicitOk: Explicit = { next: undefined };
+            const writable: Action = {};
+            writable.next = 1;
+            writable.next = null;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: true,
+            exactOptionalPropertyTypes: true);
+        Assert.Equal(
+            [(5, 2322), (6, 2322), (7, 2322), (10, 2322), (11, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        Assert.Contains("Function | undefined", diagnostics[0].Message, StringComparison.Ordinal);
+        Assert.Equal(
+            "Type 'Action' is not assignable to type 'Required'.\n" +
+            "  Property 'next' is optional in type 'Action' but required in type 'Required'.",
+            diagnostics[1].Message);
+        Assert.Contains("incompatible", diagnostics[2].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NonStrictOptionalPresenceAcrossShapes()
+    {
+        const string source = """
+            interface Opt { next?: Function; }
+            interface Req { next: Function; }
+            interface OptMethod { run?(): void; }
+            interface ReqMethod { run(): void; }
+            interface OptStr { x?: string; }
+            interface ReqNum { x: number; }
+            declare const opt: Opt;
+            declare const optMethod: OptMethod;
+            declare const optStr: OptStr;
+            declare const interMixed: Opt & Req;
+            declare const interOptional: Opt & { tag: string };
+            declare const mappedPartial: Partial<{ next: Function }>;
+            declare const mappedRequired: Required<Opt>;
+            const fromMapped: Req = mappedPartial;
+            const fromMappedRequired: Req = mappedRequired;
+            const fromSpread: Req = { ...opt };
+            declare function acceptReq(value: Req): void;
+            acceptReq({ ...opt });
+            const fromMixedIntersection: Req = interMixed;
+            const fromOptionalIntersection: Req = interOptional;
+            const fromMethod: ReqMethod = optMethod;
+            const fromWrongType: ReqNum = optStr;
+            type Pattern = Opt extends { next: infer R } ? "present" : "none";
+            declare const pattern: Pattern;
+            const patternIsNone: "none" = pattern;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: false);
+        Assert.Equal(
+            [(14, 2322), (16, 2322), (18, 2345), (20, 2322), (21, 2322), (22, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        foreach (var index in new[] { 0, 1, 2, 3, 4 })
+        {
+            Assert.Contains(
+                "is optional in type",
+                diagnostics[index].Message,
+                StringComparison.Ordinal);
+            Assert.Contains(
+                "but required in type",
+                diagnostics[index].Message,
+                StringComparison.Ordinal);
+        }
+
+        Assert.Contains(
+            "Type 'string' is not assignable to type 'number'.",
+            diagnostics[5].Message,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("is optional in type", diagnostics[5].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OptionalPropertyWritesKeepTypeAndMissingChecks()
+    {
+        const string source = """
+            interface W { next?: Function; required: Function; }
+            declare const w: W;
+            w.next = () => {};
+            w.next = undefined;
+            w.next = 1;
+            w.required = () => {};
+            w.required = undefined;
+            w.required = 1;
+            const missing: W = { next: () => {} };
+            const wrongProp: W = { required: () => {}, next: 1 };
+            """;
+
+        var nonStrict = TestCompiler.CompileDiagnosticsWithPositions(source, strict: false);
+        Assert.Equal(
+            [(5, 2322), (8, 2322), (9, 2741), (10, 2322)],
+            nonStrict.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+
+        var strict = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+        Assert.Equal(
+            [(5, 2322), (7, 2322), (8, 2322), (9, 2741), (10, 2322)],
+            strict.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+
+        var exact = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: true,
+            exactOptionalPropertyTypes: true);
+        Assert.Equal(
+            [(4, 2412), (5, 2322), (7, 2322), (8, 2322), (9, 2741), (10, 2322)],
+            exact.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Type 'undefined' is not assignable to type 'Function' with 'exactOptionalPropertyTypes: true'. " +
+            "Consider adding 'undefined' to the type of the target.",
+            exact[0].Message);
+    }
+
+    [Fact]
+    public void ExactOptionalPropertyWritesUseDeclaredWriteType()
+    {
+        const string source = """
+            interface W { next?: Function; explicit?: Function | undefined; required: Function; }
+            interface MethodW { next?(): void; }
+            type M = { [K in "next"]?: Function };
+            type MExplicit = { [K in "next"]?: Function | undefined };
+            type UnionMixed = { next?: Function } | { next: Function };
+            type InterOptional = { next?: Function } & { next?: Function };
+            declare const w: W;
+            declare const mw: MethodW;
+            declare const m: M;
+            declare const mExplicit: MExplicit;
+            declare const interOptional: InterOptional;
+            declare const maybe: Function | undefined;
+            declare const unionMixed: UnionMixed;
+            w.next = undefined;
+            w.next = maybe;
+            w.next = void 0;
+            w["next"] = undefined;
+            w.explicit = undefined;
+            w.required = undefined;
+            mw.next = undefined;
+            m.next = undefined;
+            m["next"] = undefined;
+            mExplicit.next = undefined;
+            interOptional.next = undefined;
+            unionMixed.next = undefined;
+            w.next = () => {};
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            strict: true,
+            exactOptionalPropertyTypes: true);
+        Assert.Equal(
+            [(14, 2412), (15, 2412), (16, 2412), (17, 2322), (19, 2322), (20, 2412),
+             (21, 2412), (22, 2322), (24, 2412), (25, 2412)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Type 'Function | undefined' is not assignable to type 'Function' with 'exactOptionalPropertyTypes: true'. " +
+            "Consider adding 'undefined' to the type of the target.\n" +
+            "  Type 'undefined' is not assignable to type 'Function'.",
+            diagnostics[1].Message);
+        Assert.Equal(
+            "Type 'undefined' is not assignable to type 'Function'.",
+            diagnostics[3].Message);
+        Assert.All(
+            new[] { diagnostics[0], diagnostics[1], diagnostics[2], diagnostics[5], diagnostics[6], diagnostics[8], diagnostics[9] },
+            static diagnostic => Assert.Contains("with 'exactOptionalPropertyTypes: true'", diagnostic.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void MappedOptionalReadsRespectStrictNullChecks()
+    {
+        const string source = """
+            interface Action { next?: Function; }
+            type M = { [K in "next"]?: Function };
+            type MReq = { [K in "next"]: Function };
+            type PartialAction = Partial<Action>;
+            type PickAction = Pick<Action, "next">;
+            type RequiredAction = Required<Action>;
+            type Homomorphic<T> = { [K in keyof T]?: T[K] };
+            type GenericMapped<K extends string> = { [K2 in K]?: Function };
+            declare const m: M;
+            declare const mReq: MReq;
+            declare const pa: PartialAction;
+            declare const pick: PickAction;
+            declare const reqMapped: RequiredAction;
+            declare const hom: Homomorphic<Action>;
+            declare const gm: GenericMapped<"next">;
+            m.next();
+            mReq.next();
+            pa.next();
+            pick.next();
+            reqMapped.next();
+            hom.next();
+            gm.next();
+            const toReq: { next: Function } = m;
+            const toReqFromRequired: { next: Function } = reqMapped;
+            """;
+
+        var nonStrict = TestCompiler.CompileDiagnosticsWithPositions(source, strict: false);
+        var presence = Assert.Single(nonStrict);
+        Assert.Equal((23, 2322), (presence.Line, presence.Code));
+        Assert.Equal(
+            "Type 'M' is not assignable to type '{ next: Function; }'.\n" +
+            "  Property 'next' is optional in type 'M' but required in type '{ next: Function; }'.",
+            presence.Message);
+
+        var strict = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+        var errorLines = strict.Select(static diagnostic => diagnostic.Line).Distinct().OrderBy(static line => line).ToArray();
+        Assert.Equal([16, 18, 19, 21, 22, 23], errorLines);
+        Assert.DoesNotContain(strict, diagnostic => diagnostic.Line is 17 or 20 or 24);
+    }
+
+    [Fact]
+    public void JsxOptionalPropReadsAndSpreadPresence()
+    {
+        const string source = """
+            export {};
+            declare global {
+              namespace JSX {
+                interface Element {}
+                interface IntrinsicElements {
+                  div: { next?: Function };
+                }
+              }
+            }
+            interface Action { next?: Function; }
+            interface RequiredAction { next: Function; }
+            function OptComp(props: Action): JSX.Element {
+              props.next();
+              props.next?.();
+              return <div />;
+            }
+            function ReqComp(props: RequiredAction): JSX.Element {
+              return <div />;
+            }
+            declare const maybe: Action;
+            const okOpt = <OptComp next={() => {}} />;
+            const badOpt = <OptComp next={1} />;
+            const missingReq = <ReqComp />;
+            const spreadOptToReq = <ReqComp {...maybe} />;
+            const spreadOptToOpt = <OptComp {...maybe} />;
+            """;
+
+        var nonStrict = CompileJsxDiagnostics(source, strict: false);
+        Assert.Equal(
+            [(22, 2322), (23, 2741), (24, 2322)],
+            nonStrict.Select(static diagnostic => (diagnostic.Line, diagnostic.Code)).ToArray());
+        Assert.Contains(
+            "Property 'next' is optional in type '{ next?: Function; }' but required in type 'RequiredAction'.",
+            nonStrict[2].Message,
+            StringComparison.Ordinal);
+
+        var strict = CompileJsxDiagnostics(source, strict: true);
+        Assert.Equal(
+            [13, 22, 23, 24],
+            strict.Select(static diagnostic => diagnostic.Line).Distinct().OrderBy(static line => line).ToArray());
+        Assert.DoesNotContain(strict, diagnostic => diagnostic.Line is 14 or 21 or 25);
+    }
+
+    private static (int Line, int Column, int Code, string Message)[] CompileJsxDiagnostics(
+        string source,
+        bool strict,
+        bool exactOptionalPropertyTypes = false)
+    {
+        var compilerOptions = new Dictionary<string, object?>
+        {
+            ["target"] = "es2022",
+            ["noEmit"] = true,
+            ["skipLibCheck"] = true,
+            ["jsx"] = "preserve",
+            ["strict"] = strict,
+        };
+        if (exactOptionalPropertyTypes)
+        {
+            compilerOptions["exactOptionalPropertyTypes"] = true;
+        }
+
+        var config = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["compilerOptions"] = compilerOptions,
+            ["files"] = new[] { "index.tsx" },
+        });
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(Path.Combine(directory, "tsconfig.json"), config);
+            File.WriteAllText(Path.Combine(directory, "index.tsx"), source);
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+            return result.Diagnostics
+                .OrderBy(static diagnostic => diagnostic.Span.Start)
+                .ThenBy(static diagnostic => diagnostic.Code)
+                .Select(diagnostic =>
+                {
+                    var file = result.Files.First(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+                    var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+                    return (position.Line + 1, position.Character + 1, diagnostic.Code, diagnostic.Message);
+                })
+                .ToArray();
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+}

@@ -834,9 +834,7 @@ internal static class TypeOperations
             var knownProperty = knownObject.GetProperty(knownKeyName);
             if (knownProperty is not null)
             {
-                return knownProperty.IsOptional
-                    ? new UnionType([knownProperty.Type, PrimitiveType.Undefined])
-                    : knownProperty.Type;
+                return TypeRelations.AddOptionalPropertyUndefined(knownProperty.Type, knownProperty.IsOptional);
             }
         }
 
@@ -958,7 +956,7 @@ internal static class TypeOperations
                 var property = objType.GetProperty(keyName);
                 if (property is not null)
                 {
-                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                    return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 }
             }
 
@@ -2033,18 +2031,18 @@ internal static class TypeOperations
             foreach (var signature in obj.IndexSignatures)
             {
                 var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
-                var value = bound.IsOptional && !bound.RemoveOptional
-                    ? new UnionType([SubstituteMappedParameter(bound, key), PrimitiveType.Undefined])
-                    : SubstituteMappedParameter(bound, key);
+                var value = TypeRelations.AddOptionalPropertyUndefined(
+                    SubstituteMappedParameter(bound, key),
+                    bound.IsOptional && !bound.RemoveOptional);
                 var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || signature.IsReadonly;
                 indexSignatures.Add(new IndexSignatureType(key, value, isReadonly));
                 if (!obj.IsMaterializedMappedType && !hasSourceNumericIndex &&
                     key is PrimitiveType { DisplayName: "string" })
                 {
                     var numericKey = PrimitiveType.Number;
-                    var numericValue = bound.IsOptional && !bound.RemoveOptional
-                        ? new UnionType([SubstituteMappedParameter(bound, numericKey), PrimitiveType.Undefined])
-                        : SubstituteMappedParameter(bound, numericKey);
+                    var numericValue = TypeRelations.AddOptionalPropertyUndefined(
+                        SubstituteMappedParameter(bound, numericKey),
+                        bound.IsOptional && !bound.RemoveOptional);
                     indexSignatures.Add(new IndexSignatureType(numericKey, numericValue, isReadonly));
                 }
             }
@@ -2246,9 +2244,9 @@ internal static class TypeOperations
         var indexSignatures = new List<IndexSignatureType>(indexKeys.Count);
         foreach (var indexKey in indexKeys)
         {
-            var value = bound.IsOptional && !bound.RemoveOptional
-                ? new UnionType([SubstituteMappedParameter(bound, indexKey), PrimitiveType.Undefined])
-                : SubstituteMappedParameter(bound, indexKey);
+            var value = TypeRelations.AddOptionalPropertyUndefined(
+                SubstituteMappedParameter(bound, indexKey),
+                bound.IsOptional && !bound.RemoveOptional);
             var isReadonly = bound.RemoveReadonly
                 ? false
                 : bound.IsReadonly || indexReadonly.GetValueOrDefault(indexKey.DisplayName);
@@ -2493,13 +2491,19 @@ internal static class TypeOperations
         // A remapped union creates one property per name constituent while every resulting
         // property uses the original iteration key in its value template.
         var value = ResolveMappedPropertyValue(mapped, keyType, sourcePropertyType, templateMapper);
+        var writeValue = ResolveMappedPropertyValue(
+            mapped,
+            keyType,
+            sourcePropertyType,
+            templateMapper,
+            includeOptionalUndefined: false);
         var properties = new List<TsProperty>(nameTypes.Count);
         foreach (var nameTypeCandidate in nameTypes)
         {
             var name = UnquoteLiteralKey(nameTypeCandidate);
             if (name is not null)
             {
-                properties.Add(new TsProperty(name, value, isOptional, isReadonly));
+                properties.Add(new TsProperty(name, value, isOptional, isReadonly, WriteType: writeValue));
             }
         }
 
@@ -2510,16 +2514,26 @@ internal static class TypeOperations
         MappedType mapped,
         TsType keyType,
         TsType? sourcePropertyType,
-        TypeMapper? templateMapper = null)
+        TypeMapper? templateMapper = null,
+        bool includeOptionalUndefined = true)
     {
-        var value = sourcePropertyType is not null
-            ? sourcePropertyType is ArrayType or TupleType
+        if (sourcePropertyType is not null)
+        {
+            return sourcePropertyType is ArrayType or TupleType
                 ? Checker.MaterializeNestedDeferredTypes(sourcePropertyType)
-                : sourcePropertyType
-            : mapped.ValueType is null
-                ? PrimitiveType.Any
-                : SubstituteMappedParameter(mapped, keyType, templateMapper);
-        return value;
+                : sourcePropertyType;
+        }
+
+        if (mapped.ValueType is null)
+        {
+            return PrimitiveType.Any;
+        }
+
+        return SubstituteMappedParameter(
+            mapped,
+            keyType,
+            templateMapper,
+            includeOptionalUndefined);
     }
 
     private static IReadOnlyList<TsType> EnumerateMappedPropertyNameTypes(TsType rawNameType)
@@ -2569,6 +2583,9 @@ internal static class TypeOperations
             properties[existingIndex] = existing with
             {
                 Type = CombineMappedPropertyTypes(existing.Type, property.Type),
+                WriteType = CombineMappedPropertyTypes(
+                    existing.WriteType ?? existing.Type,
+                    property.WriteType ?? property.Type),
             };
             return;
         }
@@ -2716,10 +2733,25 @@ internal static class TypeOperations
         var values = matchingKeys
             .Select(keyType => ResolveMappedPropertyValue(mapped, keyType, sourcePropertyType: null))
             .ToArray();
+        var writeValues = matchingKeys
+            .Select(keyType => ResolveMappedPropertyValue(
+                mapped,
+                keyType,
+                sourcePropertyType: null,
+                includeOptionalUndefined: false))
+            .ToArray();
         var resolvedType = values.Length == 1
             ? values[0]
             : UnionType.CreateFromResolvedTypes(values);
-        var resolved = new TsProperty(propertyName, resolvedType, isOptional, isReadonly);
+        var resolvedWriteType = writeValues.Length == 1
+            ? writeValues[0]
+            : UnionType.CreateFromResolvedTypes(writeValues);
+        var resolved = new TsProperty(
+            propertyName,
+            resolvedType,
+            isOptional,
+            isReadonly,
+            WriteType: resolvedWriteType);
 
         // Optional mapped properties already include undefined in their resolved type on
         // this bootstrap path; preserve the optional modifier as well for callers such as
@@ -2947,9 +2979,7 @@ internal static class TypeOperations
             var property = obj.GetProperty(keyName);
             if (property is not null)
             {
-                propertyType = property.IsOptional && TypeRelations.StrictNullChecks
-                    ? new UnionType([property.Type, PrimitiveType.Undefined])
-                    : property.Type;
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                 return true;
             }
         }
@@ -2985,14 +3015,9 @@ internal static class TypeOperations
             ? PrimitiveType.Any
             : TypeRelations.Substitute(mapped.ValueType, TypeMapper.Simple(mapped.Parameter, keyType));
         var materialized = Checker.MaterializeNestedDeferredTypes(template);
-        if (mapped.IsOptional && !mapped.RemoveOptional &&
-            !(materialized is UnionType existing &&
-              existing.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" })))
-        {
-            materialized = new UnionType([materialized, PrimitiveType.Undefined]);
-        }
-
-        propertyType = materialized;
+        propertyType = TypeRelations.AddOptionalPropertyUndefined(
+            materialized,
+            mapped.IsOptional && !mapped.RemoveOptional);
         return true;
     }
 
@@ -3034,14 +3059,9 @@ internal static class TypeOperations
                     TsType template = mapped.ValueType is null
                         ? PrimitiveType.Any
                         : SubstituteMappedParameter(mapped, index);
-                    if (mapped.IsOptional && !mapped.RemoveOptional &&
-                        !(template is UnionType existing &&
-                          existing.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" })))
-                    {
-                        template = new UnionType([template, PrimitiveType.Undefined]);
-                    }
-
-                    parts.Add(template);
+                    parts.Add(TypeRelations.AddOptionalPropertyUndefined(
+                        template,
+                        mapped.IsOptional && !mapped.RemoveOptional));
                     break;
                 }
                 case ObjectType objectType when objectType.GetIndexValueType(index) is { } objectValue:
@@ -3141,19 +3161,20 @@ internal static class TypeOperations
         }
     }
 
-    private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType, TypeMapper? templateMapper = null)
+    private static TsType SubstituteMappedParameter(
+        MappedType mapped,
+        TsType keyType,
+        TypeMapper? templateMapper = null,
+        bool includeOptionalUndefined = true)
     {
         var mapper = templateMapper ?? TypeMapper.Simple(mapped.Parameter, keyType);
         var value = mapped.ValueType is null
             ? TypeRelations.Materialize(mapped.Constraint is KeyOfType keyOf ? keyOf.Target : PrimitiveType.Any)
             : TypeRelations.Substitute(mapped.ValueType, mapper);
         var materialized = Checker.MaterializeNestedDeferredTypes(value);
-        if (mapped.IsOptional && !mapped.RemoveOptional && materialized is not UnionType union || mapped.IsOptional && !mapped.RemoveOptional && materialized is UnionType u2 && !u2.Types.Any(static t => t is PrimitiveType { DisplayName: "undefined" }))
-        {
-            return new UnionType([materialized, PrimitiveType.Undefined]);
-        }
-
-        return materialized;
+        return TypeRelations.AddOptionalPropertyUndefined(
+            materialized,
+            includeOptionalUndefined && mapped.IsOptional && !mapped.RemoveOptional);
     }
 
     private static TypeMapper CreateInferenceMapper(

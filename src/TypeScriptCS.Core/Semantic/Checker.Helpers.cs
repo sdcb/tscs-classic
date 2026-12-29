@@ -5652,12 +5652,13 @@ public sealed partial class Checker
 
     private TsType GetAssignablePropertyType(TsProperty property)
     {
-        if (property.IsOptional && !ExactOptionalPropertyTypes)
-        {
-            return new UnionType([property.Type, PrimitiveType.Undefined]);
-        }
-
-        return property.Type;
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getWriteTypeOfSymbol removes the optional-property missing constituent when
+        // exactOptionalPropertyTypes is enabled, while non-exact strict mode keeps the
+        // implicit undefined constituent for writes and contextual checks.
+        return TypeRelations.GetOptionalPropertyWriteType(
+            property.WriteType ?? property.Type,
+            property.IsOptional);
     }
 
     private TsType GetContextualTupleElementType(TupleType tuple, int index)
@@ -11223,9 +11224,17 @@ public sealed partial class Checker
     private static TsProperty BindJsxPropertyThis(TsProperty property, ObjectType owner)
     {
         var boundType = TypeRelations.SubstituteThis(property.Type, owner);
-        return ReferenceEquals(boundType, property.Type)
+        var boundWriteType = property.WriteType is null
+            ? null
+            : TypeRelations.SubstituteThis(property.WriteType, owner);
+        return ReferenceEquals(boundType, property.Type) &&
+            ReferenceEquals(boundWriteType, property.WriteType)
             ? property
-            : property with { Type = boundType };
+            : property with
+            {
+                Type = boundType,
+                WriteType = boundWriteType,
+            };
     }
 
     private static bool IsJsxContextualReference(JsxAttributeSyntax attribute)

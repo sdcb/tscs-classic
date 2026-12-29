@@ -1362,7 +1362,8 @@ public sealed record TsProperty(
     SyntaxNode? Declaration = null,
     bool IsObjectLiteralDirectProperty = false,
     bool IsSymbolKey = false,
-    bool IsMethod = false);
+    bool IsMethod = false,
+    TsType? WriteType = null);
 
 public sealed record IndexSignatureType(
     TsType KeyType,
@@ -2856,6 +2857,55 @@ public static class TypeRelations
     {
         get => t_strictNullChecks;
         set => t_strictNullChecks = value;
+    }
+
+    /// <summary>
+    /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/checker.go addOptionalityEx (checker.go:18747-18751) and
+    /// getOptionalType (checker.go:18754-18761). Optional property reads gain an
+    /// implicit undefined constituent only when strictNullChecks is enabled;
+    /// non-strict reads keep the declared property type.
+    /// </summary>
+    internal static TsType AddOptionalPropertyUndefined(TsType type, bool isOptional)
+    {
+        if (!isOptional || !StrictNullChecks)
+        {
+            return type;
+        }
+
+        if (type.IsAny ||
+            type is PrimitiveType { DisplayName: "unknown" or "undefined" })
+        {
+            return type;
+        }
+
+        if (type is UnionType union &&
+            union.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" }))
+        {
+            if (union.AliasDisplayName is not null)
+            {
+                return union;
+            }
+
+            var deduplicated = UnionType.CreateFromResolvedTypes(union.Types.ToArray());
+            return deduplicated.Types.Count == 1 ? deduplicated.Types[0] : deduplicated;
+        }
+
+        var combined = UnionType.CreateFromResolvedTypes([type, PrimitiveType.Undefined]);
+        return combined.Types.Count == 1 ? combined.Types[0] : combined;
+    }
+
+    /// <summary>
+    /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/checker.go getWriteTypeOfSymbol (16528-16544). Reading an optional
+    /// property adds undefined in strict mode, while exactOptionalPropertyTypes writes use
+    /// the declared property type without an implicit undefined constituent.
+    /// </summary>
+    internal static TsType GetOptionalPropertyWriteType(TsType declaredType, bool isOptional)
+    {
+        return ExactOptionalPropertyTypes && isOptional
+            ? declaredType
+            : AddOptionalPropertyUndefined(declaredType, isOptional);
     }
 
     /// <summary>
@@ -5429,46 +5479,16 @@ public static class TypeRelations
             }
 
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
-            var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
-                ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
-                : targetPropertyTypeBound;
-            if (sourcePropertyIsOptional && StrictNullChecks)
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // isPropertySymbolTypeRelated / getNonMissingTypeOfSymbol. Non-exact strict
+            // relations compare implicit undefined on optional properties; non-strict reads
+            // keep the declared type; exact relations compare the non-missing type.
+            var targetPropertyType = AddOptionalPropertyUndefined(
+                targetPropertyTypeBound,
+                targetProperty.IsOptional && !ExactOptionalPropertyTypes);
+            if (sourcePropertyIsOptional && !ExactOptionalPropertyTypes)
             {
-                if (ExactOptionalPropertyTypes)
-                {
-                    if (!targetProperty.IsOptional)
-                    {
-                        failure = new RelationFailure(
-                            Mismatch(source, target).Message,
-                            [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
-                            2322);
-                        return false;
-                    }
-                }
-                else
-                {
-                    // A read of an optional property includes undefined. Without this constituent,
-                    // `{x?: T}` would be treated as satisfying `{x: T}` and as matching `{x: infer R}`.
-                    sourcePropertyType = new UnionType([sourcePropertyType, PrimitiveType.Undefined]);
-                    if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var optionalPropertyFailure))
-                    {
-                        var outerOptional = Mismatch(source, target);
-                        var optionalLines = new List<string>
-                        {
-                            $"  Types of property '{targetProperty.Name}' are incompatible.",
-                        };
-                        if (optionalPropertyFailure is not null)
-                        {
-                            optionalLines.Add("    " + optionalPropertyFailure.Message);
-                            optionalLines.AddRange(optionalPropertyFailure.Chain.Select(static line => "    " + line));
-                        }
-
-                        failure = new RelationFailure(outerOptional.Message, optionalLines, outerOptional.PreferredCode);
-                        return false;
-                    }
-
-                    continue;
-                }
+                sourcePropertyType = AddOptionalPropertyUndefined(sourcePropertyType, isOptional: true);
             }
 
             if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var propertyFailure))
@@ -5488,7 +5508,11 @@ public static class TypeRelations
                 return false;
             }
 
-            if (sourcePropertyIsOptional && !targetProperty.IsOptional && StrictNullChecks)
+            // Provenance: pinned typescript-go internal/checker/relater.go propertyRelatedTo.
+            // The optional-to-required presence check is independent of strictNullChecks:
+            // non-strict reads omit implicit undefined, but a required target property still
+            // requires a non-optional source property.
+            if (sourcePropertyIsOptional && !targetProperty.IsOptional)
             {
                 failure = new RelationFailure(
                     Mismatch(source, target).Message,
@@ -7571,9 +7595,9 @@ public static class TypeRelations
                 return false;
             }
 
-            resolved = mappedType.IsOptional && !mappedType.RemoveOptional
-                ? new UnionType([result, PrimitiveType.Undefined])
-                : result;
+            resolved = AddOptionalPropertyUndefined(
+                result,
+                mappedType.IsOptional && !mappedType.RemoveOptional);
             return true;
         }
         finally
@@ -8562,29 +8586,19 @@ public static class TypeRelations
                 return false;
             }
 
-            if (sourceProperty is { IsOptional: true } && StrictNullChecks)
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // isPropertySymbolTypeRelated / getNonMissingTypeOfSymbol. Non-exact strict
+            // relations compare implicit undefined on optional properties; non-strict reads
+            // keep the declared type; exact relations compare the non-missing type.
+            if (sourceProperty is { IsOptional: true } && !ExactOptionalPropertyTypes)
             {
-                if (ExactOptionalPropertyTypes)
-                {
-                    if (!targetProperty.IsOptional)
-                    {
-                        failure = new RelationFailure(
-                            Mismatch(source, target).Message,
-                            [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
-                            2322);
-                        return false;
-                    }
-                }
-                else
-                {
-                    sourcePropertyTypeBound = new UnionType([sourcePropertyTypeBound, PrimitiveType.Undefined]);
-                }
+                sourcePropertyTypeBound = AddOptionalPropertyUndefined(sourcePropertyTypeBound, isOptional: true);
             }
 
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
-            var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
-                ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
-                : targetPropertyTypeBound;
+            var targetPropertyType = AddOptionalPropertyUndefined(
+                targetPropertyTypeBound,
+                targetProperty.IsOptional && !ExactOptionalPropertyTypes);
             var methodLikePair = IsMethodLikeProperty(targetProperty) ||
                 Materialize(targetPropertyTypeBound) is FunctionType { BivariantParameters: true };
             RelationFailure? methodFailure;
@@ -8644,7 +8658,11 @@ public static class TypeRelations
                 return false;
             }
 
-            if (sourceProperty is { IsOptional: true } && !targetProperty.IsOptional && StrictNullChecks)
+            // Provenance: pinned typescript-go internal/checker/relater.go propertyRelatedTo.
+            // Presence is checked after property type compatibility and is not gated by
+            // strictNullChecks, so optional sources cannot satisfy required targets in
+            // non-strict mode.
+            if (sourceProperty is { IsOptional: true } && !targetProperty.IsOptional)
             {
                 failure = new RelationFailure(
                     Mismatch(source, target).Message,
@@ -15239,7 +15257,11 @@ public static class TypeRelations
                     {
                         var property = properties[i];
                         var substitutedType = Apply(property.Type);
-                        if (ReferenceEquals(substitutedType, property.Type))
+                        var substitutedWriteType = property.WriteType is null
+                            ? null
+                            : Apply(property.WriteType);
+                        if (ReferenceEquals(substitutedType, property.Type) &&
+                            ReferenceEquals(substitutedWriteType, property.WriteType))
                         {
                             if (substitutedProperties is not null)
                             {
@@ -15258,7 +15280,11 @@ public static class TypeRelations
                             }
                         }
 
-                        substitutedProperties[i] = property with { Type = substitutedType };
+                        substitutedProperties[i] = property with
+                        {
+                            Type = substitutedType,
+                            WriteType = substitutedWriteType,
+                        };
                     }
 
                     return substitutedProperties ?? properties;

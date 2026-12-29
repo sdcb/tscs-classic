@@ -7659,9 +7659,7 @@ public sealed partial class Checker
                 case ObjectType objectType:
                     if (objectType.GetProperty(propertyName) is { } property)
                     {
-                        projectedType = property.IsOptional && _checker.StrictNullChecks
-                            ? new UnionType([property.Type, PrimitiveType.Undefined])
-                            : property.Type;
+                        projectedType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
                         return true;
                     }
 

@@ -365,6 +365,7 @@ public sealed class UnionOrIntersectionPropertyResolver
         }
 
         var propTypes = new List<TsType>(propCount + (indexTypes?.Count ?? 0));
+        var propWriteTypes = indexTypes is null ? new List<TsType>(propCount) : null;
         TsType? firstType = null;
         for (var i = 0; i < propSet!.Count; i++)
         {
@@ -390,6 +391,7 @@ public sealed class UnionOrIntersectionPropertyResolver
             }
 
             propTypes.Add(t);
+            propWriteTypes?.Add(TypeRelations.Materialize(prop.WriteType ?? prop.Type));
         }
 
         if (indexTypes is not null)
@@ -410,6 +412,9 @@ public sealed class UnionOrIntersectionPropertyResolver
         var resultType = isDeferred
             ? new UnionOrIntersectionPropertyDeferredType(isUnion, propTypes, containingType)
             : CombineTypes(isUnion, propTypes);
+        var resultWriteType = propWriteTypes is null
+            ? null
+            : CombineTypes(isUnion, propWriteTypes);
         var resultProperty = new TsProperty(
             name,
             resultType,
@@ -418,7 +423,8 @@ public sealed class UnionOrIntersectionPropertyResolver
             firstDeclProp?.DeclarationName,
             firstDeclProp?.NameSpan,
             firstDeclProp?.TypeSpan,
-            resultFlags);
+            resultFlags,
+            WriteType: resultWriteType);
 
         return new UnionOrIntersectionPropertyResult(
             resultProperty,

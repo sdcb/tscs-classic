@@ -25,7 +25,8 @@ internal static class TestCompiler
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
-        bool? noUncheckedIndexedAccess = null)
+        bool? noUncheckedIndexedAccess = null,
+        bool? strictNullChecks = null)
     {
         var result = CompileSingleFile(
             source,
@@ -39,7 +40,8 @@ internal static class TestCompiler
             allowUnreachableCode,
             noImplicitReturns,
             noImplicitAny,
-            noUncheckedIndexedAccess);
+            noUncheckedIndexedAccess,
+            strictNullChecks);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -64,7 +66,8 @@ internal static class TestCompiler
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
-        bool? noUncheckedIndexedAccess = null)
+        bool? noUncheckedIndexedAccess = null,
+        bool? strictNullChecks = null)
     {
         var result = CompileSingleFile(
             source,
@@ -78,7 +81,8 @@ internal static class TestCompiler
             allowUnreachableCode,
             noImplicitReturns,
             noImplicitAny,
-            noUncheckedIndexedAccess);
+            noUncheckedIndexedAccess,
+            strictNullChecks);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -128,7 +132,8 @@ internal static class TestCompiler
         bool? allowUnreachableCode = null,
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
-        bool? noUncheckedIndexedAccess = null)
+        bool? noUncheckedIndexedAccess = null,
+        bool? strictNullChecks = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -184,6 +189,11 @@ internal static class TestCompiler
         if (noUncheckedIndexedAccess.HasValue)
         {
             compilerOptions["noUncheckedIndexedAccess"] = noUncheckedIndexedAccess.Value;
+        }
+
+        if (strictNullChecks.HasValue)
+        {
+            compilerOptions["strictNullChecks"] = strictNullChecks.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

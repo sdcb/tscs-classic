@@ -1161,9 +1161,7 @@ public sealed partial class Checker
                 if (declared is not null)
                 {
                     var propertyType = TypeRelations.Materialize(declared.Type);
-                    return declared.IsOptional && StrictNullChecks
-                        ? CombineDestructuringTypes(propertyType, PrimitiveType.Undefined)
-                        : propertyType;
+                    return TypeRelations.AddOptionalPropertyUndefined(propertyType, declared.IsOptional);
                 }
 
                 return objectType.GetIndexValueType(PrimitiveType.String) ??
