@@ -6692,8 +6692,11 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        if (ReferenceEquals(export.NamedExports[^1], valueExports[^1]) &&
-            HasTrailingCommaAfterItem(export, valueExports[^1]))
+        // Provenance: pinned typescript-go Printer.hasTrailingComma checks the
+        // original NamedExports element list. Transformers may erase trailing
+        // type-only specifiers while the original list still ends with a comma.
+        if (export.NamedExports.Count > 0 &&
+            HasTrailingCommaAfterItem(export, export.NamedExports[^1]))
         {
             _writer.Write(',');
         }

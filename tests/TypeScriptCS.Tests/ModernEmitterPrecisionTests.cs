@@ -347,7 +347,7 @@ public sealed class ModernEmitterPrecisionTests
         Assert.Equal(
             "import { util } from './m';\n" +
             "import { a, b, } from './n';\n" +
-            "export { util };\n" +
+            "export { util, };\n" +
             "export { a, b };\n",
             new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
     }
