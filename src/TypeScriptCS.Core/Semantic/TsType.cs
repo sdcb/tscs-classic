@@ -14051,6 +14051,86 @@ public static class TypeRelations
 
         if (sourceType is UnionType sourceUnion && contextualType is UnionType contextualUnion)
         {
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // inferFromTypes/inferToMultipleTypes. Narrow residual handling for optional/generic
+            // callback parameters: peel exact primitive/literal fixed constituents before
+            // binding a single remaining naked type variable. Other union shapes retain the
+            // existing one-to-one fallback unchanged.
+            static bool IsSimpleFixedUnionMemberIdentical(TsType fixedMember, TsType contextualMember)
+            {
+                if (fixedMember is LiteralType sourceLiteral &&
+                    contextualMember is LiteralType contextualLiteral)
+                {
+                    if (!ReferenceEquals(sourceLiteral.BaseType, contextualLiteral.BaseType))
+                    {
+                        return false;
+                    }
+
+                    if (sourceLiteral.Value == contextualLiteral.Value)
+                    {
+                        return true;
+                    }
+
+                    return sourceLiteral.BaseType == PrimitiveType.Number &&
+                        TryGetNumber(sourceLiteral, out var sourceNumber) &&
+                        TryGetNumber(contextualLiteral, out var contextualNumber) &&
+                        sourceNumber == contextualNumber;
+                }
+
+                return (fixedMember, contextualMember) switch
+                {
+                    (PrimitiveType sourcePrimitive, PrimitiveType contextualPrimitive) =>
+                        sourcePrimitive.DisplayName == contextualPrimitive.DisplayName,
+                    (PrimitiveType { DisplayName: "string" }, LiteralType { BaseType.DisplayName: "string" }) => true,
+                    (PrimitiveType { DisplayName: "number" }, LiteralType { BaseType.DisplayName: "number" }) => true,
+                    _ => false,
+                };
+            }
+
+            var targetMembers = new List<TsType>();
+            foreach (var sourceMember in sourceUnion.Types)
+            {
+                if (MayContainUnmappedTypeParameter(
+                        sourceMember,
+                        targetIdentities,
+                        mapping,
+                        continuation.ActiveChecks))
+                {
+                    targetMembers.Add(sourceMember);
+                }
+            }
+
+            if (targetMembers.Count == 1 &&
+                targetMembers[0] is TypeParameterType nakedParameter &&
+                targetIdentities.Contains(nakedParameter.Identity) &&
+                !mapping.ContainsKey(nakedParameter.Identity) &&
+                sourceUnion.Types.All(sourceMember =>
+                    ReferenceEquals(sourceMember, nakedParameter) ||
+                    sourceMember is PrimitiveType or LiteralType))
+            {
+                var fixedMembers = sourceUnion.Types
+                    .Where(sourceMember => !ReferenceEquals(sourceMember, nakedParameter))
+                    .ToList();
+                var residualContextual = contextualUnion.Types
+                    .Where(contextualMember => !fixedMembers.Any(fixedMember =>
+                        IsSimpleFixedUnionMemberIdentical(fixedMember, contextualMember)))
+                    .ToList();
+                var residualType = residualContextual.Count switch
+                {
+                    0 => contextualUnion,
+                    1 => residualContextual[0],
+                    _ => new UnionType(residualContextual),
+                };
+                InferFromType(
+                    residualType,
+                    nakedParameter,
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth + 1);
+                return;
+            }
+
             var remaining = contextualUnion.Types.ToList();
             foreach (var sourceMember in sourceUnion.Types)
             {
