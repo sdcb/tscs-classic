@@ -12166,7 +12166,6 @@ public sealed class TypeResolver
                 return ContainsConcretizedTypeBinding(namedTupleMember.Type, environment);
             case ImportTypeSyntax importType:
                 return ContainsConcretizedTypeBinding(importType.Argument, environment) ||
-                    (importType.Attributes is not null && ContainsConcretizedTypeBinding(importType.Attributes, environment)) ||
                     importType.TypeArguments.Any(argument => ContainsConcretizedTypeBinding(argument, environment));
             case TemplateLiteralTypeSyntax templateLiteral:
                 return templateLiteral.Spans.Any(span => ContainsConcretizedTypeBinding(span.Type, environment));
@@ -15307,10 +15306,6 @@ public sealed class TypeResolver
                 break;
             case ImportTypeSyntax importType:
                 CollectInferTypeReferenceSites(importType.Argument, sites);
-                if (importType.Attributes is not null)
-                {
-                    CollectInferTypeReferenceSites(importType.Attributes, sites);
-                }
 
                 foreach (var argument in importType.TypeArguments)
                 {
@@ -15624,10 +15619,6 @@ public sealed class TypeResolver
                 break;
             case ImportTypeSyntax importType:
                 CollectInferTypes(importType.Argument, inferTypes);
-                if (importType.Attributes is not null)
-                {
-                    CollectInferTypes(importType.Attributes, inferTypes);
-                }
 
                 foreach (var argument in importType.TypeArguments)
                 {

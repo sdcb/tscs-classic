@@ -555,11 +555,6 @@ public sealed partial class DeclarationEmitter
 
                 break;
             case ImportTypeSyntax importType:
-                if (importType.Attributes is not null)
-                {
-                    CheckTypeForPrivateNames(importType.Attributes, scope, declarationName, localValues);
-                }
-
                 foreach (var typeArgument in importType.TypeArguments)
                 {
                     CheckTypeForPrivateNames(typeArgument, scope, declarationName, localValues);

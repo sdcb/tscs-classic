@@ -2141,7 +2141,6 @@ public sealed partial class JavaScriptEmitter
                 break;
             case ImportTypeSyntax importType:
                 CollectComputedNamesFromType(importType.Argument, names);
-                CollectComputedNamesFromType(importType.Attributes, names);
                 foreach (var argument in importType.TypeArguments) CollectComputedNamesFromType(argument, names);
                 break;
             case TypeQuerySyntax query:

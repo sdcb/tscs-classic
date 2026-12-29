@@ -250,7 +250,7 @@ public sealed class TypePrinter(
                 if (importType.Attributes is not null)
                 {
                     writer.Write(", ");
-                    PrintImportTypeAttributes(importType.Attributes, context);
+                    PrintImportTypeAttributes(importType.Attributes);
                 }
 
                 writer.Write(')');
@@ -457,54 +457,31 @@ public sealed class TypePrinter(
         writer.Write('}');
     }
 
-    private void PrintImportTypeAttributes(TypeSyntax attributes, TypePrintContext? context)
+    private void PrintImportTypeAttributes(ImportAttributesSyntax attributes)
     {
-        if (attributes is not ObjectTypeSyntax { Members.Count: > 0 } outer ||
-            outer.Members.Any(static member =>
-                member is not PropertySignatureSyntax
-                {
-                    Type: ObjectTypeSyntax,
-                }))
-        {
-            Print(attributes, context);
-            return;
-        }
-
         writer.Write("{ ");
-        for (var outerIndex = 0; outerIndex < outer.Members.Count; outerIndex++)
+        writer.Write(attributes.Keyword == SyntaxKind.AssertKeyword ? "assert" : "with");
+        writer.Write(": {");
+        for (var index = 0; index < attributes.Attributes.Count; index++)
         {
-            if (outerIndex > 0)
+            if (index > 0)
             {
-                writer.Write(", ");
+                writer.Write(',');
             }
 
-            var outerProperty = (PropertySignatureSyntax)outer.Members[outerIndex];
-            PrintSourceName(outerProperty.Name);
-            writer.Write(": { ");
-            var inner = (ObjectTypeSyntax)outerProperty.Type!;
-            for (var innerIndex = 0; innerIndex < inner.Members.Count; innerIndex++)
-            {
-                if (innerIndex > 0)
-                {
-                    writer.Write(", ");
-                }
-
-                if (inner.Members[innerIndex] is PropertySignatureSyntax { Type: { } valueType } innerProperty)
-                {
-                    PrintSourceName(innerProperty.Name);
-                    writer.Write(": ");
-                    Print(valueType, context);
-                }
-                else
-                {
-                    PrintTypeElement(inner.Members[innerIndex], context);
-                }
-            }
-
-            writer.Write(" }");
+            writer.Write(' ');
+            var attribute = attributes.Attributes[index];
+            PrintSourceName(attribute.Name);
+            writer.Write(": ");
+            writer.WriteUtf8(attribute.Value.Source.Slice(attribute.Value.Span));
         }
 
-        writer.Write(" }");
+        if (attributes.Attributes.Count > 0)
+        {
+            writer.Write(' ');
+        }
+
+        writer.Write("} }");
     }
 
     private void PrintConditionalType(ConditionalTypeSyntax conditional, TypePrintContext? context)

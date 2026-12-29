@@ -1324,14 +1324,14 @@ public sealed class ImportTypeSyntax(
     SourceText source,
     TextSpan span,
     TypeSyntax argument,
-    TypeSyntax? attributes,
+    ImportAttributesSyntax? attributes,
     NameSyntax? qualifier,
     IReadOnlyList<TypeSyntax> typeArguments,
     bool isTypeOf = false)
     : TypeSyntax(SyntaxKind.ImportType, source, span)
 {
     public TypeSyntax Argument { get; } = argument;
-    public TypeSyntax? Attributes { get; } = attributes;
+    public ImportAttributesSyntax? Attributes { get; } = attributes;
     public NameSyntax? Qualifier { get; } = qualifier;
     public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
     public bool IsTypeOf { get; } = isTypeOf;

@@ -240,7 +240,7 @@ public sealed class ParserAdvancedAndRecoveryTests
 
         var imported = Assert.IsType<ImportTypeSyntax>(Assert.IsType<TypeAliasDeclarationSyntax>(file.Statements[3]).Type);
         Assert.IsType<LiteralTypeSyntax>(imported.Argument);
-        Assert.IsType<ObjectTypeSyntax>(imported.Attributes);
+        Assert.IsType<ImportAttributesSyntax>(imported.Attributes);
         Assert.Equal("Thing", imported.Qualifier!.Value);
         Assert.Single(imported.TypeArguments);
 

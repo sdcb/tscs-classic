@@ -1138,7 +1138,6 @@ public sealed class TypeAliasSymbol : TypeSymbol
         NamedTupleMemberSyntax namedTuple => TypeSyntaxReferencesName(namedTuple.Type, name),
         ImportTypeSyntax importType =>
             TypeSyntaxReferencesName(importType.Argument, name) ||
-            (importType.Attributes is not null && TypeSyntaxReferencesName(importType.Attributes, name)) ||
             importType.TypeArguments.Any(argument => TypeSyntaxReferencesName(argument, name)),
         TemplateLiteralTypeSyntax template => template.Spans.Any(span => TypeSyntaxReferencesName(span.Type, name)),
         _ => false,

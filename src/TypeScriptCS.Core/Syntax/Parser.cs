@@ -69,6 +69,7 @@ public sealed class Parser
         ObjectLiteralMembers = 1u << 11,
         ArrayLiteralMembers = 1u << 12,
         Parameters = 1u << 13,
+        ImportAttributes = 1u << 14,
     }
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
@@ -5179,11 +5180,37 @@ public sealed class Parser
         Expect(SyntaxKind.ImportKeyword, 1005, "'import' expected.");
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var argument = ParseType();
-        TypeSyntax? attributes = null;
-        if (Take(SyntaxKind.CommaToken) && !At(SyntaxKind.CloseParenToken))
+        ImportAttributesSyntax? attributes = null;
+        // Provenance: pinned typescript-go internal/parser/parser.go parseImportType
+        // and parseImportAttributes (skipKeyword=true). The second argument keeps its
+        // real ImportAttributes/ImportAttribute/expression AST shape.
+        if (Take(SyntaxKind.CommaToken))
         {
-            attributes = ParseType();
+            Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+            var keywordSpan = _current.Span;
+            var keyword = _current.Kind;
+            if (keyword is SyntaxKind.WithKeyword or SyntaxKind.AssertKeyword)
+            {
+                if (keyword == SyntaxKind.AssertKeyword)
+                {
+                    _diagnostics.ReportError(_source, keywordSpan, 2880, DiagnosticMessages.Format(2880));
+                }
+
+                NextToken();
+            }
+            else
+            {
+                _diagnostics.ReportError(
+                    _source,
+                    keywordSpan,
+                    1005,
+                    DiagnosticMessages.Format(1005, "with"));
+            }
+
+            Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+            attributes = ParseImportTypeAttributes(keyword);
             Take(SyntaxKind.CommaToken);
+            Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
@@ -5197,6 +5224,81 @@ public sealed class Parser
         var importType = new ImportTypeSyntax(_source, SpanFrom(start), argument, attributes, qualifier, typeArguments, isTypeOf);
         (_importTypes ??= new List<ImportTypeSyntax>(4)).Add(importType);
         return importType;
+    }
+
+    private ImportAttributesSyntax ParseImportTypeAttributes(SyntaxKind keyword)
+    {
+        // Provenance: pinned typescript-go internal/parser/parser.go
+        // parseImportAttributes (skipKeyword=true), parseImportAttribute, and
+        // parseDelimitedList(PCImportAttributes).
+        var start = _current.Start;
+        var attributes = new SyntaxListBuilder<ImportAttributeSyntax>();
+        if (!At(SyntaxKind.OpenBraceToken))
+        {
+            Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+            return new ImportAttributesSyntax(_source, SpanFrom(start), keyword, attributes.ToList());
+        }
+
+        NextToken();
+        var previousParsingContexts = PushParsingContext(ParsingContext.ImportAttributes);
+        try
+        {
+            while (true)
+            {
+                if (IsListElement(ParsingContext.ImportAttributes, inErrorRecovery: false))
+                {
+                    var attributeStart = _current.Start;
+                    var name = ParseModuleExportName("import attribute name");
+                    Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+                    var value = ParseAssignmentExpression();
+                    attributes.Add(new ImportAttributeSyntax(
+                        _source,
+                        SpanFrom(attributeStart),
+                        name,
+                        value));
+
+                    if (Take(SyntaxKind.CommaToken))
+                    {
+                        continue;
+                    }
+
+                    if (IsListTerminator(ParsingContext.ImportAttributes))
+                    {
+                        break;
+                    }
+
+                    Expect(SyntaxKind.CommaToken, 1005, "',' expected.");
+                    if (At(SyntaxKind.SemicolonToken) && !_current.PrecedingLineBreak)
+                    {
+                        NextToken();
+                    }
+
+                    if (_current.Start == attributeStart && !At(SyntaxKind.EndOfFileToken))
+                    {
+                        NextToken();
+                    }
+
+                    continue;
+                }
+
+                if (IsListTerminator(ParsingContext.ImportAttributes))
+                {
+                    break;
+                }
+
+                if (AbortParsingListOrMoveToNextToken(ParsingContext.ImportAttributes))
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _parsingContexts = previousParsingContexts;
+        }
+
+        Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
+        return new ImportAttributesSyntax(_source, SpanFrom(start), keyword, attributes.ToList());
     }
 
     private TemplateLiteralTypeSyntax ParseTemplateLiteralType(int start)
@@ -7457,6 +7559,8 @@ public sealed class Parser
                     At(SyntaxKind.DotDotDotToken) ||
                     At(SyntaxKind.DotToken) ||
                     IsLiteralPropertyName(_current.Kind);
+            case ParsingContext.ImportAttributes:
+                return CanParseModuleExportName();
             case ParsingContext.ArrayLiteralMembers:
                 return At(SyntaxKind.CommaToken) ||
                     At(SyntaxKind.DotToken) ||
@@ -7486,6 +7590,7 @@ public sealed class Parser
             case ParsingContext.EnumMembers:
             case ParsingContext.ObjectLiteralMembers:
             case ParsingContext.ObjectBindingElements:
+            case ParsingContext.ImportAttributes:
                 return At(SyntaxKind.CloseBraceToken);
             case ParsingContext.SwitchClauseStatements:
                 return At(SyntaxKind.CloseBraceToken) ||
@@ -7537,6 +7642,10 @@ public sealed class Parser
         else if (context == ParsingContext.ArrayBindingElements)
         {
             _diagnostics.ReportError(_source, _current.Span, 1181, DiagnosticMessages.Format(1181));
+        }
+        else if (context == ParsingContext.ImportAttributes)
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1478, DiagnosticMessages.Format(1478));
         }
 
         if (IsInSomeParsingContext())

@@ -10727,10 +10727,7 @@ public sealed partial class Checker
             case ImportTypeSyntax importType:
                 CheckImportTypeEsmCjsMismatch(importType);
                 CheckTypeGrammar(importType.Argument, environment, namespacePath, inAmbientContext);
-                if (importType.Attributes is not null)
-                {
-                    CheckTypeGrammar(importType.Attributes, environment, namespacePath, inAmbientContext);
-                }
+                _ = GetImportTypeResolutionMode(importType.Attributes, reportErrors: true);
 
                 foreach (var typeArgument in importType.TypeArguments)
                 {
@@ -10771,10 +10768,9 @@ public sealed partial class Checker
         type is KeywordTypeSyntax { Kind: SyntaxKind.SymbolType };
 
     // Provenance: pinned typescript-go internal/checker/checker.go
-    // resolveExternalModule (TS1542 branch for ImportType) and ast.HasResolutionModeOverride.
-    // The parser represents import-type attributes as an ObjectTypeSyntax rather than an
-    // ImportAttributesSyntax, so accept a valid `{ with: { "resolution-mode": ... } }`
-    // shape before treating the usage as a CommonJS-to-ESM type import mismatch.
+    // resolveExternalModule (TS1542 branch for ImportType) and
+    // checkImportType/getResolutionModeOverride. Import attributes are not type syntax;
+    // their expressions are preserved as ImportAttributeSyntax values.
     private void CheckImportTypeEsmCjsMismatch(ImportTypeSyntax importType)
     {
         if (_module is null ||
@@ -10832,56 +10828,65 @@ public sealed partial class Checker
         Report(importType.Argument.Span, 1542, mismatchMessage);
     }
 
-    private static bool HasImportTypeResolutionModeOverride(TypeSyntax? attributes)
-        => GetImportTypeResolutionMode(attributes) != ModuleFormat.None;
+    private bool HasImportTypeResolutionModeOverride(ImportAttributesSyntax? attributes)
+        => GetImportTypeResolutionMode(attributes, reportErrors: false) != ModuleFormat.None;
 
-    private static ModuleFormat GetImportTypeResolutionMode(TypeSyntax? attributes)
+    private ModuleFormat GetImportTypeResolutionMode(
+        ImportAttributesSyntax? attributes,
+        bool reportErrors = false)
     {
-        if (attributes is not ObjectTypeSyntax outerObject)
+        if (attributes is null)
         {
             return ModuleFormat.None;
         }
 
-        foreach (var outerMember in outerObject.Members)
+        if (attributes.Attributes.Count != 1)
         {
-            if (outerMember is not PropertySignatureSyntax
-                {
-                    Name: IdentifierNameSyntax { Value: "with" },
-                    Type: ObjectTypeSyntax attributeObject,
-                })
+            if (reportErrors)
             {
-                continue;
+                Report(attributes.Span, 1464, DiagnosticMessages.Format(1464));
             }
 
-            foreach (var attribute in attributeObject.Members)
-            {
-                if (attribute is not PropertySignatureSyntax property ||
-                    property.Type is not LiteralTypeSyntax
-                    {
-                        Literal: LiteralExpressionSyntax
-                        {
-                            Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
-                        } value,
-                    })
-                {
-                    continue;
-                }
-
-                var name = property.Name switch
-                {
-                    LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literalName =>
-                        JsStringLiteralDecoder.DecodeQuoted(literalName.Source.Slice(literalName.Span)).Value,
-                    IdentifierNameSyntax identifierName => identifierName.Value,
-                    _ => null,
-                };
-                if (name == "resolution-mode" && value.CookedValue is "import" or "require")
-                {
-                    return value.CookedValue == "import" ? ModuleFormat.EsModule : ModuleFormat.CommonJs;
-                }
-            }
+            return ModuleFormat.None;
         }
 
-        return ModuleFormat.None;
+        var attribute = attributes.Attributes[0];
+        if (attribute.Name is not LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } nameLiteral)
+        {
+            return ModuleFormat.None;
+        }
+
+        var name = JsStringLiteralDecoder.DecodeQuoted(nameLiteral.Source.Slice(nameLiteral.Span)).Value;
+        if (name != "resolution-mode")
+        {
+            if (reportErrors)
+            {
+                Report(attribute.Name.Span, 1463, DiagnosticMessages.Format(1463));
+            }
+
+            return ModuleFormat.None;
+        }
+
+        if (attribute.Value is not LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } valueLiteral)
+        {
+            return ModuleFormat.None;
+        }
+
+        var value = valueLiteral.CookedValue;
+        if (value is not ("import" or "require"))
+        {
+            if (reportErrors)
+            {
+                Report(valueLiteral.Span, 1453, DiagnosticMessages.Format(1453));
+            }
+
+            return ModuleFormat.None;
+        }
+
+        return value == "import" ? ModuleFormat.EsModule : ModuleFormat.CommonJs;
     }
 
     private void CheckExpressionGrammar(

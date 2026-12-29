@@ -1181,7 +1181,10 @@ internal sealed partial class ModuleBinder
                 PushTypes(stack, importType.TypeArguments, context);
                 if (importType.Attributes is { } importAttributes)
                 {
-                    PushType(stack, importAttributes, context);
+                    for (var i = importAttributes.Attributes.Count - 1; i >= 0; i--)
+                    {
+                        PushExpression(stack, importAttributes.Attributes[i].Value, context);
+                    }
                 }
 
                 PushType(stack, importType.Argument, context);
