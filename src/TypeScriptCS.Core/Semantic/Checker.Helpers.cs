@@ -919,6 +919,7 @@ public sealed partial class Checker
                         indexSignatureResolver: () => WidenObjectIndexSignatures(obj, ancestors, context))
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
+                        IsBindingPatternContextualType = obj.IsBindingPatternContextualType,
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
                         IsClassConstructorValue = obj.IsClassConstructorValue,
@@ -1733,6 +1734,7 @@ public sealed partial class Checker
             GenericArguments = obj.GenericArguments,
             IsFreshLiteral = obj.IsFreshLiteral,
             OriginatesFromObjectLiteral = obj.OriginatesFromObjectLiteral,
+            IsBindingPatternContextualType = obj.IsBindingPatternContextualType,
             ContainsSpread = obj.ContainsSpread,
             IsMaterializedMappedType = obj.IsMaterializedMappedType,
             IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
@@ -11812,6 +11814,7 @@ public sealed partial class Checker
             {
                 IsFreshLiteral = objectType.IsFreshLiteral,
                 OriginatesFromObjectLiteral = objectType.OriginatesFromObjectLiteral,
+                IsBindingPatternContextualType = objectType.IsBindingPatternContextualType,
                 ContainsSpread = objectType.ContainsSpread,
                 IsMaterializedMappedType = objectType.IsMaterializedMappedType,
                 IsUnresolvedMappedProxy = objectType.IsUnresolvedMappedProxy,

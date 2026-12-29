@@ -142,6 +142,7 @@ public sealed partial class Checker
     private TsType? _currentAsyncReturnExpressionContext;
     private bool _currentReturnTypeIsContextual;
     private bool _currentReturnTypeIsIifeReturnContext;
+    private CallExpressionSyntax? _contextualBindingPatternCall;
     private bool _currentReturnTypeWasInferred;
     private bool _hasReturnValue;
     private int _satisfiesOperandDepth;
@@ -1983,7 +1984,8 @@ public sealed partial class Checker
                         initializerType = CheckExpressionWithContextPropagated(
                             initializer,
                             patternContext,
-                            reportContextualMismatches: false).Type;
+                            reportContextualMismatches: false,
+                            fromBindingPatternContext: true).Type;
                     }
                     else
                     {
@@ -3255,7 +3257,8 @@ public sealed partial class Checker
                                 initializerType = CheckExpressionWithContextPropagated(
                                     initializer,
                                     patternContext,
-                                    reportContextualMismatches: false).Type;
+                                    reportContextualMismatches: false,
+                                    fromBindingPatternContext: true).Type;
                             }
                             else if (declaredType is null)
                             {
@@ -6931,7 +6934,8 @@ public sealed partial class Checker
                         initializerType = CheckExpressionWithContextPropagated(
                             initializer,
                             patternContext,
-                            reportContextualMismatches: false).Type;
+                            reportContextualMismatches: false,
+                            fromBindingPatternContext: true).Type;
                     }
                     else
                     {
@@ -7445,19 +7449,39 @@ public sealed partial class Checker
     private ContextCheckResult CheckExpressionWithContextPropagated(
         ExpressionSyntax expression,
         TsType? context,
-        bool reportContextualMismatches = true)
+        bool reportContextualMismatches = true,
+        bool fromBindingPatternContext = false)
     {
-        // Preserve the pre-normalization intersection while registering contextual
-        // expression types so `ThisType<T>` markers survive member merging (Go
-        // getThisTypeFromContextualType walks the original intersection constituents).
-        var contextForRegistration = context;
-        if (context is not null)
+        var previousBindingPatternCall = _contextualBindingPatternCall;
+        if (fromBindingPatternContext)
         {
-            context = NormalizeContextualType(context);
+            var unwrapped = expression;
+            while (unwrapped is ParenthesizedExpressionSyntax parenthesized)
+            {
+                unwrapped = parenthesized.Expression;
+            }
+
+            _contextualBindingPatternCall = unwrapped as CallExpressionSyntax;
         }
 
-        RegisterContextualExpressionTypes(expression, contextForRegistration);
-        return CheckExpressionWithContextResult(expression, context, reportContextualMismatches);
+        try
+        {
+            // Preserve the pre-normalization intersection while registering contextual
+            // expression types so `ThisType<T>` markers survive member merging (Go
+            // getThisTypeFromContextualType walks the original intersection constituents).
+            var contextForRegistration = context;
+            if (context is not null)
+            {
+                context = NormalizeContextualType(context);
+            }
+
+            RegisterContextualExpressionTypes(expression, contextForRegistration);
+            return CheckExpressionWithContextResult(expression, context, reportContextualMismatches);
+        }
+        finally
+        {
+            _contextualBindingPatternCall = previousBindingPatternCall;
+        }
     }
 
     private void RegisterContextualExpressionTypes(
@@ -10202,6 +10226,7 @@ public sealed partial class Checker
         {
             IsFreshLiteral = objectType.IsFreshLiteral,
             OriginatesFromObjectLiteral = shouldClearOrigin ? false : objectType.OriginatesFromObjectLiteral,
+            IsBindingPatternContextualType = objectType.IsBindingPatternContextualType,
             ContainsSpread = objectType.ContainsSpread,
             IsClassConstructorValue = objectType.IsClassConstructorValue,
         };
@@ -13882,6 +13907,8 @@ public sealed partial class Checker
         TsType? contextualReturnType,
         bool reportedOptionalUnknownCall = false)
     {
+        var contextualReturnFromBindingPattern =
+            ReferenceEquals(call, _contextualBindingPatternCall);
         var explicitTypeArguments = call.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var optionalCallCanShortCircuit =
             IsOptionalChainParticipant(call) && (ContainsNullish(callee) || ContainsVoid(callee));
@@ -13957,7 +13984,7 @@ public sealed partial class Checker
             (TsType[] ArgumentTypes, IReadOnlyDictionary<object, TsType> InferredTypeArguments) initial;
             try
             {
-                initial = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+                initial = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
             }
             finally
             {
@@ -13966,7 +13993,7 @@ public sealed partial class Checker
 
             if (CanInvokeWithoutReporting(callee, initial.ArgumentTypes, explicitTypeArguments, initial.InferredTypeArguments, isNew: false))
             {
-                (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+                (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
             }
             else
             {
@@ -13975,7 +14002,7 @@ public sealed partial class Checker
                 _diagnosticSuppressionDepth++;
                 try
                 {
-                    (expandedArgumentTypes, expandedInferredTypeArguments) = CheckArgumentsWithContext(expandedCallee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+                    (expandedArgumentTypes, expandedInferredTypeArguments) = CheckArgumentsWithContext(expandedCallee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
                 }
                 finally
                 {
@@ -13985,17 +14012,17 @@ public sealed partial class Checker
                 if (CanInvokeWithoutReporting(expandedCallee, expandedArgumentTypes, explicitTypeArguments, expandedInferredTypeArguments, isNew: false))
                 {
                     callee = expandedCallee;
-                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
                 }
                 else
                 {
-                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
                 }
             }
         }
         else if (!handledSingleSpread)
         {
-            (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+            (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
         }
 
         var mismatchCode = 2345;
@@ -14127,7 +14154,8 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> arguments,
         IReadOnlyList<TsType> explicitTypeArguments,
         TsType? contextualReturnType,
-        bool isNew)
+        bool isNew,
+        bool contextualReturnFromBindingPattern = false)
     {
         var callee = ResolveOverloadCallTarget(rawCallee);
         if (callee is UnionType calleeUnion)
@@ -14215,6 +14243,15 @@ public sealed partial class Checker
         var useTwoPassInference = false;
         var firstPassApplicable = false;
         HashSet<int>? firstPassExcludedArguments = null;
+        var hasContextualReturnProvisional = contextualReturnMapping.Count > 0;
+        var fixedTargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        if (contextualReturnFromBindingPattern)
+        {
+            foreach (var typeParameter in typeParameters)
+            {
+                fixedTargetIdentities.Add(typeParameter.Identity);
+            }
+        }
         if (!isNew &&
             callee is FunctionType { TypeParameters.Count: > 0 } &&
             typeParameters.Count > 0 &&
@@ -14256,7 +14293,8 @@ public sealed partial class Checker
             bool replaceReturnIntersectionProvisional = false,
             bool argumentIsContextIndependent = false,
             bool replaceContextSensitiveDirectProvisional = false,
-            bool argumentIsNestedCall = false)
+            bool argumentIsNestedCall = false,
+            bool argumentIsConstAssertion = false)
         {
             var existingKeys = new HashSet<object>(mapping.Keys, ReferenceEqualityComparer.Instance);
             InferArgumentTypeArguments(
@@ -14269,7 +14307,10 @@ public sealed partial class Checker
                 argumentInferredIdentities,
                 argumentIsContextIndependent,
                 replaceContextSensitiveDirectProvisional,
-                argumentIsNestedCall);
+                argumentIsNestedCall,
+                argumentIsConstAssertion,
+                returnType,
+                fixedTargetIdentities);
             foreach (var key in mapping.Keys)
             {
                 if (!existingKeys.Contains(key))
@@ -14280,18 +14321,20 @@ public sealed partial class Checker
         }
         if (!useTwoPassInference && inferenceIdentities is not null)
         {
-            // Contextual callbacks can mention an unresolved callee type parameter in both
-            // their parameters and inferred return type (for example reduce's accumulator U).
-            // Bind from context-independent arguments that follow the callback before
-            // checking it so the callback receives the concrete parameter type rather than a
-            // circular candidate such as `number | U`.
+            // Context-sensitive arguments (direct callbacks or aggregates containing them)
+            // and calls to a generic function returning a function (deferred by upstream
+            // CheckModeSkipGenericFunctions) can mention an unresolved callee type parameter
+            // in their parameters and inferred return type (for example reduce's accumulator
+            // U). Bind from context-independent arguments that follow them before checking
+            // the contextual argument so it receives the concrete parameter type rather
+            // than a circular candidate such as `number | U` or a provisional `any`.
             for (var i = 0; i < arguments.Count; i++)
             {
                 var parameter = i < parameters.Count ? parameters[i] : null;
                 if (parameter is null ||
                     parameter.IsRest ||
                     !ContainsAnyTypeParameterIdentity(parameter.Type, typeParameters) ||
-                    !NeedsContextualParameterInference(arguments[i], parameter.Type, typeParameters))
+                    !ContainsDeferredContextualSubexpression(arguments[i]))
                 {
                     continue;
                 }
@@ -14321,7 +14364,8 @@ public sealed partial class Checker
                         GetInferenceParameterType(deferredParameter),
                         deferredType,
                         argumentIsContextIndependent: true,
-                        argumentIsNestedCall: UnwrapParentheses(arguments[deferredIndex]) is CallExpressionSyntax);
+                        argumentIsNestedCall: UnwrapParentheses(arguments[deferredIndex]) is CallExpressionSyntax,
+                        argumentIsConstAssertion: IsConstAssertionExpression(arguments[deferredIndex]));
                 }
             }
         }
@@ -14363,7 +14407,26 @@ public sealed partial class Checker
                 // Provenance: upstream instantiateType / contextuallyCheckFunctionExpression...
                 // fixes type parameters referenced by the contextual signature when checking the
                 // deferred argument. Fixing widens fresh literal candidates before substitution.
-                WidenFixedTypeParametersInContext(parameter.Type, mapping, typeParameters);
+                WidenFixedTypeParametersInContext(
+                    parameter.Type,
+                    mapping,
+                    typeParameters,
+                    contextualReturnMapping,
+                    fixedTargetIdentities);
+            }
+            else if (parameter is not null &&
+                     hasContextualReturnProvisional &&
+                     IsContextSensitiveArgument(arguments[i]))
+            {
+                // The contextual-return eager path otherwise checks arguments in source order.
+                // Apply the same fixing semantics when a context-sensitive argument references
+                // an inferred parameter, matching Go InferenceTypeMapper (fixing=true).
+                WidenFixedTypeParametersInContext(
+                    parameter.Type,
+                    mapping,
+                    typeParameters,
+                    contextualReturnMapping,
+                    fixedTargetIdentities);
             }
 
             TsType? parameterType = parameter is null
@@ -14768,7 +14831,8 @@ public sealed partial class Checker
                     argumentIsContextIndependent,
                     !argumentIsContextIndependent &&
                     UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax,
-                    UnwrapParentheses(arguments[i]) is CallExpressionSyntax);
+                    UnwrapParentheses(arguments[i]) is CallExpressionSyntax,
+                    IsConstAssertionExpression(arguments[i]));
             }
         }
 
@@ -14857,6 +14921,108 @@ public sealed partial class Checker
             default:
                 return false;
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go isContextSensitive,
+    // isGenericFunctionReturningFunction, resolveCallExpression, resolveCall, and
+    // chooseOverload, plus checkNonNullAssertion/property/element access propagation.
+    // Go's isContextSensitive does not recurse into call expressions. During inference,
+    // CheckModeSkipGenericFunctions skips only the call node itself when a call signature
+    // is generic and returns a function. A single-signature non-generic nested call checks
+    // its arguments with CheckModeNormal, while a generic nested call has its own inference
+    // context; neither propagates the outer deferral into its callee or arguments. The
+    // surrounding expression forms below propagate the outer check mode in Go (including
+    // conditional/binary operands, object literal property initializers, array elements,
+    // and assertion operands), whereas non-null/property/element access operands are
+    // checked with CheckModeNormal and must remain boundaries.
+    private bool ContainsDeferredContextualSubexpression(ExpressionSyntax rawExpression)
+    {
+        var expression = UnwrapParentheses(rawExpression);
+        if (IsContextSensitiveArgument(expression))
+        {
+            return true;
+        }
+
+        return ContainsSkippedGenericFunctionCall(expression);
+    }
+
+    private bool ContainsSkippedGenericFunctionCall(ExpressionSyntax rawExpression, int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var expression = UnwrapParentheses(rawExpression);
+        return expression switch
+        {
+            CallExpressionSyntax call => IsGenericFunctionReturningFunctionCall(call),
+            NewExpressionSyntax => false,
+            ConditionalExpressionSyntax conditional =>
+                ContainsSkippedGenericFunctionCall(conditional.Condition, depth + 1) ||
+                ContainsSkippedGenericFunctionCall(conditional.WhenTrue, depth + 1) ||
+                ContainsSkippedGenericFunctionCall(conditional.WhenFalse, depth + 1),
+            BinaryExpressionSyntax binary =>
+                ContainsSkippedGenericFunctionCall(binary.Left, depth + 1) ||
+                ContainsSkippedGenericFunctionCall(binary.Right, depth + 1),
+            ObjectLiteralExpressionSyntax objectLiteral => objectLiteral.Properties.Any(property =>
+                property switch
+                {
+                    PropertyAssignmentSyntax assignment =>
+                        ContainsSkippedGenericFunctionCall(assignment.Initializer, depth + 1),
+                    _ => false,
+                }),
+            ArrayLiteralExpressionSyntax arrayLiteral => arrayLiteral.Elements.Any(element =>
+                element switch
+                {
+                    SpreadElementSyntax spread =>
+                        ContainsSkippedGenericFunctionCall(spread.Expression, depth + 1),
+                    OmittedExpressionSyntax => false,
+                    _ => ContainsSkippedGenericFunctionCall(element, depth + 1),
+                }),
+            AsExpressionSyntax assertion =>
+                ContainsSkippedGenericFunctionCall(assertion.Expression, depth + 1),
+            TypeAssertionExpressionSyntax assertion =>
+                ContainsSkippedGenericFunctionCall(assertion.Expression, depth + 1),
+            _ => false,
+        };
+    }
+
+    private bool IsGenericFunctionReturningFunctionCall(CallExpressionSyntax call)
+    {
+        if (call.TypeArguments.Count != 0)
+        {
+            return false;
+        }
+
+        TsType calleeType;
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            calleeType = CheckExpression(call.Expression);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+        }
+
+        var callSignatures = new List<FunctionType>();
+        if (!TryGetCallSignaturesOfType(calleeType, callSignatures))
+        {
+            return false;
+        }
+
+        foreach (var signature in callSignatures)
+        {
+            var returnType = TypeRelations.Materialize(signature.ReturnType);
+            if (signature.TypeParameters.Count > 0 &&
+                returnType is FunctionType or ObjectType { CallSignatures.Count: > 0 })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool StatementContainsContextSensitiveReturn(StatementSyntax? statement, int depth)
@@ -15060,7 +15226,9 @@ public sealed partial class Checker
     private static void WidenFixedTypeParametersInContext(
         TsType rawContextType,
         Dictionary<object, TsType> mapping,
-        IReadOnlyList<TypeParameterType> typeParameters)
+        IReadOnlyList<TypeParameterType> typeParameters,
+        IReadOnlyDictionary<object, TsType>? contextualReturnMapping = null,
+        HashSet<object>? fixedIdentities = null)
     {
         if (mapping.Count == 0)
         {
@@ -15076,6 +15244,16 @@ public sealed partial class Checker
                     new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                     0))
             {
+                continue;
+            }
+
+            fixedIdentities?.Add(typeParameter.Identity);
+            if (contextualReturnMapping is not null &&
+                contextualReturnMapping.TryGetValue(typeParameter.Identity, out var provisional) &&
+                ReferenceEquals(value, provisional))
+            {
+                // Record the fixing edge without rebuilding a contextual-return object
+                // provisional (for example an object spread context consumed by `id`).
                 continue;
             }
 
@@ -15182,7 +15360,10 @@ public sealed partial class Checker
         HashSet<object>? argumentInferredIdentities = null,
         bool argumentIsContextIndependent = false,
         bool replaceContextSensitiveDirectProvisional = false,
-        bool argumentIsNestedCall = false)
+        bool argumentIsNestedCall = false,
+        bool argumentIsConstAssertion = false,
+        TsType? signatureReturnType = null,
+        IReadOnlySet<object>? fixedTargetIdentities = null)
     {
         if (contextualReturnMapping.Count == 0)
         {
@@ -15305,14 +15486,17 @@ public sealed partial class Checker
         // outranks the provisional binding supplied by inference from the contextual
         // return type (ReturnType). Re-run inference in a mapping without those
         // provisional bindings so they cannot make the inference state appear complete
-        // and suppress the argument candidates.
+        // and suppress the argument candidates. An any-like provisional carries no
+        // concrete contextual shape and therefore must not suppress widening of a
+        // fresh literal argument.
         var hasClosedContextIndependentArgumentProvisional = argumentIsContextIndependent &&
             !hasSingleGenericFunctionArgument &&
             !argumentIsNestedCall &&
             mapping.Any(pair =>
                 contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional) &&
-                IsClosedContextualReturnProvisional(provisional));
+                IsClosedContextualReturnProvisional(provisional) &&
+                !ContainsAnyInInferenceCandidate(provisional));
         var materializedArgumentForContext = TypeRelations.Materialize(argumentType);
         var argumentIsCallableObject = materializedArgumentForContext is ObjectType callableArgument &&
             callableArgument.CallSignatures.Count > 0 &&
@@ -15377,7 +15561,12 @@ public sealed partial class Checker
             // the parameter signature, so fresh literal results (for example `() => "a"`)
             // stay literal. Provenance: pinned typescript-go inference.go
             // InferenceState.topLevel / getCovariantInference.
-            deferWidening: hasClosedContextIndependentArgumentProvisional);
+            // Preserve const assertions such as `0 as const`; they remain non-widening
+            // even though an any-like provisional no longer forces deferred widening.
+            deferWidening: hasClosedContextIndependentArgumentProvisional ||
+                argumentIsConstAssertion,
+            signatureReturnType: signatureReturnType,
+            fixedTargetIdentities: fixedTargetIdentities);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -15517,21 +15706,124 @@ public sealed partial class Checker
         return false;
     }
 
-    // An any-like contextual-return provisional (any, any[], tuples/unions containing any)
-    // carries no useful inference information; argument inference takes precedence.
-    private static bool ContainsAnyInInferenceCandidate(TsType rawType, int depth = 0)
+    // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes
+    // (nonInferrableAnyType / ObjectFlagsNonInferrableType) and types.go
+    // ObjectFlagsPropagatingFlags. Go propagates NonInferrableType while constructing type
+    // references (including arrays/tuples/generic references), unions, intersections, and
+    // object literals (checker.go createTypeReferenceEx, getPropagatingFlagsOfTypes, and
+    // checkObjectLiteral). It does not derive the flag by walking members of named
+    // interfaces/classes or ordinary function signatures. Binding-pattern contextual shapes
+    // are the C# representation of Go's nonInferrableAnyType leaves and are marked at
+    // construction. Walk iteratively so propagation has no artificial depth boundary while
+    // cyclic types terminate through the visited set.
+    private static bool ContainsAnyInInferenceCandidate(TsType rawType)
     {
-        if (depth > 16)
+        var pending = new Stack<TsType>();
+        var visited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        pending.Push(rawType);
+        while (pending.Count > 0)
         {
-            return false;
+            var type = TypeRelations.Materialize(pending.Pop());
+            if (type.IsAny || type is ContextSensitivePlaceholderType)
+            {
+                return true;
+            }
+
+            if (!visited.Add(type))
+            {
+                continue;
+            }
+
+            switch (type)
+            {
+                case ArrayType array:
+                    pending.Push(array.ElementType);
+                    break;
+                case TupleType tuple:
+                    foreach (var element in tuple.ElementTypes)
+                    {
+                        pending.Push(element);
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        pending.Push(member);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        pending.Push(member);
+                    }
+
+                    break;
+                case FunctionType function:
+                    // Contextual function types can carry a provisional `any` return while
+                    // an outer type parameter is unresolved (for example `() => T`). Keep
+                    // that nested-any path without inspecting members of named interfaces.
+                    pending.Push(function.ReturnType);
+                    if (function.TypePredicate is { } functionPredicate)
+                    {
+                        pending.Push(functionPredicate.AssertedType);
+                    }
+
+                    break;
+                case ConstructorType constructor:
+                    pending.Push(constructor.InstanceType);
+                    break;
+                case ObjectType objectType:
+                    if (objectType.GenericArguments is { } genericArguments)
+                    {
+                        foreach (var argument in genericArguments)
+                        {
+                            pending.Push(argument);
+                        }
+                    }
+
+                    if (objectType.TypeArguments is { } typeArguments)
+                    {
+                        foreach (var argument in typeArguments.Values)
+                        {
+                            pending.Push(argument);
+                        }
+                    }
+
+                    if (!objectType.IsBindingPatternContextualType &&
+                        !objectType.OriginatesFromObjectLiteral &&
+                        !objectType.IsFreshLiteral)
+                    {
+                        break;
+                    }
+
+                    foreach (var property in objectType.Properties)
+                    {
+                        pending.Push(property.Type);
+                    }
+
+                    foreach (var signature in objectType.IndexSignatures)
+                    {
+                        pending.Push(signature.KeyType);
+                        pending.Push(signature.ValueType);
+                    }
+
+                    if (objectType.IndexValueType is { } indexValue)
+                    {
+                        pending.Push(indexValue);
+                    }
+
+                    if (objectType.ArrayElementType is { } arrayElement)
+                    {
+                        pending.Push(arrayElement);
+                    }
+
+                    break;
+            }
         }
 
-        var type = TypeRelations.Materialize(rawType);
-        return type.IsAny ||
-            type is ArrayType array && ContainsAnyInInferenceCandidate(array.ElementType, depth + 1) ||
-            type is TupleType tuple && tuple.ElementTypes.Any(element => ContainsAnyInInferenceCandidate(element, depth + 1)) ||
-            type is UnionType union && union.Types.Any(member => ContainsAnyInInferenceCandidate(member, depth + 1)) ||
-            type is IntersectionType intersection && intersection.Types.Any(member => ContainsAnyInInferenceCandidate(member, depth + 1));
+        return false;
     }
 
     private static bool IsFunctionTypedInferenceCandidate(TsType type)
@@ -15552,36 +15844,6 @@ public sealed partial class Checker
             union.Types.All(static member => TypeRelations.Materialize(member) is TypeParameterType);
     }
 
-    private bool NeedsContextualParameterInference(
-        ExpressionSyntax argument,
-        TsType parameterType,
-        IReadOnlyList<TypeParameterType> typeParameters)
-    {
-        var expression = UnwrapParentheses(argument);
-        IReadOnlyList<ParameterSyntax> callbackParameters = expression switch
-        {
-            ArrowFunctionSyntax arrow => arrow.Parameters,
-            FunctionExpressionSyntax function => function.Declaration.Parameters,
-            _ => [],
-        };
-        var callbackTypeParameterCount = expression switch
-        {
-            ArrowFunctionSyntax arrow => arrow.TypeParameters.Count,
-            FunctionExpressionSyntax function => function.Declaration.TypeParameters.Count,
-            _ => 0,
-        };
-        if (callbackParameters.Count == 0 || callbackParameters[0].Type is not null ||
-            FindContextualFunctionType(
-                parameterType,
-                callbackParameters,
-                callbackTypeParameterCount) is not { Parameters.Count: > 0 } contextualFunction)
-        {
-            return false;
-        }
-
-        return ContainsAnyTypeParameterIdentity(contextualFunction.Parameters[0].Type, typeParameters);
-    }
-
     private static bool IsContextIndependentArgument(ExpressionSyntax expression)
     {
         expression = UnwrapParentheses(expression);
@@ -15590,11 +15852,25 @@ public sealed partial class Checker
             LiteralExpressionSyntax or IdentifierExpressionSyntax => true,
             AsExpressionSyntax or TypeAssertionExpressionSyntax => true,
             PropertyAccessExpressionSyntax propertyAccess => IsContextIndependentArgument(propertyAccess.Expression),
-            ElementAccessExpressionSyntax elementAccess => IsContextIndependentArgument(elementAccess.Expression),
+            ElementAccessExpressionSyntax elementAccess =>
+                IsContextIndependentArgument(elementAccess.Expression) &&
+                IsContextIndependentArgument(elementAccess.ArgumentExpression),
             NonNullExpressionSyntax nonNull => IsContextIndependentArgument(nonNull.Expression),
+            PrefixUnaryExpressionSyntax prefix => IsContextIndependentArgument(prefix.Operand),
+            PostfixUnaryExpressionSyntax postfix => IsContextIndependentArgument(postfix.Operand),
             CallExpressionSyntax call => IsContextIndependentArgument(call.Expression) &&
                 call.Arguments.All(static argument =>
                     argument is not SpreadElementSyntax && IsContextIndependentArgument(argument)),
+            NewExpressionSyntax creation => IsContextIndependentArgument(creation.Expression) &&
+                creation.Arguments.All(static argument =>
+                    argument is not SpreadElementSyntax && IsContextIndependentArgument(argument)),
+            ConditionalExpressionSyntax conditional =>
+                IsContextIndependentArgument(conditional.Condition) &&
+                IsContextIndependentArgument(conditional.WhenTrue) &&
+                IsContextIndependentArgument(conditional.WhenFalse),
+            BinaryExpressionSyntax binary =>
+                IsContextIndependentArgument(binary.Left) &&
+                IsContextIndependentArgument(binary.Right),
             ObjectLiteralExpressionSyntax objectLiteral => objectLiteral.Properties.All(static property =>
                 property is PropertyAssignmentSyntax assignment &&
                 IsContextIndependentArgument(assignment.Initializer)),
@@ -18942,6 +19218,86 @@ public sealed partial class Checker
         };
     }
 
+    // Provenance: pinned typescript-go internal/checker/inference.go
+    // hasPrimitiveConstraint and checker.go maybeTypeOfKind. getCovariantInference
+    // regularizes literal candidates for primitive-like constraints, even when the
+    // inference is fixed, so a constrained `0` stays the regular literal `0` and
+    // a later mutable alias does not widen it to `number`.
+    private static bool HasPrimitiveConstraintForLiteralWidening(TsType? rawConstraint)
+    {
+        if (rawConstraint is null)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        constraint = constraint switch
+        {
+            ConditionalType conditional => GetDefaultConstraintOfConditionalType(conditional),
+            InferenceConditionalType inferenceConditional => GetDefaultConstraintOfConditionalType(inferenceConditional),
+            _ => constraint,
+        };
+
+        return MayHaveTypeFlags(
+            constraint,
+            TypeFlags.Primitive | TypeFlags.Index | TypeFlags.TemplateLiteral | TypeFlags.StringMapping,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getDefaultConstraintOfConditionalType. An `any` branch is elided so it behaves
+    // like `never` rather than `unknown`; otherwise the default constraint is the
+    // union of the true and false branch types.
+    private static TsType GetDefaultConstraintOfConditionalType(ConditionalType conditional) =>
+        GetDefaultConstraintOfConditionalType(conditional.TrueType, conditional.FalseType);
+
+    private static TsType GetDefaultConstraintOfConditionalType(InferenceConditionalType conditional) =>
+        GetDefaultConstraintOfConditionalType(
+            conditional.ResolveTrueTypeForConstraint(),
+            conditional.ResolveFalseTypeForConstraint());
+
+    private static TsType GetDefaultConstraintOfConditionalType(TsType trueBranch, TsType falseBranch)
+    {
+        var trueConstraint = TypeRelations.Materialize(trueBranch);
+        var falseConstraint = TypeRelations.Materialize(falseBranch);
+        if (trueConstraint is PrimitiveType { IsAny: true })
+        {
+            return falseConstraint;
+        }
+
+        if (falseConstraint is PrimitiveType { IsAny: true })
+        {
+            return trueConstraint;
+        }
+
+        return CreateCollapsedUnion([trueConstraint, falseConstraint]);
+    }
+
+    private static bool MayHaveTypeFlags(
+        TsType rawType,
+        TypeFlags mask,
+        HashSet<TsType> active)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        if ((TypeFlagsClassifier.GetFlags(type) & mask) != 0)
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(member => MayHaveTypeFlags(member, mask, active)),
+            IntersectionType intersection =>
+                intersection.Types.Any(member => MayHaveTypeFlags(member, mask, active)),
+            _ => false,
+        };
+    }
+
     private static bool IsSimpleClosedConstraintType(TsType rawType, int depth = 0)
     {
         if (depth > 6 || rawType is DeferredType or TypeParameterType)
@@ -19399,7 +19755,9 @@ public sealed partial class Checker
         bool preserveGenericFunctionParameters = false,
         InferencePriority priority = InferencePriority.None,
         HashSet<object>? constraintRejected = null,
-        bool deferWidening = false)
+        bool deferWidening = false,
+        TsType? signatureReturnType = null,
+        IReadOnlySet<object>? fixedTargetIdentities = null)
     {
         if (typeParameters.Count == 0)
         {
@@ -19412,7 +19770,9 @@ public sealed partial class Checker
             1024,
             preserveGenericFunctionParameters,
             deferWidening: deferWidening,
-            priority: priority)
+            priority: priority,
+            signatureReturnType: signatureReturnType,
+            fixedTargetIdentities: fixedTargetIdentities)
         {
             ConstraintRejected = constraintRejected,
         };
@@ -19456,7 +19816,9 @@ public sealed partial class Checker
             bool deferWidening = false,
             InferencePriority priority = InferencePriority.None,
             bool collectCandidates = false,
-            bool recordBoundPriorities = false)
+            bool recordBoundPriorities = false,
+            TsType? signatureReturnType = null,
+            IReadOnlySet<object>? fixedTargetIdentities = null)
         {
             Mapping = mapping;
             _reachabilityMapping = mapping;
@@ -19464,6 +19826,8 @@ public sealed partial class Checker
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
             DeferWidening = deferWidening;
             Priority = priority;
+            SignatureReturnType = signatureReturnType;
+            FixedTargetIdentities = fixedTargetIdentities;
             _recordBoundPriorities = recordBoundPriorities;
             if (collectCandidates)
             {
@@ -19502,6 +19866,10 @@ public sealed partial class Checker
         public bool PreserveGenericFunctionParameters { get; }
 
         public bool DeferWidening { get; }
+
+        public TsType? SignatureReturnType { get; }
+
+        public IReadOnlySet<object>? FixedTargetIdentities { get; }
 
         public bool CollectsCandidates => _candidateSets is not null;
 
@@ -19579,7 +19947,9 @@ public sealed partial class Checker
                 PreserveGenericFunctionParameters,
                 deferWidening: true,
                 priority: Priority,
-                recordBoundPriorities: recordBoundPriorities);
+                recordBoundPriorities: recordBoundPriorities,
+                signatureReturnType: SignatureReturnType,
+                fixedTargetIdentities: FixedTargetIdentities);
             foreach (var pair in _locallyBoundPriorities)
             {
                 if (Mapping.TryGetValue(pair.Key, out var candidate) &&
@@ -19675,7 +20045,18 @@ public sealed partial class Checker
                 }
             }
 
-            if (_candidateSets is null && !DeferWidening && !deferWidening &&
+            var deferForReturnType =
+                SignatureReturnType is not null &&
+                FixedTargetIdentities?.Contains(identity) != true &&
+                _targetParameters.TryGetValue(identity, out var returnTypeParameter) &&
+                IsTypeParameterAtTopLevel(SignatureReturnType, returnTypeParameter);
+            if (_targetParameters.TryGetValue(identity, out var constraintParameter) &&
+                HasPrimitiveConstraintForLiteralWidening(constraintParameter.ActualConstraint))
+            {
+                argumentType = GetRegularTypeOfLiteralType(argumentType);
+            }
+
+            if (_candidateSets is null && !DeferWidening && !deferWidening && !deferForReturnType &&
                 (argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
@@ -19797,8 +20178,10 @@ public sealed partial class Checker
                     continue;
                 }
 
-                var primitiveConstraint = targetParameter.ActualConstraint is { } constraint &&
+                var actualConstraint = targetParameter.ActualConstraint;
+                var primitiveConstraint = actualConstraint is { } constraint &&
                     IsLiteralLikeConstraint(TypeRelations.Materialize(constraint));
+                var regularizeLiteralCandidates = HasPrimitiveConstraintForLiteralWidening(actualConstraint);
                 var widenLiterals = !preserveLiteralCandidates &&
                     (fixedWiden ||
                      pair.Value.IsFixed ||
@@ -19806,7 +20189,9 @@ public sealed partial class Checker
                 var normalized = new List<TsType>(candidates.Count);
                 foreach (var candidate in candidates)
                 {
-                    var value = widenLiterals ? WidenType(candidate) : candidate;
+                    var value = regularizeLiteralCandidates
+                        ? GetRegularTypeOfLiteralType(candidate)
+                        : widenLiterals ? WidenType(candidate) : candidate;
                     if (!normalized.Any(existing =>
                             ReferenceEquals(existing, value) || AreKnownIdentical(existing, value)))
                     {
@@ -31377,7 +31762,10 @@ public sealed partial class Checker
             return new ObjectType(
                 null,
                 propertyResolver: () => properties,
-                indexValueType: hasRest ? PrimitiveType.Any : null);
+                indexValueType: hasRest ? PrimitiveType.Any : null)
+            {
+                IsBindingPatternContextualType = true,
+            };
         }
 
         if (pattern is not ArrayBindingPatternSyntax arrayPattern || arrayPattern.Elements.Count == 0)
@@ -33875,6 +34263,7 @@ public sealed partial class Checker
         {
             IsFreshLiteral = source.IsFreshLiteral,
             OriginatesFromObjectLiteral = true,
+            IsBindingPatternContextualType = source.IsBindingPatternContextualType,
             ContainsSpread = source.ContainsSpread,
             IsMaterializedMappedType = source.IsMaterializedMappedType,
             IsUnknownEmptyObject = source.IsUnknownEmptyObject,

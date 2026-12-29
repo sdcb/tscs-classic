@@ -1431,6 +1431,29 @@ internal sealed class InferenceConditionalType(
 
     public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueTypeSyntax.Text} : {FalseTypeSyntax.Text}";
 
+    // Resolve conditional branches without leaking grammar diagnostics. Unbound `infer`
+    // placeholders stay type variables so hasPrimitiveConstraint's default-constraint
+    // union does not collapse them into `any`.
+    internal TsType ResolveTrueTypeForConstraint()
+    {
+        var environment = Environment;
+        if (InferPlaceholders.Count > 0)
+        {
+            var branchEnvironment = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
+            foreach (var placeholder in InferPlaceholders)
+            {
+                branchEnvironment[placeholder.Name] = placeholder;
+            }
+
+            environment = branchEnvironment;
+        }
+
+        return resolver.ResolveTypeForGrammarCheck(TrueTypeSyntax, environment);
+    }
+
+    internal TsType ResolveFalseTypeForConstraint() =>
+        resolver.ResolveTypeForGrammarCheck(FalseTypeSyntax, Environment);
+
     private static bool TryGetInferenceDistributionMembers(
         TsType type,
         out IReadOnlyList<TsType> members)
@@ -19126,6 +19149,7 @@ internal static class EnumLiteralWidening
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
                         OriginatesFromObjectLiteral = obj.OriginatesFromObjectLiteral,
+                        IsBindingPatternContextualType = obj.IsBindingPatternContextualType,
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
                         IsClassConstructorValue = obj.IsClassConstructorValue,

@@ -1440,6 +1440,15 @@ public sealed class ObjectType : TsType
     /// </summary>
     internal bool OriginatesFromObjectLiteral { get; init; }
 
+    /// <summary>
+    /// True for the anonymous shape synthesized from a destructuring binding pattern as its
+    /// initializer's contextual type. Unspecified leaves are represented by <c>any</c>, matching
+    /// pinned typescript-go <c>nonInferrableAnyType</c>, while the container has object-literal
+    /// propagation flags. Keep this boundary separate from named interfaces whose members happen
+    /// to contain <c>any</c>.
+    /// </summary>
+    internal bool IsBindingPatternContextualType { get; init; }
+
     /// <summary>True when a fresh object literal contains a spread assignment.</summary>
     internal bool ContainsSpread { get; init; }
 
