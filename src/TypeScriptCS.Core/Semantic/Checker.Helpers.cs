@@ -3901,6 +3901,7 @@ public sealed partial class Checker
         var parameters = new List<ParameterType>(longestCount + (needsExtraRestElement ? 1 : 0));
         var longestMinimum = GetSignatureMinArgumentCount(longest);
         var shorterMinimum = GetSignatureMinArgumentCount(shorter);
+        var hasLiteralTypeSyntax = HasDirectLiteralTypeParameter(left) || HasDirectLiteralTypeParameter(right);
         for (var i = 0; i < longestCount; i++)
         {
             var longestParameterType = TryGetSignatureParameterTypeAtPosition(longest, i) ?? PrimitiveType.Any;
@@ -3940,7 +3941,13 @@ public sealed partial class Checker
 
             parameters.Add(isRestParameter
                 ? new ParameterType(parameterName, new ArrayType(combinedParameterType), isOptional: false, isRest: true)
-                : new ParameterType(parameterName, combinedParameterType, isOptional, isRest: false));
+                {
+                    HasLiteralTypeSyntax = hasLiteralTypeSyntax,
+                }
+                : new ParameterType(parameterName, combinedParameterType, isOptional, isRest: false)
+                {
+                    HasLiteralTypeSyntax = hasLiteralTypeSyntax,
+                });
         }
 
         if (needsExtraRestElement)
@@ -3951,7 +3958,10 @@ public sealed partial class Checker
                 restElementType = MapContextualType(restElementType, rightMapping);
             }
 
-            parameters.Add(new ParameterType("args", new ArrayType(restElementType), isOptional: false, isRest: true));
+            parameters.Add(new ParameterType("args", new ArrayType(restElementType), isOptional: false, isRest: true)
+            {
+                HasLiteralTypeSyntax = hasLiteralTypeSyntax,
+            });
         }
 
         return parameters;

@@ -4255,7 +4255,10 @@ public sealed class TypeResolver
             parameterType,
             parameter.IsOptional || parameter.Initializer is not null ||
                 (inheritContextualModifiers && contextualParameter!.IsOptional),
-            isRest);
+            isRest)
+        {
+            HasLiteralTypeSyntax = parameter.Type is LiteralTypeSyntax,
+        };
     }
 
     // Provenance: pinned typescript-go internal/checker/checker.go

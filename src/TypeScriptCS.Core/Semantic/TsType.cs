@@ -2697,6 +2697,14 @@ public sealed record ParameterType
 
     public bool IsRest { get; init; }
 
+    /// <summary>
+    /// True when this parameter's declared type node is directly a literal type.
+    /// Resolved-type checks misclassify type aliases and parenthesized literals, while
+    /// pinned typescript-go getSignatureFromDeclaration sets SignatureFlagsHasLiteralTypes
+    /// only when the parameter's syntax node kind is KindLiteralType.
+    /// </summary>
+    public bool HasLiteralTypeSyntax { get; init; }
+
     internal TsType ValueOptionalType =>
         IsOptional && !IsRest && IsValueOptionalParameterType(Type) ? AddUndefined(Type) : Type;
 

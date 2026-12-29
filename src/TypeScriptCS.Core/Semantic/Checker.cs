@@ -9792,7 +9792,8 @@ public sealed partial class Checker
                 inferredTypeArguments,
                 2345,
                 isNew: false,
-                contextualReturnType: contextualType);
+                contextualReturnType: contextualType,
+                explicitTypeArgumentSyntax: taggedTemplate.TypeArguments);
         }
         finally
         {
@@ -10057,10 +10058,20 @@ public sealed partial class Checker
     private static bool HasApplicableInstantiationArity(
         IReadOnlyList<TypeParameterType> typeParameters,
         int explicitTypeArgumentCount) =>
-        typeParameters.Count > 0 &&
         explicitTypeArgumentCount > 0 &&
-        explicitTypeArgumentCount <= typeParameters.Count &&
-        !typeParameters.Skip(explicitTypeArgumentCount).Any(static parameter => parameter.DefaultType is null);
+        HasCorrectTypeArgumentArity(typeParameters, explicitTypeArgumentCount);
+
+    // Provenance: pinned typescript-go internal/checker/checker.go hasCorrectTypeArgumentArity.
+    // Once explicit type arguments are supplied, every type parameter without a declared default
+    // must be covered before an overload candidate can participate; calls without explicit type
+    // arguments continue to infer all parameters.
+    private static bool HasCorrectTypeArgumentArity(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        int explicitTypeArgumentCount) =>
+        explicitTypeArgumentCount == 0 ||
+        (typeParameters.Count > 0 &&
+         explicitTypeArgumentCount <= typeParameters.Count &&
+         !typeParameters.Skip(explicitTypeArgumentCount).Any(static parameter => parameter.DefaultType is null));
 
     private ConstructorType InstantiateConstructorExpressionType(
         ConstructorType constructor,
@@ -14321,7 +14332,8 @@ public sealed partial class Checker
             mismatchCode,
             isNew: false,
             contextualReturnType,
-            IsOptionalChainParticipant(call) && !reportedOptionalUnknownCall);
+            IsOptionalChainParticipant(call) && !reportedOptionalUnknownCall,
+            call.TypeArguments);
         if (optionalCallFlowBase is not null)
         {
             // Provenance: pinned typescript-go internal/binder/binder.go
@@ -16372,7 +16384,7 @@ public sealed partial class Checker
         var uniqueCandidateCount = 0;
         foreach (var candidate in candidates)
         {
-            if (explicitTypeArguments.Count > candidate.TypeParameters.Count ||
+            if (!HasCorrectTypeArgumentArity(candidate.TypeParameters, explicitTypeArguments.Count) ||
                 !HasValidArgumentCount(candidate.Parameters, arguments.Count))
             {
                 continue;
@@ -16442,7 +16454,7 @@ public sealed partial class Checker
             out Dictionary<object, TsType>? candidateMapping)
         {
             candidateMapping = null;
-            if (explicitTypeArguments.Count > candidate.TypeParameters.Count)
+            if (!HasCorrectTypeArgumentArity(candidate.TypeParameters, explicitTypeArguments.Count))
             {
                 return false;
             }
@@ -17610,7 +17622,8 @@ public sealed partial class Checker
         int mismatchCode,
         bool isNew,
         TsType? contextualReturnType = null,
-        bool isOptionalChainCall = false)
+        bool isOptionalChainCall = false,
+        IReadOnlyList<TypeSyntax>? explicitTypeArgumentSyntax = null)
     {
         callee = ResolveOverloadCallTarget(callee);
         var originalCallee = callee;
@@ -17674,7 +17687,8 @@ public sealed partial class Checker
                         explicitTypeArguments,
                         inferredTypeArguments,
                         mismatchCode,
-                        contextualReturnType);
+                        contextualReturnType,
+                        explicitTypeArgumentSyntax);
                 }
 
                 if (isNew && objectType.ConstructSignatures.Count > 0)
@@ -17725,7 +17739,8 @@ public sealed partial class Checker
                         mismatchCode,
                         isNew,
                         contextualReturnType,
-                        isOptionalChainCall);
+                        isOptionalChainCall,
+                        explicitTypeArgumentSyntax);
                 }
 
                 if (union.Types.Any(static member => ContainsAnyType(member)))
@@ -17783,7 +17798,7 @@ public sealed partial class Checker
 
                 if (callables.Length == 1)
                 {
-                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall);
+                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall, explicitTypeArgumentSyntax);
                 }
 
                 if (callables.Length == union.Types.Count &&
@@ -17801,7 +17816,7 @@ public sealed partial class Checker
                         mismatchCode);
                 }
 
-                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall)));
+                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType, isOptionalChainCall, explicitTypeArgumentSyntax)));
             default:
                 if (isTypeParameterCallee && !isNew && !HasCallSignatures(callee))
                 {
@@ -18183,8 +18198,42 @@ public sealed partial class Checker
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode,
-        TsType? contextualReturnType = null)
+        TsType? contextualReturnType = null,
+        IReadOnlyList<TypeSyntax>? explicitTypeArgumentSyntax = null)
     {
+        if (explicitTypeArguments.Count > 0)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go reorderCandidates
+            // and signatureHasLiteralTypes. Literal-parameter signatures are specialized and
+            // participate ahead of the remaining declarations in overload resolution and in
+            // candidateForTypeArgumentError overwrite order.
+            signatures = OrderCallSignaturesForOverloadResolution(signatures);
+        }
+
+        var failureSignatures = signatures;
+        if (explicitTypeArguments.Count > 0)
+        {
+            var aritySignatures = signatures
+                .Where(signature => HasCorrectTypeArgumentArity(signature.TypeParameters, explicitTypeArguments.Count))
+                .ToArray();
+            if (aritySignatures.Length == 0)
+            {
+                ReportExplicitTypeArgumentArityError(
+                    signatures,
+                    explicitTypeArguments.Count,
+                    explicitTypeArgumentSyntax,
+                    callSpan);
+                return GetOverloadFailureResultType(
+                    failureSignatures,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    contextualReturnType);
+            }
+
+            signatures = aritySignatures;
+        }
+
         foreach (var signature in signatures)
         {
             if (TryMatchSignature(
@@ -18252,7 +18301,23 @@ public sealed partial class Checker
                 }
 
                 return GetOverloadFailureResultType(
+                    failureSignatures,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    contextualReturnType);
+            }
+
+            if (explicitTypeArguments.Count > 0 &&
+                TryReportExplicitTypeArgumentConstraintFailure(
                     signatures,
+                    argumentTypes.Count,
+                    explicitTypeArguments,
+                    explicitTypeArgumentSyntax,
+                    callSpan))
+            {
+                return GetOverloadFailureResultType(
+                    failureSignatures,
                     argumentTypes,
                     explicitTypeArguments,
                     inferredTypeArguments,
@@ -18265,14 +18330,173 @@ public sealed partial class Checker
                 calleeSpan,
                 argumentTypes.Count);
             return GetOverloadFailureResultType(
-                signatures,
+                failureSignatures,
                 argumentTypes,
                 explicitTypeArguments,
                 inferredTypeArguments,
                 contextualReturnType);
         }
 
+        if (explicitTypeArguments.Count > 0)
+        {
+            if (!HasValidArgumentCount(signatures[0].Parameters, argumentTypes.Count))
+            {
+                ReportFunctionOverloadArityFailure(
+                    signatures,
+                    argumentExpressions,
+                    calleeSpan,
+                    argumentTypes.Count);
+                return GetOverloadFailureResultType(
+                    failureSignatures,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    contextualReturnType);
+            }
+
+            if (TryReportExplicitTypeArgumentConstraintFailure(
+                    signatures,
+                    argumentTypes.Count,
+                    explicitTypeArguments,
+                    explicitTypeArgumentSyntax,
+                    callSpan))
+            {
+                return GetOverloadFailureResultType(
+                    failureSignatures,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    contextualReturnType);
+            }
+        }
+
         return InvokeFunction(signatures[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getTypeArgumentArityError.
+    private void ReportExplicitTypeArgumentArityError(
+        IReadOnlyList<FunctionType> signatures,
+        int argumentCount,
+        IReadOnlyList<TypeSyntax>? typeArgumentSyntax,
+        TextSpan fallbackSpan)
+    {
+        var span = typeArgumentSyntax is { Count: > 0 }
+            ? new TextSpan(
+                typeArgumentSyntax[0].Span.Start,
+                typeArgumentSyntax[^1].Span.End - typeArgumentSyntax[0].Span.Start)
+            : fallbackSpan;
+
+        if (signatures.Count == 1)
+        {
+            var typeParameters = signatures[0].TypeParameters;
+            var minCount = typeParameters.Count(static parameter => parameter.DefaultType is null);
+            var maxCount = typeParameters.Count;
+            var expected = minCount < maxCount
+                ? $"{minCount}-{maxCount}"
+                : minCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Report(span, 2558, DiagnosticMessages.Format(2558, expected, argumentCount));
+            return;
+        }
+
+        var belowArgumentCount = int.MinValue;
+        var aboveArgumentCount = int.MaxValue;
+        foreach (var signature in signatures)
+        {
+            var typeParameters = signature.TypeParameters;
+            var minCount = typeParameters.Count(static parameter => parameter.DefaultType is null);
+            var maxCount = typeParameters.Count;
+            if (minCount > argumentCount)
+            {
+                aboveArgumentCount = Math.Min(aboveArgumentCount, minCount);
+            }
+            else if (maxCount < argumentCount)
+            {
+                belowArgumentCount = Math.Max(belowArgumentCount, maxCount);
+            }
+        }
+
+        if (belowArgumentCount != int.MinValue && aboveArgumentCount != int.MaxValue)
+        {
+            Report(
+                span,
+                2743,
+                DiagnosticMessages.Format(2743, argumentCount, belowArgumentCount, aboveArgumentCount));
+            return;
+        }
+
+        var expectedCount = belowArgumentCount == int.MinValue
+            ? aboveArgumentCount
+            : belowArgumentCount;
+        Report(
+            span,
+            2558,
+            DiagnosticMessages.Format(
+                2558,
+                expectedCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                argumentCount));
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkTypeArguments and
+    // reportCallResolutionErrors. chooseOverload records candidateForTypeArgumentError only
+    // after both type- and value-argument arity checks pass, and overwrites it for each
+    // constraint-failing candidate, so the last arity-valid candidate is reported.
+    private bool TryReportExplicitTypeArgumentConstraintFailure(
+        IReadOnlyList<FunctionType> signatures,
+        int argumentCount,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyList<TypeSyntax>? typeArgumentSyntax,
+        TextSpan fallbackSpan)
+    {
+        for (var signatureIndex = signatures.Count - 1; signatureIndex >= 0; signatureIndex--)
+        {
+            var signature = signatures[signatureIndex];
+            if (!HasValidArgumentCount(signature.Parameters, argumentCount))
+            {
+                continue;
+            }
+
+            var typeParameters = signature.TypeParameters;
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < typeParameters.Count && i < explicitTypeArguments.Count; i++)
+            {
+                mapping[typeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+
+            FillExplicitPrefixDefaults(mapping, typeParameters, explicitTypeArguments.Count);
+            var count = Math.Min(typeParameters.Count, explicitTypeArguments.Count);
+            for (var i = 0; i < count; i++)
+            {
+                if (typeParameters[i].ActualConstraint is not { } declaredConstraint ||
+                    !TypeArgumentViolatesConstraint(
+                        explicitTypeArguments[i],
+                        declaredConstraint,
+                        mapping,
+                        requireSimpleContextualConstraint: false))
+                {
+                    continue;
+                }
+
+                var constraint = TypeRelations.Materialize(
+                    TypeRelations.Substitute(declaredConstraint, mapping));
+                var span = typeArgumentSyntax is { Count: > 0 } && i < typeArgumentSyntax.Count
+                    ? typeArgumentSyntax[i].Span
+                    : fallbackSpan;
+                var message = DiagnosticMessages.Format(
+                    2344,
+                    TypeRelations.FormatTypeForDiagnostic(explicitTypeArguments[i]),
+                    TypeRelations.FormatTypeForDiagnostic(constraint));
+                if (!TypeRelations.TryCheckAssignable(explicitTypeArguments[i], constraint, out var failure) &&
+                    failure.Chain.Count > 0)
+                {
+                    message += "\n" + string.Join("\n", failure.Chain);
+                }
+
+                Report(span, 2344, message);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private TsType GetOverloadFailureResultType(
@@ -18293,6 +18517,31 @@ public sealed partial class Checker
         }
 
         var candidate = PickOverloadFailureCandidate(signatures, argumentTypes.Count);
+        if (explicitTypeArguments.Count > 0 && candidate.TypeParameters.Count > 0)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // pickLongestCandidateSignature / getTypeArgumentsFromNodes. A failed call still
+            // instantiates the selected candidate for downstream typing using the supplied
+            // explicit prefix, ignoring excess inputs and filling omitted slots from the
+            // declared default, then constraint, then unknown. Constraints are validated for
+            // diagnostics separately and do not replace the instantiated failure result.
+            var explicitMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            var explicitCount = Math.Min(candidate.TypeParameters.Count, explicitTypeArguments.Count);
+            for (var i = 0; i < explicitCount; i++)
+            {
+                explicitMapping[candidate.TypeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+
+            for (var i = explicitCount; i < candidate.TypeParameters.Count; i++)
+            {
+                var typeParameter = candidate.TypeParameters[i];
+                explicitMapping[typeParameter.Identity] =
+                    typeParameter.DefaultType ?? typeParameter.Constraint ?? PrimitiveType.Unknown;
+            }
+
+            return SubstituteFunctionResultType(candidate.ReturnType, explicitMapping);
+        }
+
         if (TryMatchSignature(
                 candidate.TypeParameters,
                 candidate.Parameters,
@@ -18581,6 +18830,45 @@ public sealed partial class Checker
 
         return [.. specialized, .. (regular ?? [])];
     }
+
+    private static IReadOnlyList<FunctionType> OrderCallSignaturesForOverloadResolution(
+        IReadOnlyList<FunctionType> signatures)
+    {
+        if (signatures.Count <= 1)
+        {
+            return signatures;
+        }
+
+        List<FunctionType>? specialized = null;
+        List<FunctionType>? regular = null;
+        foreach (var signature in signatures)
+        {
+            if (HasDirectLiteralTypeParameter(signature))
+            {
+                (specialized ??= []).Add(signature);
+            }
+            else
+            {
+                (regular ??= []).Add(signature);
+            }
+        }
+
+        if (specialized is null || specialized.Count == 0)
+        {
+            return signatures;
+        }
+
+        return [.. specialized, .. (regular ?? [])];
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getSignatureFromDeclaration sets SignatureFlagsHasLiteralTypes only when the
+    // parameter's original type-node kind is KindLiteralType. Keep that syntax bit on the
+    // resolved ParameterType so aliases and parenthesized literals that resolve to
+    // LiteralType are not reordered as specialized signatures.
+    private static bool HasDirectLiteralTypeParameter(FunctionType signature) =>
+        signature.Parameters.Any(static parameter => parameter.HasLiteralTypeSyntax) ||
+        signature.ThisParameter?.HasLiteralTypeSyntax == true;
 
     private IReadOnlyDictionary<object, TsType>? InferConstructTypeArgumentsForFailure(
         ConstructorType signature,
@@ -18886,7 +19174,7 @@ public sealed partial class Checker
         TsType? contextualType = null,
         bool enforceDecoratorTupleConstraints = false)
     {
-        if (explicitTypeArguments.Count > typeParameters.Count)
+        if (!HasCorrectTypeArgumentArity(typeParameters, explicitTypeArguments.Count))
         {
             mapping = null;
             substitutedParameters = parameters;
@@ -23602,6 +23890,7 @@ public sealed partial class Checker
         }
 
         var parameterCount = functions[0].Parameters.Count;
+        var hasLiteralTypeSyntax = functions.Any(static function => HasDirectLiteralTypeParameter(function));
         var parameters = new List<ParameterType>(parameterCount);
         for (var i = 0; i < parameterCount; i++)
         {
@@ -23623,7 +23912,10 @@ public sealed partial class Checker
                 first.Name,
                 mergedParameterType,
                 functions.All(function => function.Parameters[i].IsOptional),
-                functions.All(function => function.Parameters[i].IsRest)));
+                functions.All(function => function.Parameters[i].IsRest))
+            {
+                HasLiteralTypeSyntax = hasLiteralTypeSyntax,
+            });
         }
 
         var returnTypes = functions.Select(static function => function.ReturnType).ToArray();
