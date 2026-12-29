@@ -159,6 +159,32 @@ internal sealed class IndexedAccessType(TsType objectType, TsType indexType, boo
     }
 }
 
+/// <summary>
+/// Flow-narrowed instantiable conditional type. The original conditional preserves the
+/// declared alias for non-contextual reads, while the fact-filtered base constraint is
+/// substituted when the reference is read in a constraint position or with a contextual
+/// type containing no generic types (pinned checker getNarrowableTypeForReference).
+/// </summary>
+internal sealed class NarrowedConditionalType(TsType original, TsType filteredBase) : DeferredType
+{
+    public TsType Original { get; } = original;
+
+    public TsType FilteredBase { get; } = filteredBase;
+
+    public override string DisplayName => Original.DisplayName;
+
+    internal override TsType Materialize() => Original;
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var substitutedOriginal = substituter.Apply(Original);
+        var substitutedFiltered = substituter.Apply(FilteredBase);
+        return ReferenceEquals(substitutedOriginal, Original) && ReferenceEquals(substitutedFiltered, FilteredBase)
+            ? this
+            : new NarrowedConditionalType(substitutedOriginal, substitutedFiltered);
+    }
+}
+
 internal sealed class ConditionalType(
     TsType checkType,
     TsType extendsType,
@@ -213,10 +239,190 @@ internal sealed class ConditionalType(
 
     public string? FalseDisplayText { get; } = falseDisplayText;
 
-    public override string DisplayName => DisplayText ??
+    public string? AliasDisplayName { get; internal set; }
+
+    internal object? RecursionIdentity { get; set; }
+
+    public override string DisplayName => AliasDisplayName ?? DisplayText ??
         $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueDisplayText ?? TrueType.DisplayName} : {FalseDisplayText ?? FalseType.DisplayName}";
 
     internal override TsType Materialize() => TypeOperations.ResolveConditional(this) ?? this;
+
+    private TsType? _resolvedDefaultConstraint;
+    private bool _resolvingDefaultConstraint;
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getDefaultConstraintOfConditionalType. An `any` branch is elided so a conditional like
+    // `T extends U ? A : any` is related through `A` instead of being assignable to everything.
+    internal TsType? GetDefaultConstraint()
+    {
+        if (_resolvedDefaultConstraint is not null)
+        {
+            return _resolvedDefaultConstraint;
+        }
+
+        if (_resolvingDefaultConstraint)
+        {
+            return null;
+        }
+
+        _resolvingDefaultConstraint = true;
+        try
+        {
+            var trueConstraint = TrueType;
+            var falseConstraint = FalseType;
+            TsType result;
+            if (trueConstraint.IsAny)
+            {
+                result = falseConstraint;
+            }
+            else if (falseConstraint.IsAny)
+            {
+                result = trueConstraint;
+            }
+            else if (!trueConstraint.IsNever &&
+                     !falseConstraint.IsNever &&
+                     trueConstraint is IntersectionType { SubstitutionBaseType: { } displayBase })
+            {
+                result = UnionType.CreateWithDisplayTypes(
+                    [trueConstraint, falseConstraint],
+                    [displayBase, falseConstraint]);
+            }
+            else
+            {
+                result = UnionType.CreateFromResolvedTypes([trueConstraint, falseConstraint]);
+            }
+
+            _resolvedDefaultConstraint = result;
+            return result;
+        }
+        finally
+        {
+            _resolvingDefaultConstraint = false;
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getConstraintOfDistributiveConditionalType. A distributive conditional relates through an
+    // instantiation whose check type is replaced by its simplified form or constraint.
+    internal TsType? GetDistributiveConstraint(int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        if (CheckParameterIdentity is null && CheckParameter is null && DistributiveAlias is null)
+        {
+            return null;
+        }
+
+        var checkType = CheckType;
+        var constraint = TypeRelations.SimplifyForConditionalConstraint(checkType, depth + 1);
+        if (TypeRelations.AreEquivalentForConditionalConstraint(constraint, checkType))
+        {
+            constraint = TypeRelations.GetConstraintForConditional(checkType, depth + 1);
+        }
+
+        if (constraint is null || TypeRelations.AreEquivalentForConditionalConstraint(constraint, checkType))
+        {
+            return null;
+        }
+
+        var mappingSource = (TsType?)CheckParameter;
+        if (mappingSource is null &&
+            DistributiveAlias is not null &&
+            DistributiveArgumentIndex >= 0 &&
+            DistributiveArguments is { } distributiveArguments &&
+            DistributiveArgumentIndex < distributiveArguments.Count)
+        {
+            mappingSource = distributiveArguments[DistributiveArgumentIndex];
+        }
+
+        if (mappingSource is null)
+        {
+            mappingSource = checkType;
+        }
+
+        ConditionalType instantiated;
+        if (TypeRelations.Materialize(constraint) is UnionType)
+        {
+            // ResolveConditional distributes the union over CheckParameter itself; keep the
+            // stored branches parameterized by the original check parameter.
+            if (CheckParameterIdentity is null)
+            {
+                return null;
+            }
+
+            instantiated = new ConditionalType(
+                constraint,
+                ExtendsType,
+                TrueType,
+                FalseType,
+                CheckParameterIdentity,
+                checkParameter: CheckParameter);
+        }
+        else if (mappingSource is TypeParameterType or InferTypePlaceholder)
+        {
+            var mapper = TypeMapper.Simple(mappingSource, constraint);
+            instantiated = new ConditionalType(
+                constraint,
+                TypeRelations.Substitute(ExtendsType, mapper),
+                TypeRelations.Substitute(TrueType, mapper),
+                TypeRelations.Substitute(FalseType, mapper),
+                CheckParameterIdentity,
+                checkParameter: CheckParameter);
+        }
+        else
+        {
+            // Composite environment value: without an alias environment we cannot reliably
+            // rewrite arbitrary references to the check value; fall back to the default
+            // constraint instead of risking a wrong substitution.
+            return null;
+        }
+
+        ApplyDistributiveAliasIdentity(instantiated, constraint);
+        var materialized = TypeRelations.MaterializeFresh(instantiated);
+        return materialized is PrimitiveType { IsNever: true } ? null : materialized;
+    }
+
+    private void ApplyDistributiveAliasIdentity(ConditionalType instantiated, TsType constraint)
+    {
+        instantiated.RecursionIdentity = RecursionIdentity;
+        if (InstantiationIdentity is { } identity &&
+            DistributiveArgumentIndex >= 0 &&
+            DistributiveArgumentIndex < identity.Arguments.Count)
+        {
+            var newArguments = new TsType[identity.Arguments.Count];
+            for (var i = 0; i < newArguments.Length; i++)
+            {
+                newArguments[i] = identity.Arguments[i];
+            }
+
+            newArguments[DistributiveArgumentIndex] = constraint;
+            var newIdentity = new TypeInstantiationIdentity(identity.Symbol, identity.Parameters, newArguments);
+            instantiated.InstantiationIdentity = newIdentity;
+            instantiated.AliasDisplayName = newIdentity.FormatDisplayName();
+            return;
+        }
+
+        if (DistributiveAlias is not null &&
+            DistributiveArguments is { } arguments &&
+            DistributiveArgumentIndex >= 0 &&
+            DistributiveArgumentIndex < arguments.Count)
+        {
+            var newArguments = arguments.ToArray();
+            newArguments[DistributiveArgumentIndex] = constraint;
+            instantiated.AliasDisplayName =
+                $"{DistributiveAlias.Name}<{string.Join(", ", newArguments.Select(static argument => argument.DisplayName))}>";
+            return;
+        }
+
+        if (AliasDisplayName is not null)
+        {
+            instantiated.AliasDisplayName = AliasDisplayName;
+        }
+    }
 
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
@@ -286,6 +492,8 @@ internal sealed class ConditionalType(
         substitutedConditional.DistributiveAlias = DistributiveAlias;
         substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
         substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
+        substitutedConditional.AliasDisplayName = AliasDisplayName;
+        substitutedConditional.RecursionIdentity = RecursionIdentity;
         return TypeOperations.ResolveConditional(substitutedConditional) ?? substitutedConditional;
     }
 }
@@ -1210,6 +1418,15 @@ internal static class TypeOperations
     {
         var checkType = TypeRelations.Materialize(conditional.CheckType);
         var extendsType = TypeRelations.Materialize(conditional.ExtendsType);
+        // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType /
+        // isDeferredType(checkType, checkTuples). Matching fixed tuples with a generic element
+        // on either side (for example `[U] extends [string]`) stay unresolved instead of
+        // taking an eager branch.
+        if (TypeRelations.IsDeferredSimpleTupleConditional(checkType, extendsType))
+        {
+            return null;
+        }
+
         // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType /
         // isDeferredType. An `any` or `unknown` check only needs the extends operand's top-level
         // generic shape. A concrete object/intersection that contains polymorphic `this` members
@@ -3227,7 +3444,7 @@ internal static class TypeOperations
         }
     }
 
-    private static TsType SubstituteMappedParameter(
+    internal static TsType SubstituteMappedParameter(
         MappedType mapped,
         TsType keyType,
         TypeMapper? templateMapper = null,
