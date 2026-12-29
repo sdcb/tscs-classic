@@ -370,6 +370,38 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
         Assert.DoesNotContain(strict, diagnostic => diagnostic.Line is 14 or 21 or 25);
     }
 
+    [Fact]
+    public void SetonlyAccessorSpreadUsesUndefinedReadTypeWhileDirectAccessUsesSetterType()
+    {
+        const string source = """
+            const o1: { foo: number, bar: undefined } = { foo: 1, ... { set bar(_v: number) { } } };
+            const o2: { foo: undefined } = { foo: 1, ... { set foo(_v: number) { } } };
+            const setterOnly = { set bar(_v: number) { } };
+            const directRead: number = setterOnly.bar;
+            setterOnly.bar = 1;
+            const spread = { ...setterOnly };
+            const spreadRead: undefined = spread.bar;
+            const spreadTarget: { bar: undefined } = spread;
+            setterOnly.bar = "bad";
+            spread.bar = undefined;
+            spread.bar = 1;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(2, 34, 2783), (9, 1, 2322), (11, 1, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "'foo' is specified more than once, so this usage will be overwritten.",
+            diagnostics[0].Message);
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostics[1].Message);
+        Assert.Equal("Type '1' is not assignable to type 'undefined'.", diagnostics[2].Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileJsxDiagnostics(
         string source,
         bool strict,

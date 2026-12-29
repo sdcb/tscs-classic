@@ -7149,6 +7149,7 @@ public sealed partial class Checker
                             false,
                             false,
                             NameSpan: setter.Name.Span,
+                            Declaration: setter,
                             IsObjectLiteralDirectProperty: true));
                     }
 
@@ -7650,7 +7651,9 @@ public sealed partial class Checker
                 case ObjectType { SourceMappedType: not null }:
                     return false;
                 case ObjectType obj:
-                    target.AddRange(obj.Properties.Where(IsSpreadableProperty));
+                    target.AddRange(obj.Properties
+                        .Where(IsSpreadableProperty)
+                        .Select(NormalizeSetonlySpreadProperty));
                     return true;
                 case IntersectionType intersection:
                     foreach (var member in intersection.Types)
@@ -8331,6 +8334,7 @@ public sealed partial class Checker
             case ObjectType obj:
                 properties.AddRange(obj.Properties
                     .Where(IsSpreadableProperty)
+                    .Select(NormalizeSetonlySpreadProperty)
                     .Select(NormalizeDistributedSpreadProperty));
                 break;
             case IntersectionType intersection:
@@ -8393,6 +8397,22 @@ public sealed partial class Checker
                 ? property with { Type = remaining[0] }
                 : property with { Type = new UnionType(remaining) };
     }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getSpreadSymbol /
+    // getSpreadType. A set-only accessor contributes an uninitialized (undefined) data
+    // property to a spread, even though a direct read of the accessor uses the setter type.
+    private static TsProperty NormalizeSetonlySpreadProperty(TsProperty property) =>
+        property.Declaration is SetAccessorDeclarationSyntax or
+            MethodSignatureSyntax { AccessorKind: AccessorKind.Set }
+            ? property with
+            {
+                Type = PrimitiveType.Undefined,
+                WriteType = null,
+                IsReadonly = false,
+                IsMethod = false,
+                Declaration = null,
+            }
+            : property;
 
     private static IReadOnlyList<string> GetSpreadLiteralPropertyNames(ExpressionSyntax expression)
     {
