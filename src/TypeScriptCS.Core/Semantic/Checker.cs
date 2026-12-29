@@ -1854,6 +1854,22 @@ public sealed partial class Checker
 
     internal void ResolveValueSymbolType(ValueSymbol symbol, bool topLevel)
     {
+        // Binding and type queries can resolve value initializers outside Checker.Check().
+        // Restore the enclosing flow bridge in that case; inside a check this is transparent
+        // and keeps nested resolution from replacing the active checker.
+        var previousFlowState = CaptureFlowThreadState();
+        try
+        {
+            ResolveValueSymbolTypeUnscoped(symbol, topLevel);
+        }
+        finally
+        {
+            RestoreFlowThreadState(previousFlowState);
+        }
+    }
+
+    private void ResolveValueSymbolTypeUnscoped(ValueSymbol symbol, bool topLevel)
+    {
         if (symbol.IsTypeResolved)
         {
             return;

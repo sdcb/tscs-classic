@@ -230,6 +230,40 @@ public sealed class CheckerThreadStaticLifetimeTests
     }
 
     [Fact]
+    public void ProgramBindingDoesNotLeakThreadStaticFlowState()
+    {
+        using var worker = new DedicatedThread("tscs-checker-binding-leak");
+
+        var capture = worker.Run(() =>
+        {
+            using var workspace = new TemporaryWorkspace("binding-leak");
+            workspace.WriteSimpleProject("""
+                const flow = true ? 1 : 2;
+                import alias = flow;
+                """);
+            _ = Compiler.CompileProject(ProjectLoader.Load(workspace.Root), emit: false);
+            var afterCompile = CaptureThreadStaticFlags();
+            _ = CheckSourceOnThread("export const value: number = 1;\n");
+            return new BindingThreadStateCapture(afterCompile, CaptureThreadStaticFlags());
+        });
+
+        Assert.Equal(ThreadStaticFlags.Clear, capture.AfterCompile);
+        Assert.Equal(ThreadStaticFlags.Clear, capture.AfterFollowingCheck);
+    }
+
+    [Fact]
+    public void ValueResolutionRestoresPreviouslyActiveFlowChecker()
+    {
+        using var worker = new DedicatedThread("tscs-checker-resolution-restore");
+
+        var capture = worker.Run(RunValueResolutionRestoration);
+        Assert.True(capture.RestoredOuter);
+        Assert.True(capture.RestoredLastFlowResult);
+        Assert.True(capture.RestoredPendingForFlowResult);
+        Assert.Equal(ThreadStaticFlags.Clear, worker.Run(CaptureThreadStaticFlags));
+    }
+
+    [Fact]
     public void ParallelChecksKeepActiveFlowCheckerThreadLocalAndClean()
     {
         var failures = new ConcurrentQueue<string>();
@@ -470,6 +504,47 @@ public sealed class CheckerThreadStaticLifetimeTests
                     new WeakReference(sentinelLast),
                     new WeakReference(sentinelPending),
                 ]);
+        }
+        finally
+        {
+            SetCheckerThreadStatic("t_activeFlowChecker", initialActive);
+            SetCheckerThreadStatic("t_lastConstructedFlowResult", initialLastFlow);
+            SetCheckerThreadStatic("t_pendingForIncrementorFlowResult", initialPendingFor);
+        }
+    }
+
+    private static FlowResolutionRestorationCapture RunValueResolutionRestoration()
+    {
+        var initialActive = GetCheckerThreadStatic("t_activeFlowChecker");
+        var initialLastFlow = GetCheckerThreadStatic("t_lastConstructedFlowResult");
+        var initialPendingFor = GetCheckerThreadStatic("t_pendingForIncrementorFlowResult");
+        var outerDiagnostics = new DiagnosticBag();
+        var outerSource = SourceText.FromString("export const outer: number = 1;\n", "outer.ts");
+        var outerSyntax = Parser.ParseSourceFile(outerSource, outerDiagnostics);
+        var outer = new Checker(outerSyntax, outerDiagnostics);
+        var flowResultType = typeof(Checker).GetNestedType("FlowResult", BindingFlags.NonPublic)!;
+        var sentinelLast = RuntimeHelpers.GetUninitializedObject(flowResultType);
+        var sentinelPending = RuntimeHelpers.GetUninitializedObject(flowResultType);
+        try
+        {
+            var activate = typeof(Checker).GetMethod(
+                "ActivateFlowChecker",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            activate.Invoke(outer, null);
+            SetCheckerThreadStatic("t_lastConstructedFlowResult", sentinelLast);
+            SetCheckerThreadStatic("t_pendingForIncrementorFlowResult", sentinelPending);
+
+            using var workspace = new TemporaryWorkspace("resolution-restore");
+            workspace.WriteSimpleProject("""
+                const flow = true ? 1 : 2;
+                import alias = flow;
+                """);
+            _ = Compiler.CompileProject(ProjectLoader.Load(workspace.Root), emit: false);
+
+            return new FlowResolutionRestorationCapture(
+                ReferenceEquals(GetActiveFlowChecker(), outer),
+                ReferenceEquals(GetCheckerThreadStatic("t_lastConstructedFlowResult"), sentinelLast),
+                ReferenceEquals(GetCheckerThreadStatic("t_pendingForIncrementorFlowResult"), sentinelPending));
         }
         finally
         {
@@ -754,6 +829,15 @@ public sealed class CheckerThreadStaticLifetimeTests
         int[] DiagnosticCounts,
         int[] FileCounts,
         WeakReference[] References);
+
+    private sealed record BindingThreadStateCapture(
+        ThreadStaticFlags AfterCompile,
+        ThreadStaticFlags AfterFollowingCheck);
+
+    private sealed record FlowResolutionRestorationCapture(
+        bool RestoredOuter,
+        bool RestoredLastFlowResult,
+        bool RestoredPendingForFlowResult);
 
     private sealed class TrackedCacheType(string name) : TsType
     {
