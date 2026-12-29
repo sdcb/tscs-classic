@@ -133,32 +133,33 @@ internal static class SpreadPropertyCollector
             return false;
         }
 
-        var names = new List<string>();
-        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var propertyKeys = new List<(TsPropertyKey Key, string Name)>();
+        var seenKeys = new HashSet<TsPropertyKey>();
         foreach (var obj in objects)
         {
             foreach (var property in obj.Properties)
             {
-                if (seenNames.Add(property.Name))
+                if (seenKeys.Add(property.Key))
                 {
-                    names.Add(property.Name);
+                    propertyKeys.Add((property.Key, property.Name));
                 }
             }
         }
 
-        var collected = new List<CollectedIntersectionProperty>(names.Count);
-        foreach (var name in names)
+        var collected = new List<CollectedIntersectionProperty>(propertyKeys.Count);
+        foreach (var entry in propertyKeys)
         {
             var resolved = propertyResolver.GetPropertyOfUnionOrIntersectionType(
                 mergedIntersection,
-                name,
+                entry.Key,
+                entry.Name,
                 skipObjectFunctionPropertyAugment: true);
             if (resolved is null)
             {
                 continue;
             }
 
-            var contributors = GetContributors(objects, name);
+            var contributors = GetContributors(objects, entry.Key);
             if (!IsMergedPropertySpreadable(resolved, contributors, isMemberSpreadable))
             {
                 continue;
@@ -267,13 +268,15 @@ internal static class SpreadPropertyCollector
         return true;
     }
 
-    private static List<TsProperty> GetContributors(IReadOnlyList<ObjectType> objects, string name)
+    private static List<TsProperty> GetContributors(
+        IReadOnlyList<ObjectType> objects,
+        TsPropertyKey key)
     {
         var contributors = new List<TsProperty>();
         var seen = new HashSet<TsProperty>(ReferenceEqualityComparer.Instance);
         foreach (var obj in objects)
         {
-            var property = obj.GetProperty(name);
+            var property = obj.GetProperty(key);
             if (property is not null && seen.Add(property))
             {
                 contributors.Add(property);
@@ -324,7 +327,16 @@ internal static class SpreadPropertyCollector
             }
         }
 
-        return string.CompareOrdinal(left.Property.Name, right.Property.Name);
+        var nameComparison = string.CompareOrdinal(left.Property.Name, right.Property.Name);
+        if (nameComparison != 0)
+        {
+            return nameComparison;
+        }
+
+        var kindComparison = left.Property.Key.Kind.CompareTo(right.Property.Key.Kind);
+        return kindComparison != 0
+            ? kindComparison
+            : string.CompareOrdinal(left.Property.Key.Value, right.Property.Key.Value);
     }
 
     private static void AddObjectProperties(

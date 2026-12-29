@@ -84,41 +84,54 @@ public sealed partial class Checker
                 return;
             }
 
+            _environment ??= _checker._resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
             var slots = new List<ClassStaticMemberSlot>();
-            var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
-            var staticSetterNames = _declaration.Members
+            var indexes = new Dictionary<TsPropertyKey, int>();
+            var staticSetterKeys = _declaration.Members
                 .OfType<SetAccessorDeclarationSyntax>()
                 .Where(static setter => (setter.Modifiers & SyntaxModifiers.Static) != 0)
-                .Select(static setter => Unquote(setter.Name.Value))
-                .ToHashSet(StringComparer.Ordinal);
+                .Select(setter => _checker.ResolveClassMemberNameAndKey(setter.Name, _environment).Key)
+                .ToHashSet();
             foreach (var member in _declaration.Members)
             {
                 string? name;
+                TsPropertyKey propertyKey;
+                bool isSymbolKey;
+                TsType? symbolKeyType;
+                string? declarationName;
                 bool isOptional;
                 bool isReadonly;
                 CheckFlags checkFlags;
                 switch (member)
                 {
                     case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) != 0:
-                        name = Unquote(property.Name.Value);
+                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                            _checker.ResolveClassMemberNameAndKey(property.Name, _environment);
+                        declarationName = property.Name is LiteralNameSyntax ? property.Name.Value : null;
                         isOptional = property.IsOptional;
                         isReadonly = (property.Modifiers & SyntaxModifiers.Readonly) != 0;
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(property.Modifiers);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) != 0:
-                        name = Unquote(method.Name.Value);
+                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                            _checker.ResolveClassMemberNameAndKey(method.Name, _environment);
+                        declarationName = method.Name is LiteralNameSyntax ? method.Name.Value : null;
                         isOptional = method.IsOptional;
                         isReadonly = (method.Modifiers & SyntaxModifiers.Readonly) != 0;
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(method.Modifiers);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) != 0:
-                        name = Unquote(getter.Name.Value);
+                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                            _checker.ResolveClassMemberNameAndKey(getter.Name, _environment);
+                        declarationName = getter.Name is LiteralNameSyntax ? getter.Name.Value : null;
                         isOptional = false;
-                        isReadonly = !staticSetterNames.Contains(name);
+                        isReadonly = !staticSetterKeys.Contains(propertyKey);
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) != 0:
-                        name = Unquote(setter.Name.Value);
+                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                            _checker.ResolveClassMemberNameAndKey(setter.Name, _environment);
+                        declarationName = setter.Name is LiteralNameSyntax ? setter.Name.Value : null;
                         isOptional = false;
                         isReadonly = false;
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(setter.Modifiers);
@@ -127,10 +140,10 @@ public sealed partial class Checker
                         continue;
                 }
 
-                if (!indexes.TryGetValue(name, out var index))
+                if (!indexes.TryGetValue(propertyKey, out var index))
                 {
                     index = slots.Count;
-                    indexes[name] = index;
+                    indexes[propertyKey] = index;
                     var slot = new ClassStaticMemberSlot();
                     slots.Add(slot);
                     slot.Shell = new TsProperty(
@@ -138,8 +151,14 @@ public sealed partial class Checker
                         new ClassStaticPropertyDeferredType(this, index),
                         isOptional,
                         isReadonly,
+                        DeclarationName: declarationName,
                         CheckFlags: checkFlags,
-                        Declaration: member);
+                        Declaration: member,
+                        IsSymbolKey: isSymbolKey)
+                    {
+                        Key = propertyKey,
+                        SymbolKeyType = symbolKeyType,
+                    };
                 }
                 else
                 {
@@ -147,8 +166,12 @@ public sealed partial class Checker
                     {
                         IsOptional = isOptional,
                         IsReadonly = isReadonly,
+                        DeclarationName = declarationName,
                         CheckFlags = checkFlags,
                         Declaration = member,
+                        IsSymbolKey = isSymbolKey,
+                        Key = propertyKey,
+                        SymbolKeyType = symbolKeyType,
                     };
                 }
 
@@ -380,13 +403,20 @@ public sealed partial class Checker
                             PrimitiveType.Any;
                     }
 
+                    var propertyIdentity = _checker.ResolveClassMemberNameAndKey(property.Name, environment);
                     return new TsProperty(
-                        Unquote(property.Name.Value),
+                        propertyIdentity.Name,
                         propertyType,
                         property.IsOptional,
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        DeclarationName: property.Name is LiteralNameSyntax ? property.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(property.Modifiers),
-                        Declaration: property);
+                        Declaration: property,
+                        IsSymbolKey: propertyIdentity.IsSymbolKey)
+                    {
+                        Key = propertyIdentity.Key,
+                        SymbolKeyType = propertyIdentity.SymbolKeyType,
+                    };
 
                 case MethodDeclarationSyntax method:
                     var methodEnvironment = _checker._resolver.CreateTypeArgumentMap(method.TypeParameters, environment);
@@ -426,8 +456,9 @@ public sealed partial class Checker
                                 methodValueBindings);
                     }
 
+                    var methodIdentity = _checker.ResolveClassMemberNameAndKey(method.Name, environment);
                     return new TsProperty(
-                        Unquote(method.Name.Value),
+                        methodIdentity.Name,
                         new FunctionType(
                             parameters,
                             returnType,
@@ -435,16 +466,22 @@ public sealed partial class Checker
                             typePredicate: methodPredicate),
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        DeclarationName: method.Name is LiteralNameSyntax ? method.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(method.Modifiers),
-                        Declaration: method);
+                        Declaration: method,
+                        IsSymbolKey: methodIdentity.IsSymbolKey)
+                    {
+                        Key = methodIdentity.Key,
+                        SymbolKeyType = methodIdentity.SymbolKeyType,
+                    };
 
                 case GetAccessorDeclarationSyntax getter:
-                    var getterName = Unquote(getter.Name.Value);
+                    var getterIdentity = _checker.ResolveClassMemberNameAndKey(getter.Name, environment);
                     var hasStaticSetter = _declaration.Members
                         .OfType<SetAccessorDeclarationSyntax>()
                         .Any(setter =>
                             (setter.Modifiers & SyntaxModifiers.Static) != 0 &&
-                            Unquote(setter.Name.Value) == getterName);
+                            _checker.ResolveClassMemberNameAndKey(setter.Name, environment).Key == getterIdentity.Key);
                     var getterType = getter.ReturnType is not null
                         ? _checker._resolver.ResolveType(getter.ReturnType, environment)
                         : getter.Body is { Statements.Count: 1 } getterBody &&
@@ -452,12 +489,18 @@ public sealed partial class Checker
                             ? _checker._resolver.InferSimpleExpressionReturnType(getterExpression, environment)
                             : PrimitiveType.Any;
                     return new TsProperty(
-                        getterName,
+                        getterIdentity.Name,
                         getterType,
                         IsOptional: false,
                         IsReadonly: !hasStaticSetter,
+                        DeclarationName: getter.Name is LiteralNameSyntax ? getter.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers),
-                        Declaration: getter);
+                        Declaration: getter,
+                        IsSymbolKey: getterIdentity.IsSymbolKey)
+                    {
+                        Key = getterIdentity.Key,
+                        SymbolKeyType = getterIdentity.SymbolKeyType,
+                    };
 
                 case SetAccessorDeclarationSyntax setter:
                     TsType setterType = PrimitiveType.Any;
@@ -471,13 +514,20 @@ public sealed partial class Checker
                             reportUnusedRenames: setter.Body is null).Type;
                     }
 
+                    var setterIdentity = _checker.ResolveClassMemberNameAndKey(setter.Name, environment);
                     return new TsProperty(
-                        Unquote(setter.Name.Value),
+                        setterIdentity.Name,
                         setterType,
                         IsOptional: false,
                         IsReadonly: false,
+                        DeclarationName: setter.Name is LiteralNameSyntax ? setter.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(setter.Modifiers),
-                        Declaration: setter);
+                        Declaration: setter,
+                        IsSymbolKey: setterIdentity.IsSymbolKey)
+                    {
+                        Key = setterIdentity.Key,
+                        SymbolKeyType = setterIdentity.SymbolKeyType,
+                    };
 
                 default:
                     throw new InvalidOperationException($"Unexpected class static member: {member.GetType().Name}");

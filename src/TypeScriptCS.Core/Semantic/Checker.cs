@@ -2752,6 +2752,16 @@ public sealed partial class Checker
                     imported.Type = member.Symbol.Type;
                 }
 
+                if (UniqueSymbolIdentity.TryGet(resolution.Symbol, out var uniqueSymbolInfo))
+                {
+                    imported.UniqueSymbolIdentity = uniqueSymbolInfo.Identity;
+                    imported.UniqueSymbolDisplayName = uniqueSymbolInfo.DisplayName;
+                    if (imported.Type is PrimitiveType { DisplayName: "symbol" })
+                    {
+                        imported.Type = UniqueSymbolIdentity.CreateLiteralType(uniqueSymbolInfo);
+                    }
+                }
+
                 break;
             case ValueResolutionStatus.SyntheticDefault when resolution.Owner is not null:
                 imported.Type = new ModuleNamespaceType(
@@ -2768,6 +2778,15 @@ public sealed partial class Checker
                 {
                     resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
                     imported.Type = resolution.Symbol.Type;
+                    if (UniqueSymbolIdentity.TryGet(resolution.Symbol, out var exportedUniqueSymbolInfo))
+                    {
+                        imported.UniqueSymbolIdentity = exportedUniqueSymbolInfo.Identity;
+                        imported.UniqueSymbolDisplayName = exportedUniqueSymbolInfo.DisplayName;
+                        if (imported.Type is PrimitiveType { DisplayName: "symbol" })
+                        {
+                            imported.Type = UniqueSymbolIdentity.CreateLiteralType(exportedUniqueSymbolInfo);
+                        }
+                    }
                 }
                 else
                 {
@@ -2813,9 +2832,24 @@ public sealed partial class Checker
         uniqueSymbolType = null!;
         if (!symbol.IsConst ||
             declaration.Name is not IdentifierNameSyntax ||
-            declaration.Initializer is null ||
             declaration.Type is not (null or TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword }) ||
             (declaredType is not null && declaredType is not PrimitiveType { DisplayName: "symbol" }))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getTypeFromTypeOperatorNode -> getESSymbolLikeTypeForNode. A const
+        // identifier annotated as `unique symbol` owns a distinct symbol type
+        // independent of its initializer (including ambient declarations).
+        if (declaration.Type is TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword })
+        {
+            var annotatedInfo = UniqueSymbolIdentity.Mark(symbol, declaration);
+            uniqueSymbolType = UniqueSymbolIdentity.CreateLiteralType(annotatedInfo);
+            return true;
+        }
+
+        if (declaration.Initializer is null)
         {
             return false;
         }
@@ -2837,27 +2871,30 @@ public sealed partial class Checker
         if ((!isSymbolCall && !isSymbolForCall) ||
             (isSymbolCall && call.Arguments.Count > 1) ||
             (isSymbolForCall && call.Arguments.Count != 1) ||
-            !TryLookupValueIncludingGlobals("Symbol", out var symbolValue) ||
+            !IsGlobalSymbolConstructorAvailable())
+        {
+            return false;
+        }
+
+        var declarationInfo = UniqueSymbolIdentity.Mark(symbol, declaration);
+        uniqueSymbolType = UniqueSymbolIdentity.CreateLiteralType(declarationInfo);
+        return true;
+    }
+
+    private bool IsGlobalSymbolConstructorAvailable()
+    {
+        if (!TryLookupValueIncludingGlobals("Symbol", out var symbolValue) ||
             _libraries is null ||
             !_libraries.TryGetValue("Symbol", out var librarySymbol))
         {
             return false;
         }
 
-        var isGlobalSymbol = ReferenceEquals(symbolValue, librarySymbol) ||
+        return ReferenceEquals(symbolValue, librarySymbol) ||
             symbolValue.FunctionDeclaration is { Source.FilePath: var sourcePath } &&
             sourcePath.StartsWith("<bundled>/", StringComparison.Ordinal) ||
             symbolValue.VariableDeclaration is { Source.FilePath: var variablePath } &&
             variablePath.StartsWith("<bundled>/", StringComparison.Ordinal);
-        if (!isGlobalSymbol)
-        {
-            return false;
-        }
-
-        uniqueSymbolType = new LiteralType(
-            new ExpressionSyntaxValue($"typeof {symbol.Name}"),
-            PrimitiveType.Symbol);
-        return true;
     }
 
     // Export-assignment namespaces expose synthetic runtime members. The module binder creates
@@ -5084,7 +5121,16 @@ public sealed partial class Checker
         {
             if (declaration.Type is not null)
             {
-                return _resolver.ResolveType(declaration.Type, declarationEnvironment);
+                var declaredType = _resolver.ResolveType(declaration.Type, declarationEnvironment);
+                if (isConst &&
+                    declaredType is PrimitiveType { DisplayName: "symbol" } &&
+                    UniqueSymbolIdentity.IsUniqueSymbolDeclaration(declaration))
+                {
+                    return UniqueSymbolIdentity.CreateLiteralType(
+                        UniqueSymbolIdentity.FromDeclaration(declaration));
+                }
+
+                return declaredType;
             }
 
             if (declaration.Initializer is not { } initializer ||
@@ -5094,7 +5140,18 @@ public sealed partial class Checker
             }
 
             var initializerType = CheckExpression(initializer);
-            return WidenInferredVariableType(initializer, initializerType, isConst);
+            var inferred = WidenInferredVariableType(initializer, initializerType, isConst);
+            if (isConst &&
+                declaration.Type is null &&
+                inferred is PrimitiveType { DisplayName: "symbol" } &&
+                UniqueSymbolIdentity.IsUniqueSymbolDeclaration(declaration) &&
+                IsGlobalSymbolConstructorAvailable())
+            {
+                return UniqueSymbolIdentity.CreateLiteralType(
+                    UniqueSymbolIdentity.FromDeclaration(declaration));
+            }
+
+            return inferred;
         }
         finally
         {
@@ -7080,6 +7137,10 @@ public sealed partial class Checker
             symbol.Type = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
                 ? PrimitiveType.Any
                 : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
+            if (TryCreateUniqueSymbolLiteral(symbol, declaration, declaredType, out var localUniqueSymbolType))
+            {
+                symbol.Type = localUniqueSymbolType;
+            }
             if (declaration.Name is IdentifierNameSyntax localDeclarationName)
             {
                 RecordQueryValue(
@@ -7691,11 +7752,23 @@ public sealed partial class Checker
                         continue;
                     }
 
-                    var name = GetPropertyName(assignment.Name);
-                    var targetProperty = contextualObject.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // getContextualTypeForObjectLiteralElement resolves the element by
+                    // property-key identity, including the checked unique-symbol type, so
+                    // display-name collisions between string and symbol keys do not share
+                    // contextual types.
+                    var resolvedKey = ResolveObjectLiteralKey(assignment.Name);
+                    var targetProperty = resolvedKey.IndexKind is null
+                        ? contextualObject.Properties.FirstOrDefault(candidate => candidate.Key == resolvedKey.Key)
+                        : null;
                     var targetType = targetProperty is not null
                         ? GetContextualPropertyType(targetProperty)
-                        : contextualObject.GetIndexValueType(PrimitiveType.String) ?? contextualObject.IndexValueType;
+                        : resolvedKey.IndexKind is null
+                            ? GetContextualIndexValueType(
+                                contextualObject,
+                                assignment.Name,
+                                resolvedKey.IsSymbolKey ? resolvedKey.SymbolKeyType : null)
+                            : GetContextualComputedIndexType(contextualObject, resolvedKey.IndexKind);
                     if (targetType is not null)
                     {
                         RegisterContextualExpressionTypes(
@@ -10251,7 +10324,7 @@ public sealed partial class Checker
         for (var i = 0; i < contributorProperties.Count; i++)
         {
             var contributor = contributorProperties[i];
-            if (objectType.GetProperty(contributor.Name) is not null)
+            if (objectType.GetProperty(contributor.Key) is not null)
             {
                 continue;
             }
@@ -10266,7 +10339,13 @@ public sealed partial class Checker
                 contributor.Name,
                 PrimitiveType.Undefined,
                 IsOptional: true,
-                IsReadonly: contributor.IsReadonly));
+                IsReadonly: contributor.IsReadonly,
+                DeclarationName: contributor.DeclarationName,
+                IsSymbolKey: contributor.IsSymbolKey)
+            {
+                Key = contributor.Key,
+                SymbolKeyType = contributor.SymbolKeyType,
+            });
         }
 
         if (augmented is null && !shouldClearOrigin)
@@ -20933,7 +21012,7 @@ public sealed partial class Checker
                             continue;
                         }
 
-                        var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Name == parameterProperty.Name);
+                        var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Key == parameterProperty.Key);
                         if (argumentProperty is not null)
                         {
                             InferTypeArgumentsCore(parameterProperty.Type, argumentProperty.Type, state, depth + 1);
@@ -22146,8 +22225,11 @@ public sealed partial class Checker
                 }
 
                 break;
-            case ArrayType or TupleType when propertyName == "length":
+            case ArrayType when propertyName == "length":
                 propertyType = PrimitiveType.Number;
+                return true;
+            case TupleType tupleType when propertyName == "length":
+                propertyType = GetTupleLengthType(tupleType);
                 return true;
             case MappedType mappedType when
                 TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty):
@@ -23070,28 +23152,30 @@ public sealed partial class Checker
 
     private TsType MergeContextualObjectTypes(IReadOnlyList<ObjectType> objects, int depth)
     {
-        var propertyNames = new List<string>();
+        var propertyTemplates = new List<TsProperty>();
+        var seenKeys = new HashSet<TsPropertyKey>();
         foreach (var obj in objects)
         {
             foreach (var property in obj.Properties)
             {
-                if (!propertyNames.Contains(property.Name, StringComparer.Ordinal))
+                if (seenKeys.Add(property.Key))
                 {
-                    propertyNames.Add(property.Name);
+                    propertyTemplates.Add(property);
                 }
             }
         }
 
-        var properties = new List<TsProperty>(propertyNames.Count);
-        foreach (var name in propertyNames)
+        var properties = new List<TsProperty>(propertyTemplates.Count);
+        foreach (var template in propertyTemplates)
         {
+            var key = template.Key;
             var parts = new List<TsType>();
             var foundExplicitProperty = false;
             var isOptional = true;
             var isReadonly = true;
             foreach (var obj in objects)
             {
-                var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                var property = obj.Properties.FirstOrDefault(candidate => candidate.Key == key);
                 if (property is null)
                 {
                     continue;
@@ -23110,11 +23194,11 @@ public sealed partial class Checker
                 }
             }
 
-            if (!foundExplicitProperty)
+            if (!foundExplicitProperty && key.Kind == TsPropertyKeyKind.String)
             {
                 foreach (var obj in objects)
                 {
-                    var indexType = GetContextualIndexType(obj, name);
+                    var indexType = GetContextualIndexType(obj, template.Name);
                     if (indexType is not null)
                     {
                         parts.Add(indexType);
@@ -23130,7 +23214,17 @@ public sealed partial class Checker
             var mergedType = parts.Count == 1
                 ? NormalizeContextualTypeCore(parts[0], depth + 1)
                 : NormalizeContextualIntersectionMembers(parts, depth + 1);
-            properties.Add(new TsProperty(name, mergedType, isOptional, isReadonly));
+            properties.Add(new TsProperty(
+                template.Name,
+                mergedType,
+                isOptional,
+                isReadonly,
+                DeclarationName: template.DeclarationName,
+                IsSymbolKey: template.IsSymbolKey)
+            {
+                Key = key,
+                SymbolKeyType = template.SymbolKeyType,
+            });
         }
 
         var indexTypes = new List<TsType>();
@@ -24806,25 +24900,28 @@ public sealed partial class Checker
             }
 
             var resolvedName = ResolveObjectLiteralKey(nameSyntax);
-            if (resolvedName.IndexKind is not null || resolvedName.IsSymbolKey)
+            if (resolvedName.IndexKind is not null)
             {
                 continue;
             }
 
-            var name = resolvedName.Name;
-            var targetProperty = targetObject.GetProperty(name);
+            var targetProperty = targetObject.GetProperty(resolvedName.Key);
             var targetPropertyType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
-                : targetObject.GetIndexValueType(PrimitiveType.String);
+                : resolvedName.Key.Kind == TsPropertyKeyKind.String
+                    ? targetObject.GetIndexValueType(PrimitiveType.String)
+                    : null;
             if (targetPropertyType is null)
             {
                 continue;
             }
 
-            var sourceProperty = source.GetProperty(name) ??
-                source.Properties.FirstOrDefault(property => property.Name == name);
+            var sourceProperty = source.GetProperty(resolvedName.Key) ??
+                source.Properties.FirstOrDefault(property => property.Key == resolvedName.Key);
             var sourcePropertyType = sourceProperty?.Type ??
-                source.GetIndexValueType(PrimitiveType.String);
+                (resolvedName.Key.Kind == TsPropertyKeyKind.String
+                    ? source.GetIndexValueType(PrimitiveType.String)
+                    : null);
             if (sourcePropertyType is null ||
                 TypeRelations.IsAssignableTo(sourcePropertyType, targetPropertyType))
             {
@@ -25106,8 +25203,8 @@ public sealed partial class Checker
             }
 
             var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
-            if (key.PropertyName is null ||
-                !TryGetObjectLiteralPropertyInitializerExpression(sourceLiteral, key.PropertyName, out var nestedExpression))
+            if (key.Key is not { } propertyKey ||
+                !TryGetObjectLiteralPropertyInitializerExpression(sourceLiteral, propertyKey, out var nestedExpression))
             {
                 continue;
             }
@@ -25131,12 +25228,17 @@ public sealed partial class Checker
         }
 
         var properties = new List<TsProperty>(pattern.Elements.Count);
-        var names = new HashSet<string>(StringComparer.Ordinal);
+        var keys = new HashSet<TsPropertyKey>();
+        var hasStringIndex = false;
         foreach (var element in pattern.Elements)
         {
             if (element.IsRest)
             {
-                return null;
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getTypeFromObjectBindingPattern records a string index signature for a rest
+                // element and continues building the implied object shape.
+                hasStringIndex = true;
+                continue;
             }
 
             var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
@@ -25145,7 +25247,8 @@ public sealed partial class Checker
                 return null;
             }
 
-            if (!names.Add(key.PropertyName))
+            var propertyKey = key.Key ?? TsPropertyKey.Named(key.PropertyName);
+            if (!keys.Add(propertyKey))
             {
                 continue;
             }
@@ -25196,10 +25299,20 @@ public sealed partial class Checker
                 key.PropertyName,
                 propertyType,
                 isOptional,
-                IsReadonly: false));
+                IsReadonly: false,
+                IsSymbolKey: key.IsUniqueSymbol)
+            {
+                Key = propertyKey,
+                SymbolKeyType = key.IsUniqueSymbol ? key.Type : null,
+            });
         }
 
-        return new ObjectType(null, () => properties);
+        return new ObjectType(
+            null,
+            () => properties,
+            indexSignatures: hasStringIndex
+                ? [new IndexSignatureType(PrimitiveType.String, PrimitiveType.Any, false)]
+                : null);
     }
 
     private TsType CheckImpliedBindingPatternExpressionType(ExpressionSyntax expression)
@@ -25220,14 +25333,18 @@ public sealed partial class Checker
 
     private bool TryGetObjectLiteralPropertyInitializerExpression(
         ObjectLiteralExpressionSyntax literal,
-        string propertyName,
+        TsPropertyKey propertyKey,
         out ExpressionSyntax expression)
     {
+        // Match by the same internal key identity used by the implied binding-pattern
+        // type. Display names collide between string properties and computed symbols
+        // (for example `"[sym]"` and `[sym]`), while distinct unique symbols may share
+        // display text across scopes.
         foreach (var property in literal.Properties)
         {
             if (property is PropertyAssignmentSyntax assignment &&
                 TryGetObjectLiteralGrammarPropertyName(assignment.Name, out var candidateName) &&
-                candidateName == propertyName)
+                candidateName == propertyKey)
             {
                 expression = assignment.Initializer;
                 return true;
@@ -25285,9 +25402,11 @@ public sealed partial class Checker
                     continue;
                 }
 
-                if (targetObject.Properties.Any(candidate => candidate.Name == property.Name) ||
-                    targetObject.GetIndexValueType(PrimitiveType.String) is not null ||
-                    IsNumericPropertyName(property.Name) && targetObject.GetIndexValueType(PrimitiveType.Number) is not null)
+                if (IsKnownObjectLiteralProperty(
+                        targetObject,
+                        property.Key,
+                        property.Name,
+                        property.IsSymbolKey))
                 {
                     continue;
                 }
@@ -25315,6 +25434,31 @@ public sealed partial class Checker
         }
 
         return false;
+    }
+
+    private static bool IsKnownObjectLiteralProperty(
+        ObjectType targetObject,
+        TsPropertyKey propertyKey,
+        string propertyName,
+        bool isSymbolKey)
+    {
+        if (targetObject.Properties.Any(candidate => candidate.Key == propertyKey))
+        {
+            return true;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go isKnownProperty.
+        // A late-bound symbol property name remains compatible with a string index
+        // signature even when a symbol index signature is absent.
+        if (isSymbolKey)
+        {
+            return targetObject.GetIndexValueType(PrimitiveType.Symbol) is not null ||
+                targetObject.GetIndexValueType(PrimitiveType.String) is not null;
+        }
+
+        return targetObject.GetIndexValueType(PrimitiveType.String) is not null ||
+            IsNumericPropertyName(propertyName) &&
+            targetObject.GetIndexValueType(PrimitiveType.Number) is not null;
     }
 
     private static void CollectFreshObjectLiteralTypes(
@@ -26069,7 +26213,10 @@ public sealed partial class Checker
                     continue;
             }
 
-            var sourceProperty = source.Properties.FirstOrDefault(property => property.Name == name);
+            var resolvedPropertyKey = propertyName is null
+                ? TsPropertyKey.Named(name ?? string.Empty)
+                : ResolveObjectLiteralKey(propertyName).Key;
+            var sourceProperty = source.Properties.FirstOrDefault(property => property.Key == resolvedPropertyKey);
             if (sourceProperty is null && sourceIndex < source.Properties.Count)
             {
                 sourceProperty = source.Properties[sourceIndex];
@@ -26081,7 +26228,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            var targetProperty = target.Properties.FirstOrDefault(property => property.Name == name);
+            var targetProperty = target.Properties.FirstOrDefault(property => property.Key == resolvedPropertyKey);
             var targetType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
                 : propertyName is null ? null : GetContextualIndexValueType(target, propertyName);
@@ -26352,7 +26499,12 @@ public sealed partial class Checker
             .Where(pair =>
                 ReferenceEquals(pair.Key.Root, path.Root) &&
                 pair.Key.Property is not null &&
-                pair.Key.Property.StartsWith(prefix, StringComparison.Ordinal))
+                pair.Key.Property.StartsWith(prefix, StringComparison.Ordinal) &&
+                // Provenance: pinned typescript-go internal/checker/flow.go
+                // getTypeAtFlowAssignment. An assignment to a descendant reference does
+                // not narrow its parent union; only condition-derived descendant
+                // narrowings may filter the parent when it is read as a whole.
+                !_flow.Paths.IsAssigned(pair.Key))
             .ToArray();
         if (constraints.Length == 0)
         {
@@ -26602,7 +26754,10 @@ public sealed partial class Checker
                     OriginatesFromObjectLiteral: true,
                     ContainsSpread: false,
                 },
-            hasCommonDeclaration: HasCommonUnionPropertyDeclaration);
+            hasCommonDeclaration: HasCommonUnionPropertyDeclaration)
+        {
+            LookupConstituentPropertyByKey = LookupConstituentPropertyForUnionOrIntersectionByKey,
+        };
 
     private static bool HasCommonUnionPropertyDeclaration(IReadOnlyList<TsProperty> properties)
     {
@@ -26731,6 +26886,59 @@ public sealed partial class Checker
 
             var isReadonly = type is ArrayType { IsReadonly: true } or TupleType { IsReadonly: true };
             return new TsProperty(propertyName, propertyType, false, isReadonly);
+        }
+
+        return null;
+    }
+
+    private TsProperty? LookupConstituentPropertyForUnionOrIntersectionByKey(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        bool skipObjectFunctionPropertyAugment)
+    {
+        _ = skipObjectFunctionPropertyAugment;
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType { Constraint: { } constraint })
+        {
+            type = TypeRelations.Materialize(constraint);
+        }
+
+        if (type is UnionType or IntersectionType)
+        {
+            return null;
+        }
+
+        if (type is ObjectType objectType)
+        {
+            var property = objectType.GetProperty(propertyKey);
+            if (property is null)
+            {
+                return null;
+            }
+
+            var boundType = WithResolvedDeclaredDefaults(
+                BindContextualPropertyThis(property.Type, type),
+                type);
+            var boundWriteType = property.WriteType is null
+                ? null
+                : WithResolvedDeclaredDefaults(
+                    BindContextualPropertyThis(property.WriteType, type),
+                    type);
+            return ReferenceEquals(boundType, property.Type) &&
+                ReferenceEquals(boundWriteType, property.WriteType)
+                ? property
+                : property with
+                {
+                    Type = boundType,
+                    WriteType = boundWriteType,
+                };
+        }
+
+        if (type is MappedType mappedType &&
+            propertyKey.Kind == TsPropertyKeyKind.String &&
+            TypeOperations.TryResolveMappedProperty(mappedType, propertyKey.Value, out var mappedProperty))
+        {
+            return mappedProperty;
         }
 
         return null;
@@ -26981,7 +27189,7 @@ public sealed partial class Checker
             case TupleType tupleType:
                 if (propertyName == "length")
                 {
-                    propertyType = PrimitiveType.Number;
+                    propertyType = GetTupleLengthType(tupleType);
                     return true;
                 }
 
@@ -28373,11 +28581,20 @@ public sealed partial class Checker
             expressionType = TypeRelations.Materialize(constrained.Constraint);
         }
 
+        // The access flow path ends with the element index segment; the owning tuple's
+        // .length path replaces that segment. This keeps top-level `tuple[i]` narrowing
+        // on `tuple.length` and nested `obj[k][i]` narrowing on `obj[k].length`.
+        var elementPath = flowPath.Property;
+        var separatorIndex = elementPath?.LastIndexOf(FlowPathSeparator) ?? -1;
+        var tuplePath = separatorIndex >= 0 ? elementPath![..separatorIndex] : null;
+        var lengthPath = new FlowPath(
+            flowPath.Root,
+            AppendFlowPathProperty(tuplePath, "length"));
         if (expressionType is not TupleType tuple ||
             !TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(rawIndexType), out var indexKey) ||
             !TryParseCanonicalTupleIndex(indexKey, out var position) ||
             position < 0 ||
-            !_flow.Paths.TryGetValue(new FlowPath(flowPath.Root, "length"), out var rawLengthType))
+            !_flow.Paths.TryGetValue(lengthPath, out var rawLengthType))
         {
             return false;
         }
@@ -29023,9 +29240,20 @@ public sealed partial class Checker
                 : CreateCollapsedUnion(resolvedMembers);
         }
 
+        if (TsPropertyKey.TryFromType(indexType, out var directPropertyKey))
+        {
+            var directProperty = objectType.GetProperty(directPropertyKey);
+            if (directProperty is not null)
+            {
+                return TypeRelations.AddOptionalPropertyUndefined(
+                    BindContextualPropertyThis(directProperty.Type, objectType),
+                    directProperty.IsOptional);
+            }
+        }
+
         if (TypeOperations.TryGetLiteralKey(indexType, out var keyName))
         {
-            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
+            var property = objectType.GetProperty(TsPropertyKey.Named(keyName));
             if (property is not null)
             {
                 return TypeRelations.AddOptionalPropertyUndefined(
@@ -29099,7 +29327,7 @@ public sealed partial class Checker
         {
             if (keyName == "length")
             {
-                return PrimitiveType.Number;
+                return GetTupleLengthType(tuple);
             }
 
             if (int.TryParse(keyName, out var position))
@@ -29191,7 +29419,7 @@ public sealed partial class Checker
         {
             if (keyName == "length")
             {
-                return PrimitiveType.Number;
+                return GetTupleLengthType(tuple);
             }
 
             if (int.TryParse(
@@ -32091,13 +32319,18 @@ public sealed partial class Checker
                 var propertyType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
                     ? GetBindingPatternContextualType(element.Name, depth + 1) ?? PrimitiveType.Any
                     : TryGetLiteralPatternDefaultType(element.Initializer) ?? PrimitiveType.Any;
+                var propertyKey = key.Key ?? TsPropertyKey.Named(propertyName);
                 var property = new TsProperty(
                     propertyName,
                     propertyType,
                     IsOptional: element.Initializer is not null,
-                    IsReadonly: false);
-                var existingIndex = properties.FindIndex(candidate =>
-                    string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
+                    IsReadonly: false,
+                    IsSymbolKey: key.IsUniqueSymbol)
+                {
+                    Key = propertyKey,
+                    SymbolKeyType = key.IsUniqueSymbol ? key.Type : null,
+                };
+                var existingIndex = properties.FindIndex(candidate => candidate.Key == propertyKey);
                 if (existingIndex >= 0)
                 {
                     properties[existingIndex] = property;
@@ -32215,10 +32448,20 @@ public sealed partial class Checker
         bool allowMissing = false) =>
         RecordAndResolveObjectBindingElementType(rawType, propertyName, allowMissing);
 
+    private TsType ResolveObjectBindingElementType(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        string displayName,
+        TsType keyType,
+        bool allowMissing = false) =>
+        RecordAndResolveObjectBindingElementType(rawType, propertyKey, displayName, keyType, allowMissing);
+
     private TsType ResolveObjectBindingElementTypeCore(
         TsType type,
+        TsPropertyKey propertyKey,
         string propertyName,
-        bool missingAsUndefined)
+        bool missingAsUndefined,
+        TsType? keyType = null)
     {
         type = TypeRelations.Materialize(type);
         if (type.IsAny || type is ErrorType)
@@ -32229,7 +32472,7 @@ public sealed partial class Checker
         if (type is UnionType union)
         {
             var parts = union.Types
-                .Select(member => ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(member), propertyName, missingAsUndefined))
+                .Select(member => ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(member), propertyKey, propertyName, missingAsUndefined, keyType))
                 .Where(static part => part is not PrimitiveType { IsNever: true })
                 .ToArray();
             return parts.Length == 0
@@ -32239,11 +32482,11 @@ public sealed partial class Checker
 
         if (type is TypeParameterType { Constraint: not null } parameter)
         {
-            return ResolveObjectBindingElementTypeCore(parameter.Constraint, propertyName, missingAsUndefined);
+            return ResolveObjectBindingElementTypeCore(parameter.Constraint, propertyKey, propertyName, missingAsUndefined, keyType);
         }
 
-        if (type is MappedType mappedType &&
-            TryGetExplicitObjectBindingProperty(mappedType, propertyName, out var mappedPropertyType))
+        if (type is MappedType mappedType && propertyKey.Kind == TsPropertyKeyKind.String &&
+            TryGetExplicitObjectBindingProperty(mappedType, propertyKey, propertyName, out var mappedPropertyType))
         {
             return mappedPropertyType;
         }
@@ -32258,7 +32501,7 @@ public sealed partial class Checker
             var explicitParts = new List<TsType>();
             foreach (var member in intersection.Types)
             {
-                if (TryGetExplicitObjectBindingProperty(member, propertyName, out var part))
+                if (TryGetExplicitObjectBindingProperty(member, propertyKey, propertyName, out var part))
                 {
                     explicitParts.Add(TypeRelations.Materialize(part));
                 }
@@ -32273,7 +32516,7 @@ public sealed partial class Checker
             foreach (var member in intersection.Types)
             {
                 if (TypeRelations.Materialize(member) is ObjectType memberObject &&
-                    memberObject.GetIndexValueType(PrimitiveType.String) is { } memberIndex)
+                    GetApplicableObjectBindingIndexType(memberObject, propertyKey) is { } memberIndex)
                 {
                     indexParts.Add(memberIndex);
                 }
@@ -32287,14 +32530,14 @@ public sealed partial class Checker
 
         if (type is ObjectType objectType)
         {
-            var property = objectType.GetProperty(propertyName);
+            var property = objectType.GetProperty(propertyKey);
             if (property is not null)
             {
                 var propertyType = TypeRelations.Materialize(property.Type);
                 return TypeRelations.AddOptionalPropertyUndefined(propertyType, property.IsOptional);
             }
 
-            if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
+            if (GetApplicableObjectBindingIndexType(objectType, propertyKey) is { } indexValueType)
             {
                 return indexValueType;
             }
@@ -32308,13 +32551,27 @@ public sealed partial class Checker
         return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
     }
 
-    private bool TryGetExplicitObjectBindingProperty(TsType rawType, string propertyName, out TsType propertyType)
+    private static TsType? GetApplicableObjectBindingIndexType(
+        ObjectType objectType,
+        TsPropertyKey propertyKey) =>
+        propertyKey.Kind == TsPropertyKeyKind.String
+            ? objectType.GetIndexValueType(PrimitiveType.String)
+            : objectType.GetIndexValueType(PrimitiveType.Symbol);
+
+    private bool TryGetExplicitObjectBindingProperty(TsType rawType, string propertyName, out TsType propertyType) =>
+        TryGetExplicitObjectBindingProperty(rawType, TsPropertyKey.Named(propertyName), propertyName, out propertyType);
+
+    private bool TryGetExplicitObjectBindingProperty(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        string propertyName,
+        out TsType propertyType)
     {
         var type = TypeRelations.Materialize(rawType);
         switch (type)
         {
             case ObjectType objectType:
-                var property = objectType.GetProperty(propertyName);
+                var property = objectType.GetProperty(propertyKey);
                 if (property is not null)
                 {
                     var explicitPropertyType = TypeRelations.Materialize(property.Type);
@@ -32323,7 +32580,7 @@ public sealed partial class Checker
                 }
 
                 break;
-            case MappedType mappedType when TypeOperations.TryResolveMappedProperty(
+            case MappedType mappedType when propertyKey.Kind == TsPropertyKeyKind.String && TypeOperations.TryResolveMappedProperty(
                 mappedType,
                 propertyName,
                 out var mappedProperty):
@@ -32331,12 +32588,12 @@ public sealed partial class Checker
                 propertyType = TypeRelations.AddOptionalPropertyUndefined(mappedPropertyType, mappedProperty.IsOptional);
                 return true;
             case TypeParameterType { Constraint: not null } parameter:
-                return TryGetExplicitObjectBindingProperty(parameter.Constraint, propertyName, out propertyType);
+                return TryGetExplicitObjectBindingProperty(parameter.Constraint, propertyKey, propertyName, out propertyType);
             case IntersectionType intersection:
                 var parts = new List<TsType>();
                 foreach (var member in intersection.Types)
                 {
-                    if (TryGetExplicitObjectBindingProperty(member, propertyName, out var part))
+                    if (TryGetExplicitObjectBindingProperty(member, propertyKey, propertyName, out var part))
                     {
                         parts.Add(part);
                     }
@@ -34756,8 +35013,25 @@ public sealed partial class Checker
         RecordPrivatePropertyRead(rawType, propertyName, allowPrivateIdentifierName: false);
         return ResolveObjectBindingElementTypeCore(
             TypeRelations.Materialize(rawType),
+            TsPropertyKey.Named(propertyName),
             propertyName,
             missingAsUndefined: allowMissing);
+    }
+
+    private TsType RecordAndResolveObjectBindingElementType(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        string displayName,
+        TsType keyType,
+        bool allowMissing = false)
+    {
+        RecordPrivatePropertyRead(rawType, displayName, allowPrivateIdentifierName: false);
+        return ResolveObjectBindingElementTypeCore(
+            TypeRelations.Materialize(rawType),
+            propertyKey,
+            displayName,
+            missingAsUndefined: allowMissing,
+            keyType);
     }
 
     private static string Unquote(string value) => value.Length >= 2 && (value[0] == '\'' || value[0] == '"') ? value[1..^1] : value;

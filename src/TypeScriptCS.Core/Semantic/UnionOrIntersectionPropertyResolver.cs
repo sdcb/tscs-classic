@@ -25,6 +25,8 @@ public sealed class UnionOrIntersectionPropertyResolver
     private readonly Func<TsProperty, TsProperty, bool>? _areEquivalentConstituents;
     private readonly Dictionary<TsType, TypePropertyCache> _propertyCaches = new(ReferenceEqualityComparer.Instance);
 
+    internal Func<TsType, TsPropertyKey, bool, TsProperty?>? LookupConstituentPropertyByKey { get; init; }
+
     public UnionOrIntersectionPropertyResolver(
         Func<TsType, string, bool, TsProperty?>? lookupConstituentProperty = null,
         Func<TsType, string, IndexSignatureType?>? lookupApplicableIndex = null,
@@ -64,6 +66,29 @@ public sealed class UnionOrIntersectionPropertyResolver
         string name,
         bool skipObjectFunctionPropertyAugment = false) =>
         GetPropertyOfUnionOrIntersectionType((TsType)intersection, name, skipObjectFunctionPropertyAugment);
+
+    /// <summary>
+    /// Key-identity lookup on an intersection type. Preserves distinct string, well-known
+    /// symbol, and unique-symbol members that share the same display name.
+    /// </summary>
+    internal UnionOrIntersectionPropertyResult? GetPropertyOfUnionOrIntersectionType(
+        IntersectionType intersection,
+        TsPropertyKey key,
+        string displayName,
+        bool skipObjectFunctionPropertyAugment = false)
+    {
+        var prop = GetUnionOrIntersectionProperty(
+            intersection,
+            key,
+            displayName,
+            skipObjectFunctionPropertyAugment);
+        if (prop is not null && prop.Property.CheckFlags.IsReadPartial())
+        {
+            return null;
+        }
+
+        return prop;
+    }
 
     /// <summary>
     /// Normal property lookup on a union or intersection type.
@@ -106,6 +131,43 @@ public sealed class UnionOrIntersectionPropertyResolver
         string name,
         bool skipObjectFunctionPropertyAugment = false) =>
         GetUnionOrIntersectionProperty((TsType)intersection, name, skipObjectFunctionPropertyAugment);
+
+    /// <summary>
+    /// Raw key-identity lookup on an intersection type.
+    /// </summary>
+    internal UnionOrIntersectionPropertyResult? GetUnionOrIntersectionProperty(
+        IntersectionType intersection,
+        TsPropertyKey key,
+        string displayName,
+        bool skipObjectFunctionPropertyAugment = false)
+    {
+        ArgumentNullException.ThrowIfNull(intersection);
+        ArgumentNullException.ThrowIfNull(displayName);
+        var cache = GetTypeCache(intersection);
+        var map = skipObjectFunctionPropertyAugment
+            ? cache.KeyedWithoutFunctionPropertyAugment
+            : cache.KeyedAugmented;
+        if (map.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var prop = CreateUnionOrIntersectionProperty(
+            intersection,
+            displayName,
+            skipObjectFunctionPropertyAugment,
+            key);
+        if (prop is not null)
+        {
+            map[key] = prop;
+            if (skipObjectFunctionPropertyAugment && !prop.Property.CheckFlags.IsPartial())
+            {
+                cache.KeyedAugmented.TryAdd(key, prop);
+            }
+        }
+
+        return prop;
+    }
 
     /// <summary>
     /// Raw property lookup on a union or intersection type, retaining partial properties.
@@ -162,7 +224,8 @@ public sealed class UnionOrIntersectionPropertyResolver
     private UnionOrIntersectionPropertyResult? CreateUnionOrIntersectionProperty(
         TsType containingType,
         string name,
-        bool skipObjectFunctionPropertyAugment)
+        bool skipObjectFunctionPropertyAugment,
+        TsPropertyKey? key = null)
     {
         // Provenance: internal/checker/checker.go createUnionOrIntersectionProperty.
         var isUnion = containingType is UnionType;
@@ -192,7 +255,17 @@ public sealed class UnionOrIntersectionPropertyResolver
                 continue;
             }
 
-            var prop = _lookupConstituentProperty(apparentType, name, skipObjectFunctionPropertyAugment);
+            var prop = key is { } constituentKey
+                ? (LookupConstituentPropertyByKey is not null
+                    ? LookupConstituentPropertyByKey(
+                        apparentType,
+                        constituentKey,
+                        skipObjectFunctionPropertyAugment)
+                    : DefaultLookupConstituentPropertyByKey(
+                        apparentType,
+                        constituentKey,
+                        skipObjectFunctionPropertyAugment))
+                : _lookupConstituentProperty(apparentType, name, skipObjectFunctionPropertyAugment);
             if (prop is not null)
             {
                 // Upstream aggregates SymbolFlagsOptional across SymbolFlagsClassMember constituents.
@@ -415,6 +488,11 @@ public sealed class UnionOrIntersectionPropertyResolver
         var resultWriteType = propWriteTypes is null
             ? null
             : CombineTypes(isUnion, propWriteTypes);
+        var resultKey = key ?? firstDeclProp?.Key ?? TsPropertyKey.Named(name);
+        var resultIsSymbolKey = firstDeclProp?.IsSymbolKey ??
+            (key is { Kind: not TsPropertyKeyKind.String });
+        var resultSymbolKeyType = firstDeclProp?.SymbolKeyType ??
+            (key is not null ? propSet[0].SymbolKeyType : null);
         var resultProperty = new TsProperty(
             name,
             resultType,
@@ -424,7 +502,13 @@ public sealed class UnionOrIntersectionPropertyResolver
             firstDeclProp?.NameSpan,
             firstDeclProp?.TypeSpan,
             resultFlags,
-            WriteType: resultWriteType);
+            Declaration: firstDeclProp?.Declaration,
+            IsSymbolKey: resultIsSymbolKey,
+            WriteType: resultWriteType)
+        {
+            Key = resultKey,
+            SymbolKeyType = resultSymbolKeyType,
+        };
 
         return new UnionOrIntersectionPropertyResult(
             resultProperty,
@@ -675,6 +759,28 @@ public sealed class UnionOrIntersectionPropertyResolver
         return null;
     }
 
+    private static TsProperty? DefaultLookupConstituentPropertyByKey(
+        TsType apparentType,
+        TsPropertyKey key,
+        bool skipObjectFunctionPropertyAugment)
+    {
+        _ = skipObjectFunctionPropertyAugment;
+        var type = TypeRelations.Materialize(apparentType);
+        if (type is ObjectType obj)
+        {
+            return obj.GetProperty(key);
+        }
+
+        if (type is MappedType mapped &&
+            key.Kind == TsPropertyKeyKind.String &&
+            TypeOperations.TryResolveMappedProperty(mapped, key.Value, out var mappedProperty))
+        {
+            return mappedProperty;
+        }
+
+        return null;
+    }
+
     private static IndexSignatureType? DefaultLookupApplicableIndex(TsType apparentType, string propertyName)
     {
         // Approximates getApplicableIndexInfoForName for standalone/object use. Checker wiring
@@ -751,6 +857,10 @@ public sealed class UnionOrIntersectionPropertyResolver
         public Dictionary<string, UnionOrIntersectionPropertyResult> Augmented { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, UnionOrIntersectionPropertyResult> WithoutFunctionPropertyAugment { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<TsPropertyKey, UnionOrIntersectionPropertyResult> KeyedAugmented { get; } = new();
+
+        public Dictionary<TsPropertyKey, UnionOrIntersectionPropertyResult> KeyedWithoutFunctionPropertyAugment { get; } = new();
     }
 }
 

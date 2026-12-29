@@ -314,7 +314,7 @@ internal sealed record ResolvedObjectMembers(
     IReadOnlyList<FunctionType> CallSignatures,
     IReadOnlyList<ConstructorType> ConstructSignatures,
     bool IsProvisional = false,
-    IReadOnlySet<string>? OwnPropertyNames = null,
+    IReadOnlySet<TsPropertyKey>? OwnPropertyKeys = null,
     IReadOnlyList<IndexSignatureType>? OwnIndexSignatures = null,
     bool HasDeclaredMembers = false,
     IReadOnlyList<TsType>? ResolvedBaseTypes = null,
@@ -1163,13 +1163,13 @@ internal static class TypeSubstitutionHelpers
 internal sealed class IntersectionAwareIndexedAccess(
     TsType objectType,
     TsType indexType,
-    string? uniqueSymbolPropertyName = null) : DeferredType
+    TsPropertyKey? uniquePropertyKey = null) : DeferredType
 {
     public TsType ObjectType { get; } = objectType;
 
     public TsType IndexType { get; } = indexType;
 
-    public string? UniqueSymbolPropertyName { get; } = uniqueSymbolPropertyName;
+    internal TsPropertyKey? UniquePropertyKey { get; } = uniquePropertyKey;
 
     public override string DisplayName => $"{ObjectType.DisplayName}[{IndexType.DisplayName}]";
 
@@ -1204,7 +1204,7 @@ internal sealed class IntersectionAwareIndexedAccess(
         {
             var members = indexedUnion.Types
                 .Select(member => TypeRelations.Materialize(
-                    new IntersectionAwareIndexedAccess(member, index, UniqueSymbolPropertyName)))
+                    new IntersectionAwareIndexedAccess(member, index, UniquePropertyKey)))
                 .Where(static member => member is not PrimitiveType { IsNever: true })
                 .ToArray();
             return members.Length switch
@@ -1224,9 +1224,18 @@ internal sealed class IntersectionAwareIndexedAccess(
             }
         }
 
-        if (obj is ObjectType objectType && UniqueSymbolPropertyName is not null)
+        if (obj is ObjectType objectType)
         {
-            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == UniqueSymbolPropertyName);
+            TsProperty? property = null;
+            if (TsPropertyKey.TryFromType(index, out var indexKey))
+            {
+                property = objectType.GetProperty(indexKey);
+            }
+            else if (UniquePropertyKey is { } uniqueKey)
+            {
+                property = objectType.GetProperty(uniqueKey);
+            }
+
             if (property is not null)
             {
                 return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
@@ -1247,18 +1256,24 @@ internal sealed class IntersectionAwareIndexedAccess(
         if (index is UnionType union)
         {
             var members = union.Types
-                .Select(member => TypeRelations.Materialize(new IntersectionAwareIndexedAccess(intersection, member, UniqueSymbolPropertyName)))
+                .Select(member => TypeRelations.Materialize(new IntersectionAwareIndexedAccess(intersection, member, UniquePropertyKey)))
                 .ToArray();
             return new UnionType(members);
         }
 
-        if (!TypeOperations.TryGetLiteralKey(index, out var keyName))
+        TsPropertyKey propertyKey;
+        if (!TsPropertyKey.TryFromType(index, out propertyKey))
         {
-            return null;
+            if (!TypeOperations.TryGetLiteralKey(index, out var keyName))
+            {
+                return null;
+            }
+
+            propertyKey = TsPropertyKey.Named(keyName);
         }
 
         var parts = new List<TsType>();
-        CollectConstituentValues(intersection, keyName, parts);
+        CollectConstituentValues(intersection, propertyKey, parts);
         if (parts.Count == 0)
         {
             return null;
@@ -1280,27 +1295,28 @@ internal sealed class IntersectionAwareIndexedAccess(
         return kept.Count == 1 ? kept[0] : new IntersectionType(kept);
     }
 
-    private static void CollectConstituentValues(IntersectionType intersection, string keyName, List<TsType> parts)
+    private static void CollectConstituentValues(IntersectionType intersection, TsPropertyKey propertyKey, List<TsType> parts)
     {
         foreach (var rawMember in intersection.Types)
         {
             var member = TypeRelations.Materialize(rawMember);
             if (member is IntersectionType nested)
             {
-                CollectConstituentValues(nested, keyName, parts);
+                CollectConstituentValues(nested, propertyKey, parts);
                 continue;
             }
 
             if (member is ObjectType objectType)
             {
-                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
+                var property = objectType.GetProperty(propertyKey);
                 if (property is not null)
                 {
                     parts.Add(TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional));
                     continue;
                 }
 
-                if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValue)
+                if (propertyKey.Kind == TsPropertyKeyKind.String &&
+                    objectType.GetIndexValueType(PrimitiveType.String) is { } indexValue)
                 {
                     parts.Add(indexValue);
                 }
@@ -1314,7 +1330,7 @@ internal sealed class IntersectionAwareIndexedAccess(
         var indexType = substituter.Apply(IndexType);
         return ReferenceEquals(objectType, ObjectType) && ReferenceEquals(indexType, IndexType)
             ? this
-            : new IntersectionAwareIndexedAccess(objectType, indexType, UniqueSymbolPropertyName);
+            : new IntersectionAwareIndexedAccess(objectType, indexType, UniquePropertyKey);
     }
 }
 
@@ -2119,7 +2135,7 @@ internal sealed class InferenceConditionalType(
 
             foreach (var patternProperty in patternObject.Properties)
             {
-                var checkProperty = checkObject.GetProperty(patternProperty.Name);
+                var checkProperty = checkObject.GetProperty(patternProperty.Key);
                 if (checkProperty is not null)
                 {
                     BindInferTypes(checkProperty.Type, patternProperty.Type, bindings, visited, requiredIdentities, depth + 1);
@@ -4481,19 +4497,16 @@ public sealed class TypeResolver
 
     private TsType ResolveIndexedAccessType(IndexedAccessTypeSyntax indexed, IReadOnlyDictionary<string, TsType> environment)
     {
-        string? uniqueSymbolPropertyName = null;
-        if (indexed.IndexType is TypeQuerySyntax { ExpressionName: IdentifierNameSyntax symbolName })
-        {
-            uniqueSymbolPropertyName = $"[{symbolName.Value}]";
-        }
-
         var objectType = ResolveType(indexed.ObjectType, environment);
         var indexType = ResolveType(indexed.IndexType, environment);
+        TsPropertyKey? uniquePropertyKey = TsPropertyKey.TryFromType(indexType, out var resolvedIndexKey)
+            ? resolvedIndexKey
+            : null;
         CheckPrivateIndexedAccessOnTypeParameter(indexed, objectType, indexType);
         ReportNegativeTupleIndexedAccess(indexed, objectType, indexType);
         ReportTupleIndexedAccessOutOfRange(indexed, objectType, indexType);
         ReportInvalidGenericIndexedAccess(indexed, objectType, indexType);
-        return new IntersectionAwareIndexedAccess(objectType, indexType, uniqueSymbolPropertyName);
+        return new IntersectionAwareIndexedAccess(objectType, indexType, uniquePropertyKey);
     }
 
     private void ReportInvalidGenericIndexedAccess(
@@ -6994,7 +7007,7 @@ public sealed class TypeResolver
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
             List<TsType>? resolvedBaseTypes = null;
-            Dictionary<string, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
+            Dictionary<TsPropertyKey, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
             List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
             var recordInheritedOrigins = declaration.Extends.Count > 1;
             void AddObjectHeritage(ObjectType baseType)
@@ -7010,16 +7023,15 @@ public sealed class TypeResolver
                     var baseProperty = baseProperties[propertyIndex];
                     if (recordInheritedOrigins)
                     {
-                        inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(
-                            baseProperties.Count,
-                            StringComparer.Ordinal);
-                        if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
+                        inheritedOrigins ??= new Dictionary<TsPropertyKey, (ObjectType Owner, TsProperty Property)>(
+                            baseProperties.Count);
+                        if (inheritedOrigins.TryGetValue(baseProperty.Key, out var previous))
                         {
                             (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
                         }
                         else
                         {
-                            inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
+                            inheritedOrigins[baseProperty.Key] = (baseType, baseProperty);
                         }
                     }
 
@@ -7034,7 +7046,10 @@ public sealed class TypeResolver
                         baseProperty.NameSpan,
                         baseProperty.TypeSpan,
                         declaration: baseProperty.Declaration,
-                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration);
+                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration,
+                        key: baseProperty.Key,
+                        isSymbolKey: baseProperty.IsSymbolKey,
+                        symbolKeyType: baseProperty.SymbolKeyType);
                 }
 
                 if (baseType.IndexSignatures.Count > 0)
@@ -7172,10 +7187,10 @@ public sealed class TypeResolver
             var own = ResolveMembers(declaration.Members, memberEnvironment);
             if (inheritedPairs is { Count: > 0 })
             {
-                var declaredNames = new HashSet<string>(own.Properties.Count, StringComparer.Ordinal);
+                var declaredKeys = new HashSet<TsPropertyKey>(own.Properties.Count);
                 for (var i = 0; i < own.Properties.Count; i++)
                 {
-                    declaredNames.Add(own.Properties[i].Name);
+                    declaredKeys.Add(own.Properties[i].Key);
                 }
 
                 for (var pairIndex = 0; pairIndex < inheritedPairs.Count; pairIndex++)
@@ -7184,7 +7199,7 @@ public sealed class TypeResolver
                     // The pinned checker seeds its inheritance table with members declared on the
                     // current interface and skips base-vs-base identity checks for those names.
                     // Keep this TS2320 check scoped to pairs with distinct inherited origins.
-                    if (declaredNames.Contains(pair.SecondProperty.Name) ||
+                    if (declaredKeys.Contains(pair.SecondProperty.Key) ||
                         PropertiesIdentical(pair.FirstProperty, pair.SecondProperty))
                     {
                         continue;
@@ -7284,7 +7299,10 @@ public sealed class TypeResolver
                         property.NameSpan,
                         property.TypeSpan,
                         declaration: property.Declaration,
-                        firstDeclaration: property.FirstDeclaration ?? property.Declaration);
+                        firstDeclaration: property.FirstDeclaration ?? property.Declaration,
+                        key: property.Key,
+                        isSymbolKey: property.IsSymbolKey,
+                        symbolKeyType: property.SymbolKeyType);
                 }
             }
 
@@ -7353,9 +7371,9 @@ public sealed class TypeResolver
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
                 resolvedConstructSignatures,
-                OwnPropertyNames: own.Properties
-                    .Select(static property => property.Name)
-                    .ToHashSet(StringComparer.Ordinal),
+                OwnPropertyKeys: own.Properties
+                    .Select(static property => property.Key)
+                    .ToHashSet(),
                 OwnIndexSignatures: own.IndexSignatures,
                 HasDeclaredMembers: declaration.Members.Count > 0,
                 ResolvedBaseTypes: resolvedBaseTypes);
@@ -7462,7 +7480,10 @@ public sealed class TypeResolver
                 property.Name,
                 property.Type,
                 property.IsOptional,
-                arrayType.IsReadonly || property.IsReadonly);
+                arrayType.IsReadonly || property.IsReadonly,
+                key: property.Key,
+                isSymbolKey: property.IsSymbolKey,
+                symbolKeyType: property.SymbolKeyType);
         }
     }
 
@@ -7609,11 +7630,11 @@ public sealed class TypeResolver
             List<TsType>? resolvedBaseTypes = null;
             var hasConstructableClassBase = false;
             var sawClassBase = false;
-            HashSet<string>? ownPropertyNames = null;
+            HashSet<TsPropertyKey>? ownPropertyKeys = null;
             var hasProvisionalHeritage = false;
-            void RecordOwnProperty(string name)
+            void RecordOwnProperty(TsPropertyKey key)
             {
-                (ownPropertyNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
+                (ownPropertyKeys ??= []).Add(key);
             }
 
             ObjectType? instanceThisObject = null;
@@ -7662,7 +7683,7 @@ public sealed class TypeResolver
                     var baseProperty = baseProperties[propertyIndex];
                     if (combineDuplicateProperties && properties is not null)
                     {
-                        var existingIndex = FindPropertyIndex(properties, baseProperty.Name);
+                        var existingIndex = FindPropertyIndex(properties, baseProperty.Key);
                         if (existingIndex >= 0)
                         {
                             var existing = properties[existingIndex];
@@ -7681,7 +7702,10 @@ public sealed class TypeResolver
                                 existing.TypeSpan,
                                 declaration: existing.Declaration,
                                 firstDeclaration: existing.FirstDeclaration ?? existing.Declaration ??
-                                    baseProperty.FirstDeclaration ?? baseProperty.Declaration);
+                                    baseProperty.FirstDeclaration ?? baseProperty.Declaration,
+                                key: existing.Key,
+                                isSymbolKey: existing.IsSymbolKey,
+                                symbolKeyType: existing.SymbolKeyType);
                             continue;
                         }
                     }
@@ -7697,7 +7721,10 @@ public sealed class TypeResolver
                         baseProperty.NameSpan,
                         baseProperty.TypeSpan,
                         declaration: baseProperty.Declaration,
-                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration);
+                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration,
+                        key: baseProperty.Key,
+                        isSymbolKey: baseProperty.IsSymbolKey,
+                        symbolKeyType: baseProperty.SymbolKeyType);
                 }
 
                 if (baseType.IndexSignatures.Count > 0)
@@ -7838,6 +7865,12 @@ public sealed class TypeResolver
                                     : InferUnannotatedInstancePropertyType(property);
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         var propertyName = ResolvePropertyName(property.Name);
+                        var propertyKey = ResolveClassMemberKey(
+                            property.Name,
+                            propertyEnvironment,
+                            propertyName,
+                            out var propertyIsSymbolKey,
+                            out var propertySymbolKeyType);
                         AddOrReplaceProperty(
                             properties,
                             propertyName,
@@ -7845,10 +7878,14 @@ public sealed class TypeResolver
                             property.IsOptional,
                             (property.Modifiers & SyntaxModifiers.Readonly) != 0,
                             GetAccessibilityCheckFlags(property.Modifiers),
+                            declarationName: property.Name is LiteralNameSyntax ? property.Name.Value : null,
                             nameSpan: property.Name.Span,
                             typeSpan: property.Type?.Span,
-                            declaration: property);
-                        RecordOwnProperty(propertyName);
+                            declaration: property,
+                            key: propertyKey,
+                            isSymbolKey: propertyIsSymbolKey,
+                            symbolKeyType: propertySymbolKeyType);
+                        RecordOwnProperty(propertyKey);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(
@@ -7879,6 +7916,12 @@ public sealed class TypeResolver
 
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         var methodName = ResolvePropertyName(method.Name);
+                        var methodKey = ResolveClassMemberKey(
+                            method.Name,
+                            methodEnvironment,
+                            methodName,
+                            out var methodIsSymbolKey,
+                            out var methodSymbolKeyType);
                         AddOrReplaceProperty(
                             properties,
                             methodName,
@@ -7891,26 +7934,41 @@ public sealed class TypeResolver
                             method.IsOptional,
                             isReadonly: false,
                             GetAccessibilityCheckFlags(method.Modifiers),
+                            declarationName: method.Name is LiteralNameSyntax ? method.Name.Value : null,
                             nameSpan: method.Name.Span,
                             typeSpan: method.ReturnType?.Span,
-                            declaration: method);
-                        RecordOwnProperty(methodName);
+                            declaration: method,
+                            key: methodKey,
+                            isSymbolKey: methodIsSymbolKey,
+                            symbolKeyType: methodSymbolKeyType);
+                        RecordOwnProperty(methodKey);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         indexSignatures ??= [];
                         var getterName = ResolvePropertyName(getter.Name);
+                        var getterKey = ResolveClassMemberKey(
+                            getter.Name,
+                            environment,
+                            getterName,
+                            out var getterIsSymbolKey,
+                            out var getterSymbolKeyType);
                         var hasInstanceSetter = declaration.Members
                             .OfType<SetAccessorDeclarationSyntax>()
                             .Any(setter =>
                                 (setter.Modifiers & SyntaxModifiers.Static) == 0 &&
-                                ResolvePropertyName(setter.Name) == getterName);
+                                ResolveClassMemberKey(
+                                    setter.Name,
+                                    environment,
+                                    ResolvePropertyName(setter.Name),
+                                    out _,
+                                    out _) == getterKey);
                         var getterType = getter.ReturnType is null
                             ? InferGetterReturnType(getter, environment, properties, indexSignatures)
                             : ResolveType(
                                 getter.ReturnType,
                                 GetInstanceTypeEnvironment(environment));
-                        var existingGetterProperty = properties.Find(candidate => candidate.Name == getterName);
+                        var existingGetterProperty = properties.Find(candidate => candidate.Key == getterKey);
                         var existingGetterFirstDeclaration =
                             existingGetterProperty is { Declaration: SetAccessorDeclarationSyntax }
                                 ? existingGetterProperty.FirstDeclaration ?? existingGetterProperty.Declaration
@@ -7922,11 +7980,15 @@ public sealed class TypeResolver
                             isOptional: false,
                             isReadonly: !hasInstanceSetter,
                             GetAccessibilityCheckFlags(getter.Modifiers),
+                            declarationName: getter.Name is LiteralNameSyntax ? getter.Name.Value : null,
                             nameSpan: getter.Name.Span,
                             typeSpan: getter.ReturnType?.Span,
                             declaration: getter,
-                            firstDeclaration: existingGetterFirstDeclaration);
-                        RecordOwnProperty(getterName);
+                            firstDeclaration: existingGetterFirstDeclaration,
+                            key: getterKey,
+                            isSymbolKey: getterIsSymbolKey,
+                            symbolKeyType: getterSymbolKeyType);
+                        RecordOwnProperty(getterKey);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
                         TsType setterType = PrimitiveType.Any;
@@ -7940,12 +8002,18 @@ public sealed class TypeResolver
                                 reportUnusedRenames: setter.Body is null).Type;
                         }
                         var setterName = ResolvePropertyName(setter.Name);
+                        var setterKey = ResolveClassMemberKey(
+                            setter.Name,
+                            environment,
+                            setterName,
+                            out var setterIsSymbolKey,
+                            out var setterSymbolKeyType);
                         var hasExistingProperty = false;
                         if (properties is not null)
                         {
                             for (var propertyIndex = 0; propertyIndex < properties.Count; propertyIndex++)
                             {
-                                if (properties[propertyIndex].Name == setterName)
+                                if (properties[propertyIndex].Key == setterKey)
                                 {
                                     hasExistingProperty = true;
                                     break;
@@ -7961,11 +8029,17 @@ public sealed class TypeResolver
                                 setterType,
                                 false,
                                 false,
+                                DeclarationName: setter.Name is LiteralNameSyntax ? setter.Name.Value : null,
                                 NameSpan: setter.Name.Span,
                                 TypeSpan: setter.Parameters.Count > 0 ? setter.Parameters[0].Type?.Span : null,
                                 CheckFlags: GetAccessibilityCheckFlags(setter.Modifiers),
-                                Declaration: setter));
-                            RecordOwnProperty(setterName);
+                                Declaration: setter,
+                                IsSymbolKey: setterIsSymbolKey)
+                            {
+                                Key = setterKey,
+                                SymbolKeyType = setterSymbolKeyType,
+                            });
+                            RecordOwnProperty(setterKey);
                         }
 
                         break;
@@ -8008,7 +8082,7 @@ public sealed class TypeResolver
                                 nameSpan: parameterName.Span,
                                 typeSpan: parameter.Type?.Span,
                                 declaration: parameter);
-                            RecordOwnProperty(parameterName.Value);
+                            RecordOwnProperty(TsPropertyKey.Named(parameterName.Value));
                         }
 
                         break;
@@ -8096,7 +8170,7 @@ public sealed class TypeResolver
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
                 resolvedConstructSignatures,
-                OwnPropertyNames: ownPropertyNames,
+                OwnPropertyKeys: ownPropertyKeys,
                 OwnIndexSignatures: ownIndexSignatures,
                 HasDeclaredMembers: HasDeclaredClassInstanceMembers(declaration),
                 ResolvedBaseTypes: resolvedBaseTypes,
@@ -8355,14 +8429,27 @@ public sealed class TypeResolver
                         : property.Initializer is not null
                             ? InferSimpleReturnExpressionType(property.Initializer, environment)
                             : PrimitiveType.Any;
+                    var propertyStaticName = ResolvePropertyName(property.Name);
+                    var propertyStaticKey = ResolveClassMemberKey(
+                        property.Name,
+                        environment,
+                        propertyStaticName,
+                        out var propertyStaticIsSymbol,
+                        out var propertyStaticKeyType);
                     SetClassExpressionStaticProperty(properties, new TsProperty(
-                        ResolvePropertyName(property.Name),
+                        propertyStaticName,
                         propertyType,
                         property.IsOptional,
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        DeclarationName: property.Name is LiteralNameSyntax ? property.Name.Value : null,
                         NameSpan: property.Name.Span,
                         TypeSpan: property.Type?.Span,
-                        Declaration: property));
+                        Declaration: property,
+                        IsSymbolKey: propertyStaticIsSymbol)
+                    {
+                        Key = propertyStaticKey,
+                        SymbolKeyType = propertyStaticKeyType,
+                    });
                     break;
                 case MethodDeclarationSyntax method
                     when (method.Modifiers & SyntaxModifiers.Static) != 0:
@@ -8396,8 +8483,15 @@ public sealed class TypeResolver
                                 methodValueBindings);
                     }
 
+                    var methodStaticName = ResolvePropertyName(method.Name);
+                    var methodStaticKey = ResolveClassMemberKey(
+                        method.Name,
+                        environment,
+                        methodStaticName,
+                        out var methodStaticIsSymbol,
+                        out var methodStaticKeyType);
                     SetClassExpressionStaticProperty(properties, new TsProperty(
-                        ResolvePropertyName(method.Name),
+                        methodStaticName,
                         new FunctionType(
                             parameters,
                             returnType,
@@ -8406,14 +8500,26 @@ public sealed class TypeResolver
                             bivariantParameters: true),
                         method.IsOptional,
                         false,
+                        DeclarationName: method.Name is LiteralNameSyntax ? method.Name.Value : null,
                         CheckFlags: GetAccessibilityCheckFlags(method.Modifiers),
                         NameSpan: method.Name.Span,
                         TypeSpan: method.ReturnType?.Span,
-                        Declaration: method));
+                        Declaration: method,
+                        IsSymbolKey: methodStaticIsSymbol)
+                    {
+                        Key = methodStaticKey,
+                        SymbolKeyType = methodStaticKeyType,
+                    });
                     break;
                 case GetAccessorDeclarationSyntax getter
                     when (getter.Modifiers & SyntaxModifiers.Static) != 0:
                     var getterName = ResolvePropertyName(getter.Name);
+                    var getterKey = ResolveClassMemberKey(
+                        getter.Name,
+                        environment,
+                        getterName,
+                        out var getterIsSymbol,
+                        out var getterKeyType);
                     var getterType = getter.ReturnType is not null
                         ? ResolveType(getter.ReturnType, environment)
                         : getter.Body is not null
@@ -8423,7 +8529,12 @@ public sealed class TypeResolver
                     foreach (var setter in expression.Members.OfType<SetAccessorDeclarationSyntax>())
                     {
                         if ((setter.Modifiers & SyntaxModifiers.Static) == 0 ||
-                            ResolvePropertyName(setter.Name) != getterName ||
+                            ResolveClassMemberKey(
+                                setter.Name,
+                                environment,
+                                ResolvePropertyName(setter.Name),
+                                out _,
+                                out _) != getterKey ||
                             setter.Parameters.Count == 0 ||
                             setter.Parameters[^1].Type is not { } setterTypeSyntax)
                         {
@@ -8444,9 +8555,15 @@ public sealed class TypeResolver
                         getterType,
                         false,
                         !hasCompatibleStaticSetter,
+                        DeclarationName: getter.Name is LiteralNameSyntax ? getter.Name.Value : null,
                         NameSpan: getter.Name.Span,
                         TypeSpan: getter.ReturnType?.Span,
-                        Declaration: getter));
+                        Declaration: getter,
+                        IsSymbolKey: getterIsSymbol)
+                    {
+                        Key = getterKey,
+                        SymbolKeyType = getterKeyType,
+                    });
                     break;
             }
         }
@@ -8499,7 +8616,7 @@ public sealed class TypeResolver
 
     private static void SetClassExpressionStaticProperty(List<TsProperty> properties, TsProperty property)
     {
-        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        var index = properties.FindIndex(existing => existing.Key == property.Key);
         if (index < 0)
         {
             properties.Add(property);
@@ -8899,6 +9016,24 @@ public sealed class TypeResolver
                         ? InferSimpleReturnExpressionType(declaration.Initializer, environment)
                         : null;
                     var bindingType = declaredType ?? initializerType ?? PrimitiveType.Any;
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // isSymbolOrSymbolForCall + isValidESSymbolDeclaration. Only a const
+                    // identifier in a variable statement without an explicit annotation
+                    // gets a fresh unique symbol type from a global Symbol()/Symbol.for()
+                    // initializer; explicit `: symbol` and let/var declarations remain
+                    // the ordinary symbol primitive.
+                    var hasUniqueSymbolAnnotation = declaration.Type is TypeOperatorSyntax
+                    {
+                        OperatorToken: SyntaxKind.UniqueKeyword,
+                    };
+                    if (variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword &&
+                        bindingType is PrimitiveType { DisplayName: "symbol" } &&
+                        UniqueSymbolIdentity.IsUniqueSymbolDeclaration(declaration) &&
+                        (hasUniqueSymbolAnnotation || IsGlobalSymbolConstructorAvailable()))
+                    {
+                        bindingType = UniqueSymbolIdentity.CreateLiteralType(
+                            UniqueSymbolIdentity.FromDeclaration(declaration));
+                    }
                     if (declaration.Name is IdentifierNameSyntax identifier)
                     {
                         environment[identifier.Value] = bindingType;
@@ -8972,6 +9107,31 @@ public sealed class TypeResolver
         var properties = new List<TsProperty>();
         List<TsType>? genericSpreadTypes = null;
 
+        static TsType WidenUniqueSymbolPropertyValue(TsType type) =>
+            TypeRelations.Materialize(type) is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            }
+                ? PrimitiveType.Symbol
+                : type;
+
+        TsType EvaluateSimpleKeyType(ExpressionSyntax expression)
+        {
+            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+            }
+
+            if (expression is IdentifierExpressionSyntax identifier &&
+                TryResolveSimpleValueType(identifier.Value, environment, out var simpleType))
+            {
+                return simpleType;
+            }
+
+            return EvaluateStandaloneComputedPropertyExpression(expression, environment);
+        }
+
         static string GetObjectLiteralPropertyName(NameSyntax name)
         {
             var value = name.Value;
@@ -8980,9 +9140,47 @@ public sealed class TypeResolver
                 : value;
         }
 
+        TsProperty CreateProperty(
+            NameSyntax name,
+            TsType type,
+            bool isOptional,
+            bool isReadonly,
+            SyntaxNode? declaration = null)
+        {
+            var propertyName = GetObjectLiteralPropertyName(name);
+            var key = TsPropertyKey.Named(propertyName);
+            var isSymbolKey = false;
+            TsType? symbolKeyType = null;
+            if (name is ComputedPropertyNameSyntax computed)
+            {
+                var keyType = EvaluateSimpleKeyType(computed.Expression);
+                key = ResolvePropertyKey(
+                    name,
+                    keyType,
+                    propertyName,
+                    out isSymbolKey,
+                    out symbolKeyType);
+            }
+
+            return new TsProperty(
+                propertyName,
+                type,
+                isOptional,
+                isReadonly,
+                DeclarationName: name is LiteralNameSyntax or ComputedPropertyNameSyntax ? name.Value : null,
+                Declaration: declaration,
+                IsObjectLiteralDirectProperty: true,
+                IsSymbolKey: isSymbolKey,
+                FirstDeclaration: declaration)
+            {
+                Key = key,
+                SymbolKeyType = symbolKeyType,
+            };
+        }
+
         void SetProperty(TsProperty property)
         {
-            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            var existingIndex = properties.FindIndex(existing => existing.Key == property.Key);
             if (existingIndex >= 0)
             {
                 properties[existingIndex] = property;
@@ -8995,7 +9193,7 @@ public sealed class TypeResolver
 
         void MergeSpreadProperty(TsProperty property)
         {
-            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            var existingIndex = properties.FindIndex(existing => existing.Key == property.Key);
             if (existingIndex < 0)
             {
                 properties.Add(property);
@@ -9022,26 +9220,27 @@ public sealed class TypeResolver
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
-                    SetProperty(new TsProperty(
-                        GetObjectLiteralPropertyName(property.Name),
-                        InferSimpleReturnExpressionType(property.Initializer, environment),
+                    SetProperty(CreateProperty(
+                        property.Name,
+                        WidenUniqueSymbolPropertyValue(
+                            InferSimpleReturnExpressionType(property.Initializer, environment)),
                         false,
                         false,
-                        IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: property));
+                        property));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = TryResolveSimpleValueType(shorthand.Name.Value, environment, out var simpleShorthandType)
                         ? simpleShorthandType
                         : PrimitiveType.Any;
 
-                    SetProperty(new TsProperty(
-                        shorthand.Name.Value,
+                    shorthandType = WidenUniqueSymbolPropertyValue(shorthandType);
+
+                    SetProperty(CreateProperty(
+                        shorthand.Name,
                         shorthandType,
                         false,
                         false,
-                        IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: shorthand));
+                        shorthand));
                     break;
                 case MethodDeclarationSyntax method:
                     var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
@@ -9053,8 +9252,8 @@ public sealed class TypeResolver
                     var methodReturnType = method.ReturnType is not null
                         ? ResolveType(method.ReturnType, methodEnvironment)
                         : InferSimpleMethodReturnType(method, methodParameters, methodEnvironment);
-                    SetProperty(new TsProperty(
-                        GetObjectLiteralPropertyName(method.Name),
+                    SetProperty(CreateProperty(
+                        method.Name,
                         new FunctionType(
                             methodParameters,
                             methodReturnType,
@@ -9062,20 +9261,18 @@ public sealed class TypeResolver
                             typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters)),
                         method.IsOptional,
                         false,
-                        IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: method));
+                        method));
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     var getterType = getter.ReturnType is not null
                         ? ResolveType(getter.ReturnType, environment)
                         : InferGetterReturnType(getter, environment, properties, []);
-                    SetProperty(new TsProperty(
-                        GetObjectLiteralPropertyName(getter.Name),
+                    SetProperty(CreateProperty(
+                        getter.Name,
                         getterType,
                         false,
                         true,
-                        IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: getter));
+                        getter));
                     break;
                 case SpreadAssignmentSyntax spread:
                     var spreadType = TypeRelations.Materialize(
@@ -13303,11 +13500,11 @@ public sealed class TypeResolver
         return TypeMapper.Create(sources, targets);
     }
 
-    private static int FindPropertyIndex(List<TsProperty> properties, string name)
+    private static int FindPropertyIndex(List<TsProperty> properties, TsPropertyKey key)
     {
         for (var i = 0; i < properties.Count; i++)
         {
-            if (properties[i].Name == name)
+            if (properties[i].Key == key)
             {
                 return i;
             }
@@ -13327,17 +13524,13 @@ public sealed class TypeResolver
         TextSpan? nameSpan = null,
         TextSpan? typeSpan = null,
         SyntaxNode? declaration = null,
-        SyntaxNode? firstDeclaration = null)
+        SyntaxNode? firstDeclaration = null,
+        TsPropertyKey? key = null,
+        bool isSymbolKey = false,
+        TsType? symbolKeyType = null)
     {
-        var index = -1;
-        for (var i = 0; i < properties.Count; i++)
-        {
-            if (properties[i].Name == name)
-            {
-                index = i;
-                break;
-            }
-        }
+        var propertyKey = key ?? (isSymbolKey ? TsPropertyKey.Symbol(name) : TsPropertyKey.Named(name));
+        var index = FindPropertyIndex(properties, propertyKey);
 
         var property = new TsProperty(
             name,
@@ -13349,7 +13542,12 @@ public sealed class TypeResolver
             typeSpan,
             checkFlags,
             declaration,
-            FirstDeclaration: firstDeclaration);
+            IsSymbolKey: isSymbolKey,
+            FirstDeclaration: firstDeclaration)
+        {
+            Key = propertyKey,
+            SymbolKeyType = symbolKeyType,
+        };
         if (index >= 0)
         {
             properties[index] = property;
@@ -16180,7 +16378,6 @@ public sealed class TypeResolver
             {
                 case PropertySignatureSyntax property:
                     var propertyKeyType = ValidateComputedPropertyName(property.Name, environment);
-                    var propertyIsSymbolKey = IsComputedSymbolType(propertyKeyType);
                     TsType propertyType;
                     if (property.Type is null)
                     {
@@ -16204,6 +16401,12 @@ public sealed class TypeResolver
                     }
 
                     var resolvedName = ResolvePropertyName(property.Name);
+                    var propertyKey = ResolvePropertyKey(
+                        property.Name,
+                        propertyKeyType,
+                        resolvedName,
+                        out var propertyIsSymbolKey,
+                        out var propertySymbolKeyType);
                     var declaredName = property.Name is LiteralNameSyntax ? property.Name.Value : resolvedName;
                     properties ??= new List<TsProperty>(members.Count);
                     AddOrMergeMemberProperty(properties, new TsProperty(
@@ -16215,14 +16418,23 @@ public sealed class TypeResolver
                         property.Name.Span,
                         property.Type?.Span,
                         Declaration: property,
-                        IsSymbolKey: propertyIsSymbolKey));
+                        IsSymbolKey: propertyIsSymbolKey)
+                    {
+                        Key = propertyKey,
+                        SymbolKeyType = propertySymbolKeyType,
+                    });
                     break;
                 case MethodSignatureSyntax method:
-                    ValidateComputedPropertyName(method.Name, environment);
                     if (method.AccessorKind == AccessorKind.Get)
                     {
                         var getterKeyType = ValidateComputedPropertyName(method.Name, environment);
-                        var getterIsSymbolKey = IsComputedSymbolType(getterKeyType);
+                        var getterName = ResolvePropertyName(method.Name);
+                        var getterKey = ResolvePropertyKey(
+                            method.Name,
+                            getterKeyType,
+                            getterName,
+                            out var getterIsSymbolKey,
+                            out var getterSymbolKeyType);
                         TsType getterType;
                         using (new DeferredAliasBoundary())
                         {
@@ -16231,12 +16443,16 @@ public sealed class TypeResolver
 
                         properties ??= new List<TsProperty>(members.Count);
                         AddOrMergeMemberProperty(properties, new TsProperty(
-                            ResolvePropertyName(method.Name),
+                            getterName,
                             getterType,
                             method.IsOptional,
                             IsReadonly: true,
                             Declaration: method,
-                            IsSymbolKey: getterIsSymbolKey));
+                            IsSymbolKey: getterIsSymbolKey)
+                        {
+                            Key = getterKey,
+                            SymbolKeyType = getterSymbolKeyType,
+                        });
                         break;
                     }
 
@@ -16256,13 +16472,19 @@ public sealed class TypeResolver
                             }
                         }
                         var setterName = ResolvePropertyName(method.Name);
-                        var setterIsSymbolKey = IsComputedSymbolType(ValidateComputedPropertyName(method.Name, environment));
+                        var setterKeyType = ValidateComputedPropertyName(method.Name, environment);
+                        var setterKey = ResolvePropertyKey(
+                            method.Name,
+                            setterKeyType,
+                            setterName,
+                            out var setterIsSymbolKey,
+                            out var setterSymbolKeyType);
                         var existingPropertyIndex = -1;
                         if (properties is not null)
                         {
                             for (var i = 0; i < properties.Count; i++)
                             {
-                                if (properties[i].Name == setterName)
+                                if (properties[i].Key == setterKey)
                                 {
                                     existingPropertyIndex = i;
                                     break;
@@ -16276,6 +16498,7 @@ public sealed class TypeResolver
                             {
                                 IsReadonly = false,
                                 IsSymbolKey = properties[existingPropertyIndex].IsSymbolKey || setterIsSymbolKey,
+                                SymbolKeyType = properties[existingPropertyIndex].SymbolKeyType ?? setterSymbolKeyType,
                             };
                         }
                         else
@@ -16287,7 +16510,11 @@ public sealed class TypeResolver
                                 method.IsOptional,
                                 IsReadonly: false,
                                 Declaration: method,
-                                IsSymbolKey: setterIsSymbolKey));
+                                IsSymbolKey: setterIsSymbolKey)
+                            {
+                                Key = setterKey,
+                                SymbolKeyType = setterSymbolKeyType,
+                            });
                         }
 
                         break;
@@ -16325,9 +16552,16 @@ public sealed class TypeResolver
                     }
 
                     properties ??= new List<TsProperty>(members.Count);
-                    var methodIsSymbolKey = IsComputedSymbolType(ValidateComputedPropertyName(method.Name, environment));
+                    var methodKeyType = ValidateComputedPropertyName(method.Name, environment);
+                    var methodName = ResolvePropertyName(method.Name);
+                    var methodKey = ResolvePropertyKey(
+                        method.Name,
+                        methodKeyType,
+                        methodName,
+                        out var methodIsSymbolKey,
+                        out var methodSymbolKeyType);
                     AddOrMergeMemberProperty(properties, new TsProperty(
-                        ResolvePropertyName(method.Name),
+                        methodName,
                         new FunctionType(
                             parameters,
                             methodReturnType,
@@ -16338,7 +16572,11 @@ public sealed class TypeResolver
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
                         Declaration: method,
-                        IsSymbolKey: methodIsSymbolKey));
+                        IsSymbolKey: methodIsSymbolKey)
+                    {
+                        Key = methodKey,
+                        SymbolKeyType = methodSymbolKeyType,
+                    });
                     break;
                 case IndexSignatureSyntax indexSignature:
                     var indexKeyType = ResolveType(indexSignature.KeyType, environment);
@@ -16438,7 +16676,7 @@ public sealed class TypeResolver
         var existingIndex = -1;
         for (var i = 0; i < properties.Count; i++)
         {
-            if (properties[i].Name == property.Name)
+            if (properties[i].Key == property.Key)
             {
                 existingIndex = i;
                 break;
@@ -16465,6 +16703,7 @@ public sealed class TypeResolver
             {
                 IsReadonly = existingProperty.IsReadonly && property.IsReadonly,
                 IsSymbolKey = existingProperty.IsSymbolKey || property.IsSymbolKey,
+                SymbolKeyType = existingProperty.SymbolKeyType ?? property.SymbolKeyType,
                 FirstDeclaration = existingProperty.FirstDeclaration ?? existingProperty.Declaration ??
                     property.FirstDeclaration ?? property.Declaration,
             };
@@ -17991,9 +18230,12 @@ public sealed class TypeResolver
 
                 if (value.IsConst &&
                     value.VariableDeclaration is { } declaration &&
-                    IsUniqueSymbolDeclaration(declaration))
+                    IsUniqueSymbolDeclaration(declaration) &&
+                    (UniqueSymbolIdentity.HasUniqueSymbolAnnotation(declaration) ||
+                     IsGlobalSymbolConstructorAvailable()))
                 {
-                    propertyName = "\0unique_symbol:" + declaration.Source.FilePath + ":" + value.Span.Start;
+                    propertyName = "\0unique_symbol:" +
+                        UniqueSymbolIdentity.FromDeclaration(declaration).Identity;
                     return true;
                 }
             }
@@ -18024,35 +18266,26 @@ public sealed class TypeResolver
     }
 
     private static bool IsUniqueSymbolDeclaration(VariableDeclarationSyntax declaration)
+        => UniqueSymbolIdentity.IsUniqueSymbolDeclaration(declaration);
+
+    private bool IsGlobalSymbolConstructorAvailable()
     {
-        if (declaration.Type is TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword })
-        {
-            return true;
-        }
-
-        var initializer = declaration.Initializer;
-        while (initializer is ParenthesizedExpressionSyntax parenthesized)
-        {
-            initializer = parenthesized.Expression;
-        }
-
-        if (initializer is not CallExpressionSyntax call)
+        if (_libraries is null || !_libraries.TryGetValue("Symbol", out var librarySymbol))
         {
             return false;
         }
 
-        var callee = call.Expression;
-        while (callee is ParenthesizedExpressionSyntax parenthesizedCallee)
+        var value = LookupLocalValue("Symbol");
+        if (value is null && !_values.TryGetValue("Symbol", out value))
         {
-            callee = parenthesizedCallee.Expression;
+            _libraries.TryGetValue("Symbol", out value);
         }
 
-        return callee is IdentifierExpressionSyntax { Value: "Symbol" } ||
-               callee is PropertyAccessExpressionSyntax
-               {
-                   Name.Value: "for",
-                   Expression: IdentifierExpressionSyntax { Value: "Symbol" },
-               };
+        return ReferenceEquals(value, librarySymbol) ||
+               value?.FunctionDeclaration is { Source.FilePath: var functionPath } &&
+               functionPath.StartsWith("<bundled>/", StringComparison.Ordinal) ||
+               value?.VariableDeclaration is { Source.FilePath: var variablePath } &&
+               variablePath.StartsWith("<bundled>/", StringComparison.Ordinal);
     }
 
     private static bool ContainsIndexLiteralKeyType(TsType rawType, HashSet<TsType> active, int depth)
@@ -18949,7 +19182,7 @@ public sealed class TypeResolver
         _ => PrimitiveType.Null,
     };
 
-    private string ResolvePropertyName(NameSyntax name)
+    internal string ResolvePropertyName(NameSyntax name)
     {
         if (name is ComputedPropertyNameSyntax computed)
         {
@@ -18999,6 +19232,121 @@ public sealed class TypeResolver
         return name is LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } numericLiteral
             ? TemplateLiteralFormatting.FormatNumberLiteral(numericLiteral.Value)
             : UnquotePropertyName(name.Value);
+    }
+
+    private TsPropertyKey ResolvePropertyKey(
+        NameSyntax name,
+        TsType? rawKeyType,
+        string resolvedName,
+        out bool isSymbolKey,
+        out TsType? symbolKeyType)
+    {
+        isSymbolKey = false;
+        symbolKeyType = null;
+        if (name is not ComputedPropertyNameSyntax computed)
+        {
+            return TsPropertyKey.Named(resolvedName);
+        }
+
+        var keyType = rawKeyType is null
+            ? PrimitiveType.Any
+            : TypeRelations.Materialize(rawKeyType);
+        if (TryGetUniqueSymbolDeclarationInfo(computed.Expression, out var info) &&
+            keyType is not LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            })
+        {
+            keyType = UniqueSymbolIdentity.CreateLiteralType(info);
+        }
+
+        if (!IsComputedSymbolType(keyType))
+        {
+            return TsPropertyKey.Named(resolvedName);
+        }
+
+        isSymbolKey = true;
+        symbolKeyType = keyType;
+        if (keyType is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: { } identity,
+            })
+        {
+            return TsPropertyKey.UniqueSymbol(identity);
+        }
+
+        return TsPropertyKey.Symbol(resolvedName);
+    }
+
+    internal TsPropertyKey ResolveClassMemberKey(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment,
+        string resolvedName,
+        out bool isSymbolKey,
+        out TsType? symbolKeyType)
+    {
+        if (name is not ComputedPropertyNameSyntax computed)
+        {
+            isSymbolKey = false;
+            symbolKeyType = null;
+            return TsPropertyKey.Named(resolvedName);
+        }
+
+        var keyType = EvaluateComputedPropertyExpression(computed.Expression, environment);
+        return ResolvePropertyKey(name, keyType, resolvedName, out isSymbolKey, out symbolKeyType);
+    }
+
+    private bool TryGetUniqueSymbolDeclarationInfo(
+        ExpressionSyntax expression,
+        out UniqueSymbolDeclarationInfo info)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is not IdentifierExpressionSyntax identifier)
+        {
+            info = default;
+            return false;
+        }
+
+        ValueSymbol? value = LookupLocalValue(identifier.Value);
+        if (value is null && !_values.TryGetValue(identifier.Value, out value) &&
+            (_libraries is null || !_libraries.TryGetValue(identifier.Value, out value)))
+        {
+            value = LookupTypeQueryValue(identifier.Value);
+        }
+
+        if (value is null)
+        {
+            info = default;
+            return false;
+        }
+
+        if (UniqueSymbolIdentity.TryGet(value, out info))
+        {
+            return true;
+        }
+
+        var resolved = ResolveValueTypeForInference(value);
+        if (resolved is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: { } identity,
+            } literal)
+        {
+            var displayName = literal.Value.StartsWith("typeof ", StringComparison.Ordinal)
+                ? literal.Value["typeof ".Length..]
+                : value.Name;
+            info = new UniqueSymbolDeclarationInfo(identity, displayName);
+            return true;
+        }
+
+        info = default;
+        return false;
     }
 
     private TsType? ValidateComputedPropertyName(NameSyntax name, IReadOnlyDictionary<string, TsType> environment)

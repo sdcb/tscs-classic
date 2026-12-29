@@ -855,7 +855,7 @@ public sealed partial class Checker
 
         if (IsUniqueSymbolConstantDeclaration(declaration))
         {
-            key = "\0unique_symbol:" + declaration.Source.FilePath + ":" + symbol.Span.Start;
+            key = "\0unique_symbol:" + UniqueSymbolIdentity.FromDeclaration(declaration).Identity;
             return true;
         }
 

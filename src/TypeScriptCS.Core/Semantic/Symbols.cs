@@ -201,7 +201,9 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return type switch
             {
                 PrimitiveType primitive => "primitive:" + primitive.DisplayName,
-                LiteralType literal => "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
+                LiteralType literal => literal.UniqueSymbolIdentity is { } identity
+                    ? "symbol:" + identity
+                    : "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
                 TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) =>
                     "tp:this@" + RuntimeHelpers.GetHashCode(parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType),
                 TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.Identity),
@@ -601,24 +603,24 @@ public sealed class InterfaceSymbol : TypeSymbol
         bool preferIncomingInherited = false)
     {
         var properties = new List<TsProperty>(primary.Properties);
-        HashSet<string>? ownPropertyNames = null;
-        if (primary.OwnPropertyNames is not null || additional.OwnPropertyNames is not null)
+        HashSet<TsPropertyKey>? ownPropertyKeys = null;
+        if (primary.OwnPropertyKeys is not null || additional.OwnPropertyKeys is not null)
         {
-            ownPropertyNames = new HashSet<string>(StringComparer.Ordinal);
-            if (primary.OwnPropertyNames is not null)
+            ownPropertyKeys = [];
+            if (primary.OwnPropertyKeys is not null)
             {
-                ownPropertyNames.UnionWith(primary.OwnPropertyNames);
+                ownPropertyKeys.UnionWith(primary.OwnPropertyKeys);
             }
 
-            if (additional.OwnPropertyNames is not null)
+            if (additional.OwnPropertyKeys is not null)
             {
-                ownPropertyNames.UnionWith(additional.OwnPropertyNames);
+                ownPropertyKeys.UnionWith(additional.OwnPropertyKeys);
             }
         }
 
         foreach (var property in additional.Properties)
         {
-            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            var existingIndex = properties.FindIndex(existing => existing.Key == property.Key);
             if (existingIndex < 0)
             {
                 properties.Add(property);
@@ -626,8 +628,8 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
 
             var existingProperty = properties[existingIndex];
-            var existingIsOwn = primary.OwnPropertyNames?.Contains(property.Name) == true;
-            var incomingIsOwn = additional.OwnPropertyNames?.Contains(property.Name) == true;
+            var existingIsOwn = primary.OwnPropertyKeys?.Contains(existingProperty.Key) == true;
+            var incomingIsOwn = additional.OwnPropertyKeys?.Contains(property.Key) == true;
             if (incomingIsOwn && !existingIsOwn)
             {
                 // An own member from a later merged interface declaration overrides a member
@@ -769,7 +771,7 @@ public sealed class InterfaceSymbol : TypeSymbol
             mergedIndexSignatures,
             [.. primary.CallSignatures, .. additional.CallSignatures],
             [.. primary.ConstructSignatures, .. additional.ConstructSignatures],
-            OwnPropertyNames: ownPropertyNames,
+            OwnPropertyKeys: ownPropertyKeys,
             OwnIndexSignatures: [.. primaryOwnIndexSignatures, .. additionalOwnIndexSignatures],
             HasDeclaredMembers: primary.HasDeclaredMembers || additional.HasDeclaredMembers,
             ResolvedBaseTypes: primary.ResolvedBaseTypes is null
@@ -1808,6 +1810,14 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     private List<TextSpan>? _additionalDeclarationSpans;
     private TsType? _widenedType;
     private TsType? _widenedTypeSource;
+
+    /// <summary>
+    /// Stable declaration identity for `unique symbol` bindings. Imported aliases copy this
+    /// identity so a same-named declaration in another scope or module remains distinct.
+    /// </summary>
+    internal string? UniqueSymbolIdentity { get; set; }
+
+    internal string? UniqueSymbolDisplayName { get; set; }
 
     /// <summary>Checker-owned caches and derived links, separated from declaration metadata.</summary>
     public ValueSymbolLinks Links { get; } = new();

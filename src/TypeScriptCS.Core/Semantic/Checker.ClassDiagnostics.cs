@@ -1501,7 +1501,7 @@ public sealed partial class Checker
         var sourceProperties = source.Properties;
         foreach (var targetProperty in target.Properties)
         {
-            var sourceProperty = sourceProperties.FirstOrDefault(property => property.Name == targetProperty.Name);
+            var sourceProperty = sourceProperties.FirstOrDefault(property => property.Key == targetProperty.Key);
             if (sourceProperty is null)
             {
                 continue;

@@ -2457,7 +2457,7 @@ public sealed partial class Checker
 
     private static void SetClassStaticProperty(List<TsProperty> properties, TsProperty property)
     {
-        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        var index = properties.FindIndex(existing => existing.Key == property.Key);
         if (index < 0)
         {
             properties.Add(property);
@@ -2483,20 +2483,39 @@ public sealed partial class Checker
                   body.Statements[0] is ReturnStatementSyntax { Expression: { } expression }
                     ? _resolver.InferSimpleExpressionReturnType(expression, environment)
                     : PrimitiveType.Any;
+            var getterName = _resolver.ResolvePropertyName(getter.Name);
+            var getterKey = _resolver.ResolveClassMemberKey(
+                getter.Name,
+                environment,
+                getterName,
+                out var getterIsSymbol,
+                out var getterKeyType);
             SetClassStaticProperty(properties, new TsProperty(
-                Unquote(getter.Name.Value),
+                getterName,
                 getterType,
                 IsOptional: false,
                 IsReadonly: true,
-                Declaration: getter));
+                DeclarationName: getter.Name is LiteralNameSyntax ? getter.Name.Value : null,
+                Declaration: getter,
+                IsSymbolKey: getterIsSymbol)
+            {
+                Key = getterKey,
+                SymbolKeyType = getterKeyType,
+            });
         }
 
         foreach (var setter in declaration.Members
             .OfType<SetAccessorDeclarationSyntax>()
             .Where(static setter => (setter.Modifiers & SyntaxModifiers.Static) != 0))
         {
-            var setterName = Unquote(setter.Name.Value);
-            var existingIndex = properties.FindIndex(property => property.Name == setterName);
+            var setterName = _resolver.ResolvePropertyName(setter.Name);
+            var setterKey = _resolver.ResolveClassMemberKey(
+                setter.Name,
+                environment,
+                setterName,
+                out var setterIsSymbol,
+                out var setterKeyType);
+            var existingIndex = properties.FindIndex(property => property.Key == setterKey);
             if (existingIndex >= 0)
             {
                 properties[existingIndex] = properties[existingIndex] with { IsReadonly = false };
@@ -2511,7 +2530,13 @@ public sealed partial class Checker
                 setterType,
                 IsOptional: false,
                 IsReadonly: false,
-                Declaration: setter));
+                DeclarationName: setter.Name is LiteralNameSyntax ? setter.Name.Value : null,
+                Declaration: setter,
+                IsSymbolKey: setterIsSymbol)
+            {
+                Key = setterKey,
+                SymbolKeyType = setterKeyType,
+            });
         }
     }
 
@@ -5809,6 +5834,12 @@ public sealed partial class Checker
 
             if (literal.BaseType.DisplayName == "symbol")
             {
+                if (literal.UniqueSymbolIdentity is { } identity)
+                {
+                    key = "\0unique_symbol:" + identity;
+                    return true;
+                }
+
                 key = literal.Value;
                 return true;
             }
@@ -6099,7 +6130,8 @@ public sealed partial class Checker
 
             if (IsUniqueSymbolConstantDeclaration(symbol.VariableDeclaration))
             {
-                key = "\0unique_symbol:" + symbol.VariableDeclaration.Source.FilePath + ":" + symbol.Span.Start;
+                key = "\0unique_symbol:" +
+                    UniqueSymbolIdentity.FromDeclaration(symbol.VariableDeclaration).Identity;
                 return true;
             }
 
@@ -6139,34 +6171,10 @@ public sealed partial class Checker
 
     private static bool IsUniqueSymbolConstantDeclaration(VariableDeclarationSyntax declaration)
     {
-        if (declaration.Type is TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword })
-        {
-            return true;
-        }
-
-        var initializer = declaration.Initializer;
-        while (initializer is ParenthesizedExpressionSyntax parenthesized)
-        {
-            initializer = parenthesized.Expression;
-        }
-
-        if (initializer is CallExpressionSyntax call)
-        {
-            var callee = call.Expression;
-            while (callee is ParenthesizedExpressionSyntax parenthesizedCallee)
-            {
-                callee = parenthesizedCallee.Expression;
-            }
-
-            return callee is IdentifierExpressionSyntax { Value: "Symbol" } ||
-                   callee is PropertyAccessExpressionSyntax
-                   {
-                       Name.Value: "for",
-                       Expression: IdentifierExpressionSyntax { Value: "Symbol" },
-                   };
-        }
-
-        return false;
+        // Unannotated Symbol() calls are recognized only through the resolved unique-symbol
+        // literal type, which carries the global ESSymbol binding check. A shadowed local
+        // Symbol() resolves as the plain symbol primitive and must not be treated as unique.
+        return UniqueSymbolIdentity.HasUniqueSymbolAnnotation(declaration);
     }
 
     private bool TryResolveNamespaceConstantPropertyKey(

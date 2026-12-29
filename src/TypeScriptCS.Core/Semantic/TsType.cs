@@ -74,6 +74,7 @@ public abstract class TsType
     protected static object DistinctKey(TsType type) => type switch
     {
         TupleType => type,
+        LiteralType { UniqueSymbolIdentity: not null } => type,
         ObjectType { GenericSymbol: not null } => type,
         ObjectType { InstantiationIdentity: not null } => type,
         // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
@@ -152,6 +153,13 @@ public sealed class LiteralType(
     internal string? UnderlyingValue { get; } = underlyingValue;
 
     /// <summary>
+    /// Stable declaration identity for unique symbol literal types. The display value remains
+    /// <c>typeof name</c>, while this identity distinguishes same-named declarations and lets
+    /// imported aliases refer back to the same declaration.
+    /// </summary>
+    internal string? UniqueSymbolIdentity { get; init; }
+
+    /// <summary>
     /// Provenance: pinned typescript-go internal/checker/checker.go getWidenedType /
     /// isFreshLiteralType. Only literal types originating from literal expressions widen
     /// through getWidenedType; literals from declared types (including string-literal unions)
@@ -163,6 +171,179 @@ public sealed class LiteralType(
 }
 
 public readonly record struct ExpressionSyntaxValue(string Value);
+
+internal readonly record struct UniqueSymbolDeclarationInfo(string Identity, string DisplayName);
+
+// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+// internal/checker/checker.go getESSymbolLikeTypeForNode/newUniqueESSymbolType. Upstream gives
+// each unique symbol declaration a distinct internal name built from the symbol identity while
+// retaining a separate display name. This model records the declaration identity separately so
+// same-named declarations, imports, and string literals cannot collapse into one property key.
+internal static class UniqueSymbolIdentity
+{
+    internal static bool HasUniqueSymbolAnnotation(VariableDeclarationSyntax declaration) =>
+        declaration.Type is TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword };
+
+    internal static bool IsUniqueSymbolDeclaration(VariableDeclarationSyntax declaration)
+    {
+        if (HasUniqueSymbolAnnotation(declaration))
+        {
+            return true;
+        }
+
+        if (declaration.Type is not null || declaration.Name is not IdentifierNameSyntax)
+        {
+            return false;
+        }
+
+        return IsSymbolOrSymbolForCall(declaration.Initializer);
+    }
+
+    private static bool IsSymbolOrSymbolForCall(ExpressionSyntax? rawInitializer)
+    {
+        if (rawInitializer is null)
+        {
+            return false;
+        }
+
+        var initializer = rawInitializer;
+        while (initializer is ParenthesizedExpressionSyntax parenthesized)
+        {
+            initializer = parenthesized.Expression;
+        }
+
+        if (initializer is not CallExpressionSyntax call)
+        {
+            return false;
+        }
+
+        var callee = call.Expression;
+        while (callee is ParenthesizedExpressionSyntax parenthesizedCallee)
+        {
+            callee = parenthesizedCallee.Expression;
+        }
+
+        return callee is IdentifierExpressionSyntax { Value: "Symbol" } ||
+               callee is PropertyAccessExpressionSyntax
+               {
+                   Name.Value: "for",
+                   Expression: IdentifierExpressionSyntax { Value: "Symbol" },
+               };
+    }
+
+    internal static UniqueSymbolDeclarationInfo Mark(ValueSymbol symbol, VariableDeclarationSyntax declaration)
+    {
+        var info = FromDeclaration(declaration, symbol.Name);
+        symbol.UniqueSymbolIdentity ??= info.Identity;
+        symbol.UniqueSymbolDisplayName ??= info.DisplayName;
+        return new UniqueSymbolDeclarationInfo(symbol.UniqueSymbolIdentity, symbol.UniqueSymbolDisplayName);
+    }
+
+    internal static UniqueSymbolDeclarationInfo FromDeclaration(
+        VariableDeclarationSyntax declaration,
+        string? fallbackDisplayName = null)
+    {
+        var identity = $"{declaration.Source.FilePath}:{declaration.Name.Span.Start}:{declaration.Name.Span.Length}";
+        var displayName = declaration.Name is IdentifierNameSyntax identifier
+            ? identifier.Value
+            : fallbackDisplayName ?? declaration.Name.Value;
+        return new UniqueSymbolDeclarationInfo(identity, displayName);
+    }
+
+    internal static bool TryGet(ValueSymbol? symbol, out UniqueSymbolDeclarationInfo info)
+    {
+        if (symbol?.UniqueSymbolIdentity is { } identity)
+        {
+            info = new UniqueSymbolDeclarationInfo(identity, symbol.UniqueSymbolDisplayName ?? symbol.Name);
+            return true;
+        }
+
+        if (symbol?.IsConst == true &&
+            symbol.VariableDeclaration is { } declaration &&
+            HasUniqueSymbolAnnotation(declaration))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // isSymbolOrSymbolForCall requires the identifier Symbol to resolve to the global
+            // ESSymbol constructor. Unannotated Symbol() declarations are marked only by the
+            // checker/type resolver pass that can perform that global binding check, so a
+            // shadowed local Symbol() must not be inferred as a unique symbol here.
+            var identityFromDeclaration = Mark(symbol, declaration);
+            info = identityFromDeclaration;
+            return true;
+        }
+
+        if (symbol?.Type is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: { } typeIdentity,
+            } literal)
+        {
+            var displayName = literal.Value.StartsWith("typeof ", StringComparison.Ordinal)
+                ? literal.Value["typeof ".Length..]
+                : symbol.Name;
+            info = new UniqueSymbolDeclarationInfo(typeIdentity, displayName);
+            return true;
+        }
+
+        info = default;
+        return false;
+    }
+
+    internal static LiteralType CreateLiteralType(UniqueSymbolDeclarationInfo info) =>
+        new(new ExpressionSyntaxValue($"typeof {info.DisplayName}"), PrimitiveType.Symbol)
+        {
+            UniqueSymbolIdentity = info.Identity,
+        };
+}
+
+internal enum TsPropertyKeyKind
+{
+    String,
+    Symbol,
+    UniqueSymbol,
+}
+
+/// <summary>
+/// Internal property-key identity. <see cref="TsProperty.Name"/> remains the display-oriented
+/// name used by existing callers; this key distinguishes string keys, well-known symbol keys,
+/// and individual unique symbol declarations that may share a display name.
+/// </summary>
+internal readonly record struct TsPropertyKey(TsPropertyKeyKind Kind, string Value)
+{
+    internal static TsPropertyKey Named(string name) => new(TsPropertyKeyKind.String, name);
+
+    internal static TsPropertyKey Symbol(string name) => new(TsPropertyKeyKind.Symbol, name);
+
+    internal static TsPropertyKey UniqueSymbol(string identity) => new(TsPropertyKeyKind.UniqueSymbol, identity);
+
+    internal static bool TryFromType(TsType? rawType, out TsPropertyKey key)
+    {
+        var type = rawType is null ? null : TypeRelations.Materialize(rawType);
+        if (type is LiteralType literal)
+        {
+            if (literal.BaseType.DisplayName == "symbol")
+            {
+                if (literal.UniqueSymbolIdentity is { } identity)
+                {
+                    key = UniqueSymbol(identity);
+                    return true;
+                }
+
+                key = default;
+                return false;
+            }
+
+            if (literal.BaseType.DisplayName is "string" or "number")
+            {
+                key = Named(TypeOperations.Unquote(literal.Value));
+                return true;
+            }
+        }
+
+        key = default;
+        return false;
+    }
+}
 
 public sealed class ArrayType(TsType elementType, bool isReadonly = false) : TsType
 {
@@ -1391,7 +1572,19 @@ public sealed record TsProperty(
     // orders merged symbols by Symbol.Declarations[0]. Declaration stays the accessor-kind
     // source (a getter for a get/set pair), while FirstDeclaration preserves the earliest
     // source declaration for spread ordering when accessors merge.
-    SyntaxNode? FirstDeclaration = null);
+    SyntaxNode? FirstDeclaration = null)
+{
+    internal TsPropertyKey Key { get; init; } = IsSymbolKey
+        ? TsPropertyKey.Symbol(Name)
+        : TsPropertyKey.Named(Name);
+
+    /// <summary>
+    /// Evaluated key type for computed unique-symbol properties. Keeping this type lets
+    /// <c>keyof</c> and mapped types project the original unique-symbol literal instead of a
+    /// coarse <c>symbol</c> or a colliding string-literal name.
+    /// </summary>
+    internal TsType? SymbolKeyType { get; init; }
+}
 
 public sealed record IndexSignatureType(
     TsType KeyType,
@@ -1819,17 +2012,76 @@ public sealed class ObjectType : TsType
         }
     }
 
-    internal TsProperty? GetProperty(string name)
+    internal TsProperty? FindProperty(TsPropertyKey key)
     {
         var properties = Properties;
         if (!ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
         {
             for (var i = 0; i < properties.Count; i++)
             {
-                if (properties[i].Name == name)
+                if (properties[i].Key == key)
                 {
                     return properties[i];
                 }
+            }
+        }
+
+        return null;
+    }
+
+    internal TsProperty? GetProperty(TsPropertyKey key)
+    {
+        var property = FindProperty(key);
+        if (property is not null || key.Kind == TsPropertyKeyKind.UniqueSymbol)
+        {
+            return property;
+        }
+
+        if (_propertyLookup is null)
+        {
+            return null;
+        }
+
+        var found = _propertyLookup(key.Value);
+        if (found is not null &&
+            found.Key == key &&
+            !ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            AddDynamicProperty(found);
+            return found;
+        }
+
+        return null;
+    }
+
+    internal TsProperty? GetProperty(string name)
+    {
+        var properties = Properties;
+        TsProperty? wellKnownSymbol = null;
+        if (!ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            for (var i = 0; i < properties.Count; i++)
+            {
+                var candidate = properties[i];
+                if (candidate.Name != name)
+                {
+                    continue;
+                }
+
+                if (!candidate.IsSymbolKey)
+                {
+                    return candidate;
+                }
+
+                if (wellKnownSymbol is null && candidate.Key.Kind == TsPropertyKeyKind.Symbol)
+                {
+                    wellKnownSymbol = candidate;
+                }
+            }
+
+            if (wellKnownSymbol is not null)
+            {
+                return wellKnownSymbol;
             }
         }
 
@@ -1839,12 +2091,17 @@ public sealed class ObjectType : TsType
         }
 
         var property = _propertyLookup(name);
-        if (property is not null && !ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        if (property is not null &&
+            (property.Key.Kind == TsPropertyKeyKind.String ||
+             property.Key.Kind == TsPropertyKeyKind.Symbol) &&
+            property.Name == name &&
+            !ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
         {
             AddDynamicProperty(property);
+            return property;
         }
 
-        return property;
+        return null;
     }
 
     private void AddDynamicProperty(TsProperty property)
@@ -1859,7 +2116,7 @@ public sealed class ObjectType : TsType
 
             for (var i = 0; i < current.Count; i++)
             {
-                if (current[i].Name == property.Name)
+                if (current[i].Key == property.Key)
                 {
                     return;
                 }
@@ -2178,16 +2435,17 @@ public sealed class ObjectType : TsType
     {
         var typeName = property.Type.DisplayName;
         var readonlyPrefix = property.IsReadonly ? "readonly " : string.Empty;
+        var propertyName = TypeRelations.FormatPropertyDisplayName(property);
         // Method declarations print as "m(): T", not as a function-valued property "m: () => T".
         if ((property.IsMethod || property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax) &&
             TypeRelations.Materialize(property.Type) is FunctionType method)
         {
-            return $"{readonlyPrefix}{property.Name}{(property.IsOptional ? "?" : string.Empty)}{method.FormatMethodSignature()}";
+            return $"{readonlyPrefix}{propertyName}{(property.IsOptional ? "?" : string.Empty)}{method.FormatMethodSignature()}";
         }
 
         if (!property.IsOptional)
         {
-            return $"{readonlyPrefix}{property.Name}: {typeName}";
+            return $"{readonlyPrefix}{propertyName}: {typeName}";
         }
 
         if (TypeRelations.StrictNullChecks &&
@@ -2197,7 +2455,7 @@ public sealed class ObjectType : TsType
             typeName += " | undefined";
         }
 
-        return $"{readonlyPrefix}{property.Name}?: {typeName}";
+        return $"{readonlyPrefix}{propertyName}?: {typeName}";
     }
 
     private static bool ContainsUndefined(TsType rawType, HashSet<TsType> active)
@@ -2818,6 +3076,12 @@ public sealed record RelationFailure(string Message, IReadOnlyList<string> Chain
 
 public static class TypeRelations
 {
+    internal static string FormatPropertyDisplayName(TsProperty property) =>
+        property.DeclarationName is { Length: > 0 } declarationName &&
+        declarationName[0] is '\'' or '"' or '`'
+            ? declarationName
+            : property.Name;
+
     private readonly record struct ComparisonPair(object SourceKey, object TargetKey)
     {
         public override int GetHashCode()
@@ -3737,7 +4001,8 @@ public static class TypeRelations
             return target switch
             {
                 LiteralType targetLiteral => sourceLiteral.Value == targetLiteral.Value &&
-                    ReferenceEquals(sourceLiteral.BaseType, targetLiteral.BaseType),
+                    ReferenceEquals(sourceLiteral.BaseType, targetLiteral.BaseType) &&
+                    LiteralsHaveCompatibleIdentity(sourceLiteral, targetLiteral),
                 PrimitiveType targetLiteralBase =>
                     ReferenceEquals(sourceLiteral.BaseType, targetLiteralBase),
                 _ => false,
@@ -4547,6 +4812,7 @@ public static class TypeRelations
             if (target is LiteralType targetLiteral)
             {
                 if (literal.BaseType == targetLiteral.BaseType &&
+                    LiteralsHaveCompatibleIdentity(literal, targetLiteral) &&
                     (literal.Value == targetLiteral.Value ||
                      literal.UnderlyingValue is { } underlying &&
                      underlying == targetLiteral.Value ||
@@ -5759,7 +6025,7 @@ public static class TypeRelations
             foreach (var member in sources)
             {
                 if (member is ObjectType obj &&
-                    FindPropertyByName(obj.Properties, targetProperty.Name) is { } property)
+                    FindPropertyByKey(obj.Properties, targetProperty.Key) is { } property)
                 {
                     matchingProperties.Add((obj, property));
                 }
@@ -5770,7 +6036,7 @@ public static class TypeRelations
                 foreach (var member in sources)
                 {
                     if (member is ObjectType obj &&
-                        obj.GetProperty(targetProperty.Name) is { } property)
+                        obj.GetProperty(targetProperty.Key) is { } property)
                     {
                         matchingProperties.Add((obj, property));
                     }
@@ -5795,7 +6061,7 @@ public static class TypeRelations
                 {
                     var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
                     failure = RelationFailure.Simple(
-                        $"Property '{targetProperty.Name}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
+                        $"Property '{FormatPropertyDisplayName(targetProperty)}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
                         2741);
                     return false;
                 }
@@ -7900,9 +8166,19 @@ public static class TypeRelations
         }
 
         var index = rawIndex is DeferredType ? Materialize(rawIndex) : rawIndex;
-        if (index is DeferredType || !TypeOperations.TryGetLiteralKey(index, out var keyName))
+        if (index is DeferredType)
         {
             return false;
+        }
+
+        if (!TsPropertyKey.TryFromType(index, out var propertyKey))
+        {
+            if (!TypeOperations.TryGetLiteralKey(index, out var keyName))
+            {
+                return false;
+            }
+
+            propertyKey = TsPropertyKey.Named(keyName);
         }
 
         var source = keyOf.Target is ObjectType targetObject ? targetObject : Materialize(keyOf.Target);
@@ -7911,7 +8187,7 @@ public static class TypeRelations
             return false;
         }
 
-        var hasProperty = sourceObject.GetProperty(keyName) is not null;
+        var hasProperty = sourceObject.GetProperty(propertyKey) is not null;
         if (!hasProperty && sourceObject.GetIndexValueType(PrimitiveType.String) is null)
         {
             return false;
@@ -8224,7 +8500,7 @@ public static class TypeRelations
             var usable = true;
             for (var i = 0; i < targets.Length; i++)
             {
-                targetProperties[i] = targets[i].Properties.FirstOrDefault(property => property.Name == sourceProperty.Name);
+                targetProperties[i] = targets[i].Properties.FirstOrDefault(property => property.Key == sourceProperty.Key);
                 if (targetProperties[i] is null)
                 {
                     usable = false;
@@ -8271,7 +8547,7 @@ public static class TypeRelations
             foreach (var (literal, matches) in branches)
             {
                 var narrowedProperties = source.Properties
-                    .Select(property => property.Name == sourceProperty.Name
+                    .Select(property => property.Key == sourceProperty.Key
                         ? property with { Type = literal }
                         : property with { Type = GetRelationPropertyType(source, property, bindSourceThis) })
                     .ToArray();
@@ -8764,7 +9040,7 @@ public static class TypeRelations
             }
 
             sourceProperties ??= source.Properties;
-            if (FindPropertyByName(source, sourceProperties, targetProperty.Name) is null &&
+            if (FindPropertyByKey(source, sourceProperties, targetProperty.Key) is null &&
                 !TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
             {
                 missingCount++;
@@ -8785,7 +9061,7 @@ public static class TypeRelations
             {
                 var targetProperty = targetProperties[i];
                 if (targetProperty.IsOptional ||
-                    FindPropertyByName(source, sourceProperties!, targetProperty.Name) is not null ||
+                    FindPropertyByKey(source, sourceProperties!, targetProperty.Key) is not null ||
                     TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
                 {
                     continue;
@@ -8801,16 +9077,16 @@ public static class TypeRelations
             {
                 var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
                 failure = RelationFailure.Simple(
-                    $"Property '{missing[0].Name}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
+                    $"Property '{FormatPropertyDisplayName(missing[0])}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
                     2741);
                 return false;
             }
 
             var names = missing.Length == 2
-                ? missing[0].Name + ", " + missing[1].Name
+                ? FormatPropertyDisplayName(missing[0]) + ", " + FormatPropertyDisplayName(missing[1])
                 : missing.Length == 3
-                    ? missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name
-                    : missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name + ", " + missing[3].Name;
+                    ? FormatPropertyDisplayName(missing[0]) + ", " + FormatPropertyDisplayName(missing[1]) + ", " + FormatPropertyDisplayName(missing[2])
+                    : FormatPropertyDisplayName(missing[0]) + ", " + FormatPropertyDisplayName(missing[1]) + ", " + FormatPropertyDisplayName(missing[2]) + ", " + FormatPropertyDisplayName(missing[3]);
             var (missingSourceDisplay, missingTargetDisplay) = GetTypeNamesForErrorDisplay(source, target);
             failure = missingCount > 5
                 ? RelationFailure.Simple(
@@ -8912,7 +9188,7 @@ public static class TypeRelations
         for (var targetPropertyIndex = 0; targetPropertyIndex < targetProperties.Count; targetPropertyIndex++)
         {
             var targetProperty = targetProperties[targetPropertyIndex];
-            var sourceProperty = FindPropertyByName(source, sourceProperties!, targetProperty.Name);
+            var sourceProperty = FindPropertyByKey(source, sourceProperties!, targetProperty.Key);
             TsType sourcePropertyTypeBound;
             if (sourceProperty is null)
             {
@@ -9542,10 +9818,10 @@ public static class TypeRelations
     {
         for (var i = 0; i < sourceProperties.Count; i++)
         {
-            var name = sourceProperties[i].Name;
+            var key = sourceProperties[i].Key;
             for (var j = 0; j < targetProperties.Count; j++)
             {
-                if (targetProperties[j].Name == name)
+                if (targetProperties[j].Key == key)
                 {
                     return true;
                 }
@@ -9603,7 +9879,7 @@ public static class TypeRelations
             return false;
         }
 
-        var mappedProperty = FindPropertyByName(mappedSource, mappedSource.Properties, sourceProperty.Name);
+        var mappedProperty = FindPropertyByKey(mappedSource, mappedSource.Properties, sourceProperty.Key);
         return mappedProperty is not null &&
             GetMemberAccessibility(mappedProperty) != MemberAccessibility.Public &&
             SameMemberDeclaration(sourceProperty, mappedProperty);
@@ -10480,21 +10756,35 @@ public static class TypeRelations
         }
     }
 
-    private static TsProperty? FindPropertyByName(
+    private static TsProperty? FindPropertyByKey(
         ObjectType owner,
         IReadOnlyList<TsProperty> properties,
-        string name)
+        TsPropertyKey key)
     {
-        var property = FindPropertyByName(properties, name);
-        return property ?? owner.GetProperty(name);
+        var property = FindPropertyByKey(properties, key);
+        return property ?? owner.GetProperty(key);
     }
 
-    private static TsProperty? FindPropertyByName(IReadOnlyList<TsProperty> properties, string name)
+    private static TsProperty? FindPropertyByKey(IReadOnlyList<TsProperty> properties, TsPropertyKey key)
     {
+        if (key.Kind == TsPropertyKeyKind.String)
+        {
+            for (var i = 0; i < properties.Count; i++)
+            {
+                var property = properties[i];
+                if (!property.IsSymbolKey && property.Name == key.Value)
+                {
+                    return property;
+                }
+            }
+
+            return null;
+        }
+
         for (var i = 0; i < properties.Count; i++)
         {
             var property = properties[i];
-            if (property.Name == name)
+            if (property.Key == key)
             {
                 return property;
             }
@@ -11300,7 +11590,7 @@ public static class TypeRelations
         for (var i = 0; i < targetProperties.Count; i++)
         {
             var targetProperty = targetProperties[i];
-            var sourceProperty = FindPropertyByName(sourceProperties, targetProperty.Name);
+            var sourceProperty = FindPropertyByKey(sourceProperties, targetProperty.Key);
             if (sourceProperty is null ||
                 sourceProperty.Declaration is MethodSignatureSyntax { AccessorKind: not AccessorKind.None } ||
                 targetProperty.Declaration is MethodSignatureSyntax { AccessorKind: not AccessorKind.None })
@@ -12114,7 +12404,7 @@ public static class TypeRelations
                 for (var i = 0; i < targetProperties.Count; i++)
                 {
                     var targetProperty = targetProperties[i];
-                    var sourceProperty = FindPropertyByName(sourceProperties, targetProperty.Name);
+                    var sourceProperty = FindPropertyByKey(sourceProperties, targetProperty.Key);
                     if (sourceProperty is null ||
                         !TryCollectVarianceOccurrences(
                             sourceProperty.Type,
@@ -13522,7 +13812,9 @@ public static class TypeRelations
             return (left, right) switch
             {
                 (PrimitiveType l, PrimitiveType r) => l.DisplayName == r.DisplayName,
-                (LiteralType l, LiteralType r) => l.Value == r.Value && ReferenceEquals(l.BaseType, r.BaseType),
+                (LiteralType l, LiteralType r) => l.Value == r.Value &&
+                    ReferenceEquals(l.BaseType, r.BaseType) &&
+                    LiteralsHaveCompatibleIdentity(l, r),
                 (EnumType l, EnumType r) => ReferenceEquals(l, r),
                 (TypeParameterType l, TypeParameterType r) =>
                     ReferenceEquals(l.Identity, r.Identity) && l.IsNonNullAsserted == r.IsNonNullAsserted,
@@ -14573,7 +14865,7 @@ public static class TypeRelations
 
                     if (sourceLiteral.Value == contextualLiteral.Value)
                     {
-                        return true;
+                        return LiteralsHaveCompatibleIdentity(sourceLiteral, contextualLiteral);
                     }
 
                     return sourceLiteral.BaseType == PrimitiveType.Number &&
@@ -14825,7 +15117,7 @@ public static class TypeRelations
                 }
 
                 var contextualProperty = contextualObject.Properties.FirstOrDefault(
-                    property => property.Name == sourceProperty.Name);
+                    property => property.Key == sourceProperty.Key);
                 if (contextualProperty is not null)
                 {
                     InferFromType(
@@ -15079,7 +15371,9 @@ public static class TypeRelations
         return type switch
         {
             PrimitiveType primitive => "primitive:" + primitive.DisplayName,
-            LiteralType literal => "literal:" + literal.Value,
+            LiteralType literal => literal.UniqueSymbolIdentity is { } identity
+                ? "symbol:" + identity
+                : "literal:" + literal.Value,
             TypeParameterType parameter => "parameter:" + parameter.Name,
             ObjectType { Name: not null } obj => "object:" + BaseGenericName(obj.Name),
             ObjectType { AliasDisplayName: not null } obj => "object:" + BaseGenericName(obj.AliasDisplayName),
@@ -16169,7 +16463,7 @@ public static class TypeRelations
         var genericFunctionCount = 0;
         foreach (var leftProperty in leftProperties)
         {
-            var rightProperty = rightProperties.FirstOrDefault(property => property.Name == leftProperty.Name);
+            var rightProperty = rightProperties.FirstOrDefault(property => property.Key == leftProperty.Key);
             if (rightProperty is null)
             {
                 return false;
@@ -16433,7 +16727,8 @@ public static class TypeRelations
             case LiteralType leftLiteral:
                 return right is LiteralType rightLiteral &&
                     leftLiteral.Value == rightLiteral.Value &&
-                    ReferenceEquals(leftLiteral.BaseType, rightLiteral.BaseType);
+                    ReferenceEquals(leftLiteral.BaseType, rightLiteral.BaseType) &&
+                    LiteralsHaveCompatibleIdentity(leftLiteral, rightLiteral);
             case TemplateLiteralType leftTemplateLiteral:
                 if (right is not TemplateLiteralType rightTemplateLiteral ||
                     !TemplateLiteralTypes.TextsEqual(leftTemplateLiteral.Texts, rightTemplateLiteral.Texts) ||
@@ -16686,10 +16981,10 @@ public static class TypeRelations
             return false;
         }
 
-        var rightPropertiesByName = new Dictionary<string, TsProperty>(rightProperties.Count, StringComparer.Ordinal);
+        var rightPropertiesByKey = new Dictionary<TsPropertyKey, TsProperty>(rightProperties.Count);
         foreach (var property in rightProperties)
         {
-            if (!rightPropertiesByName.TryAdd(property.Name, property))
+            if (!rightPropertiesByKey.TryAdd(property.Key, property))
             {
                 return false;
             }
@@ -16697,7 +16992,7 @@ public static class TypeRelations
 
         foreach (var leftProperty in leftProperties)
         {
-            if (!rightPropertiesByName.TryGetValue(leftProperty.Name, out var rightProperty) ||
+            if (!rightPropertiesByKey.TryGetValue(leftProperty.Key, out var rightProperty) ||
                 leftProperty.IsOptional != rightProperty.IsOptional ||
                 leftProperty.IsReadonly != rightProperty.IsReadonly ||
                 !AreIdenticalCore(leftProperty.Type, rightProperty.Type, context, depth + 1))
@@ -16978,7 +17273,8 @@ public static class TypeRelations
                 leftPrimitive.DisplayName == rightPrimitive.DisplayName,
             (LiteralType leftLiteral, LiteralType rightLiteral) =>
                 leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName &&
-                leftLiteral.Value == rightLiteral.Value,
+                leftLiteral.Value == rightLiteral.Value &&
+                LiteralsHaveCompatibleIdentity(leftLiteral, rightLiteral),
             (ArrayType leftArray, ArrayType rightArray) =>
                 leftArray.IsReadonly == rightArray.IsReadonly &&
                 TypeArgumentKeyEquals(leftArray.ElementType, rightArray.ElementType, depth + 1),
@@ -17246,7 +17542,8 @@ public static class TypeRelations
         if (source is LiteralType sourceLiteralType && target is LiteralType targetLiteralType)
         {
             return sourceLiteralType.Value == targetLiteralType.Value &&
-                sourceLiteralType.BaseType == targetLiteralType.BaseType;
+                sourceLiteralType.BaseType == targetLiteralType.BaseType &&
+                LiteralsHaveCompatibleIdentity(sourceLiteralType, targetLiteralType);
         }
 
         if (source is ArrayType sourceArray && target is ArrayType targetArray)
@@ -17309,7 +17606,7 @@ public static class TypeRelations
             {
                 foreach (var targetProperty in targetObject.Properties)
                 {
-                    var sourceProperty = sourceObject.GetProperty(targetProperty.Name);
+                    var sourceProperty = sourceObject.GetProperty(targetProperty.Key);
                     if (sourceProperty is null)
                     {
                         if (!targetProperty.IsOptional)
@@ -17461,7 +17758,7 @@ public static class TypeRelations
                     GetArrayOrTupleElementType(source),
                     source is ArrayType { IsReadonly: true } or TupleType { IsReadonly: true });
                 sourcePropertyType = arrayProperties
-                    .FirstOrDefault(property => property.Name == targetProperty.Name)?.Type;
+                    .FirstOrDefault(property => property.Key == targetProperty.Key)?.Type;
             }
 
             if (sourcePropertyType is null)
@@ -17766,6 +18063,10 @@ public static class TypeRelations
     private static bool IsNumericEnumMemberValue(EnumType enumType, LiteralType literal) =>
         literal.Value.Length > enumType.Name.Length + 1 &&
         literal.Value.StartsWith(enumType.Name + ".", StringComparison.Ordinal);
+
+    private static bool LiteralsHaveCompatibleIdentity(LiteralType left, LiteralType right) =>
+        left.BaseType.DisplayName != "symbol" ||
+        string.Equals(left.UniqueSymbolIdentity, right.UniqueSymbolIdentity, StringComparison.Ordinal);
 
     private static bool TryGetEnumMemberNumericTargetValue(
         EnumType sourceEnum,
@@ -18140,7 +18441,9 @@ public static class TypeRelations
         TypeParameterType parameter => $"typeparam:{parameter.Name}#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(parameter.Identity)}",
         InferTypePlaceholder infer => $"infer:{infer.Name}#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(infer.Identity)}",
         PrimitiveType primitive => "primitive:" + primitive.DisplayName,
-        LiteralType literal => $"literal:{literal.BaseType.DisplayName}:{literal.Value}",
+        LiteralType literal => literal.UniqueSymbolIdentity is { } identity
+            ? $"symbol:{identity}"
+            : $"literal:{literal.BaseType.DisplayName}:{literal.Value}",
         EnumType enumType => "enum:" + enumType.Name,
         ObjectType { Name: not null } obj => "object:" + BaseGenericName(obj.Name),
         ObjectType { AliasDisplayName: not null } obj => "object:" + BaseGenericName(obj.AliasDisplayName),
@@ -18176,7 +18479,9 @@ public static class TypeRelations
             ObjectType { GenericSymbol: { } genericSymbol } => genericSymbol,
             ObjectType { Name: not null } named => named.Name,
             TypeParameterType parameter => parameter.Identity,
-            LiteralType literal => $"{literal.BaseType.DisplayName}:{literal.Value}",
+            LiteralType literal => literal.UniqueSymbolIdentity is { } identity
+                ? $"symbol:{identity}"
+                : $"{literal.BaseType.DisplayName}:{literal.Value}",
             EnumType enumType => enumType,
             IntersectionType intersection => CreateIntersectionComparisonKey(intersection),
             _ => type,

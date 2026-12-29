@@ -633,7 +633,7 @@ internal static class TypeOperations
                     continue;
                 }
 
-                keys.Add(property.IsSymbolKey ? PrimitiveType.Symbol : StringLiteral(property.Name));
+                keys.Add(TypeOperations.GetPropertyKeyType(property));
             }
 
             foreach (var signature in obj.IndexSignatures)
@@ -705,28 +705,23 @@ internal static class TypeOperations
                 return memberKeys[0];
             }
 
-            IReadOnlyList<TsType>? sharedNames = null;
-            foreach (var memberKeyOf in memberKeys)
-            {
-                var names = KeyNames(memberKeyOf).ToHashSet(StringComparer.Ordinal);
-                if (sharedNames is null)
-                {
-                    sharedNames = names.Select(name => (TsType)StringLiteral(name)).ToArray();
-                }
-                else
-                {
-                    sharedNames = sharedNames.Where(name => name is LiteralType literal && names.Contains(Unquote(literal.Value))).ToArray();
-                }
-            }
-
-            if (sharedNames is { Count: > 0 })
-            {
-                return new UnionType(sharedNames);
-            }
-
             if (memberKeys.All(IsLiteralOnlyKeySet))
             {
-                return PrimitiveType.Never;
+                var sharedKeys = FlattenLiteralKeySet(memberKeys[0]);
+                for (var i = 1; i < memberKeys.Count; i++)
+                {
+                    var currentKeys = FlattenLiteralKeySet(memberKeys[i]);
+                    sharedKeys = sharedKeys
+                        .Where(candidate => currentKeys.Any(other => KeyTypesEquivalent(candidate, other)))
+                        .ToArray();
+                }
+
+                return sharedKeys.Count switch
+                {
+                    0 => PrimitiveType.Never,
+                    1 => sharedKeys[0],
+                    _ => new UnionType(sharedKeys),
+                };
             }
 
             return IntersectionType.CreateNormalized(memberKeys);
@@ -800,10 +795,15 @@ internal static class TypeOperations
                 leftPrimitive.DisplayName == rightPrimitive.DisplayName,
             (LiteralType leftLiteral, LiteralType rightLiteral) =>
                 leftLiteral.Value == rightLiteral.Value &&
-                leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName,
+                leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName &&
+                (leftLiteral.BaseType.DisplayName != "symbol" ||
+                 string.Equals(leftLiteral.UniqueSymbolIdentity, rightLiteral.UniqueSymbolIdentity, StringComparison.Ordinal)),
             _ => false,
         };
     }
+
+    private static IReadOnlyList<TsType> FlattenLiteralKeySet(TsType keySet) =>
+        keySet is UnionType union ? union.Types : [keySet];
 
     private static bool IsLiteralOnlyKeySet(TsType type) => type switch
     {
@@ -829,9 +829,18 @@ internal static class TypeOperations
         // Projecting a known property name (for example Eq<A>['equals']) is valid even
         // while A is still an unresolved type parameter; only the resulting property type
         // needs to remain lazy until A is substituted.
-        if (obj is not DeferredType && obj is ObjectType knownObject && TryGetLiteralKey(index, out var knownKeyName))
+        if (obj is not DeferredType && obj is ObjectType knownObject)
         {
-            var knownProperty = knownObject.GetProperty(knownKeyName);
+            TsProperty? knownProperty = null;
+            if (TsPropertyKey.TryFromType(index, out var knownPropertyKey))
+            {
+                knownProperty = knownObject.GetProperty(knownPropertyKey);
+            }
+            else if (TryGetLiteralKey(index, out var knownKeyName))
+            {
+                knownProperty = knownObject.GetProperty(knownKeyName);
+            }
+
             if (knownProperty is not null)
             {
                 return TypeRelations.AddOptionalPropertyUndefined(knownProperty.Type, knownProperty.IsOptional);
@@ -951,6 +960,17 @@ internal static class TypeOperations
 
         if (obj is ObjectType objType)
         {
+            if (TsPropertyKey.TryFromType(index, out var propertyKey))
+            {
+                var directProperty = objType.GetProperty(propertyKey);
+                if (directProperty is not null)
+                {
+                    return TypeRelations.AddOptionalPropertyUndefined(
+                        directProperty.Type,
+                        directProperty.IsOptional);
+                }
+            }
+
             if (TryGetLiteralKey(index, out var keyName))
             {
                 var property = objType.GetProperty(keyName);
@@ -1084,7 +1104,14 @@ internal static class TypeOperations
 
     private static bool IndexedAccessTargetProvidesKey(TsType rawTarget, TsType rawIndex, int depth)
     {
-        if (depth > 16 || !TryGetLiteralKey(rawIndex, out var keyName))
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var hasPropertyKey = TsPropertyKey.TryFromType(rawIndex, out var propertyKey);
+        var keyName = string.Empty;
+        if (!hasPropertyKey && !TryGetLiteralKey(rawIndex, out keyName))
         {
             return true;
         }
@@ -1098,6 +1125,19 @@ internal static class TypeOperations
         switch (target)
         {
             case ObjectType obj:
+                if (hasPropertyKey)
+                {
+                    if (obj.GetProperty(propertyKey) is not null)
+                    {
+                        return true;
+                    }
+
+                    return propertyKey.Kind == TsPropertyKeyKind.String
+                        ? obj.GetIndexValueType(PrimitiveType.String) is not null ||
+                          int.TryParse(propertyKey.Value, out _) && obj.GetIndexValueType(PrimitiveType.Number) is not null
+                        : obj.GetIndexValueType(PrimitiveType.Symbol) is not null;
+                }
+
                 return obj.GetProperty(keyName) is not null ||
                     obj.GetIndexValueType(PrimitiveType.String) is not null ||
                     int.TryParse(keyName, out _) && obj.GetIndexValueType(PrimitiveType.Number) is not null;
@@ -1106,10 +1146,10 @@ internal static class TypeOperations
             case IntersectionType intersection:
                 return intersection.Types.Any(member => IndexedAccessTargetProvidesKey(member, rawIndex, depth + 1));
             case ArrayType:
-                return keyName == "length" || int.TryParse(keyName, out _);
+                return TryGetLiteralKey(rawIndex, out var arrayKey) && (arrayKey == "length" || int.TryParse(arrayKey, out _));
             case TupleType tuple:
-                return keyName == "length" ||
-                    int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count;
+                return TryGetLiteralKey(rawIndex, out var tupleKey) && (tupleKey == "length" ||
+                    int.TryParse(tupleKey, out var position) && position >= 0 && position < tuple.ElementTypes.Count);
             default:
                 return true;
         }
@@ -1376,7 +1416,7 @@ internal static class TypeOperations
 
         var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
         var properties = new List<TsProperty>();
-        var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
+        var propertyIndexes = new Dictionary<TsPropertyKey, int>();
         var indexSignatures = new List<IndexSignatureType>();
         var indexKeys = new HashSet<string>(StringComparer.Ordinal);
         // `Pick<T, K>` with `K extends keyof T` and similar aliases stay homomorphic even after
@@ -1419,9 +1459,10 @@ internal static class TypeOperations
             var isOptional = mapped.IsOptional && !mapped.RemoveOptional;
             var isReadonly = mapped.IsReadonly;
             TsProperty? sourceProperty = null;
-            if (projectedSource is not null && TryGetLiteralKey(keyType, out var keyName))
+            if (projectedSource is not null &&
+                TsPropertyKey.TryFromType(keyType, out var projectedKey))
             {
-                sourceProperty = FindProjectedProperty(projectedSource, keyName);
+                sourceProperty = FindProjectedProperty(projectedSource, projectedKey);
                 if (sourceProperty is not null)
                 {
                     if (!mapped.RemoveOptional)
@@ -1654,19 +1695,19 @@ internal static class TypeOperations
         return source is ObjectType or IntersectionType ? source : null;
     }
 
-    private static TsProperty? FindProjectedProperty(TsType source, string name)
+    private static TsProperty? FindProjectedProperty(TsType source, TsPropertyKey key)
     {
         source = TypeRelations.Materialize(source);
         if (source is ObjectType obj)
         {
-            return obj.GetProperty(name);
+            return obj.GetProperty(key);
         }
 
         if (source is IntersectionType intersection)
         {
             foreach (var member in intersection.Types)
             {
-                if (FindProjectedProperty(member, name) is { } property)
+                if (FindProjectedProperty(member, key) is { } property)
                 {
                     return property;
                 }
@@ -1986,7 +2027,7 @@ internal static class TypeOperations
         if (source is ObjectType obj)
         {
             var properties = new List<TsProperty>();
-            var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
+            var propertyIndexes = new Dictionary<TsPropertyKey, int>();
             var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(bound, obj);
             foreach (var property in obj.Properties)
             {
@@ -1995,7 +2036,7 @@ internal static class TypeOperations
                     continue;
                 }
 
-                var keyType = StringLiteral(property.Name);
+                var keyType = GetPropertyKeyType(property);
                 PushMappedPropertyContext(obj, property, bound);
                 IReadOnlyList<TsProperty> mappedProperties;
                 try
@@ -2186,9 +2227,8 @@ internal static class TypeOperations
         bool isConstituent)
     {
         var bound = BindHomomorphicSource(mapped, intersection, preserveAliasDisplayName: !isConstituent);
-        var propertyOrder = new List<string>();
-        var propertyShapes = new Dictionary<string, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)>(
-            StringComparer.Ordinal);
+        var propertyOrder = new List<TsPropertyKey>();
+        var propertyShapes = new Dictionary<TsPropertyKey, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)>();
         var indexKeys = new List<TsType>();
         var seenIndexKeys = new HashSet<string>(StringComparer.Ordinal);
         var indexReadonly = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -2202,10 +2242,10 @@ internal static class TypeOperations
             new HashSet<TsType>(ReferenceEqualityComparer.Instance));
 
         var properties = new List<TsProperty>(propertyOrder.Count);
-        var propertyIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var name in propertyOrder)
+        var propertyIndexes = new Dictionary<TsPropertyKey, int>();
+        foreach (var key in propertyOrder)
         {
-            var shape = propertyShapes[name];
+            var shape = propertyShapes[key];
             if (shape.Owner is not null && shape.Property is not null)
             {
                 PushMappedPropertyContext(shape.Owner, shape.Property, bound);
@@ -2214,9 +2254,12 @@ internal static class TypeOperations
             IReadOnlyList<TsProperty> mappedProperties;
             try
             {
+                var mappedKeyType = shape.Property is { IsSymbolKey: true } sourceProperty
+                    ? GetPropertyKeyType(sourceProperty)
+                    : StringLiteral(key.Value);
                 mappedProperties = ResolveMappedProperties(
                     bound,
-                    StringLiteral(name),
+                    mappedKeyType,
                     isOptional: bound.RemoveOptional ? false : bound.IsOptional || shape.IsOptional,
                     isReadonly: bound.RemoveReadonly ? false : bound.IsReadonly || shape.IsReadonly);
             }
@@ -2269,8 +2312,8 @@ internal static class TypeOperations
 
     private static void CollectIntersectionMappedShape(
         TsType rawMember,
-        List<string> propertyOrder,
-        Dictionary<string, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)> propertyShapes,
+        List<TsPropertyKey> propertyOrder,
+        Dictionary<TsPropertyKey, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)> propertyShapes,
         List<TsType> indexKeys,
         HashSet<string> seenIndexKeys,
         Dictionary<string, bool> indexReadonly,
@@ -2313,9 +2356,9 @@ internal static class TypeOperations
                     continue;
                 }
 
-                if (propertyShapes.TryGetValue(property.Name, out var existing))
+                if (propertyShapes.TryGetValue(property.Key, out var existing))
                 {
-                    propertyShapes[property.Name] = (
+                    propertyShapes[property.Key] = (
                         existing.IsOptional && property.IsOptional,
                         existing.IsReadonly || property.IsReadonly,
                         existing.Owner,
@@ -2323,8 +2366,8 @@ internal static class TypeOperations
                 }
                 else
                 {
-                    propertyOrder.Add(property.Name);
-                    propertyShapes[property.Name] = (property.IsOptional, property.IsReadonly, obj, property);
+                    propertyOrder.Add(property.Key);
+                    propertyShapes[property.Key] = (property.IsOptional, property.IsReadonly, obj, property);
                 }
             }
 
@@ -2500,6 +2543,21 @@ internal static class TypeOperations
         var properties = new List<TsProperty>(nameTypes.Count);
         foreach (var nameTypeCandidate in nameTypes)
         {
+            if (TryGetUniqueSymbolLiteral(nameTypeCandidate, out var uniqueLiteral))
+            {
+                properties.Add(new TsProperty(
+                    GetUniqueSymbolPropertyName(uniqueLiteral),
+                    value,
+                    isOptional,
+                    isReadonly,
+                    IsSymbolKey: true)
+                {
+                    Key = TsPropertyKey.UniqueSymbol(uniqueLiteral.UniqueSymbolIdentity!),
+                    SymbolKeyType = uniqueLiteral,
+                });
+                continue;
+            }
+
             var name = UnquoteLiteralKey(nameTypeCandidate);
             if (name is not null)
             {
@@ -2574,10 +2632,10 @@ internal static class TypeOperations
 
     private static void AddMappedProperty(
         List<TsProperty> properties,
-        Dictionary<string, int> propertyIndexes,
+        Dictionary<TsPropertyKey, int> propertyIndexes,
         TsProperty property)
     {
-        if (propertyIndexes.TryGetValue(property.Name, out var existingIndex))
+        if (propertyIndexes.TryGetValue(property.Key, out var existingIndex))
         {
             var existing = properties[existingIndex];
             properties[existingIndex] = existing with
@@ -2590,7 +2648,7 @@ internal static class TypeOperations
             return;
         }
 
-        propertyIndexes[property.Name] = properties.Count;
+        propertyIndexes[property.Key] = properties.Count;
         properties.Add(property);
     }
 
@@ -2896,8 +2954,8 @@ internal static class TypeOperations
 
     private static ObjectType CreateMappedIntersectionContext(IReadOnlyList<TsType> constituents)
     {
-        var propertyOrder = new List<string>();
-        var propertiesByName = new Dictionary<string, TsProperty>(StringComparer.Ordinal);
+        var propertyOrder = new List<TsPropertyKey>();
+        var propertiesByKey = new Dictionary<TsPropertyKey, TsProperty>();
         foreach (var constituent in constituents)
         {
             if (constituent is not ObjectType objectConstituent)
@@ -2907,9 +2965,9 @@ internal static class TypeOperations
 
             foreach (var property in objectConstituent.Properties)
             {
-                if (propertiesByName.TryGetValue(property.Name, out var existing))
+                if (propertiesByKey.TryGetValue(property.Key, out var existing))
                 {
-                    propertiesByName[property.Name] = property with
+                    propertiesByKey[property.Key] = property with
                     {
                         Type = IntersectionType.CreateNormalized([existing.Type, property.Type]),
                         IsOptional = existing.IsOptional && property.IsOptional,
@@ -2918,13 +2976,13 @@ internal static class TypeOperations
                 }
                 else
                 {
-                    propertyOrder.Add(property.Name);
-                    propertiesByName[property.Name] = property;
+                    propertyOrder.Add(property.Key);
+                    propertiesByKey[property.Key] = property;
                 }
             }
         }
 
-        var properties = propertyOrder.Select(name => propertiesByName[name]).ToArray();
+        var properties = propertyOrder.Select(key => propertiesByKey[key]).ToArray();
         return new ObjectType(null, () => properties)
         {
             IndexValueResolver = keyType => ResolveMappedIntersectionContextIndex(constituents, keyType),
@@ -2934,7 +2992,8 @@ internal static class TypeOperations
     private static TsType? ResolveMappedIntersectionContextIndex(IReadOnlyList<TsType> constituents, TsType rawKeyType)
     {
         var keyType = TypeRelations.Materialize(rawKeyType);
-        if (!TryGetLiteralKey(keyType, out _) &&
+        if (!TsPropertyKey.TryFromType(keyType, out _) &&
+            !TryGetLiteralKey(keyType, out _) &&
             keyType is not PrimitiveType { DisplayName: "string" or "number" or "symbol" })
         {
             return null;
@@ -2974,9 +3033,9 @@ internal static class TypeOperations
 
     private static bool TryGetObjectContextProperty(ObjectType obj, TsType keyType, out TsType propertyType)
     {
-        if (TryGetLiteralKey(keyType, out var keyName))
+        if (TsPropertyKey.TryFromType(keyType, out var propertyKey))
         {
-            var property = obj.GetProperty(keyName);
+            var property = obj.GetProperty(propertyKey);
             if (property is not null)
             {
                 propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
@@ -3996,9 +4055,63 @@ internal static class TypeOperations
     public static LiteralType StringLiteral(string value) =>
         new(new ExpressionSyntaxValue(JsStringCodec.Quote(value)), PrimitiveType.String);
 
+    internal static TsType GetPropertyKeyType(TsProperty property)
+    {
+        if (!property.IsSymbolKey)
+        {
+            return StringLiteral(property.Name);
+        }
+
+        if (property.SymbolKeyType is { } symbolKeyType)
+        {
+            return TypeRelations.Materialize(symbolKeyType);
+        }
+
+        if (property.Key.Kind == TsPropertyKeyKind.UniqueSymbol)
+        {
+            var displayName = property.Name.Length > 2 &&
+                property.Name[0] == '[' && property.Name[^1] == ']'
+                    ? property.Name[1..^1]
+                    : property.Name;
+            return new LiteralType(
+                new ExpressionSyntaxValue($"typeof {displayName}"),
+                PrimitiveType.Symbol)
+            {
+                UniqueSymbolIdentity = property.Key.Value,
+            };
+        }
+
+        return PrimitiveType.Symbol;
+    }
+
+    internal static bool TryGetUniqueSymbolLiteral(TsType? rawType, out LiteralType literal)
+    {
+        var type = rawType is null ? null : TypeRelations.Materialize(rawType);
+        if (type is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            } uniqueLiteral)
+        {
+            literal = uniqueLiteral;
+            return true;
+        }
+
+        literal = null!;
+        return false;
+    }
+
+    internal static string GetUniqueSymbolPropertyName(LiteralType literal)
+    {
+        var symbolName = literal.Value.StartsWith("typeof ", StringComparison.Ordinal)
+            ? literal.Value["typeof ".Length..]
+            : literal.Value;
+        return $"[{symbolName}]";
+    }
+
     public static bool TryGetLiteralKey(TsType type, out string name)
     {
-        if (type is LiteralType literal)
+        if (type is LiteralType literal && literal.BaseType.DisplayName != "symbol")
         {
             name = Unquote(literal.Value);
             return true;
@@ -4010,7 +4123,7 @@ internal static class TypeOperations
 
     public static string? UnquoteLiteralKey(TsType type) => type switch
     {
-        LiteralType literal => Unquote(literal.Value),
+        LiteralType { BaseType.DisplayName: not "symbol" } literal => Unquote(literal.Value),
         _ => null,
     };
 

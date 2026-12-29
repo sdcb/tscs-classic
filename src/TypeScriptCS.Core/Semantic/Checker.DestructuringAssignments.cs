@@ -2029,6 +2029,21 @@ public sealed partial class Checker
         ObjectDestructuringKey key,
         TextSpan nameSpan)
     {
+        if (key.IsUniqueSymbol && key.Key is { } propertyKey)
+        {
+            var displayName = key.PropertyName ?? propertyKey.Value;
+            if (!ObjectDestructuringSourceHasProperty(
+                    rawSource,
+                    propertyKey,
+                    displayName,
+                    out var uniqueContainingType))
+            {
+                ReportMissingProperty(nameSpan, displayName, uniqueContainingType);
+            }
+
+            return;
+        }
+
         if (TypeRelations.Materialize(key.Type) is UnionType keyUnion && key.PropertyName is null)
         {
             foreach (var member in keyUnion.Types)
@@ -2055,6 +2070,65 @@ public sealed partial class Checker
         }
 
         ReportMissingProperty(nameSpan, propertyName, containingType);
+    }
+
+    private bool ObjectDestructuringSourceHasProperty(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        string propertyName,
+        out TsType containingType)
+    {
+        if (propertyKey.Kind == TsPropertyKeyKind.String)
+        {
+            return ObjectDestructuringSourceHasProperty(rawType, propertyName, out containingType);
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        containingType = type;
+        switch (type)
+        {
+            case PrimitiveType { IsAny: true } or ErrorType or MappedType or DeferredType:
+                return true;
+            case PrimitiveType { DisplayName: "unknown" }:
+                return false;
+            case PrimitiveType { DisplayName: "null" or "undefined" }:
+                return true;
+            case TypeParameterType { Constraint: { } constraint }:
+                return ObjectDestructuringSourceHasProperty(constraint, propertyKey, propertyName, out containingType);
+            case TypeParameterType:
+                containingType = PrimitiveType.Unknown;
+                return false;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    var materialized = TypeRelations.Materialize(member);
+                    if (materialized is PrimitiveType { DisplayName: "null" or "undefined" })
+                    {
+                        continue;
+                    }
+
+                    if (!ObjectDestructuringSourceHasProperty(materialized, propertyKey, propertyName, out _))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            case IntersectionType intersection:
+                return intersection.Types.Any(member =>
+                    ObjectDestructuringSourceHasProperty(member, propertyKey, propertyName, out _));
+            case ObjectType objectType:
+                if (objectType.GetProperty(propertyKey) is not null ||
+                    objectType.GetIndexValueType(PrimitiveType.Symbol) is not null)
+                {
+                    return true;
+                }
+
+                containingType = objectType;
+                return false;
+            default:
+                return false;
+        }
     }
 
     private bool ObjectDestructuringSourceHasProperty(

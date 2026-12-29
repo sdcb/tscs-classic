@@ -6252,10 +6252,7 @@ public sealed partial class Checker
                 return exists ? arrayPropertyType : PrimitiveType.Undefined;
             case TupleType tuple when propertyName == "length":
                 exists = true;
-                return tuple.OptionalElements is null &&
-                    (tuple.ElementTypes.Count == 0 || tuple.ElementTypes[^1] is not ArrayType)
-                    ? NumericLiteralType(tuple.ElementTypes.Count)
-                    : PrimitiveType.Number;
+                return GetTupleLengthType(tuple);
             case TupleType tuple:
                 if (TryParseCanonicalTupleIndex(propertyName, out var position))
                 {
@@ -6709,6 +6706,18 @@ public sealed partial class Checker
 
         if (type is ObjectType obj)
         {
+            if (TsPropertyKey.TryFromType(indexType, out var uniquePropertyKey))
+            {
+                var uniqueProperty = obj.GetProperty(uniquePropertyKey);
+                if (uniqueProperty is not null)
+                {
+                    exists = true;
+                    return TypeRelations.AddOptionalPropertyUndefined(
+                        uniqueProperty.Type,
+                        uniqueProperty.IsOptional);
+                }
+            }
+
             if (TypeOperations.TryGetLiteralKey(indexType, out var propertyName))
             {
                 var propertyType = GetPropertyTypeForNarrowing(obj, propertyName, out exists);

@@ -17,7 +17,8 @@ public sealed partial class Checker
         TsType Type,
         string? PropertyName,
         TextSpan ErrorSpan,
-        bool IsUniqueSymbol = false);
+        bool IsUniqueSymbol = false,
+        TsPropertyKey? Key = null);
     private HashSet<InterfaceSymbol>? _mergedGlobalScriptInterfaces;
     private int _objectSpreadContextDepth;
     private readonly HashSet<ComputedPropertyNameSyntax> _reportedInvalidObjectComputedPropertyNames =
@@ -979,14 +980,14 @@ public sealed partial class Checker
     private static List<TsProperty> CollectObjectLiteralUnionContextProperties(UnionType union)
     {
         var properties = new List<TsProperty>();
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        Collect(union, properties, names, depth: 0);
+        var keys = new HashSet<TsPropertyKey>();
+        Collect(union, properties, keys, depth: 0);
         return properties;
 
         static void Collect(
             TsType rawType,
             List<TsProperty> properties,
-            HashSet<string> names,
+            HashSet<TsPropertyKey> keys,
             int depth)
         {
             if (depth > 16)
@@ -999,7 +1000,7 @@ public sealed partial class Checker
                 case ObjectType { OriginatesFromObjectLiteral: true, ContainsSpread: false } obj:
                     foreach (var property in obj.Properties)
                     {
-                        if (names.Add(property.Name))
+                        if (keys.Add(property.Key))
                         {
                             properties.Add(property);
                         }
@@ -1009,7 +1010,7 @@ public sealed partial class Checker
                 case UnionType nested:
                     foreach (var member in nested.Types)
                     {
-                        Collect(member, properties, names, depth + 1);
+                        Collect(member, properties, keys, depth + 1);
                     }
 
                     break;
@@ -1082,7 +1083,10 @@ public sealed partial class Checker
         return type switch
         {
             LiteralType { IsFresh: true } literal =>
-                new LiteralType(new ExpressionSyntaxValue(literal.Value), literal.BaseType),
+                new LiteralType(new ExpressionSyntaxValue(literal.Value), literal.BaseType)
+                {
+                    UniqueSymbolIdentity = literal.UniqueSymbolIdentity,
+                },
             UnionType union => RegularizeLiteralUnion(union),
             _ => type,
         };
@@ -4892,6 +4896,49 @@ public sealed partial class Checker
     private static LiteralType NumericLiteralType(int value) =>
         new(new ExpressionSyntaxValue(value.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
 
+    private static TsType GetTupleLengthType(TupleType tuple)
+    {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go createTupleTargetType length symbol. A variable rest
+        // element makes the length the general number type; otherwise the length ranges from
+        // the required element count to the tuple arity. A fixed trailing array-typed element
+        // is a regular position and must not be mistaken for a rest carrier.
+        var hasVariableElement = false;
+        var minLength = 0;
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsRestElement(i))
+            {
+                hasVariableElement = true;
+                break;
+            }
+
+            if (!tuple.IsOptionalElement(i))
+            {
+                minLength++;
+            }
+        }
+
+        if (hasVariableElement)
+        {
+            return PrimitiveType.Number;
+        }
+
+        var maxLength = tuple.ElementTypes.Count;
+        if (minLength == maxLength)
+        {
+            return NumericLiteralType(maxLength);
+        }
+
+        var lengths = new TsType[maxLength - minLength + 1];
+        for (var i = 0; i < lengths.Length; i++)
+        {
+            lengths[i] = NumericLiteralType(minLength + i);
+        }
+
+        return new UnionType(lengths);
+    }
+
     private TsType GetContextualPropertyType(TsProperty property)
     {
         if (property.IsOptional && StrictNullChecks && !ExactOptionalPropertyTypes)
@@ -5140,24 +5187,24 @@ public sealed partial class Checker
             }
         }
 
-        var propertyNames = new List<string>();
-        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var propertyKeys = new List<TsPropertyKey>();
+        var seenKeys = new HashSet<TsPropertyKey>();
         foreach (var properties in candidateProperties)
         {
             foreach (var property in properties)
             {
-                if (seenNames.Add(property.Name))
+                if (seenKeys.Add(property.Key))
                 {
-                    propertyNames.Add(property.Name);
+                    propertyKeys.Add(property.Key);
                 }
             }
         }
 
-        var mergedProperties = new List<TsProperty>(propertyNames.Count);
-        foreach (var name in propertyNames)
+        var mergedProperties = new List<TsProperty>(propertyKeys.Count);
+        foreach (var key in propertyKeys)
         {
             var contributions = candidateProperties
-                .Select(properties => properties.FirstOrDefault(property => property.Name == name))
+                .Select(properties => properties.FirstOrDefault(property => property.Key == key))
                 .Where(static property => property is not null)
                 .Select(static property => property!)
                 .ToArray();
@@ -5166,11 +5213,18 @@ public sealed partial class Checker
                 continue;
             }
 
+            var representative = contributions[0];
             mergedProperties.Add(new TsProperty(
-                name,
+                representative.Name,
                 CreateCollapsedUnion(contributions.Select(static property => property.Type)),
                 contributions.Length < candidateProperties.Count || contributions.Any(static property => property.IsOptional),
-                contributions.All(static property => property.IsReadonly)));
+                contributions.All(static property => property.IsReadonly),
+                DeclarationName: representative.DeclarationName,
+                IsSymbolKey: representative.IsSymbolKey)
+            {
+                Key = key,
+                SymbolKeyType = representative.SymbolKeyType,
+            });
         }
 
         return new ObjectType(
@@ -5207,8 +5261,8 @@ public sealed partial class Checker
 
                 return true;
             case IntersectionType intersection:
-                var byName = new Dictionary<string, TsProperty>(StringComparer.Ordinal);
-                var nameOrder = new List<string>();
+                var byKey = new Dictionary<TsPropertyKey, TsProperty>();
+                var keyOrder = new List<TsPropertyKey>();
                 foreach (var member in intersection.Types)
                 {
                     if (!TryCollectContextFields(member, out var memberProperties, out var memberIndexTypes, depth + 1))
@@ -5219,9 +5273,9 @@ public sealed partial class Checker
                     indexTypes.AddRange(memberIndexTypes);
                     foreach (var property in memberProperties)
                     {
-                        if (byName.TryGetValue(property.Name, out var existing))
+                        if (byKey.TryGetValue(property.Key, out var existing))
                         {
-                            byName[property.Name] = existing with
+                            byKey[property.Key] = existing with
                             {
                                 Type = IntersectionType.CreateNormalized([existing.Type, property.Type]),
                                 IsOptional = existing.IsOptional && property.IsOptional,
@@ -5230,15 +5284,15 @@ public sealed partial class Checker
                         }
                         else
                         {
-                            byName[property.Name] = property;
-                            nameOrder.Add(property.Name);
+                            byKey[property.Key] = property;
+                            keyOrder.Add(property.Key);
                         }
                     }
                 }
 
-                foreach (var name in nameOrder)
+                foreach (var key in keyOrder)
                 {
-                    properties.Add(byName[name]);
+                    properties.Add(byKey[key]);
                 }
 
                 return true;
@@ -5723,7 +5777,7 @@ public sealed partial class Checker
     // substituting the mapped parameter with the literal key and instantiating the unfixed
     // source parameter with its constraint (or unknown), the default produced by
     // inference.getInferredType when no candidates exist.
-    private static bool TryGetContextualMappedObjectType(
+    private bool TryGetContextualMappedObjectType(
         MappedType mapped,
         ObjectLiteralExpressionSyntax literal,
         out ObjectType objectContext)
@@ -5748,7 +5802,7 @@ public sealed partial class Checker
             ? TypeRelations.Materialize(declaredConstraint)
             : PrimitiveType.Unknown;
         var properties = new List<TsProperty>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seen = new HashSet<TsPropertyKey>();
         foreach (var element in literal.Properties)
         {
             var propertyName = element switch
@@ -5763,13 +5817,21 @@ public sealed partial class Checker
                 continue;
             }
 
-            var name = GetPropertyName(propertyName);
-            if (!seen.Add(name))
+            var resolvedKey = ResolveObjectLiteralKey(propertyName);
+            if (resolvedKey.IndexKind is not null)
             {
                 continue;
             }
 
-            var keyType = TypeOperations.StringLiteral(name);
+            var name = resolvedKey.Name;
+            if (!seen.Add(resolvedKey.Key))
+            {
+                continue;
+            }
+
+            var keyType = resolvedKey.IsSymbolKey && resolvedKey.SymbolKeyType is { } symbolKeyType
+                ? symbolKeyType
+                : TypeOperations.StringLiteral(name);
             if (sourceInstantiation is not (TypeParameterType or DeferredType) &&
                 sourceInstantiation is not PrimitiveType { DisplayName: "unknown" })
             {
@@ -5792,7 +5854,15 @@ public sealed partial class Checker
                 name,
                 propertyType,
                 mapped.IsOptional && !mapped.RemoveOptional,
-                mapped.IsReadonly && !mapped.RemoveReadonly));
+                mapped.IsReadonly && !mapped.RemoveReadonly,
+                DeclarationName: propertyName is LiteralNameSyntax or ComputedPropertyNameSyntax
+                    ? propertyName.Value
+                    : null,
+                IsSymbolKey: resolvedKey.IsSymbolKey)
+            {
+                Key = resolvedKey.Key,
+                SymbolKeyType = resolvedKey.SymbolKeyType,
+            });
         }
 
         objectContext = new ObjectType(null, () => properties)
@@ -6520,10 +6590,10 @@ public sealed partial class Checker
     {
         SyncTypeRelationStrictness();
         var hasDuplicatePropertyNames = ReportObjectLiteralDuplicatePropertyNames(literal);
-        Dictionary<string, List<(int Index, TextSpan Span)>>? duplicateOccurrences = null;
+        Dictionary<TsPropertyKey, List<(int Index, TextSpan Span)>>? duplicateOccurrences = null;
         if (hasDuplicatePropertyNames)
         {
-            duplicateOccurrences = new Dictionary<string, List<(int Index, TextSpan Span)>>(StringComparer.Ordinal);
+            duplicateOccurrences = new Dictionary<TsPropertyKey, List<(int Index, TextSpan Span)>>();
             for (var duplicateIndex = 0; duplicateIndex < literal.Properties.Count; duplicateIndex++)
             {
                 NameSyntax? duplicateName = literal.Properties[duplicateIndex] switch
@@ -6560,13 +6630,12 @@ public sealed partial class Checker
              contextualThisType is not PrimitiveType { IsAny: true })
                 ? contextualThisType
                 : null;
-        Dictionary<string, TextSpan>? propertySpans = null;
-        Dictionary<string, TextSpan>? directExcessSpans = null;
+        Dictionary<TsPropertyKey, TextSpan>? propertySpans = null;
+        Dictionary<TsPropertyKey, TextSpan>? directExcessSpans = null;
         List<TsType>? dynamicStringValues = null;
         List<TsType>? dynamicNumberValues = null;
         List<TsType>? dynamicSymbolValues = null;
-        HashSet<string>? symbolPropertyNames = null;
-        Dictionary<string, int>? propertyIndices = null;
+        Dictionary<TsPropertyKey, int>? propertyIndices = null;
         const int LinearPropertySearchLimit = 8;
         var hasComputedStringProperty = false;
         var hasComputedNumberProperty = false;
@@ -6601,7 +6670,7 @@ public sealed partial class Checker
         var hasSpread = literal.Properties.Any(static element => element is SpreadAssignmentSyntax);
         if (hasSpread)
         {
-            propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
+            propertySpans = new Dictionary<TsPropertyKey, TextSpan>();
             spreadTypes = new Dictionary<SpreadAssignmentSyntax, TsType>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
             spreadProperties = new Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
             foreach (var element in literal.Properties)
@@ -6640,14 +6709,14 @@ public sealed partial class Checker
         var effectiveReportMemberErrors = reportMemberErrors && !hasSpreadAny;
         var effectiveReportDirectExcessErrors = reportDirectExcessErrors && !hasSpreadAny;
 
-        int FindPropertyIndex(string name)
+        int FindPropertyIndex(TsPropertyKey key)
         {
             if (propertyIndices is not null)
             {
-                return propertyIndices.TryGetValue(name, out var index) ? index : -1;
+                return propertyIndices.TryGetValue(key, out var index) ? index : -1;
             }
 
-            return properties.FindIndex(existing => existing.Name == name);
+            return properties.FindIndex(existing => existing.Key == key);
         }
 
         void AddProperty(TsProperty property)
@@ -6655,7 +6724,7 @@ public sealed partial class Checker
             properties.Add(property);
             if (propertyIndices is not null)
             {
-                propertyIndices.Add(property.Name, properties.Count - 1);
+                propertyIndices.Add(property.Key, properties.Count - 1);
                 return;
             }
 
@@ -6664,16 +6733,16 @@ public sealed partial class Checker
                 return;
             }
 
-            propertyIndices = new Dictionary<string, int>(properties.Count, StringComparer.Ordinal);
+            propertyIndices = new Dictionary<TsPropertyKey, int>(properties.Count);
             for (var index = 0; index < properties.Count; index++)
             {
-                propertyIndices.Add(properties[index].Name, index);
+                propertyIndices.Add(properties[index].Key, index);
             }
         }
 
         void SetProperty(TsProperty property)
         {
-            var index = FindPropertyIndex(property.Name);
+            var index = FindPropertyIndex(property.Key);
             if (index >= 0)
             {
                 properties[index] = property;
@@ -6686,7 +6755,7 @@ public sealed partial class Checker
 
         void MergeSpreadProperty(TsProperty property)
         {
-            var index = FindPropertyIndex(property.Name);
+            var index = FindPropertyIndex(property.Key);
             if (index < 0)
             {
                 AddProperty(property);
@@ -6708,7 +6777,7 @@ public sealed partial class Checker
             };
         }
 
-        bool WillBeOverwritten(int index, string name)
+        bool WillBeOverwritten(int index, TsPropertyKey key)
         {
             if (!hasSpread)
             {
@@ -6726,7 +6795,7 @@ public sealed partial class Checker
                     spreadProperties.TryGetValue(spread, out var spreadProps) &&
                     spreadProps is not null)
                 {
-                    if (spreadProps.Any(property => property.Name == name && !property.IsOptional))
+                    if (spreadProps.Any(property => property.Key == key && !property.IsOptional))
                     {
                         return true;
                     }
@@ -6734,7 +6803,8 @@ public sealed partial class Checker
                     continue;
                 }
 
-                if (GetSpreadLiteralPropertyNames(spread.Expression).Contains(name, StringComparer.Ordinal))
+                if (key.Kind == TsPropertyKeyKind.String &&
+                    GetSpreadLiteralPropertyNames(spread.Expression).Contains(key.Value, StringComparer.Ordinal))
                 {
                     return true;
                 }
@@ -6749,14 +6819,14 @@ public sealed partial class Checker
             ExpressionSyntax valueExpression,
             TextSpan nameSpan,
             ObjectLiteralResolvedKey resolvedKey,
-            string? duplicateKey)
+            TsPropertyKey? duplicateKey)
         {
             var name = resolvedKey.Name;
             List<(int Index, TextSpan Span)>? duplicateSpans = null;
             var deferredDuplicate = false;
             if (duplicateKey is not null &&
                 duplicateOccurrences is not null &&
-                duplicateOccurrences.TryGetValue(duplicateKey, out var occurrences) &&
+                duplicateOccurrences.TryGetValue(duplicateKey.Value, out var occurrences) &&
                 occurrences.Count > 1)
             {
                 if (occurrences[^1].Index == index)
@@ -6775,7 +6845,7 @@ public sealed partial class Checker
             }
 
             var targetProperty = resolvedKey.IndexKind is null
-                ? context?.Properties.FirstOrDefault(property => property.Name == name)
+                ? context?.Properties.FirstOrDefault(property => property.Key == resolvedKey.Key)
                 : null;
             if (targetProperty is null)
             {
@@ -6787,7 +6857,10 @@ public sealed partial class Checker
                 : context is null
                     ? null
                     : resolvedKey.IndexKind is null
-                        ? GetContextualIndexValueType(context, propertyName)
+                        ? GetContextualIndexValueType(
+                            context,
+                            propertyName,
+                            resolvedKey.IsSymbolKey ? resolvedKey.SymbolKeyType : null)
                         : GetContextualComputedIndexType(context, resolvedKey.IndexKind);
             var validationType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
@@ -6889,7 +6962,7 @@ public sealed partial class Checker
                 effectiveValueType = WidenType(effectiveValueType);
             }
 
-            var overwritten = WillBeOverwritten(index, name);
+            var overwritten = WillBeOverwritten(index, resolvedKey.Key);
 
             if (overwritten || deferredDuplicate)
             {
@@ -7003,10 +7076,12 @@ public sealed partial class Checker
             else if (context is not null)
             {
                 canCertifyContextAssignable = false;
-                if (effectiveReportDirectExcessErrors && !SuppressComputedExcessPropertyReport(propertyName))
+                if (effectiveReportDirectExcessErrors &&
+                    !IsKnownObjectLiteralProperty(context, resolvedKey.Key, name, resolvedKey.IsSymbolKey) &&
+                    (resolvedKey.IsSymbolKey || !SuppressComputedExcessPropertyReport(propertyName)))
                 {
-                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal)).TryAdd(
-                        name,
+                    (directExcessSpans ??= new Dictionary<TsPropertyKey, TextSpan>()).TryAdd(
+                        resolvedKey.Key,
                         duplicateSpans is not null ? duplicateSpans[0].Span : nameSpan);
                 }
             }
@@ -7020,15 +7095,18 @@ public sealed partial class Checker
                     inConstContext,
                     NameSpan: nameSpan,
                     IsObjectLiteralDirectProperty: true,
-                    FirstDeclaration: literal.Properties[index]));
+                    FirstDeclaration: literal.Properties[index],
+                    IsSymbolKey: resolvedKey.IsSymbolKey,
+                    DeclarationName: propertyName is LiteralNameSyntax or ComputedPropertyNameSyntax
+                        ? propertyName.Value
+                        : null)
+                {
+                    Key = resolvedKey.Key,
+                    SymbolKeyType = resolvedKey.SymbolKeyType,
+                });
                 if (propertySpans is not null)
                 {
-                    propertySpans.TryAdd(name, nameSpan);
-                }
-
-                if (resolvedKey.IsSymbolKey)
-                {
-                    (symbolPropertyNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
+                    propertySpans.TryAdd(resolvedKey.Key, nameSpan);
                 }
             }
             else
@@ -7071,7 +7149,7 @@ public sealed partial class Checker
                 var values = new List<TsType>();
                 foreach (var property in objectProperties)
                 {
-                    if (symbolPropertyNames?.Contains(property.Name) != true)
+                    if (!property.IsSymbolKey)
                     {
                         values.Add(property.Type);
                     }
@@ -7114,7 +7192,7 @@ public sealed partial class Checker
                 var values = new List<TsType>();
                 foreach (var property in objectProperties)
                 {
-                    if (symbolPropertyNames?.Contains(property.Name) == true)
+                    if (property.IsSymbolKey)
                     {
                         values.Add(property.Type);
                     }
@@ -7143,11 +7221,11 @@ public sealed partial class Checker
                         canCertifyContextAssignable = false;
                     }
 
-                    string? propertyDuplicateKey = null;
+                    TsPropertyKey? propertyDuplicateKey = null;
                     if (hasDuplicatePropertyNames &&
-                        !TryGetObjectLiteralGrammarPropertyName(property.Name, out propertyDuplicateKey))
+                        TryGetObjectLiteralGrammarPropertyName(property.Name, out var propertyGrammarKey))
                     {
-                        propertyDuplicateKey = null;
+                        propertyDuplicateKey = propertyGrammarKey;
                     }
 
                     CheckProperty(
@@ -7160,7 +7238,9 @@ public sealed partial class Checker
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = ResolveIdentifierForProperty(shorthand.Name);
-                    var targetProperty = context?.Properties.FirstOrDefault(property => property.Name == shorthand.Name.Value);
+                    var shorthandName = shorthand.Name.Value;
+                    var shorthandKey = TsPropertyKey.Named(shorthandName);
+                    var targetProperty = context?.Properties.FirstOrDefault(property => property.Key == shorthandKey);
                     if (targetProperty is null)
                     {
                         canCertifyContextAssignable = false;
@@ -7179,7 +7259,7 @@ public sealed partial class Checker
                         : targetType is not null
                             ? WidenType(shorthandType)
                             : shorthandType;
-                    var shorthandOverwritten = WillBeOverwritten(elementIndex, shorthand.Name.Value);
+                    var shorthandOverwritten = WillBeOverwritten(elementIndex, shorthandKey);
                     List<(int Index, TextSpan Span)>? shorthandDuplicateSpans = null;
                     var shorthandDeferredDuplicate = false;
                     if (hasDuplicatePropertyNames &&
@@ -7290,9 +7370,9 @@ public sealed partial class Checker
                         canCertifyContextAssignable = false;
                         if (effectiveReportDirectExcessErrors)
                         {
-                            (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))
+                            (directExcessSpans ??= new Dictionary<TsPropertyKey, TextSpan>())
                                 .TryAdd(
-                                    shorthand.Name.Value,
+                                    shorthandKey,
                                     shorthandDuplicateSpans is not null
                                         ? shorthandDuplicateSpans[0].Span
                                         : shorthand.Name.Span);
@@ -7300,16 +7380,19 @@ public sealed partial class Checker
                     }
 
                     SetProperty(new TsProperty(
-                        shorthand.Name.Value,
+                        shorthandName,
                         effectiveShorthandType,
                         false,
                         inConstContext,
                         NameSpan: shorthand.Name.Span,
                         IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: shorthand));
+                        FirstDeclaration: shorthand)
+                    {
+                        Key = shorthandKey,
+                    });
                     if (propertySpans is not null)
                     {
-                        propertySpans.TryAdd(shorthand.Name.Value, shorthand.Name.Span);
+                        propertySpans.TryAdd(shorthandKey, shorthand.Name.Span);
                     }
 
                     break;
@@ -7317,11 +7400,22 @@ public sealed partial class Checker
                     {
                         canCertifyContextAssignable = false;
                         CheckComputedPropertyName(method.Name);
-                        var methodName = GetPropertyName(method.Name);
-                        var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
+                        var methodResolvedKey = ResolveObjectLiteralKey(method.Name);
+                        var methodName = methodResolvedKey.Name;
+                        var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Key == methodResolvedKey.Key);
+                        var contextualIndexType = context is null
+                            ? null
+                            : methodResolvedKey.IndexKind is null
+                                ? GetContextualIndexValueType(
+                                    context,
+                                    method.Name,
+                                    methodResolvedKey.IsSymbolKey ? methodResolvedKey.SymbolKeyType : null)
+                                : GetContextualComputedIndexType(context, methodResolvedKey.IndexKind);
                         var contextualMethodType = contextualMethodProperty is not null
                             ? FindContextualMethodFunctionType(contextualMethodProperty.Type, method)
-                            : null;
+                            : contextualIndexType is not null
+                                ? FindContextualMethodFunctionType(contextualIndexType, method)
+                                : null;
                         if (contextualMethodType is not null && context is not null)
                         {
                             // The object literal's contextual interface is the receiver for
@@ -7392,7 +7486,7 @@ public sealed partial class Checker
                         AttachNonNullReturnMetadata(methodFunctionType, method.ReturnType, methodTypeParameters);
                         AttachNestedNonNullReturnMetadata(methodReturnType, method.ReturnType);
 
-                        if (!WillBeOverwritten(elementIndex, methodName))
+                        if (!WillBeOverwritten(elementIndex, methodResolvedKey.Key))
                         {
                             if (contextualMethodProperty is not null)
                             {
@@ -7418,7 +7512,7 @@ public sealed partial class Checker
                             }
                             else
                             {
-                                var contextualTargetType = context?.GetIndexValueType(PrimitiveType.String) ?? context?.IndexValueType;
+                                var contextualTargetType = contextualIndexType ?? context?.IndexValueType;
                                 if (contextualTargetType is not null)
                                 {
                                     if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualTargetType))
@@ -7434,10 +7528,16 @@ public sealed partial class Checker
                                         }
                                     }
                                 }
-                                else if (context is not null && effectiveReportDirectExcessErrors)
+                                else if (context is not null &&
+                                         effectiveReportDirectExcessErrors &&
+                                         !IsKnownObjectLiteralProperty(
+                                             context,
+                                             methodResolvedKey.Key,
+                                             methodName,
+                                             methodResolvedKey.IsSymbolKey))
                                 {
-                                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))
-                                        .TryAdd(methodName, method.Name.Span);
+                                    (directExcessSpans ??= new Dictionary<TsPropertyKey, TextSpan>())
+                                        .TryAdd(methodResolvedKey.Key, method.Name.Span);
                                 }
                             }
                         }
@@ -7449,11 +7549,19 @@ public sealed partial class Checker
                             inConstContext,
                             NameSpan: method.Name.Span,
                             IsObjectLiteralDirectProperty: true,
+                            IsSymbolKey: methodResolvedKey.IsSymbolKey,
                             IsMethod: true,
-                            FirstDeclaration: method));
+                            DeclarationName: method.Name is LiteralNameSyntax or ComputedPropertyNameSyntax
+                                ? method.Name.Value
+                                : null,
+                            FirstDeclaration: method)
+                        {
+                            Key = methodResolvedKey.Key,
+                            SymbolKeyType = methodResolvedKey.SymbolKeyType,
+                        });
                         if (propertySpans is not null)
                         {
-                            propertySpans.TryAdd(methodName, method.Name.Span);
+                            propertySpans.TryAdd(methodResolvedKey.Key, method.Name.Span);
                         }
 
                         break;
@@ -7461,10 +7569,11 @@ public sealed partial class Checker
                 case GetAccessorDeclarationSyntax getter:
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(getter.Name);
-                    var getterName = GetPropertyName(getter.Name);
+                    var getterResolvedKey = ResolveObjectLiteralKey(getter.Name);
+                    var getterName = getterResolvedKey.Name;
                     var hasPairedSetter = literal.Properties
                         .OfType<SetAccessorDeclarationSyntax>()
-                        .Any(setter => GetPropertyName(setter.Name) == getterName);
+                        .Any(setter => ResolveObjectLiteralKey(setter.Name).Key == getterResolvedKey.Key);
                     var shouldCheckGetter = _checkedObjectLiteralGetters.Add(getter);
                     if (shouldCheckGetter)
                     {
@@ -7491,7 +7600,7 @@ public sealed partial class Checker
                             getterType = checkedGetter.ReturnType;
                         }
                     }
-                    var existingGetterPropertyIndex = FindPropertyIndex(getterName);
+                    var existingGetterPropertyIndex = FindPropertyIndex(getterResolvedKey.Key);
                     var existingGetterFirstDeclaration =
                         existingGetterPropertyIndex >= 0 &&
                         properties[existingGetterPropertyIndex].IsObjectLiteralDirectProperty &&
@@ -7506,20 +7615,29 @@ public sealed partial class Checker
                         !hasPairedSetter,
                         NameSpan: getter.Name.Span,
                         IsObjectLiteralDirectProperty: true,
-                        FirstDeclaration: existingGetterFirstDeclaration ?? getter));
+                        IsSymbolKey: getterResolvedKey.IsSymbolKey,
+                        DeclarationName: getter.Name is LiteralNameSyntax or ComputedPropertyNameSyntax
+                            ? getter.Name.Value
+                            : null,
+                        FirstDeclaration: existingGetterFirstDeclaration ?? getter)
+                    {
+                        Key = getterResolvedKey.Key,
+                        SymbolKeyType = getterResolvedKey.SymbolKeyType,
+                    });
                     if (propertySpans is not null)
                     {
-                        propertySpans.TryAdd(getterName, getter.Name.Span);
+                        propertySpans.TryAdd(getterResolvedKey.Key, getter.Name.Span);
                     }
 
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(setter.Name);
-                    var setterName = GetPropertyName(setter.Name);
+                    var setterResolvedKey = ResolveObjectLiteralKey(setter.Name);
+                    var setterName = setterResolvedKey.Name;
                     var hasPairedGetter = literal.Properties
                         .OfType<GetAccessorDeclarationSyntax>()
-                        .Any(getter => GetPropertyName(getter.Name) == setterName);
+                        .Any(getter => ResolveObjectLiteralKey(getter.Name).Key == setterResolvedKey.Key);
                     if (!hasPairedGetter &&
                         NoImplicitAny &&
                         (setter.Parameters.Count == 0 || setter.Parameters[0].Type is null))
@@ -7544,7 +7662,7 @@ public sealed partial class Checker
                                 checkedSetter.Parameters[0].Type;
                         }
                     }
-                    var existingSetterProperty = properties.FindIndex(existing => existing.Name == setterName);
+                    var existingSetterProperty = properties.FindIndex(existing => existing.Key == setterResolvedKey.Key);
                     if (existingSetterProperty >= 0)
                     {
                         // Provenance: pinned typescript-go internal/checker/checker.go
@@ -7589,12 +7707,20 @@ public sealed partial class Checker
                             NameSpan: setter.Name.Span,
                             Declaration: setter,
                             IsObjectLiteralDirectProperty: true,
-                            FirstDeclaration: setter));
+                            IsSymbolKey: setterResolvedKey.IsSymbolKey,
+                            DeclarationName: setter.Name is LiteralNameSyntax or ComputedPropertyNameSyntax
+                                ? setter.Name.Value
+                                : null,
+                            FirstDeclaration: setter)
+                        {
+                            Key = setterResolvedKey.Key,
+                            SymbolKeyType = setterResolvedKey.SymbolKeyType,
+                        });
                     }
 
                     if (propertySpans is not null)
                     {
-                        propertySpans.TryAdd(setterName, setter.Name.Span);
+                        propertySpans.TryAdd(setterResolvedKey.Key, setter.Name.Span);
                     }
 
                     break;
@@ -7613,14 +7739,14 @@ public sealed partial class Checker
                             // earlier in the literal. Spread-over-spread is intentional and must not
                             // manufacture an error with an empty/default source span.
                             if (propertySpans is not null &&
-                                propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
+                                propertySpans.Remove(spreadProperty.Key, out var existingSpan) &&
                                 !spreadProperty.IsOptional &&
                                 reportSpreadOverwriteErrors)
                             {
-                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
+                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, TypeRelations.FormatPropertyDisplayName(spreadProperty)));
                             }
 
-                            directExcessSpans?.Remove(spreadProperty.Name);
+                            directExcessSpans?.Remove(spreadProperty.Key);
                             MergeSpreadProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                         }
                     }
@@ -7678,7 +7804,7 @@ public sealed partial class Checker
                 CollectObjectSpreadProperties(member, variantProperties);
                 foreach (var explicitProperty in explicitProperties)
                 {
-                    var existing = variantProperties.FindIndex(candidate => candidate.Name == explicitProperty.Name);
+                    var existing = variantProperties.FindIndex(candidate => candidate.Key == explicitProperty.Key);
                     if (existing >= 0)
                     {
                         variantProperties[existing] = explicitProperty;
@@ -7738,7 +7864,7 @@ public sealed partial class Checker
         {
             foreach (var property in properties)
             {
-                if (directExcessSpans.TryGetValue(property.Name, out var excessSpan))
+                if (directExcessSpans.TryGetValue(property.Key, out var excessSpan))
                 {
                     // Provenance: pinned typescript-go reportExcessPropertyError uses the
                     // declaration-name text (quotes/brackets preserved), not the normalized key.
@@ -8944,7 +9070,7 @@ public sealed partial class Checker
             return false;
         }
 
-        Dictionary<string, ObjectLiteralGrammarMemberKind>? seen = null;
+        Dictionary<TsPropertyKey, ObjectLiteralGrammarMemberKind>? seen = null;
         var hasDuplicateProperties = false;
         foreach (var element in literal.Properties)
         {
@@ -8981,7 +9107,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            seen ??= new Dictionary<string, ObjectLiteralGrammarMemberKind>(StringComparer.Ordinal);
+            seen ??= new Dictionary<TsPropertyKey, ObjectLiteralGrammarMemberKind>();
             if (!seen.TryGetValue(key, out var existingKind))
             {
                 seen.Add(key, currentKind);
@@ -9023,42 +9149,35 @@ public sealed partial class Checker
         return hasDuplicateProperties;
     }
 
-    private bool TryGetObjectLiteralGrammarPropertyName(NameSyntax name, out string propertyName)
+    private bool TryGetObjectLiteralGrammarPropertyName(NameSyntax name, out TsPropertyKey propertyKey)
     {
         switch (name)
         {
             case IdentifierNameSyntax:
-                propertyName = DecodeObjectLiteralIdentifierEscapes(name.Value);
-                return propertyName.Length > 0;
+                var identifierName = DecodeObjectLiteralIdentifierEscapes(name.Value);
+                propertyKey = TsPropertyKey.Named(identifierName);
+                return identifierName.Length > 0;
             case LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } literal:
-                propertyName = TemplateLiteralFormatting.FormatNumberLiteral(literal.Value);
-                return propertyName.Length > 0;
+                var numericName = TemplateLiteralFormatting.FormatNumberLiteral(literal.Value);
+                propertyKey = TsPropertyKey.Named(numericName);
+                return numericName.Length > 0;
             case LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literal:
                 var decoded = JsStringLiteralDecoder.DecodeQuoted(literal.Source.Slice(literal.Span));
-                propertyName = decoded.IsValid ? decoded.Value : Unquote(literal.Value);
+                var stringName = decoded.IsValid ? decoded.Value : Unquote(literal.Value);
+                propertyKey = TsPropertyKey.Named(stringName);
                 return true;
             case ComputedPropertyNameSyntax computed:
-                var keyType = TypeRelations.Materialize(EvaluateBindingComputedPropertyName(computed));
-                if (keyType is LiteralType literalType)
+                var resolvedKey = ResolveObjectLiteralKey(computed);
+                if (resolvedKey.IndexKind is null)
                 {
-                    switch (literalType.BaseType.DisplayName)
-                    {
-                        case "string":
-                            propertyName = TypeOperations.Unquote(literalType.Value);
-                            return true;
-                        case "number":
-                            propertyName = TemplateLiteralFormatting.FormatNumberLiteral(TypeOperations.Unquote(literalType.Value));
-                            return true;
-                        case "symbol":
-                            propertyName = GetPropertyName(computed);
-                            return true;
-                    }
+                    propertyKey = resolvedKey.Key;
+                    return true;
                 }
 
-                propertyName = string.Empty;
+                propertyKey = default;
                 return false;
             default:
-                propertyName = string.Empty;
+                propertyKey = default;
                 return false;
         }
     }
@@ -9190,13 +9309,25 @@ public sealed partial class Checker
             TypeRelations.IsAssignableTo(type, PrimitiveType.Symbol);
     }
 
-    private readonly record struct ObjectLiteralResolvedKey(string Name, string? IndexKind, bool IsSymbolKey, bool IsComputed);
+    private readonly record struct ObjectLiteralResolvedKey(
+        string Name,
+        string? IndexKind,
+        bool IsSymbolKey,
+        bool IsComputed,
+        TsPropertyKey Key,
+        TsType? SymbolKeyType = null);
 
     private ObjectLiteralResolvedKey ResolveObjectLiteralKey(NameSyntax name)
     {
         if (name is not ComputedPropertyNameSyntax computed)
         {
-            return new ObjectLiteralResolvedKey(GetPropertyName(name), null, false, false);
+            var propertyName = GetPropertyName(name);
+            return new ObjectLiteralResolvedKey(
+                propertyName,
+                null,
+                false,
+                false,
+                TsPropertyKey.Named(propertyName));
         }
 
         var keyType = TypeRelations.Materialize(EvaluateBindingComputedPropertyName(computed));
@@ -9205,12 +9336,45 @@ public sealed partial class Checker
             if (literal.BaseType.DisplayName is "string" or "number" &&
                 TypeOperations.TryGetLiteralKey(keyType, out var literalName))
             {
-                return new ObjectLiteralResolvedKey(literalName, null, false, true);
+                return new ObjectLiteralResolvedKey(
+                    literalName,
+                    null,
+                    false,
+                    true,
+                    TsPropertyKey.Named(literalName));
             }
 
             if (literal.BaseType.DisplayName == "symbol")
             {
-                return new ObjectLiteralResolvedKey(GetPropertyName(name), null, true, true);
+                var propertyName = GetPropertyName(name);
+                if (TryGetUniqueSymbolKeyInfo(computed.Expression, out var info) &&
+                    literal.UniqueSymbolIdentity is null)
+                {
+                    keyType = UniqueSymbolIdentity.CreateLiteralType(info);
+                }
+
+                if (keyType is LiteralType
+                    {
+                        BaseType.DisplayName: "symbol",
+                        UniqueSymbolIdentity: { } identity,
+                    })
+                {
+                    return new ObjectLiteralResolvedKey(
+                        propertyName,
+                        null,
+                        true,
+                        true,
+                        TsPropertyKey.UniqueSymbol(identity),
+                        keyType);
+                }
+
+                return new ObjectLiteralResolvedKey(
+                    propertyName,
+                    null,
+                    true,
+                    true,
+                    TsPropertyKey.Symbol(propertyName),
+                    keyType);
             }
         }
 
@@ -9219,7 +9383,26 @@ public sealed partial class Checker
             // `unique symbol` declarations without a literal initializer resolve their value
             // type as plain symbol, but object-literal keys still denote a distinct named
             // property rather than a dynamic symbol index signature.
-            return new ObjectLiteralResolvedKey(GetPropertyName(name), null, true, true);
+            var propertyName = GetPropertyName(name);
+            if (TryGetUniqueSymbolKeyInfo(computed.Expression, out var info))
+            {
+                var symbolKeyType = UniqueSymbolIdentity.CreateLiteralType(info);
+                return new ObjectLiteralResolvedKey(
+                    propertyName,
+                    null,
+                    true,
+                    true,
+                    TsPropertyKey.UniqueSymbol(info.Identity),
+                    symbolKeyType);
+            }
+
+            return new ObjectLiteralResolvedKey(
+                propertyName,
+                null,
+                true,
+                true,
+                TsPropertyKey.Symbol(propertyName),
+                keyType);
         }
 
         var indexKind = TypeRelations.IsAssignableTo(keyType, PrimitiveType.Number)
@@ -9227,7 +9410,13 @@ public sealed partial class Checker
             : TypeRelations.IsAssignableTo(keyType, PrimitiveType.Symbol)
                 ? "symbol"
                 : "string";
-        return new ObjectLiteralResolvedKey(GetPropertyName(name), indexKind, false, true);
+        var fallbackName = GetPropertyName(name);
+        return new ObjectLiteralResolvedKey(
+            fallbackName,
+            indexKind,
+            false,
+            true,
+            TsPropertyKey.Named(fallbackName));
     }
 
     private TsType EvaluateBindingComputedPropertyName(ComputedPropertyNameSyntax computed)
@@ -9262,7 +9451,10 @@ public sealed partial class Checker
             CheckComputedPropertyName(computed);
             var keyType = EvaluateBindingComputedPropertyName(computed);
             var isUniqueSymbol = IsUniqueSymbolKeyExpression(computed.Expression);
-            var computedPropertyName = TryGetStaticPropertyNameFromKeyType(keyType);
+            var resolvedKey = ResolveObjectLiteralKey(name);
+            var computedPropertyName = resolvedKey.IndexKind is null
+                ? resolvedKey.Name
+                : TryGetStaticPropertyNameFromKeyType(keyType);
             if (computedPropertyName is null && isUniqueSymbol)
             {
                 // Interface/object computed members keyed by a unique symbol retain the
@@ -9274,18 +9466,24 @@ public sealed partial class Checker
                 keyType,
                 computedPropertyName,
                 computed.Expression.Span,
-                isUniqueSymbol);
+                isUniqueSymbol,
+                resolvedKey.IndexKind is null ? resolvedKey.Key : null);
         }
 
         var propertyName = GetPropertyName(name);
         var staticKeyType = name is LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral }
             ? new LiteralType(new ExpressionSyntaxValue(propertyName), PrimitiveType.Number)
             : new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(propertyName)), PrimitiveType.String);
-        return new ObjectDestructuringKey(staticKeyType, propertyName, name.Span);
+        return new ObjectDestructuringKey(staticKeyType, propertyName, name.Span, Key: TsPropertyKey.Named(propertyName));
     }
 
     private bool IsUniqueSymbolKeyExpression(ExpressionSyntax expression)
     {
+        if (TryGetUniqueSymbolKeyInfo(expression, out _))
+        {
+            return true;
+        }
+
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
             expression = parenthesized.Expression;
@@ -9307,6 +9505,41 @@ public sealed partial class Checker
             };
     }
 
+    private bool TryGetUniqueSymbolKeyInfo(
+        ExpressionSyntax expression,
+        out UniqueSymbolDeclarationInfo info)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            if (UniqueSymbolIdentity.TryGet(symbol, out info))
+            {
+                return true;
+            }
+
+            if (TypeRelations.Materialize(symbol.Type) is LiteralType
+                {
+                    BaseType.DisplayName: "symbol",
+                    UniqueSymbolIdentity: { } identity,
+                } literal)
+            {
+                var displayName = literal.Value.StartsWith("typeof ", StringComparison.Ordinal)
+                    ? literal.Value["typeof ".Length..]
+                    : symbol.Name;
+                info = new UniqueSymbolDeclarationInfo(identity, displayName);
+                return true;
+            }
+        }
+
+        info = default;
+        return false;
+    }
+
     private static string? TryGetStaticPropertyNameFromKeyType(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
@@ -9321,6 +9554,16 @@ public sealed partial class Checker
         bool reportErrors,
         bool allowMissing = false)
     {
+        if (key.IsUniqueSymbol && key.Key is { } propertyKey)
+        {
+            return ResolveObjectBindingElementType(
+                rawSource,
+                propertyKey,
+                key.PropertyName ?? propertyKey.Value,
+                key.Type,
+                allowMissing);
+        }
+
         if (key.PropertyName is { } propertyName)
         {
             return ResolveObjectBindingElementType(rawSource, propertyName, allowMissing);
@@ -9589,7 +9832,7 @@ public sealed partial class Checker
                 CheckFlags = property.CheckFlags & ~CheckFlags.Readonly,
                 IsObjectLiteralDirectProperty = false,
             };
-            var existingIndex = retainedProperties.FindIndex(candidate => candidate.Name == retained.Name);
+            var existingIndex = retainedProperties.FindIndex(candidate => candidate.Key == retained.Key);
             if (existingIndex >= 0)
             {
                 retainedProperties[existingIndex] = retained;
@@ -9635,8 +9878,7 @@ public sealed partial class Checker
         var propertyKeyType = GetObjectRestPropertyKeyType(property);
         foreach (var excluded in excludedKeys)
         {
-            if (excluded.PropertyName is { } propertyName &&
-                string.Equals(propertyName, property.Name, StringComparison.Ordinal))
+            if (excluded.Key is { } excludedKey && property.Key == excludedKey)
             {
                 return true;
             }
@@ -9652,6 +9894,27 @@ public sealed partial class Checker
 
     private static TsType GetObjectRestPropertyKeyType(TsProperty property)
     {
+        if (property.Key.Kind == TsPropertyKeyKind.UniqueSymbol)
+        {
+            if (property.SymbolKeyType is { } symbolKeyType &&
+                TypeRelations.Materialize(symbolKeyType) is LiteralType
+                {
+                    BaseType.DisplayName: "symbol",
+                    UniqueSymbolIdentity: not null,
+                })
+            {
+                return symbolKeyType;
+            }
+
+            var displayName = property.Name.Length >= 2 &&
+                property.Name[0] == '[' &&
+                property.Name[^1] == ']'
+                    ? property.Name[1..^1]
+                    : property.Name;
+            return UniqueSymbolIdentity.CreateLiteralType(
+                new UniqueSymbolDeclarationInfo(property.Key.Value, displayName));
+        }
+
         var isNumeric = property.Declaration switch
         {
             PropertyDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
@@ -9793,9 +10056,15 @@ public sealed partial class Checker
         _ => false,
     };
 
-    private static TsType? GetContextualIndexValueType(ObjectType context, NameSyntax propertyName)
+    private static TsType? GetContextualIndexValueType(
+        ObjectType context,
+        NameSyntax propertyName,
+        TsType? computedKeyType = null)
     {
-        var keyType = GetContextualPropertyKeyType(propertyName);
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getContextualTypeForObjectLiteralElement resolves a unique-symbol computed
+        // key with its checked name type rather than treating it as a string key.
+        var keyType = computedKeyType ?? GetContextualPropertyKeyType(propertyName);
         var indexType = context.GetIndexValueType(keyType);
         if (indexType is null && keyType == PrimitiveType.Number)
         {
@@ -12316,6 +12585,20 @@ public sealed partial class Checker
         return tagType;
     }
 
+    private (string Name, TsPropertyKey Key, bool IsSymbolKey, TsType? SymbolKeyType) ResolveClassMemberNameAndKey(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var resolvedName = _resolver.ResolvePropertyName(name);
+        var key = _resolver.ResolveClassMemberKey(
+            name,
+            environment,
+            resolvedName,
+            out var isSymbolKey,
+            out var symbolKeyType);
+        return (resolvedName, key, isSymbolKey, symbolKeyType);
+    }
+
     private IReadOnlyList<TsProperty> ResolveClassStaticProperties(
         ClassDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> environment)
@@ -12354,13 +12637,20 @@ public sealed partial class Checker
                             PrimitiveType.Any;
                     }
 
+                    var propertyIdentity = ResolveClassMemberNameAndKey(property.Name, environment);
                     AddOrMergeStaticProperty(properties, new TsProperty(
-                        Unquote(property.Name.Value),
+                        propertyIdentity.Name,
                         propertyType,
                         property.IsOptional,
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        DeclarationName: property.Name is LiteralNameSyntax ? property.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(property.Modifiers),
-                        Declaration: property));
+                        Declaration: property,
+                        IsSymbolKey: propertyIdentity.IsSymbolKey)
+                    {
+                        Key = propertyIdentity.Key,
+                        SymbolKeyType = propertyIdentity.SymbolKeyType,
+                    });
                     break;
                 case MethodDeclarationSyntax method:
                     if ((method.Modifiers & SyntaxModifiers.Static) == 0)
@@ -12398,8 +12688,9 @@ public sealed partial class Checker
                             : _resolver.ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                     }
 
+                    var methodIdentity = ResolveClassMemberNameAndKey(method.Name, environment);
                     AddOrMergeStaticProperty(properties, new TsProperty(
-                        Unquote(method.Name.Value),
+                        methodIdentity.Name,
                         new FunctionType(
                             parameters,
                             returnType,
@@ -12407,8 +12698,14 @@ public sealed partial class Checker
                             typePredicate: methodPredicate),
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        DeclarationName: method.Name is LiteralNameSyntax ? method.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(method.Modifiers),
-                        Declaration: method));
+                        Declaration: method,
+                        IsSymbolKey: methodIdentity.IsSymbolKey)
+                    {
+                        Key = methodIdentity.Key,
+                        SymbolKeyType = methodIdentity.SymbolKeyType,
+                    });
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     if ((getter.Modifiers & SyntaxModifiers.Static) == 0)
@@ -12416,12 +12713,12 @@ public sealed partial class Checker
                         break;
                     }
 
-                    var staticGetterName = Unquote(getter.Name.Value);
+                    var getterIdentity = ResolveClassMemberNameAndKey(getter.Name, environment);
                     var hasStaticSetter = declaration.Members
                         .OfType<SetAccessorDeclarationSyntax>()
                         .Any(setter =>
                             (setter.Modifiers & SyntaxModifiers.Static) != 0 &&
-                            Unquote(setter.Name.Value) == staticGetterName);
+                            ResolveClassMemberNameAndKey(setter.Name, environment).Key == getterIdentity.Key);
                     var getterType = getter.ReturnType is not null
                         ? _resolver.ResolveType(getter.ReturnType, environment)
                         : getter.Body is { Statements.Count: 1 } getterBody &&
@@ -12429,12 +12726,18 @@ public sealed partial class Checker
                             ? _resolver.InferSimpleExpressionReturnType(getterExpression, environment)
                             : PrimitiveType.Any;
                     AddOrMergeStaticProperty(properties, new TsProperty(
-                        staticGetterName,
+                        getterIdentity.Name,
                         getterType,
                         IsOptional: false,
                         IsReadonly: !hasStaticSetter,
+                        DeclarationName: getter.Name is LiteralNameSyntax ? getter.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers),
-                        Declaration: getter));
+                        Declaration: getter,
+                        IsSymbolKey: getterIdentity.IsSymbolKey)
+                    {
+                        Key = getterIdentity.Key,
+                        SymbolKeyType = getterIdentity.SymbolKeyType,
+                    });
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     if ((setter.Modifiers & SyntaxModifiers.Static) == 0)
@@ -12442,8 +12745,8 @@ public sealed partial class Checker
                         break;
                     }
 
-                    var setterName = Unquote(setter.Name.Value);
-                    var existingIndex = properties.FindIndex(property => property.Name == setterName);
+                    var setterIdentity = ResolveClassMemberNameAndKey(setter.Name, environment);
+                    var existingIndex = properties.FindIndex(property => property.Key == setterIdentity.Key);
                     if (existingIndex >= 0)
                     {
                         properties[existingIndex] = properties[existingIndex] with { IsReadonly = false };
@@ -12461,12 +12764,18 @@ public sealed partial class Checker
                             reportUnusedRenames: setter.Body is null).Type;
                     }
                     AddOrMergeStaticProperty(properties, new TsProperty(
-                        setterName,
+                        setterIdentity.Name,
                         setterType,
                         IsOptional: false,
                         IsReadonly: false,
+                        DeclarationName: setter.Name is LiteralNameSyntax ? setter.Name.Value : null,
                         CheckFlags: TypeResolver.GetAccessibilityCheckFlags(setter.Modifiers),
-                        Declaration: setter));
+                        Declaration: setter,
+                        IsSymbolKey: setterIdentity.IsSymbolKey)
+                    {
+                        Key = setterIdentity.Key,
+                        SymbolKeyType = setterIdentity.SymbolKeyType,
+                    });
                     break;
             }
         }
@@ -12477,7 +12786,7 @@ public sealed partial class Checker
 
     private static void AddOrMergeStaticProperty(List<TsProperty> properties, TsProperty property)
     {
-        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        var index = properties.FindIndex(existing => existing.Key == property.Key);
         if (index < 0)
         {
             properties.Add(property);
