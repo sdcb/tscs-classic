@@ -726,4 +726,3 @@ public sealed class OptionalPropertyUndefinedCacheRegressionTests
         }
     }
 }
-
