@@ -2563,7 +2563,10 @@ public sealed partial class Checker
         CheckClassHeritageDeclarationDiagnostics(declaration);
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassExtendsConstructorTypes(declaration);
-        CheckClassExtendsPrivateMemberCompatibility(declaration);
+        var reportedClassBaseFailure = CheckClassExtendsBaseAssignability(declaration, classSymbol);
+        CheckClassExtendsPrivateMemberCompatibility(
+            declaration,
+            suppressInstanceDiagnostic: reportedClassBaseFailure);
         CheckClassMemberOverrides(declaration, classSymbol);
         CheckInstanceSuperClassFieldAccesses(declaration);
         CheckClassHeritageCircularTypeQueryArguments(declaration);

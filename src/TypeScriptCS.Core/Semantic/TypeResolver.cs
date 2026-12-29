@@ -314,7 +314,11 @@ internal sealed record ResolvedObjectMembers(
     IReadOnlyList<FunctionType> CallSignatures,
     IReadOnlyList<ConstructorType> ConstructSignatures,
     bool IsProvisional = false,
-    IReadOnlySet<string>? OwnPropertyNames = null)
+    IReadOnlySet<string>? OwnPropertyNames = null,
+    IReadOnlyList<IndexSignatureType>? OwnIndexSignatures = null,
+    bool HasDeclaredMembers = false,
+    IReadOnlyList<TsType>? ResolvedBaseTypes = null,
+    bool HasConstructableClassBase = false)
 {
     public static readonly ResolvedObjectMembers Empty = new([], [], [], []);
 
@@ -3106,7 +3110,28 @@ public sealed class TypeResolver
 
     internal bool RouteDiagnosticsBySource { get; set; }
 
+    // Type arguments can be resolved from more than one checker pass. Record which type-reference
+    // nodes denote a type alias so diagnostic selection can preserve the alias identity used by
+    // pinned typescript-go reportErrorResults without changing the shared structural Type object.
+    private readonly HashSet<TypeReferenceSyntax> _resolvedTypeAliasReferences =
+        new(SyntaxIdentityComparer<TypeReferenceSyntax>.Instance);
+
+    // Pinned typescript-go resolveBaseTypesOfClass requires the heritage expression to resolve in
+    // the value space to a constructable base (or any). Record that fact while the class heritage
+    // is resolved so the declaration check can reuse the cached base type without resolving again.
+    private readonly Dictionary<ExpressionWithTypeArgumentsSyntax, bool> _classHeritageConstructable =
+        new(SyntaxIdentityComparer<ExpressionWithTypeArgumentsSyntax>.Instance);
+
+    // Heritage type arguments are first resolved while deriving constructor parameter lists and
+    // then again while resolving class members. Go caches each type node's resolvedType; reuse
+    // the same argument types for an identical environment so diagnostics are not republished.
+    private readonly Dictionary<ExpressionWithTypeArgumentsSyntax, (string EnvironmentKey, TsType[] Arguments)> _classHeritageArgumentCache =
+        new(SyntaxIdentityComparer<ExpressionWithTypeArgumentsSyntax>.Instance);
+
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
+
+    internal bool IsConstructableClassHeritage(ExpressionWithTypeArgumentsSyntax heritage) =>
+        _classHeritageConstructable.TryGetValue(heritage, out var constructable) && constructable;
 
     internal Func<ImportTypeSyntax, ModuleBinder?>? ImportModuleLookup { get; set; }
 
@@ -6935,6 +6960,7 @@ public sealed class TypeResolver
             List<IndexSignatureType>? inheritedIndexSignatures = null;
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
+            List<TsType>? resolvedBaseTypes = null;
             Dictionary<string, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
             List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
             var recordInheritedOrigins = declaration.Extends.Count > 1;
@@ -7007,6 +7033,11 @@ public sealed class TypeResolver
                 }
 
                 var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
+                if (IsValidHeritageBaseForRelation(resolvedBase))
+                {
+                    (resolvedBaseTypes ??= []).Add(resolvedBase);
+                }
+
                 if (resolvedBase is ObjectType baseType)
                 {
                     AddObjectHeritage(baseType);
@@ -7289,7 +7320,10 @@ public sealed class TypeResolver
                 resolvedConstructSignatures,
                 OwnPropertyNames: own.Properties
                     .Select(static property => property.Name)
-                    .ToHashSet(StringComparer.Ordinal));
+                    .ToHashSet(StringComparer.Ordinal),
+                OwnIndexSignatures: own.IndexSignatures,
+                HasDeclaredMembers: declaration.Members.Count > 0,
+                ResolvedBaseTypes: resolvedBaseTypes);
         }
         finally
         {
@@ -7537,6 +7571,9 @@ public sealed class TypeResolver
             List<IndexSignatureType>? indexSignatures = null;
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
+            List<TsType>? resolvedBaseTypes = null;
+            var hasConstructableClassBase = false;
+            var sawClassBase = false;
             HashSet<string>? ownPropertyNames = null;
             var hasProvisionalHeritage = false;
             void RecordOwnProperty(string name)
@@ -7653,6 +7690,17 @@ public sealed class TypeResolver
                 {
                     var heritage = clause.Types[heritageIndex];
                     var resolvedBase = ResolveClassHeritageType(heritage, environment);
+                    if (!sawClassBase)
+                    {
+                        sawClassBase = true;
+                        hasConstructableClassBase = IsConstructableClassHeritage(heritage);
+                    }
+
+                    if (IsValidHeritageBaseForRelation(resolvedBase))
+                    {
+                        (resolvedBaseTypes ??= []).Add(resolvedBase);
+                    }
+
                     if (resolvedBase is ObjectType baseType)
                     {
                         AddObjectHeritage(baseType, combineDuplicateProperties: false);
@@ -7688,6 +7736,8 @@ public sealed class TypeResolver
                 // members. Return provisional here so an incomplete class member table is never cached.
                 return ResolvedObjectMembers.Provisional;
             }
+
+            var inheritedIndexSignatureCount = indexSignatures?.Count ?? 0;
 
             IReadOnlyDictionary<PropertyDeclarationSyntax, TsType>? inferredInstanceProperties = null;
             var attemptedInstancePropertyInference = false;
@@ -7944,6 +7994,46 @@ public sealed class TypeResolver
                 }
             }
 
+            IReadOnlyList<IndexSignatureType> ownIndexSignatures = Array.Empty<IndexSignatureType>();
+            if (indexSignatures is not null &&
+                indexSignatures.Count > inheritedIndexSignatureCount)
+            {
+                // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                // internal/checker/checker.go resolveObjectTypeMembers concatenates declared index
+                // infos before inherited ones and skips an inherited key that is already present.
+                // Class members were collected after inherited signatures; restore that precedence
+                // so a derived string indexer is the signature visible to heritage relations.
+                var ownIndexSignatureCount = indexSignatures.Count - inheritedIndexSignatureCount;
+                var normalizedIndexSignatures = new List<IndexSignatureType>(indexSignatures.Count);
+                for (var ownIndex = inheritedIndexSignatureCount; ownIndex < indexSignatures.Count; ownIndex++)
+                {
+                    normalizedIndexSignatures.Add(indexSignatures[ownIndex]);
+                }
+
+                ownIndexSignatures = normalizedIndexSignatures.GetRange(0, ownIndexSignatureCount);
+
+                for (var inheritedIndex = 0; inheritedIndex < inheritedIndexSignatureCount; inheritedIndex++)
+                {
+                    var inherited = indexSignatures[inheritedIndex];
+                    var hasIdenticalKey = false;
+                    for (var existingIndex = 0; existingIndex < normalizedIndexSignatures.Count; existingIndex++)
+                    {
+                        if (TypeRelations.AreIdentical(normalizedIndexSignatures[existingIndex].KeyType, inherited.KeyType))
+                        {
+                            hasIdenticalKey = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasIdenticalKey)
+                    {
+                        normalizedIndexSignatures.Add(inherited);
+                    }
+                }
+
+                indexSignatures = normalizedIndexSignatures;
+            }
+
             IReadOnlyList<TsProperty> resolvedProperties = properties is null
                 ? Array.Empty<TsProperty>()
                 : properties;
@@ -7962,7 +8052,50 @@ public sealed class TypeResolver
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
                 resolvedConstructSignatures,
-                OwnPropertyNames: ownPropertyNames);
+                OwnPropertyNames: ownPropertyNames,
+                OwnIndexSignatures: ownIndexSignatures,
+                HasDeclaredMembers: HasDeclaredClassInstanceMembers(declaration),
+                ResolvedBaseTypes: resolvedBaseTypes,
+                HasConstructableClassBase: hasConstructableClassBase);
+    }
+
+    private static bool IsValidHeritageBaseForRelation(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            ObjectType or ArrayType or TupleType or FunctionType or ConstructorType => true,
+            PrimitiveType { IsAny: true } => true,
+            IntersectionType intersection => intersection.Types.Count > 0 &&
+                intersection.Types.All(member => IsValidHeritageBaseForRelation(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } =>
+                IsValidHeritageBaseForRelation(constraint, depth + 1),
+            _ => false,
+        };
+    }
+
+    private static bool HasDeclaredClassInstanceMembers(ClassDeclarationSyntax declaration)
+    {
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case ConstructorDeclarationSyntax:
+                    return true;
+                case ClassIndexSignatureSyntax index when (index.Modifiers & SyntaxModifiers.Static) == 0:
+                case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
+                case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
+                case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
+                case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private TsType InferClassPropertyInitializerType(
@@ -11150,7 +11283,8 @@ public sealed class TypeResolver
         IReadOnlyList<TypeSyntax>? typeArgumentSyntaxes = null,
         IReadOnlyDictionary<string, TsType>? environment = null,
         SyntaxNode? constraintCheckNode = null,
-        bool useCurrentEnvironmentForNonGenericAlias = false)
+        bool useCurrentEnvironmentForNonGenericAlias = false,
+        bool reportTypeArgumentDiagnostics = true)
     {
         var originalSymbol = symbol;
         var unwrapped = UnwrapImportedType(symbol, referenceSpan);
@@ -11160,6 +11294,11 @@ public sealed class TypeResolver
         }
 
         symbol = unwrapped;
+        if (symbol is TypeAliasSymbol && constraintCheckNode is TypeReferenceSyntax aliasReference)
+        {
+            _resolvedTypeAliasReferences.Add(aliasReference);
+        }
+
         if (QueryRecorder is not null &&
             _currentTypeReferenceSpan == referenceSpan &&
             _currentTypeReferenceNameSpan is { } referenceNameSpan)
@@ -11199,12 +11338,18 @@ public sealed class TypeResolver
                 : typeParameters.Count(static parameter => parameter.Default is null);
             if (arguments.Count < required || arguments.Count > typeParameters.Count)
             {
+                if (!reportTypeArgumentDiagnostics)
+                {
+                    return ErrorType.Instance;
+                }
+
                 var display = $"{symbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
                 _diagnostics.ReportError(_source, referenceSpan, 2314, DiagnosticMessages.Format(2314, display, typeParameters.Count));
                 return ErrorType.Instance;
             }
 
-            if (typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
+            if (reportTypeArgumentDiagnostics &&
+                typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
             {
                 CheckTypeArgumentConstraints(
                     symbol,
@@ -11611,6 +11756,50 @@ public sealed class TypeResolver
         };
     }
 
+    internal void CheckClassHeritageTypeArgumentConstraints(
+        ClassSymbol targetClass,
+        ExpressionWithTypeArgumentsSyntax heritage,
+        ObjectType resolvedBase,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var typeParameters = targetClass.Declaration.TypeParameters;
+        var suppliedCount = heritage.TypeArguments.Count;
+        var requiredCount = GetRequiredClassTypeArgumentCount(targetClass);
+        if (typeParameters.Count == 0 ||
+            suppliedCount == 0 ||
+            suppliedCount < requiredCount ||
+            suppliedCount > typeParameters.Count)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(resolvedBase.GenericSymbol, targetClass) ||
+            resolvedBase.TypeArguments is not { } resolvedArguments)
+        {
+            return;
+        }
+
+        var arguments = new TsType[suppliedCount];
+        for (var i = 0; i < suppliedCount; i++)
+        {
+            if (!resolvedArguments.TryGetValue(typeParameters[i].Name.Value, out var argument))
+            {
+                return;
+            }
+
+            arguments[i] = argument;
+        }
+
+        CheckTypeArgumentConstraints(
+            targetClass,
+            typeParameters,
+            arguments,
+            heritage.TypeArguments,
+            heritage.Span,
+            environment,
+            heritage);
+    }
+
     private void CheckTypeArgumentConstraints(
         TypeSymbol symbol,
         IReadOnlyList<TypeParameterSyntax> typeParameters,
@@ -11724,12 +11913,34 @@ public sealed class TypeResolver
                 continue;
             }
 
-            if (TypeArgumentSatisfiesConstraint(argument, instantiatedConstraint, out var chain))
+            if (TypeArgumentSatisfiesConstraint(
+                    argument,
+                    instantiatedConstraint,
+                    out var chain,
+                    out var relationFailure))
             {
                 continue;
             }
 
             var span = i < typeArgumentSyntaxes.Count ? typeArgumentSyntaxes[i].Span : referenceSpan;
+            // Provenance: pinned typescript-go internal/checker/relater.go reportRelationError.
+            // A missing-property chain suppresses the TS2344 head and leaves the missing-property
+            // diagnostic as the reported error for the type argument node.
+            if (relationFailure is { PreferredCode: 2739 or 2740 or 2741 } missingPropertyFailure &&
+                ShouldSuppressMissingPropertyConstraintHead(
+                    argument,
+                    instantiatedConstraint,
+                    missingPropertyFailure,
+                    i < typeArgumentSyntaxes.Count ? typeArgumentSyntaxes[i] : null))
+            {
+                _diagnostics.ReportError(
+                    _source,
+                    span,
+                    missingPropertyFailure.PreferredCode!.Value,
+                    missingPropertyFailure.Format());
+                continue;
+            }
+
             var message = DiagnosticMessages.Format(
                 2344,
                 TypeRelations.FormatTypeForDiagnostic(argument),
@@ -11741,6 +11952,109 @@ public sealed class TypeResolver
 
             _diagnostics.ReportError(_source, span, 2344, message);
         }
+    }
+
+    private bool ShouldSuppressMissingPropertyConstraintHead(
+        TsType argument,
+        TsType constraint,
+        RelationFailure failure,
+        TypeSyntax? argumentSyntax)
+    {
+        var sourceDisplay = TypeRelations.FormatTypeForDiagnostic(argument);
+        var targetDisplay = TypeRelations.FormatTypeForDiagnostic(constraint);
+        if (failure.PreferredCode == 2741)
+        {
+            const string sourceMarker = " is missing in type '";
+            var sourceStart = failure.Message.IndexOf(sourceMarker, StringComparison.Ordinal);
+            if (sourceStart < 0)
+            {
+                return false;
+            }
+
+            sourceStart += sourceMarker.Length;
+            var sourceEnd = failure.Message.IndexOf("' but required in type '", sourceStart, StringComparison.Ordinal);
+            if (sourceEnd < 0 ||
+                !string.Equals(failure.Message[sourceStart..sourceEnd], sourceDisplay, StringComparison.Ordinal) ||
+                !failure.Message.EndsWith($"but required in type '{targetDisplay}'.", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        else if (!failure.Message.StartsWith(
+                     $"Type '{sourceDisplay}' is missing the following properties from type '{targetDisplay}':",
+                     StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go reportErrorResults:
+        // `if originalSource.alias != nil || sourceHasBase { source = originalSource }`.
+        // An alias keeps the original source for the chain argument comparison, so a missing
+        // property relation for the normalized underlying type does not suppress the TS2344 head.
+        if (HasTypeAliasIdentityForConstraintArgument(argument, argumentSyntax))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go reportErrorResults and
+        // reportRelationError. chainArgsMatch compares the missing-property display with the
+        // relation's normalized source. getSingleBaseForNonAugmentingSubtype uses the merged
+        // class/interface base list and merged declared-member table, so a non-augmenting derived
+        // type retains the TS2344 head instead of suppressing it. getNormalizedType skips that
+        // simplification for a directly written generic TypeReference (node != nil); alias-based
+        // instantiations continue through the single-base guard.
+        if (TypeRelations.Materialize(argument) is ObjectType argumentObject &&
+            !IsDirectWrittenGenericReference(argumentSyntax, argumentObject) &&
+            TypeRelations.HasNonAugmentingSingleBase(argumentObject))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool HasTypeAliasIdentityForConstraintArgument(TsType argument, TypeSyntax? argumentSyntax)
+    {
+        if (argument is TypeAliasReference ||
+            argument.InstantiationIdentity?.Symbol is TypeAliasSymbol)
+        {
+            return true;
+        }
+
+        while (argumentSyntax is ParenthesizedTypeSyntax parenthesized)
+        {
+            argumentSyntax = parenthesized.Type;
+        }
+
+        return argumentSyntax is TypeReferenceSyntax reference &&
+            _resolvedTypeAliasReferences.Contains(reference);
+    }
+
+    private static bool IsDirectWrittenGenericReference(TypeSyntax? syntax, ObjectType objectType)
+    {
+        if (objectType.TypeArguments is not { Count: > 0 } ||
+            objectType.GenericSymbol is not { } symbol)
+        {
+            return false;
+        }
+
+        while (syntax is ParenthesizedTypeSyntax parenthesized)
+        {
+            syntax = parenthesized.Type;
+        }
+
+        if (syntax is not TypeReferenceSyntax reference)
+        {
+            return false;
+        }
+
+        var name = reference.TypeName switch
+        {
+            IdentifierNameSyntax identifier => identifier.Value,
+            QualifiedNameSyntax qualified => qualified.Right.Value,
+            _ => null,
+        };
+        return string.Equals(name, symbol.Name, StringComparison.Ordinal);
     }
 
     private bool IsActivelyResolvingHeritage(SyntaxNode heritage)
@@ -11778,9 +12092,11 @@ public sealed class TypeResolver
     private static bool TypeArgumentSatisfiesConstraint(
         TsType argument,
         TsType constraint,
-        out IReadOnlyList<string> chain)
+        out IReadOnlyList<string> chain,
+        out RelationFailure? relationFailure)
     {
         chain = [];
+        relationFailure = null;
         if (ReferenceEquals(argument, constraint) ||
             argument is InferTypePlaceholder infer &&
             constraint is InferTypePlaceholder targetInfer &&
@@ -11850,6 +12166,7 @@ public sealed class TypeResolver
             return true;
         }
 
+        relationFailure = failure;
         chain = failure.Chain;
         return false;
     }
@@ -12394,7 +12711,55 @@ public sealed class TypeResolver
     internal TsType ResolveClassHeritageType(
         ExpressionWithTypeArgumentsSyntax heritage,
         IReadOnlyDictionary<string, TsType> environment) =>
-        MaterializeHeritageBase(ResolveHeritageType(heritage, environment, preferValueSymbols: true));
+        MaterializeHeritageBase(ResolveHeritageType(
+            heritage,
+            environment,
+            preferValueSymbols: true,
+            reportTypeArgumentDiagnostics: false));
+
+    internal TsType[] ResolveClassHeritageTypeArguments(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var environmentKey = BuildTypeEnvironmentKey(environment);
+        if (_classHeritageArgumentCache.TryGetValue(heritage, out var cached) &&
+            string.Equals(cached.EnvironmentKey, environmentKey, StringComparison.Ordinal))
+        {
+            return cached.Arguments;
+        }
+
+        var arguments = new TsType[heritage.TypeArguments.Count];
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            arguments[i] = ResolveType(heritage.TypeArguments[i], environment);
+        }
+
+        _classHeritageArgumentCache[heritage] = (environmentKey, arguments);
+        return arguments;
+    }
+
+    private static string BuildTypeEnvironmentKey(IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (environment.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var names = environment.Keys.ToArray();
+        Array.Sort(names, StringComparer.Ordinal);
+        var builder = new StringBuilder();
+        foreach (var name in names)
+        {
+            builder.Append(name.Length);
+            builder.Append(':');
+            builder.Append(name);
+            builder.Append('=');
+            builder.Append(TypeSymbol.InstantiationKeyPart(environment[name]));
+            builder.Append('\n');
+        }
+
+        return builder.ToString();
+    }
 
     internal TsType ResolveInterfaceHeritageType(
         InterfaceDeclarationSyntax declaration,
@@ -12486,37 +12851,50 @@ public sealed class TypeResolver
     private TsType ResolveHeritageType(
         ExpressionWithTypeArgumentsSyntax heritage,
         IReadOnlyDictionary<string, TsType> environment,
-        bool preferValueSymbols = false)
+        bool preferValueSymbols = false,
+        bool reportTypeArgumentDiagnostics = true)
     {
+        if (preferValueSymbols)
+        {
+            _classHeritageConstructable[heritage] = false;
+        }
+
+        void MarkConstructable(bool value)
+        {
+            if (preferValueSymbols)
+            {
+                _classHeritageConstructable[heritage] = value;
+            }
+        }
+
         if (heritage.Expression is ClassExpressionSyntax classExpression)
         {
+            MarkConstructable(true);
             return ResolveClassExpressionType(classExpression, environment);
         }
 
-        var heritageArguments = heritage.TypeArguments;
-        var arguments = new TsType[heritageArguments.Count];
-        for (var i = 0; i < arguments.Length; i++)
-        {
-            arguments[i] = ResolveType(heritageArguments[i], environment);
-        }
+        var arguments = ResolveClassHeritageTypeArguments(heritage, environment);
         if (heritage.Expression is IdentifierExpressionSyntax identifier)
         {
             TsType ResolveValue(ValueSymbol valueSymbol)
             {
                 if (valueSymbol.DeclarationTypeSymbol is ClassSymbol declaredClass)
                 {
+                    MarkConstructable(true);
                     return ResolveTypeSymbol(
                         declaredClass,
                         arguments,
                         heritage.Span,
                         heritage.TypeArguments,
                         environment,
-                        heritage);
+                        heritage,
+                        reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
                 }
 
                 var valueType = _resolveValueType is not null ? _resolveValueType(valueSymbol) : valueSymbol.Type;
                 if (TryExtractHeritageInstanceType(valueType, arguments, out var valueInstance))
                 {
+                    MarkConstructable(IsConstructableHeritageValueType(valueType));
                     return valueInstance;
                 }
 
@@ -12525,6 +12903,7 @@ public sealed class TypeResolver
                 // same applies to values that already produced an error; avoid a duplicate cascade.
                 if (valueType.IsAny || valueType is ErrorType)
                 {
+                    MarkConstructable(true);
                     return valueType;
                 }
 
@@ -12602,6 +12981,7 @@ public sealed class TypeResolver
                 // constructor from value-space class heritage lookup.
                 if (identifier.Value == "Array" && TryResolveBuiltinArray(out var valueBuiltin))
                 {
+                    MarkConstructable(true);
                     return valueBuiltin;
                 }
 
@@ -12609,17 +12989,32 @@ public sealed class TypeResolver
                 {
                     if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
                     {
-                        return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                        return ResolveTypeSymbol(
+                            scopedType,
+                            arguments,
+                            heritage.Span,
+                            heritage.TypeArguments,
+                            environment,
+                            heritage,
+                            reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
                     }
                 }
 
                 if (_types.TryGetValue(identifier.Value, out var localType))
                 {
-                    return ResolveTypeSymbol(localType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                    return ResolveTypeSymbol(
+                        localType,
+                        arguments,
+                        heritage.Span,
+                        heritage.TypeArguments,
+                        environment,
+                        heritage,
+                        reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
                 }
 
                 if (identifier.Value == "ReadonlyArray" && TryResolveBuiltinArray(out var readonlyBuiltin))
                 {
+                    MarkConstructable(true);
                     return readonlyBuiltin;
                 }
             }
@@ -12629,7 +13024,14 @@ public sealed class TypeResolver
                 {
                     if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
                     {
-                        return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                        return ResolveTypeSymbol(
+                            scopedType,
+                            arguments,
+                            heritage.Span,
+                            heritage.TypeArguments,
+                            environment,
+                            heritage,
+                            reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
                     }
 
                     if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
@@ -12641,7 +13043,14 @@ public sealed class TypeResolver
                 if (_types.TryGetValue(identifier.Value, out var symbol) ||
                     (_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
                 {
-                    return ResolveTypeSymbol(symbol!, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                    return ResolveTypeSymbol(
+                        symbol!,
+                        arguments,
+                        heritage.Span,
+                        heritage.TypeArguments,
+                        environment,
+                        heritage,
+                        reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
                 }
 
                 if (_values.TryGetValue(identifier.Value, out var valueSymbol))
@@ -12652,7 +13061,14 @@ public sealed class TypeResolver
 
             if (_libraries is not null && _libraries.TryGetType(identifier.Value, out var librarySymbol))
             {
-                return ResolveTypeSymbol(librarySymbol, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                return ResolveTypeSymbol(
+                    librarySymbol,
+                    arguments,
+                    heritage.Span,
+                    heritage.TypeArguments,
+                    environment,
+                    heritage,
+                    reportTypeArgumentDiagnostics: reportTypeArgumentDiagnostics);
             }
 
             if (HeritageExpressionEvaluator is not null)
@@ -12660,11 +13076,13 @@ public sealed class TypeResolver
                 var evaluated = HeritageExpressionEvaluator(identifier, environment);
                 if (TryExtractHeritageInstanceType(evaluated, arguments, out var evaluatedInstance))
                 {
+                    MarkConstructable(evaluated is not null && IsConstructableHeritageValueType(evaluated));
                     return evaluatedInstance;
                 }
 
                 if (evaluated is not null && (evaluated.IsAny || evaluated is ErrorType))
                 {
+                    MarkConstructable(true);
                     return evaluated;
                 }
             }
@@ -12678,11 +13096,38 @@ public sealed class TypeResolver
             var evaluated = HeritageExpressionEvaluator(heritage.Expression, environment);
             if (TryExtractHeritageInstanceType(evaluated, arguments, out var evaluatedInstance))
             {
+                MarkConstructable(evaluated is not null && IsConstructableHeritageValueType(evaluated));
                 return evaluatedInstance;
             }
         }
 
         return PrimitiveType.Any;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getBaseConstructorTypeOfClass and resolveBaseTypesOfClass accept `any`, a constructable
+    // object, or an object/intersection with a construct signature. Type-only heritage such as
+    // `extends Interface` never contributes a resolved base type.
+    private static bool IsConstructableHeritageValueType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            ErrorType or PrimitiveType { DisplayName: "any" or "never" } => true,
+            ConstructorType => true,
+            ObjectType objectType => objectType.ConstructSignatures.Count > 0,
+            UnionType union => union.Types.All(member =>
+                IsConstructableHeritageValueType(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                IsConstructableHeritageValueType(member, depth + 1)),
+            TypeParameterType parameter => parameter.Constraint is null ||
+                IsConstructableHeritageValueType(parameter.Constraint, depth + 1),
+            _ => false,
+        };
     }
 
     private static bool TryExtractHeritageInstanceType(TsType? type, IReadOnlyList<TsType> arguments, out TsType instanceType)

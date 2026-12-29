@@ -2348,9 +2348,9 @@ public sealed partial class Checker
                 if (heritage.Expression is IdentifierExpressionSyntax baseName &&
                     TryLookupValueIncludingGlobals(baseName.Value, out var baseValue))
                 {
-                    var baseArguments = heritage.TypeArguments
-                        .Select(argument => _resolver.ResolveType(argument, environment))
-                        .ToArray();
+                    var baseArguments = _resolver.ResolveClassHeritageTypeArguments(
+                        heritage,
+                        environment);
                     if (baseValue.DeclarationTypeSymbol is ClassSymbol baseClass)
                     {
                         var baseEnvironment = _resolver.CreateEnvironment(baseClass.Declaration.TypeParameters, baseArguments);
@@ -2509,9 +2509,9 @@ public sealed partial class Checker
 
             foreach (var heritage in clause.Types)
             {
-                var baseArguments = heritage.TypeArguments
-                    .Select(argument => _resolver.ResolveType(argument, environment))
-                    .ToArray();
+                var baseArguments = _resolver.ResolveClassHeritageTypeArguments(
+                    heritage,
+                    environment);
                 if (heritage.Expression is IdentifierExpressionSyntax baseName &&
                     TryLookupValueIncludingGlobals(baseName.Value, out var baseValue))
                 {

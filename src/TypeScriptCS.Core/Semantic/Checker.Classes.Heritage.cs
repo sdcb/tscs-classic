@@ -36,6 +36,7 @@ public sealed partial class Checker
         public ClassSymbol? TargetClassSymbol { get; set; }
         public IdentifierExpressionSyntax? MissingRoot { get; set; }
         public IdentifierNameSyntax? MissingMember { get; set; }
+        public bool HasValue { get; set; }
         public List<ClassHeritageClassReference> ClassReferences { get; } = [];
     }
 
@@ -49,7 +50,8 @@ public sealed partial class Checker
         NamespaceScope? NamespaceScope,
         ModuleBinder? NamespaceBinder,
         bool IsAlias,
-        ClassSymbol? TargetClassSymbol = null);
+        ClassSymbol? TargetClassSymbol = null,
+        bool HasValue = false);
 
     private readonly record struct HeritageMemberResolution(
         bool Found,
@@ -58,7 +60,8 @@ public sealed partial class Checker
         ModuleBinder? NamespaceBinder,
         bool HasNamespace,
         bool IsAlias,
-        ClassSymbol? TargetClassSymbol = null);
+        ClassSymbol? TargetClassSymbol = null,
+        bool HasValue = false);
 
     private void PrepareClassHeritageDeclarations()
     {
@@ -187,6 +190,7 @@ public sealed partial class Checker
         if (segments.Count == 0)
         {
             baseInfo.TargetClassSymbol = rootResolution.TargetClassSymbol;
+            baseInfo.HasValue = rootResolution.HasValue;
             if (rootResolution.ClassDeclaration is { } directClass)
             {
                 if (!rootResolution.IsAlias)
@@ -240,6 +244,7 @@ public sealed partial class Checker
             {
                 baseInfo.TargetClass = member.ClassDeclaration;
                 baseInfo.TargetClassSymbol = member.TargetClassSymbol;
+                baseInfo.HasValue = member.HasValue;
                 return;
             }
 
@@ -368,10 +373,11 @@ public sealed partial class Checker
                     namespaceScope,
                     namespaceBinder,
                     IsAlias: false,
-                    classSymbol);
+                    classSymbol,
+                    HasValue: true);
             }
 
-            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false, HasValue: true);
         }
 
         if (_resolver.FindNamespaceScope([name]) is { } topLevelScope)
@@ -398,7 +404,12 @@ public sealed partial class Checker
             return new HeritageRootResolution(true, null, globalScope, null, IsAlias: false);
         }
 
-        if (TryLookupTypeIncludingGlobals(name, out _) || TryLookupValueIncludingGlobals(name, out _))
+        if (TryLookupValueIncludingGlobals(name, out _))
+        {
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false, HasValue: true);
+        }
+
+        if (TryLookupTypeIncludingGlobals(name, out _))
         {
             return new HeritageRootResolution(true, null, null, null, IsAlias: false);
         }
@@ -460,10 +471,11 @@ public sealed partial class Checker
                     namespaceScope,
                     namespaceBinder,
                     IsAlias: false,
-                    classSymbol);
+                    classSymbol,
+                    HasValue: true);
             }
 
-            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false, HasValue: true);
         }
 
         if (hasNested)
@@ -579,7 +591,8 @@ public sealed partial class Checker
             namespaceBinder,
             hasNamespace || namespaceBinder is not null,
             isAlias,
-            targetClassSymbol);
+            targetClassSymbol,
+            HasValue: hasValue);
     }
 
     private HeritageMemberResolution ResolveExportedBinderMember(ModuleBinder binder, string name)
@@ -617,7 +630,8 @@ public sealed partial class Checker
             namespaceBinder,
             namespaceBinder is not null,
             IsAlias: false,
-            classSymbol);
+            classSymbol,
+            HasValue: binding.ValueSymbol is not null);
     }
 
     private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope)
@@ -662,7 +676,8 @@ public sealed partial class Checker
                         member.NamespaceScope,
                         member.NamespaceBinder,
                         IsAlias: true,
-                        member.TargetClassSymbol);
+                        member.TargetClassSymbol,
+                        member.HasValue);
                 }
             }
         }
@@ -692,7 +707,8 @@ public sealed partial class Checker
                     namespaceScope,
                     namespaceBinder,
                     IsAlias: true,
-                    classSymbol);
+                    classSymbol,
+                    HasValue: true);
             }
         }
 
@@ -909,7 +925,87 @@ public sealed partial class Checker
         foreach (var baseInfo in info.Bases)
         {
             CheckClassHeritageTypeArgumentDiagnostics(baseInfo);
+            CheckClassHeritageTypeArgumentConstraints(declaration, info, baseInfo);
         }
+    }
+
+    private void CheckClassHeritageTypeArgumentConstraints(
+        ClassDeclarationSyntax declaration,
+        ClassHeritageDeclarationInfo info,
+        ClassHeritageBaseInfo baseInfo)
+    {
+        if (baseInfo.MissingRoot is not null ||
+            baseInfo.MissingMember is not null ||
+            !baseInfo.HasValue ||
+            baseInfo.TargetClassSymbol is not { } baseClass ||
+            baseInfo.Heritage.TypeArguments.Count == 0)
+        {
+            return;
+        }
+
+        var derivedObject = GetClassInstanceObject(
+            declaration,
+            classSymbol: null,
+            info.NamespacePath,
+            info.NamespaceBlock);
+        if (derivedObject is null ||
+            derivedObject.HasConstructableClassBaseForRelation() != true ||
+            derivedObject.GetBaseTypesForRelation() is not { Count: > 0 } baseTypes)
+        {
+            return;
+        }
+
+        ObjectType? resolvedBase = null;
+        foreach (var rawBase in baseTypes)
+        {
+            if (TypeRelations.Materialize(rawBase) is ObjectType candidate &&
+                ReferenceEquals(candidate.GenericSymbol, baseClass))
+            {
+                resolvedBase = candidate;
+                break;
+            }
+        }
+
+        if (resolvedBase is null)
+        {
+            return;
+        }
+
+        var environment = _resolver.CreateTypeArgumentMap(
+            declaration.TypeParameters,
+            CurrentTypeEnvironment);
+        _resolver.CheckClassHeritageTypeArgumentConstraints(
+            baseClass,
+            baseInfo.Heritage,
+            resolvedBase,
+            environment);
+    }
+
+    private ObjectType? GetClassInstanceObject(
+        ClassDeclarationSyntax declaration,
+        ClassSymbol? classSymbol,
+        IReadOnlyList<string>? namespacePath = null,
+        ModuleBlockSyntax? namespaceBlock = null)
+    {
+        TsType? rawInstanceType = classSymbol?.Type;
+        if (rawInstanceType is null && declaration.Name is { } name)
+        {
+            var path = namespacePath ??
+                (_classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+                    ? recordedPath
+                    : []);
+            var block = namespaceBlock ?? _classDeclarationNamespaceBlocks.GetValueOrDefault(declaration);
+            var blockScope = block is null ? null : _resolver.FindNamespaceBlockScope(block);
+            rawInstanceType = ResolveClassSymbol(path, declaration, blockScope)?.Type;
+            if (rawInstanceType is null && _types.TryGetValue(name.Value, out var typeSymbol))
+            {
+                rawInstanceType = typeSymbol.Type;
+            }
+        }
+
+        return rawInstanceType is null
+            ? null
+            : TypeRelations.Materialize(rawInstanceType) as ObjectType;
     }
 
     private void ReportUnresolvedFirstClassHeritageName(ClassHeritageDeclarationInfo info)
@@ -1029,6 +1125,154 @@ public sealed partial class Checker
         }
 
         return requiredCount;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkClassLikeDeclaration and issueMemberSpecificError.
+    // The class instance side is related to its direct base after both member tables are
+    // available; incompatible declared members use TS2416 while remaining failures use TS2415.
+    private bool CheckClassExtendsBaseAssignability(
+        ClassDeclarationSyntax declaration,
+        ClassSymbol? classSymbol)
+    {
+        if (declaration.Name is not { } derivedName ||
+            _cyclicClassHeritageDeclarations?.Contains(declaration) == true)
+        {
+            return false;
+        }
+
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is null ||
+            !_classHeritageDeclarations.TryGetValue(declaration, out var info) ||
+            info.Bases.Count == 0)
+        {
+            return false;
+        }
+
+        var baseInfo = info.Bases[0];
+        if (baseInfo.MissingRoot is not null ||
+            baseInfo.MissingMember is not null ||
+            !baseInfo.HasValue ||
+            !TryExtractHeritageEntityName(baseInfo.Heritage.Expression, out _, out _))
+        {
+            return false;
+        }
+
+        var derivedObject = GetClassInstanceObject(
+            declaration,
+            classSymbol,
+            info.NamespacePath,
+            info.NamespaceBlock);
+        if (derivedObject is null ||
+            derivedObject.HasConstructableClassBaseForRelation() != true ||
+            derivedObject.GetBaseTypesForRelation() is not { Count: > 0 } baseTypes)
+        {
+            return false;
+        }
+
+        var resolvedBase = TypeRelations.Materialize(baseTypes[0]);
+        if (resolvedBase is not (ObjectType or IntersectionType) ||
+            HasProvisionalHeritageRelationMembers(derivedObject) ||
+            HasProvisionalHeritageRelationMembers(resolvedBase))
+        {
+            return false;
+        }
+
+        if (TypeRelations.TryCheckAssignable(derivedObject, resolvedBase, out var failure))
+        {
+            return false;
+        }
+
+        var derivedDisplay = FormatClassDisplayName(declaration);
+        var baseDisplay = resolvedBase.DisplayName;
+        var issuedMemberError = false;
+        if (resolvedBase is ObjectType baseObject)
+        {
+            var checkedNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var member in declaration.Members)
+            {
+                if (IsStaticClassElement(member) ||
+                    GetNamedClassMemberName(member) is not { } memberName ||
+                    memberName.StartsWith('#') ||
+                    !checkedNames.Add(memberName) ||
+                    GetClassElementNameSpan(member) is not { } memberNameSpan)
+                {
+                    continue;
+                }
+
+                var derivedProperty = FindProperty(derivedObject, memberName);
+                var baseProperty = FindProperty(baseObject, memberName);
+                if (derivedProperty is null || baseProperty is null)
+                {
+                    continue;
+                }
+
+                var derivedPropertyType = TypeRelations.GetBoundMemberTypeForRelation(
+                    derivedObject,
+                    derivedProperty);
+                var basePropertyType = TypeRelations.GetBoundMemberTypeForRelation(
+                    baseObject,
+                    baseProperty);
+                if (TypeRelations.TryCheckAssignable(derivedPropertyType, basePropertyType, out var memberFailure))
+                {
+                    continue;
+                }
+
+                var memberMessage = DiagnosticMessages.Format(2416, memberName, derivedDisplay, baseDisplay);
+                if (!string.IsNullOrEmpty(memberFailure.Message))
+                {
+                    memberMessage += "\n  " + memberFailure.Message;
+                }
+
+                if (memberFailure.Chain.Count > 0)
+                {
+                    memberMessage += "\n" + string.Join(
+                        "\n",
+                        memberFailure.Chain.Select(static line => "  " + line));
+                }
+
+                Report(memberNameSpan, 2416, memberMessage);
+                issuedMemberError = true;
+            }
+        }
+
+        if (issuedMemberError)
+        {
+            return true;
+        }
+
+        var diagnosticSpan = derivedName.Span;
+        if (_diagnostics.Diagnostics.Any(diagnostic =>
+                diagnostic.Code == 2415 && diagnostic.Span == diagnosticSpan))
+        {
+            return true;
+        }
+
+        var message = DiagnosticMessages.Format(2415, derivedDisplay, baseDisplay);
+        if (failure.Chain.Count > 0)
+        {
+            message += "\n" + string.Join("\n", failure.Chain);
+        }
+
+        Report(diagnosticSpan, 2415, message);
+        return true;
+    }
+
+    private static bool HasProvisionalHeritageRelationMembers(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            ObjectType obj => ReferenceEquals(obj.Properties, ProvisionalTypeList<TsProperty>.Instance) ||
+                              ReferenceEquals(obj.IndexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasProvisionalHeritageRelationMembers(member, depth + 1)),
+            _ => false,
+        };
     }
 }
 

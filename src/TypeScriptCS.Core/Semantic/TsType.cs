@@ -1411,6 +1411,12 @@ public sealed class ObjectType : TsType
     private readonly Func<IReadOnlyList<IndexSignatureType>>? _indexSignatureResolver;
     private readonly Func<IReadOnlyList<FunctionType>>? _callSignatureResolver;
     private readonly Func<IReadOnlyList<ConstructorType>>? _constructSignatureResolver;
+    private readonly Func<IReadOnlyList<TsType>>? _baseTypeResolver;
+    private readonly Func<bool?>? _hasDeclaredMembersResolver;
+    private readonly Func<bool?>? _classBaseConstructableResolver;
+    private IReadOnlyList<TsType>? _baseTypes;
+    private bool? _hasDeclaredMembers;
+    private bool? _classBaseConstructable;
 
     internal sbyte RelationThisBindState { get; set; }
 
@@ -1484,7 +1490,10 @@ public sealed class ObjectType : TsType
         Func<IReadOnlyList<IndexSignatureType>>? indexSignatureResolver = null,
         Func<IReadOnlyList<FunctionType>>? callSignatureResolver = null,
         Func<IReadOnlyList<ConstructorType>>? constructSignatureResolver = null,
-        Func<string, TsProperty?>? propertyLookup = null)
+        Func<string, TsProperty?>? propertyLookup = null,
+        Func<IReadOnlyList<TsType>>? baseTypeResolver = null,
+        Func<bool?>? hasDeclaredMembersResolver = null,
+        Func<bool?>? classBaseConstructableResolver = null)
     {
         Name = name;
         _propertyResolver = propertyResolver;
@@ -1501,6 +1510,9 @@ public sealed class ObjectType : TsType
         _indexSignatureResolver = indexSignatureResolver;
         _callSignatureResolver = callSignatureResolver;
         _constructSignatureResolver = constructSignatureResolver;
+        _baseTypeResolver = baseTypeResolver;
+        _hasDeclaredMembersResolver = hasDeclaredMembersResolver;
+        _classBaseConstructableResolver = classBaseConstructableResolver;
     }
 
     public string? Name { get; }
@@ -1527,6 +1539,69 @@ public sealed class ObjectType : TsType
     }
 
     internal IReadOnlyList<TsType>? GenericArguments { get; set; }
+
+    internal IReadOnlyList<TsType>? GetBaseTypesForRelation()
+    {
+        if (_baseTypes is not null)
+        {
+            return _baseTypes;
+        }
+
+        if (_baseTypeResolver is null)
+        {
+            return _baseTypes = [];
+        }
+
+        var resolved = _baseTypeResolver();
+        if (ReferenceEquals(resolved, ProvisionalTypeList<TsType>.Instance))
+        {
+            return null;
+        }
+
+        return _baseTypes = resolved;
+    }
+
+    internal bool? HasDeclaredMembersForRelation()
+    {
+        if (_hasDeclaredMembers is { } known)
+        {
+            return known;
+        }
+
+        if (_hasDeclaredMembersResolver is null)
+        {
+            return _hasDeclaredMembers = false;
+        }
+
+        var resolved = _hasDeclaredMembersResolver();
+        if (resolved is not null)
+        {
+            _hasDeclaredMembers = resolved;
+        }
+
+        return resolved;
+    }
+
+    internal bool? HasConstructableClassBaseForRelation()
+    {
+        if (_classBaseConstructable is { } known)
+        {
+            return known;
+        }
+
+        if (_classBaseConstructableResolver is null)
+        {
+            return _classBaseConstructable = false;
+        }
+
+        var resolved = _classBaseConstructableResolver();
+        if (resolved is not null)
+        {
+            _classBaseConstructable = resolved;
+        }
+
+        return resolved;
+    }
 
     public TsType? IndexValueType { get; internal set; }
 
@@ -3183,6 +3258,12 @@ public static class TypeRelations
 
     public static bool TryCheckAssignable(TsType source, TsType target, out RelationFailure failure) =>
         CheckAssignable(source, target, out failure!);
+
+    internal static TsType GetBoundMemberTypeForRelation(ObjectType owner, TsProperty property) =>
+        GetRelationPropertyType(owner, property, CanBindReceiverThis(owner));
+
+    internal static bool HasNonAugmentingSingleBase(ObjectType objectType) =>
+        GetSingleBaseForNonAugmentingSubtype(objectType) is not null;
 
     /// <summary>
     /// Conservative callable subset check for union subtype reduction. The pinned checker uses
@@ -8927,11 +9008,11 @@ public static class TypeRelations
     private static ObjectType GetRelationErrorType(ObjectType objectType)
     {
         var current = objectType;
-        HashSet<ClassSymbol>? active = null;
-        while (GetSingleBaseForNonAugmentingSubtype(current) is { } baseType)
+        HashSet<ObjectType>? active = null;
+        while (GetSingleBaseForNonAugmentingSubtype(current) is ObjectType baseType)
         {
-            active ??= new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance);
-            if (!active.Add((ClassSymbol)current.GenericSymbol!))
+            active ??= new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+            if (!active.Add(current))
             {
                 break;
             }
@@ -8942,38 +9023,143 @@ public static class TypeRelations
         return current;
     }
 
-    private static ObjectType? GetSingleBaseForNonAugmentingSubtype(ObjectType objectType)
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getSingleBaseForNonAugmentingSubtype. The base list and declared
+    // member table come from the merged class/interface symbol view; class bases must be simple
+    // entity-name expressions and thisless interfaces are not TypeReferences.
+    private static TsType? GetSingleBaseForNonAugmentingSubtype(ObjectType objectType)
     {
-        if (objectType.GenericSymbol is not ClassSymbol classSymbol ||
-            HasOwnInstanceMembers(classSymbol.Declaration))
+        if (objectType.GenericSymbol is not ClassSymbol &&
+            objectType.GenericSymbol is not InterfaceSymbol)
         {
             return null;
         }
 
-        return GetSingleDeclaredBaseClassName(classSymbol.Declaration) is { } baseName &&
-            ResolveClassSymbolByName(classSymbol, baseName) is { } baseClass &&
-            baseClass.Type is ObjectType baseObjectType
-                ? baseObjectType
-                : null;
+        if (objectType.GenericSymbol is ClassSymbol classSymbol &&
+            !HasSimpleClassBaseExpressions(classSymbol.Declaration))
+        {
+            return null;
+        }
+
+        var baseTypes = objectType.GetBaseTypesForRelation();
+        if (baseTypes is null)
+        {
+            return null;
+        }
+
+        if (objectType.GenericSymbol is InterfaceSymbol interfaceSymbol &&
+            !IsGoReferenceInterface(
+                interfaceSymbol,
+                baseTypes,
+                new HashSet<InterfaceSymbol>(ReferenceEqualityComparer.Instance)))
+        {
+            return null;
+        }
+
+        if (baseTypes.Count != 1 ||
+            objectType.HasDeclaredMembersForRelation() is not false)
+        {
+            return null;
+        }
+
+        var baseType = Materialize(baseTypes[0]);
+        return baseType is ErrorType ? null : baseType;
     }
 
-    private static bool HasOwnInstanceMembers(ClassDeclarationSyntax declaration)
+    private static bool HasSimpleClassBaseExpressions(ClassDeclarationSyntax declaration)
     {
-        foreach (var member in declaration.Members)
+        foreach (var clause in declaration.HeritageClauses)
         {
-            switch (member)
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
             {
-                case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
-                case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
-                case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
-                case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
-                    return true;
-                case ConstructorDeclarationSyntax:
-                    return true;
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                if (heritage.Expression is not IdentifierExpressionSyntax and not PropertyAccessExpressionSyntax { IsOptional: false })
+                {
+                    return false;
+                }
             }
         }
 
-        return false;
+        return true;
+    }
+
+    private static bool IsGoReferenceInterface(
+        InterfaceSymbol symbol,
+        IReadOnlyList<TsType> directBases,
+        HashSet<InterfaceSymbol> active)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getDeclaredTypeOfClassOrInterface and isThislessInterface. An interface is a
+        // TypeReference only when it has type parameters, a `this` reference, or a base that is
+        // not itself a thisless interface; otherwise getSingleBaseForNonAugmentingSubtype returns nil.
+        if (symbol.EffectiveTypeParameters.Count > 0)
+        {
+            return true;
+        }
+
+        foreach (var (declaration, _) in symbol.AllDeclarations)
+        {
+            if (ContainsThisKeyword(declaration))
+            {
+                return true;
+            }
+        }
+
+        if (!active.Add(symbol))
+        {
+            return true;
+        }
+
+        try
+        {
+            foreach (var rawBase in directBases)
+            {
+                if (Materialize(rawBase) is not ObjectType
+                    {
+                        GenericSymbol: InterfaceSymbol baseSymbol,
+                    } baseObject)
+                {
+                    return true;
+                }
+
+                var baseBases = baseObject.GetBaseTypesForRelation();
+                if (baseBases is null || IsGoReferenceInterface(baseSymbol, baseBases, active))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
+    }
+
+    private static bool ContainsThisKeyword(InterfaceDeclarationSyntax declaration)
+    {
+        var scanner = new Scanner(declaration.Source, new DiagnosticBag(), declaration.Span.Start);
+        while (true)
+        {
+            scanner.NextToken();
+            var token = scanner.Token;
+            if (token.Kind == SyntaxKind.ThisKeyword &&
+                token.Start >= declaration.Span.Start &&
+                token.End <= declaration.Span.End)
+            {
+                return true;
+            }
+
+            if (token.Kind == SyntaxKind.EndOfFileToken || token.End > declaration.Span.End)
+            {
+                return false;
+            }
+        }
     }
 
     private static bool TryCheckWeakTypeFailure(

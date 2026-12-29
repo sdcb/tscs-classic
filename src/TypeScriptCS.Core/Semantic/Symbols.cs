@@ -579,7 +579,19 @@ public sealed class InterfaceSymbol : TypeSymbol
             isArrayDerived: arrayElementType is not null,
             indexSignatureResolver: () => GetMembers().IndexSignatures,
             callSignatureResolver: () => GetMembers().CallSignatures,
-            constructSignatureResolver: () => GetMembers().ConstructSignatures);
+            constructSignatureResolver: () => GetMembers().ConstructSignatures,
+            baseTypeResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional
+                    ? ProvisionalTypeList<TsType>.Instance
+                    : members.ResolvedBaseTypes ?? [];
+            },
+            hasDeclaredMembersResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional ? null : members.HasDeclaredMembers;
+            });
     }
 
     internal static ResolvedObjectMembers MergeObjectMembers(
@@ -671,12 +683,100 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
         }
 
+        var primaryOwnIndexSignatures = primary.OwnIndexSignatures ?? primary.IndexSignatures;
+        var additionalOwnIndexSignatures = additional.OwnIndexSignatures ?? additional.IndexSignatures;
+        var mergedIndexSignatures = new List<IndexSignatureType>(
+            primary.IndexSignatures.Count + additional.IndexSignatures.Count);
+        void AppendDistinctIndexSignatures(IReadOnlyList<IndexSignatureType> signatures)
+        {
+            for (var i = 0; i < signatures.Count; i++)
+            {
+                var signature = signatures[i];
+                var hasIdenticalKey = false;
+                for (var existingIndex = 0; existingIndex < mergedIndexSignatures.Count; existingIndex++)
+                {
+                    if (TypeRelations.AreIdentical(mergedIndexSignatures[existingIndex].KeyType, signature.KeyType))
+                    {
+                        hasIdenticalKey = true;
+                        break;
+                    }
+                }
+
+                if (!hasIdenticalKey)
+                {
+                    mergedIndexSignatures.Add(signature);
+                }
+            }
+        }
+
+        static bool IsOwnIndexSignature(
+            IReadOnlyList<IndexSignatureType> ownSignatures,
+            IndexSignatureType signature)
+        {
+            for (var i = 0; i < ownSignatures.Count; i++)
+            {
+                if (ReferenceEquals(ownSignatures[i], signature))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getIndexInfosOfIndexSymbol / resolveObjectTypeMembers keep declared index infos before
+        // inherited ones and skip an inherited key that is already present.
+        AppendDistinctIndexSignatures(primaryOwnIndexSignatures);
+        AppendDistinctIndexSignatures(additionalOwnIndexSignatures);
+        var primaryInherited = new List<IndexSignatureType>();
+        if (primary.OwnIndexSignatures is not null)
+        {
+            for (var i = 0; i < primary.IndexSignatures.Count; i++)
+            {
+                if (!IsOwnIndexSignature(primaryOwnIndexSignatures, primary.IndexSignatures[i]))
+                {
+                    primaryInherited.Add(primary.IndexSignatures[i]);
+                }
+            }
+        }
+
+        var additionalInherited = new List<IndexSignatureType>();
+        if (additional.OwnIndexSignatures is not null)
+        {
+            for (var i = 0; i < additional.IndexSignatures.Count; i++)
+            {
+                if (!IsOwnIndexSignature(additionalOwnIndexSignatures, additional.IndexSignatures[i]))
+                {
+                    additionalInherited.Add(additional.IndexSignatures[i]);
+                }
+            }
+        }
+
+        if (preferIncomingInherited)
+        {
+            AppendDistinctIndexSignatures(additionalInherited);
+            AppendDistinctIndexSignatures(primaryInherited);
+        }
+        else
+        {
+            AppendDistinctIndexSignatures(primaryInherited);
+            AppendDistinctIndexSignatures(additionalInherited);
+        }
+
         return new ResolvedObjectMembers(
             properties,
-            [.. primary.IndexSignatures, .. additional.IndexSignatures],
+            mergedIndexSignatures,
             [.. primary.CallSignatures, .. additional.CallSignatures],
             [.. primary.ConstructSignatures, .. additional.ConstructSignatures],
-            OwnPropertyNames: ownPropertyNames);
+            OwnPropertyNames: ownPropertyNames,
+            OwnIndexSignatures: [.. primaryOwnIndexSignatures, .. additionalOwnIndexSignatures],
+            HasDeclaredMembers: primary.HasDeclaredMembers || additional.HasDeclaredMembers,
+            ResolvedBaseTypes: primary.ResolvedBaseTypes is null
+                ? additional.ResolvedBaseTypes
+                : additional.ResolvedBaseTypes is null
+                    ? primary.ResolvedBaseTypes
+                    : [.. primary.ResolvedBaseTypes, .. additional.ResolvedBaseTypes]);
     }
 }
 
@@ -1320,6 +1420,9 @@ public sealed class ClassSymbol : TypeSymbol
                 return members;
             }
 
+            var classBaseTypes = members.ResolvedBaseTypes;
+            var classBaseConstructable = members.HasConstructableClassBase;
+            List<TsType>? mergedBaseTypes = null;
             if (_mergedInterfaces is not null)
             {
                 ResolvedObjectMembers? precedingMembers = null;
@@ -1335,6 +1438,11 @@ public sealed class ClassSymbol : TypeSymbol
                     if (additional.IsProvisional)
                     {
                         return additional;
+                    }
+
+                    if (additional.ResolvedBaseTypes is { Count: > 0 } additionalBaseTypes)
+                    {
+                        (mergedBaseTypes ??= []).AddRange(additionalBaseTypes);
                     }
 
                     precedingMembers = precedingMembers is null
@@ -1368,8 +1476,35 @@ public sealed class ClassSymbol : TypeSymbol
                         return additional;
                     }
 
+                    if (additional.ResolvedBaseTypes is { Count: > 0 } additionalBaseTypes)
+                    {
+                        (mergedBaseTypes ??= []).AddRange(additionalBaseTypes);
+                    }
+
                     members = InterfaceSymbol.MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
                 }
+
+                members = members with { HasConstructableClassBase = classBaseConstructable };
+            }
+
+            if (classBaseTypes is not null || mergedBaseTypes is not null)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go getBaseTypes.
+                // A merged class/interface symbol resolves class bases first, followed by every
+                // base contributed by its merged interface declarations in declaration order.
+                var combinedBaseTypes = new List<TsType>(
+                    (classBaseTypes?.Count ?? 0) + (mergedBaseTypes?.Count ?? 0));
+                if (classBaseTypes is not null)
+                {
+                    combinedBaseTypes.AddRange(classBaseTypes);
+                }
+
+                if (mergedBaseTypes is not null)
+                {
+                    combinedBaseTypes.AddRange(mergedBaseTypes);
+                }
+
+                members = members with { ResolvedBaseTypes = combinedBaseTypes };
             }
 
             return resolved = members;
@@ -1383,7 +1518,24 @@ public sealed class ClassSymbol : TypeSymbol
             isArrayDerived: arrayElementType is not null,
             callSignatureResolver: () => GetMembers().CallSignatures,
             constructSignatureResolver: () => GetMembers().ConstructSignatures,
-            indexSignatureResolver: () => GetMembers().IndexSignatures);
+            indexSignatureResolver: () => GetMembers().IndexSignatures,
+            baseTypeResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional
+                    ? ProvisionalTypeList<TsType>.Instance
+                    : members.ResolvedBaseTypes ?? [];
+            },
+            hasDeclaredMembersResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional ? null : members.HasDeclaredMembers;
+            },
+            classBaseConstructableResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional ? null : members.HasConstructableClassBase;
+            });
         objectType.GenericSymbol = this;
         return objectType;
     }

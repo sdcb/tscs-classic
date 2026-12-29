@@ -1228,7 +1228,9 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckClassExtendsPrivateMemberCompatibility(ClassDeclarationSyntax declaration)
+    private void CheckClassExtendsPrivateMemberCompatibility(
+        ClassDeclarationSyntax declaration,
+        bool suppressInstanceDiagnostic = false)
     {
         if (declaration.Name is not { } derivedName)
         {
@@ -1249,7 +1251,8 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (FindConflictingPrivateMemberName(declaration, baseDeclaration, isStatic: false) is { } instanceMember)
+            if (!suppressInstanceDiagnostic &&
+                FindConflictingPrivateMemberName(declaration, baseDeclaration, isStatic: false) is { } instanceMember)
             {
                 Report(
                     derivedName.Span,

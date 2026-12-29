@@ -98,8 +98,13 @@ public sealed class LitClassLiteralOverrideRegressionTests
             const mutable: Base = new Mutable();
             """;
 
+        // Fixed Go oracle (microsoft/typescript-go@89d5d5b2, tsgo 7.1.0-dev,
+        // SHA-256 28FF1FEF...36E5): the two incompatible override fields report
+        // TS2416 at (7,21) and (10,12), while the Base assignments retain TS2322
+        // at (12,7) and (13,7). The pre-integration assertion recorded only the
+        // latter two because the heritage check missed the member diagnostics.
         Assert.Equal(
-            [(12, 2322), (13, 2322)],
+            [(7, 2416), (10, 2416), (12, 2322), (13, 2322)],
             TestCompiler.CompileDiagnosticsWithPositions(source, target: "es2022", sortByFile: false)
                 .Select(static diagnostic => (diagnostic.Line, diagnostic.Code)));
     }
