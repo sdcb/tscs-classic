@@ -7000,7 +7000,8 @@ public sealed class TypeResolver
                         baseProperty.DeclarationName,
                         baseProperty.NameSpan,
                         baseProperty.TypeSpan,
-                        declaration: baseProperty.Declaration);
+                        declaration: baseProperty.Declaration,
+                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration);
                 }
 
                 if (baseType.IndexSignatures.Count > 0)
@@ -7249,7 +7250,8 @@ public sealed class TypeResolver
                         property.DeclarationName,
                         property.NameSpan,
                         property.TypeSpan,
-                        declaration: property.Declaration);
+                        declaration: property.Declaration,
+                        firstDeclaration: property.FirstDeclaration ?? property.Declaration);
                 }
             }
 
@@ -7644,7 +7646,9 @@ public sealed class TypeResolver
                                 existing.DeclarationName,
                                 existing.NameSpan,
                                 existing.TypeSpan,
-                                declaration: existing.Declaration);
+                                declaration: existing.Declaration,
+                                firstDeclaration: existing.FirstDeclaration ?? existing.Declaration ??
+                                    baseProperty.FirstDeclaration ?? baseProperty.Declaration);
                             continue;
                         }
                     }
@@ -7659,7 +7663,8 @@ public sealed class TypeResolver
                         baseProperty.DeclarationName,
                         baseProperty.NameSpan,
                         baseProperty.TypeSpan,
-                        declaration: baseProperty.Declaration);
+                        declaration: baseProperty.Declaration,
+                        firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration);
                 }
 
                 if (baseType.IndexSignatures.Count > 0)
@@ -9095,7 +9100,8 @@ public sealed class TypeResolver
             IsSimpleSpreadableProperty,
             static _ => true,
             active: active,
-            depth: depth);
+            depth: depth,
+            programContext: _programContext);
 
     // Mirrors Checker.Helpers IsSpreadableProperty (pinned typescript-go isSpreadableProperty).
     // Private and protected members, private identifiers, and class prototype

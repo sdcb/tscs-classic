@@ -25,7 +25,8 @@ internal static class SpreadPropertyCollector
         Func<TsProperty, TsProperty>? finalizeProperty = null,
         HashSet<TsType>? active = null,
         int depth = 0,
-        bool skipUnsupportedIntersectionMembers = false)
+        bool skipUnsupportedIntersectionMembers = false,
+        SemanticProgramContext? programContext = null)
     {
         if (depth > MaxDepth)
         {
@@ -61,7 +62,8 @@ internal static class SpreadPropertyCollector
                         finalizeProperty,
                         active,
                         depth,
-                        skipUnsupportedIntersectionMembers);
+                        skipUnsupportedIntersectionMembers,
+                        programContext);
                 default:
                     return false;
             }
@@ -81,7 +83,8 @@ internal static class SpreadPropertyCollector
         Func<TsProperty, TsProperty>? finalizeProperty,
         HashSet<TsType> active,
         int depth,
-        bool skipUnsupportedIntersectionMembers)
+        bool skipUnsupportedIntersectionMembers,
+        SemanticProgramContext? programContext)
     {
         var flattenedObjects = new List<ObjectType>();
         if (!TryFlattenIntersectionMembers(
@@ -167,7 +170,7 @@ internal static class SpreadPropertyCollector
                 IsMergedPropertySetterOnly(resolved, contributors)));
         }
 
-        collected.Sort(CompareIntersectionProperties);
+        collected.Sort((left, right) => CompareIntersectionProperties(left, right, programContext));
         foreach (var entry in collected)
         {
             var property = entry.IsSetterOnly
@@ -282,7 +285,8 @@ internal static class SpreadPropertyCollector
 
     private static int CompareIntersectionProperties(
         CollectedIntersectionProperty left,
-        CollectedIntersectionProperty right)
+        CollectedIntersectionProperty right,
+        SemanticProgramContext? programContext)
     {
         // Provenance: pinned typescript-go internal/checker/utilities.go compareSymbolsWorker /
         // checker.go getNamedMembers. Anonymous spread types order members by
@@ -303,7 +307,9 @@ internal static class SpreadPropertyCollector
                 return -1;
             }
 
-            var fileComparison = string.CompareOrdinal(
+            var fileComparison = programContext?.CompareProgramFileOrder(
+                leftDeclaration.Source,
+                rightDeclaration.Source) ?? string.CompareOrdinal(
                 leftDeclaration.Source.FilePath,
                 rightDeclaration.Source.FilePath);
             if (fileComparison != 0)

@@ -7666,7 +7666,8 @@ public sealed partial class Checker
                 target,
                 _unionOrIntersectionPropertyResolver,
                 IsSpreadableProperty,
-                static obj => obj.MappedIntersectionSource is null && obj.SourceMappedType is null);
+                static obj => obj.MappedIntersectionSource is null && obj.SourceMappedType is null,
+                programContext: _programContext);
     }
 
     private TsType CheckObjectSpreadExpression(ExpressionSyntax expression)
@@ -8333,7 +8334,8 @@ public sealed partial class Checker
             IsSpreadableProperty,
             static _ => true,
             NormalizeDistributedSpreadProperty,
-            skipUnsupportedIntersectionMembers: true);
+            skipUnsupportedIntersectionMembers: true,
+            programContext: _programContext);
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // isSpreadableProperty. Class methods/accessors live on the prototype and are not own

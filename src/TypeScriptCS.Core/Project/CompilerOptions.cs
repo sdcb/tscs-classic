@@ -355,6 +355,12 @@ public sealed class CompilerProject
 
     public required IReadOnlyList<string> SourceFiles { get; init; }
 
+    // Pinned typescript-go orders root tasks by tsconfig literal entries, then wildcard
+    // matches, then type-directive files (tsconfigparsing.go getFileNamesFromConfigSpecs
+    // and compiler/filesparser.go processAllProgramFiles). SourceFiles retains the historical
+    // sorted project-loading/emission contract; this list only drives diagnostic ordering.
+    internal IReadOnlyList<string>? DiagnosticRootFiles { get; init; }
+
     public IReadOnlyDictionary<string, string> FileInclusionReasons { get; init; } =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 

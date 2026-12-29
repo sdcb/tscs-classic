@@ -72,6 +72,7 @@ internal sealed class SourceModule(
     private Dictionary<SyntaxNode, ModuleEdge>? _edges;
     private List<ModuleImport>? _imports;
     private List<ModuleImportTypeReference>? _importTypeReferences;
+    private List<string>? _diagnosticDependencies;
 
     public string FilePath { get; } = filePath;
 
@@ -147,6 +148,19 @@ internal sealed class SourceModule(
 
     public IReadOnlyList<ModuleImportTypeReference> ImportTypeReferences =>
         _importTypeReferences ?? (IReadOnlyList<ModuleImportTypeReference>)Array.Empty<ModuleImportTypeReference>();
+
+    // Provenance: pinned typescript-go internal/compiler/filesparser.go collectFiles
+    // traverses each file's resolved reference and module dependencies before appending the
+    // containing file. Preserve the resolved dependency order for diagnostic file indexing.
+    internal IReadOnlyList<string>? DiagnosticDependencies => _diagnosticDependencies;
+
+    internal void AddDiagnosticDependency(string? filePath)
+    {
+        if (!string.IsNullOrEmpty(filePath))
+        {
+            (_diagnosticDependencies ??= new List<string>(4)).Add(filePath);
+        }
+    }
 
     internal void AddImportTypeReference(ModuleImportTypeReference reference)
     {

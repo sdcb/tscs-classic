@@ -1,6 +1,7 @@
 using System.Text.Json;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Tests;
 
@@ -708,6 +709,476 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
             diagnostic => Assert.Equal(
                 "Property 'z' is missing in type '{ p: number; q: string; m: boolean; }' but required in type '{ z: 0; }'.",
                 diagnostic.Message));
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersInheritedSetterFirstPropertiesByFirstDeclaration()
+    {
+        const string source = """
+            interface Base {
+              set p(v: number);
+              q: string;
+              get p(): number;
+            }
+            interface Derived extends Base {}
+            interface Grandchild extends Derived {}
+            declare const both: Grandchild & { m: boolean };
+            const s = { ...both };
+            const bad: { z: 0 } = s;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(10, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'z' is missing in type '{ p: number; q: string; m: boolean; }' but required in type '{ z: 0; }'.",
+            diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersExplicitFilesByConfigOrderWhileKeepingProjectSourceOrder()
+    {
+        const string configWithBFirst = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["b.ts", "a.d.ts"]
+            }
+            """;
+        const string configWithAFirst = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["a.d.ts", "b.ts"]
+            }
+            """;
+        const string declaration = """
+            interface A {
+              a: string;
+            }
+            """;
+        const string consumer = """
+            interface B {
+              b: number;
+            }
+            declare const both: B & A;
+            const s = { ...both };
+            const bad: { z: 0 } = s;
+            """;
+
+        var bFirst = CompileMultiFileProject(
+            ("tsconfig.json", configWithBFirst),
+            ("a.d.ts", declaration),
+            ("b.ts", consumer));
+        Assert.Equal(
+            ["a.d.ts", "b.ts"],
+            bFirst.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            bFirst,
+            "b.ts",
+            6,
+            7,
+            "Property 'z' is missing in type '{ b: number; a: string; }' but required in type '{ z: 0; }'.");
+
+        var aFirst = CompileMultiFileProject(
+            ("tsconfig.json", configWithAFirst),
+            ("a.d.ts", declaration),
+            ("b.ts", consumer));
+        Assert.Equal(
+            ["a.d.ts", "b.ts"],
+            aFirst.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            aFirst,
+            "b.ts",
+            6,
+            7,
+            "Property 'z' is missing in type '{ a: string; b: number; }' but required in type '{ z: 0; }'.");
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersModuleDependenciesBeforeImporters()
+    {
+        const string configWithAppFirst = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "module": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["app.ts", "zeta.ts"]
+            }
+            """;
+        const string configWithZetaFirst = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "module": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["zeta.ts", "app.ts"]
+            }
+            """;
+        const string dependency = """
+            export interface Zeta {
+              zeta: string;
+            }
+            """;
+        const string consumer = """
+            import type { Zeta } from "./zeta";
+            interface App {
+              app: number;
+            }
+            declare const both: App & Zeta;
+            const s = { ...both };
+            const bad: { missing: 0 } = s;
+            """;
+
+        foreach (var config in new[] { configWithAppFirst, configWithZetaFirst })
+        {
+            var result = CompileMultiFileProject(
+                ("tsconfig.json", config),
+                ("app.ts", consumer),
+                ("zeta.ts", dependency));
+            Assert.Equal(
+                ["app.ts", "zeta.ts"],
+                result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+            AssertSingleTs2741(
+                result,
+                "app.ts",
+                7,
+                7,
+                "Property 'missing' is missing in type '{ zeta: string; app: number; }' but required in type '{ missing: 0; }'.");
+        }
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersTransitiveDependenciesBeforeImporters()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "module": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["a-entry.ts", "m-middle.ts", "z-leaf.ts"]
+            }
+            """;
+
+        var result = CompileMultiFileProject(
+            ("tsconfig.json", config),
+            ("a-entry.ts", """
+                import type { Middle } from "./m-middle";
+                interface Entry {
+                  entry: boolean;
+                }
+                declare const both: Entry & Middle;
+                const s = { ...both };
+                const bad: { missing: 0 } = s;
+                """),
+            ("m-middle.ts", """
+                import type { Leaf } from "./z-leaf";
+                export interface Middle extends Leaf {
+                  middle: number;
+                }
+                """),
+            ("z-leaf.ts", """
+                export interface Leaf {
+                  leaf: string;
+                }
+                """));
+        Assert.Equal(
+            ["a-entry.ts", "m-middle.ts", "z-leaf.ts"],
+            result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            result,
+            "a-entry.ts",
+            7,
+            7,
+            "Property 'missing' is missing in type '{ leaf: string; middle: number; entry: boolean; }' but required in type '{ missing: 0; }'.");
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersReferencePathDependencyBeforeReferencingFile()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["b.ts", "a.d.ts"]
+            }
+            """;
+
+        var result = CompileMultiFileProject(
+            ("tsconfig.json", config),
+            ("a.d.ts", """
+                interface A {
+                  a: string;
+                }
+                """),
+            ("b.ts", """
+                /// <reference path="./a.d.ts" />
+                interface B {
+                  b: number;
+                }
+                declare const both: B & A;
+                const s = { ...both };
+                const bad: { missing: 0 } = s;
+                """));
+        Assert.Equal(
+            ["a.d.ts", "b.ts"],
+            result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            result,
+            "b.ts",
+            7,
+            7,
+            "Property 'missing' is missing in type '{ a: string; b: number; }' but required in type '{ missing: 0; }'.");
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersExplicitFilesBeforeGlobMatches()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["z-explicit.ts"],
+              "include": ["glob/**/*.d.ts"]
+            }
+            """;
+
+        var result = CompileMultiFileProject(
+            ("tsconfig.json", config),
+            ("glob/a.d.ts", """
+                interface A {
+                  alpha: string;
+                }
+                """),
+            ("glob/m.d.ts", """
+                interface M {
+                  mike: number;
+                }
+                """),
+            ("z-explicit.ts", """
+                interface Z {
+                  zed: string;
+                }
+                declare const both: Z & A & M;
+                const s = { ...both };
+                const bad: { missing: 0 } = s;
+                """));
+        Assert.Equal(
+            ["a.d.ts", "m.d.ts", "z-explicit.ts"],
+            result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            result,
+            "z-explicit.ts",
+            6,
+            7,
+            "Property 'missing' is missing in type '{ zed: string; alpha: string; mike: number; }' but required in type '{ missing: 0; }'.");
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersGlobMatchesInOrdinalRootOrder()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "include": ["src/**/*"]
+            }
+            """;
+
+        var result = CompileMultiFileProject(
+            ("tsconfig.json", config),
+            ("src/a-consumer.ts", """
+                interface Local {
+                  local: boolean;
+                }
+                declare const both: Local & M & Z;
+                const s = { ...both };
+                const bad: { missing: 0 } = s;
+                """),
+            ("src/m.d.ts", """
+                interface M {
+                  mike: number;
+                }
+                """),
+            ("src/z.d.ts", """
+                interface Z {
+                  zed: string;
+                }
+                """));
+        Assert.Equal(
+            ["a-consumer.ts", "m.d.ts", "z.d.ts"],
+            result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        AssertSingleTs2741(
+            result,
+            "a-consumer.ts",
+            6,
+            7,
+            "Property 'missing' is missing in type '{ local: boolean; mike: number; zed: string; }' but required in type '{ missing: 0; }'.");
+    }
+
+    [Fact]
+    public void IntersectionSpreadKeepsLegacyCrossFileTs2304WithoutExpandingDiagnostics()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "strict": true,
+                "noEmit": true,
+                "noErrorTruncation": true
+              },
+              "files": ["b.ts", "a.ts"]
+            }
+            """;
+
+        var result = CompileMultiFileProject(
+            ("tsconfig.json", config),
+            ("a.ts", """
+                interface A {
+                  a: string;
+                }
+                """),
+            ("b.ts", """
+                interface B {
+                  b: number;
+                }
+                declare const both: B & A;
+                const s = { ...both };
+                const bad: { z: 0 } = s;
+                """));
+        Assert.Equal(
+            ["a.ts", "b.ts"],
+            result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal((2304, "Cannot find name 'A'."), (diagnostic.Code, diagnostic.Message));
+        Assert.Equal("b.ts", Path.GetFileName(diagnostic.FilePath));
+        var file = result.Files.Single(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+        var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+        Assert.Equal((4, 25), (position.Line + 1, position.Character + 1));
+    }
+
+    [Fact]
+    public void ProjectSnapshotPreservesExplicitFileDiagnosticOrder()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(Path.Combine(directory, "tsconfig.json"), """
+                {
+                  "compilerOptions": {
+                    "target": "esnext",
+                    "strict": true,
+                    "noEmit": true,
+                    "noErrorTruncation": true
+                  },
+                  "files": ["b.ts", "a.d.ts"]
+                }
+                """);
+            File.WriteAllText(Path.Combine(directory, "a.d.ts"), "interface A { a: string; }\n");
+            File.WriteAllText(Path.Combine(directory, "b.ts"), """
+                interface B {
+                  b: number;
+                }
+                declare const both: B & A;
+                const s = { ...both };
+                const bad: { z: 0 } = s;
+                """);
+
+            using var snapshot = ProjectSnapshot.Create(directory);
+            var result = snapshot.CompileSnapshot(emit: false);
+            Assert.Equal(
+                ["a.d.ts", "b.ts"],
+                snapshot.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
+            AssertSingleTs2741(
+                result,
+                "b.ts",
+                6,
+                7,
+                "Property 'z' is missing in type '{ b: number; a: string; }' but required in type '{ z: 0; }'.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void AssertSingleTs2741(
+        CompilationResult result,
+        string fileName,
+        int line,
+        int column,
+        string message)
+    {
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(2741, diagnostic.Code);
+        Assert.Equal(message, diagnostic.Message);
+        Assert.Equal(fileName, Path.GetFileName(diagnostic.FilePath));
+        var file = result.Files.Single(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+        var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+        Assert.Equal((line, column), (position.Line + 1, position.Character + 1));
+    }
+
+    private static CompilationResult CompileMultiFileProject(params (string Path, string Content)[] files)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var (path, content) in files)
+            {
+                var fullPath = Path.Combine(directory, path);
+                var parent = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+
+                File.WriteAllText(fullPath, content);
+            }
+
+            return Compiler.CompileProject(ProjectLoader.Load(directory), emit: false);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static (int Line, int Column, int Code, string Message)[] CompileJsxDiagnostics(

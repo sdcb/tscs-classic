@@ -11,6 +11,7 @@ internal static class SnapshotProjectCloner
         Directory = source.Directory,
         Options = CloneOptions(source.Options),
         SourceFiles = source.SourceFiles.ToArray(),
+        DiagnosticRootFiles = source.DiagnosticRootFiles?.ToArray(),
         FileInclusionReasons = new Dictionary<string, string>(source.FileInclusionReasons, StringComparer.OrdinalIgnoreCase),
         TypeDirectiveFiles = new HashSet<string>(source.TypeDirectiveFiles, StringComparer.OrdinalIgnoreCase),
         ConfigDiagnostics = source.ConfigDiagnostics.Select(static diagnostic => diagnostic with { }).ToArray(),

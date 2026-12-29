@@ -474,6 +474,7 @@ internal sealed class ModuleLinkContext
     private readonly Dictionary<string, SourceModule> _modules;
     private readonly List<SourceModule> _orderedModuleList;
     private readonly ReadOnlyCollection<SourceModule> _orderedModules;
+    private readonly IReadOnlyList<string>? _diagnosticRootFiles;
     private readonly Dictionary<string, SourceModule> _ambientModules = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceModule> _ambientPatternModules = new(StringComparer.Ordinal);
     private readonly List<SourceModule> _ambientModuleSources = [];
@@ -486,11 +487,13 @@ internal sealed class ModuleLinkContext
     public ModuleLinkContext(
         IEnumerable<SourceModule> modules,
         CompilerOptions options,
-        SemanticQueryRecorder? queryRecorder = null)
+        SemanticQueryRecorder? queryRecorder = null,
+        IReadOnlyList<string>? diagnosticRootFiles = null)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         Options = options;
         QueryRecorder = queryRecorder;
+        _diagnosticRootFiles = diagnosticRootFiles;
         var moduleList = modules as IReadOnlyList<SourceModule>;
         var initialCapacity = moduleList?.Count ?? 0;
         _modules = new Dictionary<string, SourceModule>(initialCapacity, comparer);
@@ -584,6 +587,7 @@ internal sealed class ModuleLinkContext
     public void BindModules(BundledLibraryLoader? libraries)
     {
         using var programContextScope = SemanticProgramContext.Enter(ProgramContext);
+        ProgramContext.SetProgramFileOrder(BuildDiagnosticFileOrder());
         libraries?.AdoptProgramContext(ProgramContext);
         Libraries = libraries;
         var resolver = new ModuleResolver(Options);
@@ -799,6 +803,62 @@ internal sealed class ModuleLinkContext
                 emitter.ReportNoEmitDeclarationDiagnostics(module.Syntax);
             }
         }
+    }
+
+    // Provenance: pinned typescript-go internal/compiler/filesparser.go collectFiles walks
+    // root tasks and their resolved reference/import dependencies in post-order, while
+    // internal/checker/checker.go createFileIndexMap assigns each file's program index.
+    // This index is diagnostic-only: it leaves project loading, module graph order, and
+    // emission untouched while matching Go's declaration ordering for diagnostics.
+    private IReadOnlyList<SourceText> BuildDiagnosticFileOrder()
+    {
+        var result = new List<SourceText>(_orderedModuleList.Count);
+        var visited = new HashSet<SourceModule>(ReferenceEqualityComparer.Instance);
+
+        void Visit(SourceModule module)
+        {
+            if (!visited.Add(module))
+            {
+                return;
+            }
+
+            if (module.DiagnosticDependencies is { } dependencies)
+            {
+                for (var i = 0; i < dependencies.Count; i++)
+                {
+                    if (_modules.TryGetValue(dependencies[i], out var dependency))
+                    {
+                        Visit(dependency);
+                    }
+                }
+            }
+
+            result.Add(module.Source);
+        }
+
+        if (_diagnosticRootFiles is not null)
+        {
+            for (var i = 0; i < _diagnosticRootFiles.Count; i++)
+            {
+                var rootPath = _diagnosticRootFiles[i];
+                if (!_modules.TryGetValue(rootPath, out var module))
+                {
+                    _modules.TryGetValue(PathUtilities.GetFullPath(rootPath), out module);
+                }
+
+                if (module is not null)
+                {
+                    Visit(module);
+                }
+            }
+        }
+
+        for (var i = 0; i < _orderedModuleList.Count; i++)
+        {
+            Visit(_orderedModuleList[i]);
+        }
+
+        return result;
     }
 
     private static void BindUmdGlobalNamespaces(IReadOnlyList<ModuleBinder> binders)

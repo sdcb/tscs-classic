@@ -146,12 +146,24 @@ public static partial class ProjectLoader
             .Order(StringComparer.Ordinal)
             .ToArray();
 
+        // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
+        // getFileNamesFromConfigSpecs appends literal "files" in declaration order, then
+        // wildcard matches, and processAllProgramFiles appends explicit type directives last.
+        // Keep that order solely for diagnostic file indexing; SourceFiles above remains the
+        // default loader/emitter contract.
+        var diagnosticRootFiles = literalFiles
+            .Concat(wildcardFiles)
+            .Concat(typeDirectiveFiles)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
         return new CompilerProject
         {
             ConfigPath = configPath,
             Directory = projectDirectory,
             Options = options,
             SourceFiles = sourceFiles,
+            DiagnosticRootFiles = diagnosticRootFiles,
             FileInclusionReasons = inclusionReasons,
             TypeDirectiveFiles = typeDirectiveFiles.ToHashSet(StringComparer.OrdinalIgnoreCase),
             ConfigDiagnostics = configDiagnostics,

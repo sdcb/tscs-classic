@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using TypeScriptCS.Syntax;
@@ -22,6 +23,7 @@ internal sealed class SemanticProgramContext
     private readonly ConditionalWeakTable<ClassSymbol, object> _registeredClassSymbols = new();
     private readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> _classesBySource = new();
     private readonly ConditionalWeakTable<TypeSymbol, TypeRelations.GenericVarianceCacheEntry> _genericVarianceCaches = new();
+    private IReadOnlyDictionary<SourceText, int>? _programFileIndices;
 
     internal static SemanticProgramContext? Current => t_current;
 
@@ -168,6 +170,54 @@ internal sealed class SemanticProgramContext
         _genericVarianceCaches.GetValue(
             symbol,
             static _ => new TypeRelations.GenericVarianceCacheEntry());
+
+    // Provenance: pinned typescript-go internal/checker/checker.go createFileIndexMap
+    // and internal/checker/utilities.go compareNodes order declarations by their source
+    // file's position in the containing program. The table is owned by this program
+    // context so independent compilations never share mutable ordering state.
+    internal void SetProgramFileOrder(IReadOnlyList<SourceText> sources)
+    {
+        var builder = ImmutableDictionary.CreateBuilder<SourceText, int>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < sources.Count; i++)
+        {
+            builder.TryAdd(sources[i], i);
+        }
+
+        _programFileIndices = builder.ToImmutable();
+    }
+
+    internal int CompareProgramFileOrder(SourceText left, SourceText right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return 0;
+        }
+
+        var indices = _programFileIndices;
+        if (indices is not null)
+        {
+            var hasLeft = indices.TryGetValue(left, out var leftIndex);
+            var hasRight = indices.TryGetValue(right, out var rightIndex);
+            if (hasLeft && hasRight)
+            {
+                return leftIndex.CompareTo(rightIndex);
+            }
+
+            if (hasLeft)
+            {
+                // Files not registered in the graph are bundled library declarations,
+                // which precede program source files in the pinned Go program file list.
+                return 1;
+            }
+
+            if (hasRight)
+            {
+                return -1;
+            }
+        }
+
+        return string.CompareOrdinal(left.FilePath, right.FilePath);
+    }
 
     private sealed class ClassSymbolsBySource
     {

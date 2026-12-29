@@ -752,6 +752,7 @@ public sealed partial class Compiler
                     directive.ResolutionMode.ToString(),
                     resolved.FilePath,
                     0));
+                module.AddDiagnosticDependency(resolved.FilePath);
                 EnsureGraphModule(context, resolved.FilePath, resolver, options);
             }
         }
@@ -1066,6 +1067,7 @@ public sealed partial class Compiler
                 var resolution = ModuleGraph.ResolveReferencePath(directory, directive.PathText, options);
                 if (resolution.FilePath is not null)
                 {
+                    module.AddDiagnosticDependency(resolution.FilePath);
                     EnsureGraphModule(context, resolution.FilePath, resolver, options);
                 }
                 else if (!options.NoCheck && !syntax.IsNoCheck)
@@ -1105,6 +1107,7 @@ public sealed partial class Compiler
                 ModuleGraph.FindSpecifierSpan(statement, rawSpecifier),
                 resolution,
                 statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
+            module.AddDiagnosticDependency(resolution?.FilePath);
             if (resolution is not null)
             {
                 EnsureGraphModule(context, resolution.FilePath, resolver, options);

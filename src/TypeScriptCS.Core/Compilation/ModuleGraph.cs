@@ -162,7 +162,11 @@ internal sealed class ModuleGraph
             ReferencedLibraries.AddOrUpdate(syntheticModule, Array.Empty<LibraryReferenceDirective>());
         }
 
-        return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options, queryRecorder));
+        return new ModuleGraph(new ModuleLinkContext(
+            orderedModules,
+            project.Options,
+            queryRecorder,
+            project.DiagnosticRootFiles ?? project.SourceFiles));
     }
 
     private static SourceModule ParseModule(
@@ -269,6 +273,7 @@ internal sealed class ModuleGraph
                     continue;
                 }
 
+                module.AddDiagnosticDependency(referencedPath);
                 if (queued.Add(referencedPath))
                 {
                     queue.Enqueue(referencedPath);
@@ -374,6 +379,7 @@ internal sealed class ModuleGraph
                         literal.Span,
                         resolution.FilePath,
                         mode));
+                    module.AddDiagnosticDependency(resolution.FilePath);
                     if (queued.Add(resolution.FilePath))
                     {
                         queue.Enqueue(resolution.FilePath);
@@ -442,6 +448,7 @@ internal sealed class ModuleGraph
             resolution,
             isImport);
 
+        module.AddDiagnosticDependency(resolution?.FilePath);
         if (resolution is not null && queued.Add(resolution.FilePath))
         {
             queue.Enqueue(resolution.FilePath);
