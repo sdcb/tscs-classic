@@ -4907,8 +4907,14 @@ public sealed class Parser
         while (!_current.PrecedingLineBreak && At(SyntaxKind.OpenBracketToken))
         {
             NextToken();
-            if (Take(SyntaxKind.CloseBracketToken))
+            if (At(SyntaxKind.CloseBracketToken))
             {
+                // Provenance: pinned typescript-go internal/parser/parser.go
+                // parsePostfixTypeOrHigher finishes ArrayTypeNode after
+                // parseExpected(CloseBracketToken); finishNode uses nodePos() (the boundary
+                // immediately after the consumed ']'), so the array type span and every
+                // enclosing node span end past the postfix brackets.
+                ConsumeToken();
                 type = new ArrayTypeSyntax(_source, TextSpan.FromBounds(type.Span.Start, _lastEnd), type);
             }
             else
