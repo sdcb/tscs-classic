@@ -115,10 +115,13 @@ runner SHA-256 `A31959A0...8A5F` restored after build. Evidence is under
 The strict r6 v2 report (`r6-check-emit-vs-dawn4-v2.json`) is retained as a
 diagnostic and reports false only because intentional `map1`/`arrayMap`/
 `emit1` artifact changes make `emit_equiv` false for Hono/Vue. The
-authoritative full-stdout v3 report verifies zero new/changed/removed
-diagnostics; the artifact delta audit verifies all changed `.js` files and
-34/35 changed maps match Go exactly, while the remaining map moves strictly
-closer to Go. No new regression was found.
+full-stdout v3 report has `noAddedDiagnostics=true` with zero
+new/changed/removed diagnostics; its raw `noNewRegressions` boolean is false
+only because `artifactsIdentical=false` for the intentional emit/source-map
+changes. The artifact delta audit verifies all 4 changed `.js` files and
+34/35 changed maps match Go oracle-out exactly, while the remaining map
+moves strictly closer to Go with no new non-Go mapping segments. No new
+regression was found.
 
 ## `cond2` HOLD and retained failed evidence
 
@@ -156,6 +159,9 @@ Recoverable HOLD material (preserved; not deleted):
 - `generic-overload` named callable receiver inference remains a known
   target gap (Go TS2339, current TS2571); it was not a regression introduced
   by this round's fix and was left unchanged.
+- The reviewed cache/recursion guards (depth 96, unresolved `DeferredType`,
+  dynamic properties, provisional members, `cachePositive`) showed no
+  counterexample; this round made no cache-algorithm changes.
 - Retained this2 boundaries remain as in Experiment 0046 (Go mismatches in
   class heritage/computed-name probes and display/position differences).
 - Frozen 105 remains `29 fail / 16 skip`; official 949 remains
