@@ -6438,8 +6438,19 @@ public static class TypeRelations
             }
         }
 
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // indexSignaturesRelatedTo. In the assignable relation a target string index signature
+        // whose value type is any accepts any non-primitive source, including an intersection
+        // of interfaces that has no explicit index signature.
+        var targetHasStringIndex = target.IndexSignatures.Any(
+            static signature => signature.KeyType.DisplayName == "string");
         foreach (var targetSignature in target.IndexSignatures)
         {
+            if (targetHasStringIndex && Materialize(targetSignature.ValueType).IsAny)
+            {
+                continue;
+            }
+
             var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
 
             // Provenance: pinned typescript-go internal/checker/relater.go
