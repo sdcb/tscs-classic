@@ -264,6 +264,19 @@ public sealed class CheckerThreadStaticLifetimeTests
     }
 
     [Fact]
+    public void DeferredProgramGlobalResolutionRestoresFlowStateAndKeepsLazyInference()
+    {
+        using var worker = new DedicatedThread("tscs-checker-global-resolution-restore");
+
+        var capture = worker.Run(RunProgramGlobalResolutionRestoration);
+        Assert.True(capture.RestoredOuter);
+        Assert.True(capture.RestoredLastFlowResult);
+        Assert.True(capture.RestoredPendingForFlowResult);
+        Assert.True(capture.LazyInferenceRejectedStringAssignment);
+        Assert.Equal(ThreadStaticFlags.Clear, worker.Run(CaptureThreadStaticFlags));
+    }
+
+    [Fact]
     public void ParallelChecksKeepActiveFlowCheckerThreadLocalAndClean()
     {
         var failures = new ConcurrentQueue<string>();
@@ -545,6 +558,50 @@ public sealed class CheckerThreadStaticLifetimeTests
                 ReferenceEquals(GetActiveFlowChecker(), outer),
                 ReferenceEquals(GetCheckerThreadStatic("t_lastConstructedFlowResult"), sentinelLast),
                 ReferenceEquals(GetCheckerThreadStatic("t_pendingForIncrementorFlowResult"), sentinelPending));
+        }
+        finally
+        {
+            SetCheckerThreadStatic("t_activeFlowChecker", initialActive);
+            SetCheckerThreadStatic("t_lastConstructedFlowResult", initialLastFlow);
+            SetCheckerThreadStatic("t_pendingForIncrementorFlowResult", initialPendingFor);
+        }
+    }
+
+    private static DeferredProgramGlobalResolutionCapture RunProgramGlobalResolutionRestoration()
+    {
+        var initialActive = GetCheckerThreadStatic("t_activeFlowChecker");
+        var initialLastFlow = GetCheckerThreadStatic("t_lastConstructedFlowResult");
+        var initialPendingFor = GetCheckerThreadStatic("t_pendingForIncrementorFlowResult");
+        var outerDiagnostics = new DiagnosticBag();
+        var outerSource = SourceText.FromString("export const outer: number = 1;\n", "outer.ts");
+        var outerSyntax = Parser.ParseSourceFile(outerSource, outerDiagnostics);
+        var outer = new Checker(outerSyntax, outerDiagnostics);
+        var flowResultType = typeof(Checker).GetNestedType("FlowResult", BindingFlags.NonPublic)!;
+        var sentinelLast = RuntimeHelpers.GetUninitializedObject(flowResultType);
+        var sentinelPending = RuntimeHelpers.GetUninitializedObject(flowResultType);
+        try
+        {
+            var activate = typeof(Checker).GetMethod(
+                "ActivateFlowChecker",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            activate.Invoke(outer, null);
+            SetCheckerThreadStatic("t_lastConstructedFlowResult", sentinelLast);
+            SetCheckerThreadStatic("t_pendingForIncrementorFlowResult", sentinelPending);
+
+            using var workspace = new TemporaryWorkspace("global-resolution-restore");
+            workspace.WriteGlobalScriptResolutionProject();
+            var result = Compiler.CompileProject(ProjectLoader.Load(workspace.Root), emit: false);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            var lazyInferenceRejectedStringAssignment =
+                diagnostic.Code == 2322 &&
+                Path.GetFileName(diagnostic.FilePath) == "b.ts" &&
+                diagnostic.Message == "Type 'number' is not assignable to type 'string'.";
+
+            return new DeferredProgramGlobalResolutionCapture(
+                ReferenceEquals(GetActiveFlowChecker(), outer),
+                ReferenceEquals(GetCheckerThreadStatic("t_lastConstructedFlowResult"), sentinelLast),
+                ReferenceEquals(GetCheckerThreadStatic("t_pendingForIncrementorFlowResult"), sentinelPending),
+                lazyInferenceRejectedStringAssignment);
         }
         finally
         {
@@ -839,6 +896,12 @@ public sealed class CheckerThreadStaticLifetimeTests
         bool RestoredLastFlowResult,
         bool RestoredPendingForFlowResult);
 
+    private sealed record DeferredProgramGlobalResolutionCapture(
+        bool RestoredOuter,
+        bool RestoredLastFlowResult,
+        bool RestoredPendingForFlowResult,
+        bool LazyInferenceRejectedStringAssignment);
+
     private sealed class TrackedCacheType(string name) : TsType
     {
         public override string DisplayName { get; } = name;
@@ -921,6 +984,24 @@ public sealed class CheckerThreadStaticLifetimeTests
         {
             Write("tsconfig.json", CreateConfig(["src/main.ts"]));
             Write("src/main.ts", source);
+        }
+
+        public void WriteGlobalScriptResolutionProject()
+        {
+            Write("tsconfig.json", CreateConfig(["src/a.ts", "src/b.ts"]));
+            Write("src/a.ts", """
+                const box = (() => {
+                  let total = 0;
+                  for (let i = 0; i < 2; i++) {
+                    if (i > 0) total += i;
+                  }
+                  return { n: total };
+                })();
+                """);
+            Write("src/b.ts", """
+                const value: number = box.n;
+                const wrong: string = box.n;
+                """);
         }
 
         public void WriteGenericNestedProject()

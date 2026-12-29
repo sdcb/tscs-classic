@@ -117,6 +117,7 @@ public sealed partial class Checker
     private static readonly IReadOnlyDictionary<string, TsType> EmptyTypeEnvironment = ImmutableDictionary<string, TsType>.Empty;
     private static readonly ConditionalWeakTable<ModuleLinkContext, ProgramGlobalScope> ProgramGlobalScopes = new();
     private static readonly ConditionalWeakTable<ModuleLinkContext, ProgramDiagnosticState> ProgramDiagnosticStates = new();
+    private static readonly ConditionalWeakTable<SourceFileSyntax, StrongBox<bool>> CommonJSModuleClassifications = new();
     private static readonly InferTypePlaceholder InferenceContextPlaceholder = new("unknown");
     [ThreadStatic]
     private static int t_inferenceContextPlaceholderDepth;
@@ -357,6 +358,40 @@ public sealed partial class Checker
 
     internal void EnsureProgramGlobalScope()
     {
+        RunWithProgramGlobalContext(() => _ = GetProgramGlobalScope());
+    }
+
+    internal void ResolveProgramGlobalTypes()
+    {
+        if (_linkContext is null)
+        {
+            return;
+        }
+
+        RunWithProgramGlobalContext(() =>
+        {
+            var scope = GetProgramGlobalScope();
+            if (scope.DeferredTypesResolved)
+            {
+                return;
+            }
+
+            scope.DeferredTypesResolved = true;
+            for (var i = 0; i < scope.DeferredTypeResolutions.Count; i++)
+            {
+                scope.DeferredTypeResolutions[i]();
+            }
+
+            for (var i = 0; i < scope.DeferredInitializerTypeResolutions.Count; i++)
+            {
+                scope.DeferredInitializerTypeResolutions[i]();
+            }
+        });
+    }
+
+    private void RunWithProgramGlobalContext(Action action)
+    {
+        var previousFlowState = CaptureFlowThreadState();
         using var programContextScope = SemanticProgramContext.Enter(_programContext);
         // Module linking resolves global declaration annotations before any Checker.Check
         // enters its option scope. Install the same relation options here so conditional,
@@ -371,7 +406,7 @@ public sealed partial class Checker
         SyncTypeRelationStrictness();
         try
         {
-            _ = GetProgramGlobalScope();
+            action();
         }
         finally
         {
@@ -381,6 +416,7 @@ public sealed partial class Checker
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
+            RestoreFlowThreadState(previousFlowState);
         }
     }
 
@@ -34695,7 +34731,7 @@ public sealed partial class Checker
         {
             foreach (var module in _linkContext.Modules)
             {
-                if (!module.Syntax.IsExternalModule &&
+                if (IsProgramGlobalScriptModule(module) &&
                     module.Types.TryGetValue(name, out symbol!))
                 {
                     return true;
@@ -34732,7 +34768,7 @@ public sealed partial class Checker
         {
             foreach (var module in _linkContext.Modules)
             {
-                if (!module.Syntax.IsExternalModule)
+                if (IsProgramGlobalScriptModule(module))
                 {
                     names.UnionWith(module.Types.Keys);
                     names.UnionWith(module.Values.Keys);
@@ -34784,6 +34820,12 @@ public sealed partial class Checker
         public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, ValueSymbol> MergedValues { get; } = new(StringComparer.Ordinal);
+
+        public List<Action> DeferredTypeResolutions { get; } = [];
+
+        public List<Action> DeferredInitializerTypeResolutions { get; } = [];
+
+        public bool DeferredTypesResolved { get; set; }
     }
 
     private sealed class ProgramDiagnosticState
@@ -34849,16 +34891,22 @@ public sealed partial class Checker
         globalModules.AddRange(_linkContext.AmbientModules);
         foreach (var module in globalModules)
         {
-            if (!module.Syntax.IsExternalModule)
+            if (IsProgramGlobalScriptModule(module))
             {
                 foreach (var globalStatement in module.Syntax.Statements)
                 {
-                    if (globalStatement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword } &&
-                        (module.IsDeclarationFile ||
-                         module.IsTypeDirectiveFile ||
-                         IsAmbientScriptProgramGlobalStatement(globalStatement)))
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // initializeChecker merges file.Locals from every non-external-or-CommonJS
+                    // module into c.globals. A script's top-level declarations are program
+                    // globals regardless of whether the source is a .d.ts or an executable .ts.
+                    if (globalStatement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword })
                     {
-                        RegisterProgramGlobalStatement(scope, module, globalStatement);
+                        RegisterProgramGlobalStatement(
+                            scope,
+                            module,
+                            globalStatement,
+                            scope.DeferredTypeResolutions,
+                            deferTypeResolution: !module.IsDeclarationFile && !module.IsTypeDirectiveFile);
                     }
                 }
             }
@@ -34872,7 +34920,13 @@ public sealed partial class Checker
 
                 foreach (var globalStatement in block.Statements)
                 {
-                    RegisterProgramGlobalStatement(scope, module, globalStatement, inGlobalAugmentation: true);
+                    RegisterProgramGlobalStatement(
+                        scope,
+                        module,
+                        globalStatement,
+                        scope.DeferredTypeResolutions,
+                        deferTypeResolution: false,
+                        inGlobalAugmentation: true);
                 }
             }
         }
@@ -34887,9 +34941,6 @@ public sealed partial class Checker
 
         return scope;
     }
-
-    private static bool IsAmbientScriptProgramGlobalStatement(StatementSyntax? globalStatement) =>
-        globalStatement is ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword };
 
     private bool TryLookupProgramGlobalValue(string name, out ValueSymbol symbol)
     {
@@ -34920,6 +34971,8 @@ public sealed partial class Checker
         ProgramGlobalScope scope,
         SourceModule module,
         StatementSyntax statement,
+        List<Action> deferredTypeResolutions,
+        bool deferTypeResolution,
         bool inGlobalAugmentation = false)
     {
         var resolver = module.Checker?.Resolver ?? _resolver;
@@ -34999,9 +35052,22 @@ public sealed partial class Checker
                     scope.Values.TryAdd(functionSymbol.Name, functionSymbol);
                 }
 
-                if (module.Checker is not null && !functionSymbol.IsTypeResolved)
+                if (deferTypeResolution)
                 {
-                    module.Checker.ResolveValueSymbolType(functionSymbol, topLevel: false);
+                    if (module.Checker is { } functionChecker && !functionSymbol.IsTypeResolved)
+                    {
+                        deferredTypeResolutions.Add(() =>
+                        {
+                            if (!functionSymbol.IsTypeResolved)
+                            {
+                                functionChecker.ResolveValueSymbolType(functionSymbol, topLevel: false);
+                            }
+                        });
+                    }
+                }
+                else if (module.Checker is { } eagerFunctionChecker && !functionSymbol.IsTypeResolved)
+                {
+                    eagerFunctionChecker.ResolveValueSymbolType(functionSymbol, topLevel: false);
                 }
 
                 _libraries?.AddProgramValue(functionSymbol);
@@ -35010,11 +35076,19 @@ public sealed partial class Checker
                 var isConst = variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword;
                 foreach (var declaration in variableStatement.DeclarationList.Declarations)
                 {
-                    var declaredType = declaration.Type is null
-                        ? PrimitiveType.Any
-                        : TypeRelations.Materialize(resolver.ResolveType(declaration.Type));
+                    var declaredTypeSyntax = declaration.Type;
+                    var deferInitializerInference = deferTypeResolution &&
+                        declaredTypeSyntax is null &&
+                        declaration.Initializer is not null;
+                    var deferBinding = deferTypeResolution &&
+                        (declaredTypeSyntax is not null || deferInitializerInference);
+                    var eagerDeclaredType = ResolveProgramGlobalDeclaredType(
+                        deferBinding,
+                        declaredTypeSyntax,
+                        resolver);
                     var names = new List<(string Name, TextSpan Span)>();
                     CollectProgramBindingIdentifiers(declaration.Name, names);
+                    List<(ValueSymbol Symbol, string Name)>? deferredBindings = null;
                     foreach (var (name, span) in names)
                     {
                         if (scope.Values.ContainsKey(name))
@@ -35022,16 +35096,47 @@ public sealed partial class Checker
                             continue;
                         }
 
-                        var variableSymbol = new ValueSymbol(name, span)
+                        ValueSymbol variableSymbol = null!;
+                        variableSymbol = new ValueSymbol(name, span)
                         {
                             Modifiers = variableStatement.Modifiers,
                             IsConst = isConst,
                             VariableDeclaration = declaration,
-                            Type = ResolveProgramBindingType(declaredType, declaration.Name, name),
-                            IsTypeResolved = true,
+                            Type = deferBinding
+                                ? PrimitiveType.Any
+                                : ResolveProgramBindingType(eagerDeclaredType!, declaration.Name, name),
+                            IsTypeResolved = !deferBinding,
+                            DeferredTypeResolver = deferInitializerInference && module.Checker is { } ownerChecker
+                                ? () => ownerChecker.ResolveProgramGlobalVariableType(
+                                    variableSymbol,
+                                    declaration,
+                                    name)
+                                : null,
                         };
                         scope.Values[name] = variableSymbol;
                         _libraries?.AddProgramValue(variableSymbol);
+                        if (deferBinding && declaredTypeSyntax is not null)
+                        {
+                            (deferredBindings ??= []).Add((variableSymbol, name));
+                        }
+                        else if (deferInitializerInference && module.Checker is { } inferenceChecker)
+                        {
+                            scope.DeferredInitializerTypeResolutions.Add(() =>
+                                inferenceChecker.ResolveValueSymbolType(variableSymbol, topLevel: true));
+                        }
+                    }
+
+                    if (deferredBindings is not null)
+                    {
+                        deferredTypeResolutions.Add(() =>
+                        {
+                            var declaredType = TypeRelations.Materialize(resolver.ResolveType(declaredTypeSyntax!));
+                            foreach (var (symbol, name) in deferredBindings)
+                            {
+                                symbol.Type = ResolveProgramBindingType(declaredType, declaration.Name, name);
+                                symbol.IsTypeResolved = true;
+                            }
+                        });
                     }
                 }
 
@@ -35045,6 +35150,613 @@ public sealed partial class Checker
                 });
                 break;
         }
+    }
+
+    private TsType ResolveProgramGlobalVariableType(
+        ValueSymbol programSymbol,
+        VariableDeclarationSyntax declaration,
+        string name)
+    {
+        if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+        {
+            EnsureTopLevelBindingPatternValuesRegistered();
+        }
+
+        if (_values.TryGetValue(name, out var localSymbol) &&
+            ReferenceEquals(localSymbol.VariableDeclaration, declaration))
+        {
+            ResolveValueSymbolType(localSymbol, topLevel: true);
+            return localSymbol.Type;
+        }
+
+        if (declaration.Initializer is { } initializer)
+        {
+            var initializerType = WidenInferredVariableType(
+                initializer,
+                CheckExpression(initializer),
+                programSymbol.IsConst);
+            return ResolveProgramBindingType(initializerType, declaration.Name, name);
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private static bool IsProgramGlobalScriptModule(SourceModule module) =>
+        !module.Syntax.IsExternalModule &&
+        !CommonJSModuleClassifications.GetValue(
+            module.Syntax,
+            static syntax => new StrongBox<bool>(
+                IsJavaScriptSourceFile(syntax) &&
+                ContainsCommonJSModuleIndicator(syntax.Statements))).Value;
+
+    // Provenance: pinned typescript-go internal/ast/utilities.go
+    // IsExternalOrCommonJSModule and internal/binder/binder.go setCommonJSModuleIndicator.
+    // CommonJS indicator discovery is syntactic and only applies to JavaScript files.
+    private static bool ContainsCommonJSModuleIndicator(IReadOnlyList<StatementSyntax> statements)
+    {
+        var stack = new Stack<SyntaxNode>();
+        PushRange(statements);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node.HasDecorators)
+            {
+                foreach (var decorator in node.Decorators)
+                {
+                    Push(decorator.Expression);
+                }
+            }
+
+            switch (node)
+            {
+                case BinaryExpressionSyntax binary:
+                    if (binary.OperatorToken == SyntaxKind.EqualsToken &&
+                        IsCommonJSExportsAssignment(binary.Left, binary.Right))
+                    {
+                        return true;
+                    }
+
+                    Push(binary.Right);
+                    Push(binary.Left);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    if (assignment.OperatorToken == SyntaxKind.EqualsToken &&
+                        IsCommonJSExportsAssignment(assignment.Left, assignment.Right))
+                    {
+                        return true;
+                    }
+
+                    Push(assignment.Right);
+                    Push(assignment.Left);
+                    break;
+                case CallExpressionSyntax call:
+                    if (IsCommonJSRequireCall(call) || IsCommonJSDefinePropertyCall(call))
+                    {
+                        return true;
+                    }
+
+                    PushRange(call.Arguments);
+                    Push(call.Expression);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    Push(conditional.WhenFalse);
+                    Push(conditional.WhenTrue);
+                    Push(conditional.Condition);
+                    break;
+                case ParenthesizedExpressionSyntax parenthesized:
+                    Push(parenthesized.Expression);
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    Push(prefix.Operand);
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    Push(postfix.Operand);
+                    break;
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    Push(propertyAccess.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    Push(elementAccess.ArgumentExpression);
+                    Push(elementAccess.Expression);
+                    break;
+                case NewExpressionSyntax newExpression:
+                    PushRange(newExpression.Arguments);
+                    Push(newExpression.Expression);
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    PushRange(arrayLiteral.Elements);
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    PushRange(objectLiteral.Properties);
+                    break;
+                case PropertyAssignmentSyntax propertyAssignment:
+                    Push(propertyAssignment.Initializer);
+                    Push(propertyAssignment.Name);
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthand:
+                    if (shorthand.Initializer is { } shorthandInitializer)
+                    {
+                        Push(shorthandInitializer);
+                    }
+
+                    break;
+                case SpreadAssignmentSyntax spreadAssignment:
+                    Push(spreadAssignment.Expression);
+                    break;
+                case SpreadElementSyntax spreadElement:
+                    Push(spreadElement.Expression);
+                    break;
+                case TemplateExpressionSyntax template:
+                    for (var i = template.Spans.Count - 1; i >= 0; i--)
+                    {
+                        Push(template.Spans[i].Expression);
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    Push(taggedTemplate.Template);
+                    Push(taggedTemplate.Tag);
+                    break;
+                case AsExpressionSyntax asExpression:
+                    Push(asExpression.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    Push(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    Push(instantiation.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    Push(typeAssertion.Expression);
+                    break;
+                case YieldExpressionSyntax yieldExpression:
+                    if (yieldExpression.Expression is { } yieldedExpression)
+                    {
+                        Push(yieldedExpression);
+                    }
+
+                    break;
+                case ArrowFunctionSyntax arrow:
+                    Push(arrow.Body);
+                    PushParameters(arrow.Parameters);
+                    break;
+                case FunctionExpressionSyntax functionExpression:
+                    Push(functionExpression.Declaration);
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    if (functionDeclaration.Body is { } functionBody)
+                    {
+                        Push(functionBody);
+                    }
+
+                    PushParameters(functionDeclaration.Parameters);
+                    break;
+                case ClassExpressionSyntax classExpression:
+                    PushHeritageClauses(classExpression.HeritageClauses);
+                    PushRange(classExpression.Members);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    PushHeritageClauses(classDeclaration.HeritageClauses);
+                    PushRange(classDeclaration.Members);
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    Push(staticBlock.Body);
+                    break;
+                case ConstructorDeclarationSyntax constructor:
+                    PushParameters(constructor.Parameters);
+                    if (constructor.Body is { } constructorBody)
+                    {
+                        Push(constructorBody);
+                    }
+
+                    break;
+                case PropertyDeclarationSyntax property:
+                    Push(property.Name);
+                    if (property.Initializer is { } propertyInitializer)
+                    {
+                        Push(propertyInitializer);
+                    }
+
+                    break;
+                case MethodDeclarationSyntax method:
+                    Push(method.Name);
+                    PushParameters(method.Parameters);
+                    if (method.Body is { } methodBody)
+                    {
+                        Push(methodBody);
+                    }
+
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    Push(getter.Name);
+                    PushParameters(getter.Parameters);
+                    if (getter.Body is { } getterBody)
+                    {
+                        Push(getterBody);
+                    }
+
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    Push(setter.Name);
+                    PushParameters(setter.Parameters);
+                    if (setter.Body is { } setterBody)
+                    {
+                        Push(setterBody);
+                    }
+
+                    break;
+                case ComputedPropertyNameSyntax computedName:
+                    Push(computedName.Expression);
+                    break;
+                case ParameterSyntax parameter:
+                    Push(parameter.Name);
+                    if (parameter.Initializer is { } parameterInitializer)
+                    {
+                        Push(parameterInitializer);
+                    }
+
+                    break;
+                case ObjectBindingPatternSyntax objectPattern:
+                    PushRange(objectPattern.Elements);
+                    break;
+                case ArrayBindingPatternSyntax arrayPattern:
+                    PushRange(arrayPattern.Elements);
+                    break;
+                case BindingElementSyntax bindingElement:
+                    if (bindingElement.PropertyName is { } bindingPropertyName)
+                    {
+                        Push(bindingPropertyName);
+                    }
+
+                    Push(bindingElement.Name);
+                    if (bindingElement.Initializer is { } bindingInitializer)
+                    {
+                        Push(bindingInitializer);
+                    }
+
+                    break;
+                case BlockSyntax block:
+                    PushRange(block.Statements);
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    Push(variableStatement.DeclarationList);
+                    break;
+                case VariableDeclarationListSyntax declarationList:
+                    PushRange(declarationList.Declarations);
+                    break;
+                case VariableDeclarationSyntax declaration:
+                    Push(declaration.Name);
+                    if (declaration.Initializer is { } declarationInitializer)
+                    {
+                        Push(declarationInitializer);
+                    }
+
+                    break;
+                case ExpressionStatementSyntax expressionStatement:
+                    Push(expressionStatement.Expression);
+                    break;
+                case ReturnStatementSyntax returnStatement:
+                    if (returnStatement.Expression is { } returnExpression)
+                    {
+                        Push(returnExpression);
+                    }
+
+                    break;
+                case ThrowStatementSyntax throwStatement:
+                    Push(throwStatement.Expression);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    Push(ifStatement.Condition);
+                    Push(ifStatement.ThenStatement);
+                    if (ifStatement.ElseStatement is { } elseStatement)
+                    {
+                        Push(elseStatement);
+                    }
+
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    Push(whileStatement.Condition);
+                    Push(whileStatement.Statement);
+                    break;
+                case DoStatementSyntax doStatement:
+                    Push(doStatement.Condition);
+                    Push(doStatement.Statement);
+                    break;
+                case ForStatementSyntax forStatement:
+                    if (forStatement.InitializerDeclaration is { } forDeclaration)
+                    {
+                        Push(forDeclaration);
+                    }
+
+                    if (forStatement.InitializerExpression is { } forInitializer)
+                    {
+                        Push(forInitializer);
+                    }
+
+                    if (forStatement.Condition is { } forCondition)
+                    {
+                        Push(forCondition);
+                    }
+
+                    if (forStatement.Incrementor is { } forIncrementor)
+                    {
+                        Push(forIncrementor);
+                    }
+
+                    Push(forStatement.Statement);
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    PushForInOrOf(
+                        forInStatement.InitializerDeclaration,
+                        forInStatement.InitializerExpression,
+                        forInStatement.Expression,
+                        forInStatement.Statement);
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    PushForInOrOf(
+                        forOfStatement.InitializerDeclaration,
+                        forOfStatement.InitializerExpression,
+                        forOfStatement.Expression,
+                        forOfStatement.Statement);
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    Push(labeledStatement.Statement);
+                    break;
+                case WithStatementSyntax withStatement:
+                    Push(withStatement.Expression);
+                    Push(withStatement.Statement);
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    Push(switchStatement.Expression);
+                    Push(switchStatement.CaseBlock);
+                    break;
+                case CaseBlockSyntax caseBlock:
+                    PushRange(caseBlock.Clauses);
+                    break;
+                case CaseClauseSyntax caseClause:
+                    Push(caseClause.Expression);
+                    PushRange(caseClause.Statements);
+                    break;
+                case DefaultClauseSyntax defaultClause:
+                    PushRange(defaultClause.Statements);
+                    break;
+                case TryStatementSyntax tryStatement:
+                    Push(tryStatement.TryBlock);
+                    if (tryStatement.CatchClause is { } tryCatch)
+                    {
+                        Push(tryCatch);
+                    }
+
+                    if (tryStatement.FinallyBlock is { } finallyBlock)
+                    {
+                        Push(finallyBlock);
+                    }
+
+                    break;
+                case CatchClauseSyntax catchClause:
+                    if (catchClause.VariableDeclaration is { } catchDeclaration)
+                    {
+                        Push(catchDeclaration);
+                    }
+
+                    Push(catchClause.Block);
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration:
+                    Push(moduleDeclaration.Name);
+                    if (moduleDeclaration.Body is { } moduleBody)
+                    {
+                        Push(moduleBody);
+                    }
+
+                    break;
+                case ModuleBlockSyntax moduleBlock:
+                    PushRange(moduleBlock.Statements);
+                    break;
+                case ExportAssignmentSyntax exportAssignment:
+                    Push(exportAssignment.Expression);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    PushRange(enumDeclaration.Members);
+                    break;
+                case EnumMemberSyntax enumMember:
+                    Push(enumMember.Name);
+                    if (enumMember.Initializer is { } enumInitializer)
+                    {
+                        Push(enumInitializer);
+                    }
+
+                    break;
+                case JsxElementSyntax jsxElement:
+                    Push(jsxElement.OpeningElement);
+                    PushRange(jsxElement.Children);
+                    Push(jsxElement.ClosingElement);
+                    break;
+                case JsxFragmentSyntax jsxFragment:
+                    PushRange(jsxFragment.Children);
+                    break;
+                case JsxSelfClosingElementSyntax jsxSelfClosing:
+                    Push(jsxSelfClosing.TagName);
+                    Push(jsxSelfClosing.Attributes);
+                    break;
+                case JsxOpeningElementSyntax jsxOpening:
+                    Push(jsxOpening.TagName);
+                    Push(jsxOpening.Attributes);
+                    break;
+                case JsxClosingElementSyntax jsxClosing:
+                    Push(jsxClosing.TagName);
+                    break;
+                case JsxAttributesSyntax jsxAttributes:
+                    PushRange(jsxAttributes.Properties);
+                    break;
+                case JsxAttributeSyntax jsxAttribute:
+                    if (jsxAttribute.Initializer is { } jsxInitializer)
+                    {
+                        Push(jsxInitializer);
+                    }
+
+                    break;
+                case JsxSpreadAttributeSyntax jsxSpreadAttribute:
+                    Push(jsxSpreadAttribute.Expression);
+                    break;
+                case JsxExpressionSyntax jsxExpression:
+                    if (jsxExpression.Expression is { } jsxInnerExpression)
+                    {
+                        Push(jsxInnerExpression);
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+
+        void Push(SyntaxNode child) => stack.Push(child);
+
+        void PushRange<TNode>(IReadOnlyList<TNode> children)
+            where TNode : SyntaxNode
+        {
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(children[i]);
+            }
+        }
+
+        void PushParameters(IReadOnlyList<ParameterSyntax> parameters) => PushRange(parameters);
+
+        void PushHeritageClauses(IReadOnlyList<HeritageClauseSyntax> clauses)
+        {
+            for (var i = clauses.Count - 1; i >= 0; i--)
+            {
+                for (var typeIndex = clauses[i].Types.Count - 1; typeIndex >= 0; typeIndex--)
+                {
+                    Push(clauses[i].Types[typeIndex].Expression);
+                }
+            }
+        }
+
+        void PushForInOrOf(
+            VariableDeclarationListSyntax? initializerDeclaration,
+            ExpressionSyntax? initializerExpression,
+            ExpressionSyntax expression,
+            StatementSyntax body)
+        {
+            Push(expression);
+            Push(body);
+            if (initializerDeclaration is not null)
+            {
+                Push(initializerDeclaration);
+            }
+
+            if (initializerExpression is not null)
+            {
+                Push(initializerExpression);
+            }
+        }
+    }
+
+    private static bool IsCommonJSExportsAssignment(ExpressionSyntax left, ExpressionSyntax right)
+    {
+        if (left is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax))
+        {
+            return false;
+        }
+
+        if (IsModuleExportsAccess(left) && !IsIdentifierNamed(right, "exports"))
+        {
+            return true;
+        }
+
+        var receiver = left switch
+        {
+            PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Expression,
+            ElementAccessExpressionSyntax elementAccess => elementAccess.Expression,
+            _ => null,
+        };
+        return receiver is not null &&
+            (IsModuleExportsAccess(receiver) || IsIdentifierNamed(receiver, "exports")) &&
+            TryGetCommonJSAccessName(left, out _);
+    }
+
+    private static bool IsCommonJSRequireCall(CallExpressionSyntax call) =>
+        IsIdentifierNamed(call.Expression, "require") &&
+        call.Arguments.Count == 1;
+
+    private static bool IsCommonJSDefinePropertyCall(CallExpressionSyntax call)
+    {
+        if (call.Arguments.Count != 3 ||
+            call.Expression is not PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax { Value: "Object" },
+                Name.Value: "defineProperty",
+            } ||
+            !IsStringOrNumericLiteralLike(call.Arguments[1]))
+        {
+            return false;
+        }
+
+        var receiver = call.Arguments[0];
+        return IsIdentifierNamed(receiver, "exports") || IsModuleExportsAccess(receiver);
+    }
+
+    private static bool IsModuleExportsAccess(ExpressionSyntax expression) =>
+        expression switch
+        {
+            PropertyAccessExpressionSyntax propertyAccess =>
+                IsIdentifierNamed(propertyAccess.Expression, "module") &&
+                propertyAccess.Name.Value == "exports",
+            ElementAccessExpressionSyntax elementAccess =>
+                IsIdentifierNamed(elementAccess.Expression, "module") &&
+                TryGetCommonJSAccessName(elementAccess, out var name) &&
+                name == "exports",
+            _ => false,
+        };
+
+    private static bool TryGetCommonJSAccessName(ExpressionSyntax access, out string name)
+    {
+        switch (access)
+        {
+            case PropertyAccessExpressionSyntax propertyAccess:
+                name = propertyAccess.Name.Value;
+                return true;
+            case ElementAccessExpressionSyntax { ArgumentExpression: var argument }:
+                while (argument is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    argument = parenthesized.Expression;
+                }
+
+                if (argument is LiteralExpressionSyntax literal && IsStringOrNumericLiteralLike(literal))
+                {
+                    name = literal.Kind == SyntaxKind.StringLiteralExpression ||
+                           literal.Kind == SyntaxKind.NoSubstitutionTemplateLiteral
+                        ? literal.CookedValue
+                        : literal.Value;
+                    return true;
+                }
+
+                break;
+        }
+
+        name = string.Empty;
+        return false;
+    }
+
+    private static bool IsIdentifierNamed(ExpressionSyntax expression, string name) =>
+        expression is IdentifierExpressionSyntax { Value: var value } &&
+        value == name;
+
+    private static TsType? ResolveProgramGlobalDeclaredType(
+        bool deferTypeResolution,
+        TypeSyntax? declaredTypeSyntax,
+        TypeResolver resolver)
+    {
+        if (deferTypeResolution)
+        {
+            return null;
+        }
+
+        return declaredTypeSyntax is null
+            ? PrimitiveType.Any
+            : TypeRelations.Materialize(resolver.ResolveType(declaredTypeSyntax));
     }
 
     private void EnsureTopLevelBindingPatternValuesRegistered()

@@ -755,6 +755,14 @@ internal sealed class ModuleLinkContext
         }
 
         BindUmdGlobalNamespaces(binders);
+        // Provenance: pinned typescript-go internal/checker/checker.go initializeChecker
+        // merges every script's file.Locals into c.globals before resolving checker types.
+        // Defer annotation resolution until imports, exports and UMD globals are installed so
+        // forward cross-script types resolve without emitting false TS2304/TS2503 diagnostics.
+        if (binders.Count > 0)
+        {
+            binders[0].Module.Checker?.ResolveProgramGlobalTypes();
+        }
 
         ModuleBinder.ValidateModuleAliasCycles(binders);
         foreach (var binder in binders)
