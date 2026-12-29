@@ -1417,9 +1417,7 @@ internal sealed class InferenceConditionalType(
     IReadOnlyList<InferTypePlaceholder> inferPlaceholders,
     TypeResolver resolver,
     string? distributiveParameterName = null,
-    TypeParameterType? distributiveCheckParameter = null,
-    string? trueBranchParameterName = null,
-    int trueBranchTupleDepth = 0) : DeferredType
+    TypeParameterType? distributiveCheckParameter = null) : DeferredType
 {
     private TsType? _materialized;
 
@@ -1441,24 +1439,7 @@ internal sealed class InferenceConditionalType(
 
     public TypeParameterType? DistributiveCheckParameter { get; } = distributiveCheckParameter;
 
-    /// <summary>
-    /// Naked type parameter named by the checked side of the conditional. Its occurrence in the
-    /// true branch is implicitly constrained by the instantiated extends pattern.
-    /// </summary>
-    public string? TrueBranchParameterName { get; } = trueBranchParameterName;
-
-    /// <summary>
-    /// Number of enclosing unary tuple patterns unwrapped by Go getImpliedConstraint before
-    /// constraining the checked type parameter in the true branch.
-    /// </summary>
-    public int TrueBranchTupleDepth { get; } = trueBranchTupleDepth;
-
-    public string? AliasDisplayName { get; internal set; }
-
-    internal object? RecursionIdentity { get; set; }
-
-    public override string DisplayName => AliasDisplayName ??
-        $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueTypeSyntax.Text} : {FalseTypeSyntax.Text}";
+    public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueTypeSyntax.Text} : {FalseTypeSyntax.Text}";
 
     // Resolve conditional branches without leaking grammar diagnostics. Unbound `infer`
     // placeholders stay type variables so hasPrimitiveConstraint's default-constraint
@@ -1503,77 +1484,6 @@ internal sealed class InferenceConditionalType(
                 members = [];
                 return false;
         }
-    }
-
-    private TsType SubstituteExtendsPattern(TypeMapper inferMapper) =>
-        TypeRelations.Substitute(ExtendsType, inferMapper);
-
-    private static TsType UnwrapTupleConstraintPattern(TsType pattern, int tupleDepth)
-    {
-        var result = pattern;
-        for (var i = 0; i < tupleDepth; i++)
-        {
-            if (TypeRelations.Materialize(result) is not TupleType { ElementTypes.Count: 1 } tuple)
-            {
-                break;
-            }
-
-            result = tuple.ElementTypes[0];
-        }
-
-        return result;
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getConditionalFlowTypeOfType / getImpliedConstraint / getSubstitutionType. The true
-    // branch of `T extends U ? ...` treats T as constrained by U, after instantiation of the
-    // infer type parameters in U.
-    private IReadOnlyDictionary<string, TsType> ApplyTrueBranchConstraint(
-        IReadOnlyDictionary<string, TsType> environment,
-        TsType extendsPattern,
-        out TypeParameterType? narrowedParameter,
-        out TsType? impliedConstraint)
-    {
-        narrowedParameter = null;
-        impliedConstraint = null;
-        var constraintPattern = UnwrapTupleConstraintPattern(extendsPattern, TrueBranchTupleDepth);
-        if (TrueBranchParameterName is null ||
-            constraintPattern is ErrorType ||
-            constraintPattern is PrimitiveType { DisplayName: "any" or "unknown" } ||
-            !environment.TryGetValue(TrueBranchParameterName, out var environmentValue) ||
-            TypeRelations.Materialize(environmentValue) is not TypeParameterType checkParameter)
-        {
-            return environment;
-        }
-
-        var existingConstraint = checkParameter.ActualConstraint;
-        if (existingConstraint is not null && ReferenceEquals(existingConstraint, checkParameter))
-        {
-            existingConstraint = null;
-        }
-
-        var constraint = existingConstraint is null ||
-            existingConstraint is PrimitiveType { DisplayName: "unknown" }
-            ? constraintPattern
-            : IntersectionType.CreateNormalized([constraintPattern, existingConstraint]);
-        var narrowed = checkParameter.Narrow(constraint);
-        if (ReferenceEquals(narrowed, checkParameter))
-        {
-            return environment;
-        }
-
-        narrowedParameter = narrowed;
-        impliedConstraint = constraint;
-        var values = new Dictionary<string, TsType>(environment, StringComparer.Ordinal)
-        {
-            [TrueBranchParameterName] = narrowed,
-        };
-        return environment is TypeParameterEnvironment typeParameterEnvironment
-            ? new TypeParameterEnvironment(
-                values,
-                typeParameterEnvironment.DeclaredConstraints,
-                typeParameterEnvironment.Owner)
-            : values;
     }
 
     internal override TsType Materialize()
@@ -1622,11 +1532,8 @@ internal sealed class InferenceConditionalType(
                         InferIdentities,
                         InferPlaceholders,
                         resolver,
-                        DistributiveParameterName,
-                        DistributiveCheckParameter,
-                        TrueBranchParameterName,
-                        TrueBranchTupleDepth);
-                    ApplyDerivedAliasIdentity(branch, member);
+                        distributiveParameterName: null,
+                        distributiveCheckParameter: null);
                     branches.Add(branch.Materialize());
                 }
 
@@ -1714,228 +1621,10 @@ internal sealed class InferenceConditionalType(
             branchEnvironment = Environment;
         }
 
-        TsType resolved;
-        if (matches && TrueBranchParameterName is not null)
-        {
-            var constrainedEnvironment = ApplyTrueBranchConstraint(
-                branchEnvironment,
-                substitutedExtends,
-                out var narrowedParameter,
-                out var impliedConstraint);
-            resolved = resolver.ResolveTypeWithTrueBranchConstraint(
-                branchSyntax,
-                constrainedEnvironment,
-                narrowedParameter?.Identity,
-                impliedConstraint);
-        }
-        else
-        {
-            resolved = resolver.ResolveType(branchSyntax, branchEnvironment);
-        }
-
+        var resolved = resolver.ResolveType(branchSyntax, branchEnvironment);
         var materialized = TypeRelations.MaterializeFresh(resolved);
         _materialized = materialized;
         return materialized;
-    }
-
-    private TsType? _resolvedDefaultConstraint;
-    private bool _resolvingDefaultConstraint;
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getDefaultConstraintOfConditionalType. The true branch is instantiated with each infer
-    // placeholder mapped to its constraint (unknown when unconstrained); an `any` branch is
-    // elided from the resulting constraint.
-    internal TsType? GetDefaultConstraint()
-    {
-        if (_resolvedDefaultConstraint is not null)
-        {
-            return _resolvedDefaultConstraint;
-        }
-
-        if (_resolvingDefaultConstraint)
-        {
-            return null;
-        }
-
-        _resolvingDefaultConstraint = true;
-        try
-        {
-            var inferTargets = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-            foreach (var placeholder in InferPlaceholders)
-            {
-                inferTargets[placeholder.Identity] = placeholder.Constraint ?? PrimitiveType.Unknown;
-            }
-
-            var branchValues = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
-            foreach (var (name, identity) in InferIdentities)
-            {
-                branchValues[name] = inferTargets.TryGetValue(identity, out var inferredTarget)
-                    ? inferredTarget
-                    : PrimitiveType.Unknown;
-            }
-
-            IReadOnlyDictionary<string, TsType> trueEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
-                ? new TypeParameterEnvironment(
-                    branchValues,
-                    typeParameterEnvironment.DeclaredConstraints,
-                    typeParameterEnvironment.Owner)
-                : branchValues;
-            var extendsPattern = ExtendsType;
-            if (TrueBranchParameterName is not null && InferPlaceholders.Count > 0)
-            {
-                var sources = new TsType[InferPlaceholders.Count];
-                var targets = new TsType[InferPlaceholders.Count];
-                for (var i = 0; i < InferPlaceholders.Count; i++)
-                {
-                    var placeholder = InferPlaceholders[i];
-                    sources[i] = placeholder;
-                    targets[i] = inferTargets[placeholder.Identity];
-                }
-
-                extendsPattern = SubstituteExtendsPattern(TypeMapper.Create(sources, targets));
-            }
-
-            TsType trueConstraint;
-            if (TrueBranchParameterName is not null)
-            {
-                var constrainedTrueEnvironment = ApplyTrueBranchConstraint(
-                    trueEnvironment,
-                    extendsPattern,
-                    out var narrowedParameter,
-                    out var impliedConstraint);
-                trueConstraint = TypeRelations.MaterializeFresh(
-                    resolver.ResolveTypeWithTrueBranchConstraint(
-                        TrueTypeSyntax,
-                        constrainedTrueEnvironment,
-                        narrowedParameter?.Identity,
-                        impliedConstraint));
-            }
-            else
-            {
-                trueConstraint = TypeRelations.MaterializeFresh(resolver.ResolveType(TrueTypeSyntax, trueEnvironment));
-            }
-
-            var falseConstraint = TypeRelations.MaterializeFresh(resolver.ResolveType(FalseTypeSyntax, Environment));
-            var result = trueConstraint.IsAny
-                ? falseConstraint
-                : falseConstraint.IsAny
-                    ? trueConstraint
-                    : UnionType.CreateFromResolvedTypes([trueConstraint, falseConstraint]);
-            _resolvedDefaultConstraint = result;
-            return result;
-        }
-        finally
-        {
-            _resolvingDefaultConstraint = false;
-        }
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getConstraintOfDistributiveConditionalType. The check type is simplified or replaced by
-    // its constraint and the conditional is re-instantiated for the resulting check type;
-    // union results distribute into a union of conditionals (for example Exclude/NonNullable).
-    internal TsType? GetDistributiveConstraint(int depth = 0)
-    {
-        if (depth > 8)
-        {
-            return null;
-        }
-
-        if (DistributiveParameterName is null && DistributiveCheckParameter is null)
-        {
-            return null;
-        }
-
-        var checkType = CheckType;
-        var constraint = TypeRelations.SimplifyForConditionalConstraint(checkType, depth + 1);
-        if (TypeRelations.AreEquivalentForConditionalConstraint(constraint, checkType))
-        {
-            constraint = TypeRelations.GetConstraintForConditional(checkType, depth + 1);
-        }
-
-        if (constraint is null || TypeRelations.AreEquivalentForConditionalConstraint(constraint, checkType))
-        {
-            return null;
-        }
-
-        var newEnvironmentValues = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
-        if (DistributiveParameterName is not null)
-        {
-            newEnvironmentValues[DistributiveParameterName] = constraint;
-        }
-
-        IReadOnlyDictionary<string, TsType> newEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
-            ? new TypeParameterEnvironment(
-                newEnvironmentValues,
-                typeParameterEnvironment.DeclaredConstraints,
-                typeParameterEnvironment.Owner)
-            : newEnvironmentValues;
-
-        var newExtendsType = ExtendsType;
-        if (TypeRelations.Materialize(constraint) is not UnionType &&
-            DistributiveParameterName is not null &&
-            Environment.TryGetValue(DistributiveParameterName, out var oldCheckValue) &&
-            oldCheckValue is TypeParameterType or InferTypePlaceholder &&
-            !ReferenceEquals(oldCheckValue, constraint))
-        {
-            newExtendsType = TypeRelations.Substitute(ExtendsType, TypeMapper.Simple(oldCheckValue, constraint));
-        }
-
-        var derived = new InferenceConditionalType(
-            constraint,
-            newExtendsType,
-            TrueTypeSyntax,
-            FalseTypeSyntax,
-            newEnvironment,
-            InferIdentities,
-            InferPlaceholders,
-            resolver,
-            DistributiveParameterName,
-            DistributiveCheckParameter,
-            TrueBranchParameterName,
-            TrueBranchTupleDepth);
-        ApplyDerivedAliasIdentity(derived, constraint);
-        var materialized = TypeRelations.MaterializeFresh(derived);
-        return materialized is PrimitiveType { IsNever: true } ? null : materialized;
-    }
-
-    private void ApplyDerivedAliasIdentity(InferenceConditionalType derived, TsType checkType)
-    {
-        derived.RecursionIdentity = RecursionIdentity;
-        if (InstantiationIdentity is { } identity &&
-            DistributiveParameterName is not null &&
-            identity.Arguments.Count > 0)
-        {
-            var argumentIndex = -1;
-            for (var i = 0; i < identity.Parameters.Count; i++)
-            {
-                if (identity.Parameters[i].Name.Value == DistributiveParameterName)
-                {
-                    argumentIndex = i;
-                    break;
-                }
-            }
-
-            if (argumentIndex >= 0 && argumentIndex < identity.Arguments.Count)
-            {
-                var newArguments = new TsType[identity.Arguments.Count];
-                for (var i = 0; i < newArguments.Length; i++)
-                {
-                    newArguments[i] = identity.Arguments[i];
-                }
-
-                newArguments[argumentIndex] = checkType;
-                var newIdentity = new TypeInstantiationIdentity(identity.Symbol, identity.Parameters, newArguments);
-                derived.InstantiationIdentity = newIdentity;
-                derived.AliasDisplayName = newIdentity.FormatDisplayName();
-                return;
-            }
-        }
-
-        if (AliasDisplayName is not null)
-        {
-            derived.AliasDisplayName = AliasDisplayName;
-        }
     }
 
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
@@ -1962,7 +1651,7 @@ internal sealed class InferenceConditionalType(
                 typeParameterEnvironment.DeclaredConstraints,
                 typeParameterEnvironment.Owner)
             : substitutedEnvironment;
-        var substituted = new InferenceConditionalType(
+        return new InferenceConditionalType(
             checkType,
             extendsType,
             TrueTypeSyntax,
@@ -1972,12 +1661,7 @@ internal sealed class InferenceConditionalType(
             InferPlaceholders,
             resolver,
             DistributiveParameterName,
-            DistributiveCheckParameter,
-            TrueBranchParameterName,
-            TrueBranchTupleDepth);
-        substituted.AliasDisplayName = AliasDisplayName;
-        substituted.RecursionIdentity = RecursionIdentity;
-        return substituted;
+            DistributiveCheckParameter);
     }
 
     private static bool HasUnresolved(TsType rawType, bool allowInfer, HashSet<TsType> active, int depth)
@@ -2089,23 +1773,15 @@ internal sealed class InferenceConditionalType(
                 signatureTypeParameters.AddRange(signature.TypeParameters);
             }
 
-            // Instantiation-expression values (for example `typeof Keyed<unknown>` rebuilt by
-            // InstantiateCallableExpressionTargetPart) retain the class's declared TypeArguments
-            // map after their signatures were instantiated. With no signature type parameters
-            // left to bind those entries, they are stale environment data rather than free type
-            // parameters; treating them as unresolved kept InstanceType/Parameters deferred.
-            if (signatureTypeParameters.Count > 0)
+            var signatureMapping = CreateBaseSignatureTypeParameterMapping(signatureTypeParameters);
+            foreach (var argument in args.Values)
             {
-                var signatureMapping = CreateBaseSignatureTypeParameterMapping(signatureTypeParameters);
-                foreach (var argument in args.Values)
+                var effective = signatureMapping is null
+                    ? argument
+                    : TypeRelations.Substitute(argument, signatureMapping);
+                if (HasUnresolved(effective, allowInfer, active, depth + 1))
                 {
-                    var effective = signatureMapping is null
-                        ? argument
-                        : TypeRelations.Substitute(argument, signatureMapping);
-                    if (HasUnresolved(effective, allowInfer, active, depth + 1))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
         }
@@ -15457,70 +15133,6 @@ public sealed class TypeResolver
         return false;
     }
 
-    // Provenance: pinned typescript-go internal/checker/checker.go getImpliedConstraint /
-    // isUnaryTupleTypeNode. Parentheses are transparent when resolving the actual type variable,
-    // and matching unary tuple wrappers are recursively unwrapped on both sides.
-    private static bool TryGetTrueBranchConstraintParameter(
-        TypeSyntax checkNode,
-        TypeSyntax extendsNode,
-        out string name,
-        out int tupleDepth)
-    {
-        tupleDepth = 0;
-        if (checkNode is TupleTypeSyntax { Elements.Count: 1 } checkTuple &&
-            extendsNode is TupleTypeSyntax { Elements.Count: 1 } extendsTuple)
-        {
-            var checkElement = checkTuple.Elements[0] is NamedTupleMemberSyntax checkMember
-                ? checkMember.Type
-                : checkTuple.Elements[0];
-            var extendsElement = extendsTuple.Elements[0] is NamedTupleMemberSyntax extendsMember
-                ? extendsMember.Type
-                : extendsTuple.Elements[0];
-            if (TryGetTrueBranchConstraintParameter(
-                    checkElement,
-                    extendsElement,
-                    out name,
-                    out var nestedTupleDepth))
-            {
-                tupleDepth = nestedTupleDepth + 1;
-                return true;
-            }
-
-            name = string.Empty;
-            return false;
-        }
-
-        while (checkNode is ParenthesizedTypeSyntax parenthesized)
-        {
-            checkNode = parenthesized.Type;
-        }
-
-        if (checkNode is TypeReferenceSyntax { TypeArguments.Count: 0 } reference)
-        {
-            name = reference.TypeName.Value;
-            return true;
-        }
-
-        name = string.Empty;
-        return false;
-    }
-
-    private static TsType UnwrapTupleConstraintPattern(TsType pattern, int tupleDepth)
-    {
-        var result = pattern;
-        for (var i = 0; i < tupleDepth; i++)
-        {
-            if (TypeRelations.Materialize(result) is not TupleType { ElementTypes.Count: 1 } tuple)
-            {
-                break;
-            }
-
-            result = tuple.ElementTypes[0];
-        }
-
-        return result;
-    }
-
     private TsType ResolveConditionalTypeCore(
         ConditionalTypeSyntax conditional,
         IReadOnlyDictionary<string, TsType> environment,
@@ -15582,24 +15194,6 @@ public sealed class TypeResolver
             _conditionalExtendsDepth = extendsDepth;
         }
 
-        object? checkParameterIdentity = null;
-        TypeParameterType? checkParameter = null;
-        string? trueBranchParameterName = null;
-        var trueBranchTupleDepth = 0;
-        if (TryGetTrueBranchConstraintParameter(
-                conditional.CheckType,
-                conditional.ExtendsType,
-                out var impliedParameterName,
-                out var impliedTupleDepth) &&
-            environment.TryGetValue(impliedParameterName, out var checkEnvironmentType) &&
-            TypeRelations.Materialize(checkEnvironmentType) is TypeParameterType checkTypeParameter)
-        {
-            checkParameter = checkTypeParameter;
-            checkParameterIdentity = checkTypeParameter.Identity;
-            trueBranchParameterName = impliedParameterName;
-            trueBranchTupleDepth = impliedTupleDepth;
-        }
-
         if (inferTypes.Count > 0)
         {
             CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
@@ -15631,92 +15225,44 @@ public sealed class TypeResolver
                 inferPlaceholders,
                 this,
                 distributiveParameterName,
-                distributiveCheckParameter,
-                trueBranchParameterName,
-                trueBranchTupleDepth)
-            {
-                RecursionIdentity = conditional,
-            };
+                distributiveCheckParameter);
+        }
+
+        object? checkParameterIdentity = null;
+        TypeParameterType? checkParameter = null;
+        if (conditional.CheckType is TypeReferenceSyntax checkReference &&
+            checkReference.TypeArguments.Count == 0 &&
+            environment.TryGetValue(checkReference.TypeName.Value, out var checkEnvironmentType) &&
+            checkEnvironmentType is TypeParameterType checkTypeParameter)
+        {
+            checkParameter = checkTypeParameter;
+            checkParameterIdentity = checkTypeParameter.Identity;
         }
 
         var inheritedTrueBranchConstraints = _conditionalTrueBranchConstraints.ToArray();
-        var trueBranchEnvironment = branchEnvironment;
-        var impliedExtendsType = UnwrapTupleConstraintPattern(extendsType, trueBranchTupleDepth);
-        if (checkParameter is not null &&
-            impliedExtendsType is not ErrorType &&
-            impliedExtendsType is not PrimitiveType { DisplayName: "any" or "unknown" })
-        {
-            // Provenance: pinned typescript-go internal/checker/checker.go
-            // getConditionalFlowTypeOfType / getSubstitutionType. Inside the true branch of
-            // `T extends U ? ...`, occurrences of T are constrained by U. C# represents that
-            // substitution with the same-identity narrowed type parameter used by control flow.
-            var existingConstraint = checkParameter.ActualConstraint;
-            var impliedConstraint = existingConstraint is null ||
-                existingConstraint is PrimitiveType { DisplayName: "unknown" }
-                ? impliedExtendsType
-                : IntersectionType.CreateNormalized([impliedExtendsType, existingConstraint]);
-            var narrowedCheckParameter = checkParameter.Narrow(impliedConstraint);
-            if (!ReferenceEquals(narrowedCheckParameter, checkParameter) &&
-                trueBranchParameterName is not null)
-            {
-                var values = new Dictionary<string, TsType>(branchEnvironment, StringComparer.Ordinal)
-                {
-                    [trueBranchParameterName] = narrowedCheckParameter,
-                };
-                trueBranchEnvironment = branchEnvironment is TypeParameterEnvironment branchTypeParameterEnvironment
-                    ? new TypeParameterEnvironment(
-                        values,
-                        branchTypeParameterEnvironment.DeclaredConstraints,
-                        branchTypeParameterEnvironment.Owner)
-                    : values;
-            }
-        }
-
         TsType ResolveTrueBranch()
         {
             if (checkParameterIdentity is null && inheritedTrueBranchConstraints.Length == 0)
             {
-                return ResolveType(conditional.TrueType, trueBranchEnvironment);
+                return ResolveType(conditional.TrueType, branchEnvironment);
             }
 
             var previousCount = _conditionalTrueBranchConstraints.Count;
             _conditionalTrueBranchConstraints.AddRange(inheritedTrueBranchConstraints);
             if (checkParameterIdentity is not null)
             {
-                _conditionalTrueBranchConstraints.Add((checkParameterIdentity, impliedExtendsType));
+                _conditionalTrueBranchConstraints.Add((checkParameterIdentity, extendsType));
             }
 
             try
             {
-                return ResolveType(conditional.TrueType, trueBranchEnvironment);
+                return ResolveType(conditional.TrueType, branchEnvironment);
             }
             finally
             {
                 _conditionalTrueBranchConstraints.RemoveRange(
                     previousCount,
                     _conditionalTrueBranchConstraints.Count - previousCount);
-            }
-        }
-
-        var checkTuples =
-            TryGetSimpleTupleElementCount(conditional.CheckType, out var checkTupleCount) &&
-            TryGetSimpleTupleElementCount(conditional.ExtendsType, out var extendsTupleCount) &&
-            checkTupleCount == extendsTupleCount;
-        if (environment is TypeParameterEnvironment &&
-            !IsUnmaterializedDeferredConditionalOperand(checkType) &&
-            !IsUnmaterializedDeferredConditionalOperand(extendsType) &&
-            !IsDeferredConditionalOperand(checkType, checkTuples) &&
-            !IsDeferredConditionalOperand(extendsType, checkTuples))
-        {
-            var decision = TypeRelations.DecideNonDeferredConditional(checkType, extendsType);
-            if (decision == TypeRelations.ConditionalResolutionDecision.True)
-            {
-                return ResolveTrueBranch();
-            }
-
-            if (decision == TypeRelations.ConditionalResolutionDecision.False)
-            {
-                return ResolveType(conditional.FalseType, environment);
             }
         }
 
@@ -15733,10 +15279,16 @@ public sealed class TypeResolver
                 () => ResolveType(conditional.FalseType, environment),
                 trueDisplayText: conditional.TrueType.Text,
                 falseDisplayText: conditional.FalseType.Text,
-                checkParameter: checkParameter)
-            {
-                RecursionIdentity = conditional,
-            };
+                checkParameter: checkParameter);
+        }
+
+        if (environment is TypeParameterEnvironment &&
+            IsConcreteConditionalOperand(checkType) &&
+            IsConcreteConditionalOperand(extendsType))
+        {
+            return TypeRelations.IsAssignableTo(checkType, extendsType)
+                ? ResolveTrueBranch()
+                : ResolveType(conditional.FalseType, environment);
         }
 
         var trueType = ResolveTrueBranch();
@@ -15747,93 +15299,15 @@ public sealed class TypeResolver
             trueType,
             falseType,
             checkParameterIdentity,
-            checkParameter: checkParameter)
-        {
-            RecursionIdentity = conditional,
-        };
+            checkParameter: checkParameter);
     }
 
-    internal TsType ResolveTypeWithTrueBranchConstraint(
-        TypeSyntax syntax,
-        IReadOnlyDictionary<string, TsType> environment,
-        object? parameterIdentity,
-        TsType? constraint)
-    {
-        if (parameterIdentity is null || constraint is null)
-        {
-            return ResolveType(syntax, environment);
-        }
-
-        var previousCount = _conditionalTrueBranchConstraints.Count;
-        _conditionalTrueBranchConstraints.Add((parameterIdentity, constraint));
-        try
-        {
-            return ResolveType(syntax, environment);
-        }
-        finally
-        {
-            _conditionalTrueBranchConstraints.RemoveRange(
-                previousCount,
-                _conditionalTrueBranchConstraints.Count - previousCount);
-        }
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go isSimpleTupleType /
-    // isDeferredType. Non-distributable tuple conditionals `[X] extends [Y]` defer whenever a
-    // simple tuple element is generic, even though an ordinary fixed tuple is not itself a
-    // generic tuple type.
-    private static bool TryGetSimpleTupleElementCount(TypeSyntax rawSyntax, out int count)
-    {
-        while (rawSyntax is ParenthesizedTypeSyntax parenthesized)
-        {
-            rawSyntax = parenthesized.Type;
-        }
-
-        if (rawSyntax is not TupleTypeSyntax { Elements.Count: > 0 } tuple)
-        {
-            count = 0;
-            return false;
-        }
-
-        foreach (var element in tuple.Elements)
-        {
-            if (element is OptionalTypeSyntax or RestTypeSyntax ||
-                element is NamedTupleMemberSyntax { IsOptional: true } or NamedTupleMemberSyntax { IsRest: true })
-            {
-                count = 0;
-                return false;
-            }
-        }
-
-        count = tuple.Elements.Count;
-        return true;
-    }
-
-    private static bool IsDeferredConditionalOperand(TsType rawType, bool checkTuples)
-    {
-        if (TypeRelations.IsGenericTypeForConditionalDeferral(rawType))
-        {
-            return true;
-        }
-
-        if (!checkTuples || TypeRelations.Materialize(rawType) is not TupleType tuple)
-        {
-            return false;
-        }
-
-        return tuple.ElementTypes.Any(static element =>
-            TypeRelations.IsGenericTypeForConditionalDeferral(element));
-    }
-
-    private static bool IsUnmaterializedDeferredConditionalOperand(TsType rawType)
+    private static bool IsConcreteConditionalOperand(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
-        if (type is TemplateLiteralType templateLiteral)
-        {
-            return !TemplateLiteralTypes.IsPatternLiteralType(templateLiteral);
-        }
-
-        return type is DeferredType;
+        return !type.IsAny &&
+            type is not (DeferredType or TypeParameterType or InferTypePlaceholder) &&
+            !TypeOperations.ContainsUnresolved(type);
     }
 
     private enum InferConstraintSiteKind

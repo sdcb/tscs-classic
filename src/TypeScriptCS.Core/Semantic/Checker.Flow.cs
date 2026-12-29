@@ -449,7 +449,7 @@ public sealed partial class Checker
             return CheckExpressionWithEvolvingArrayOperationTarget(expression, symbol);
         }
 
-        var callee = CheckExpression(expression, contextualType: null, inConstraintPosition: true);
+        var callee = CheckExpression(expression);
         if (HasThisTypePredicateSignature(callee))
         {
             _pendingThisTypePredicateCallCallees.Push(expression);
@@ -1827,12 +1827,6 @@ public sealed partial class Checker
         }
 
         if (type is EvolvingArrayFlowType)
-        {
-            state.Narrowed[symbol] = type;
-            return;
-        }
-
-        if (type is NarrowedConditionalType)
         {
             state.Narrowed[symbol] = type;
             return;
@@ -3995,8 +3989,6 @@ public sealed partial class Checker
     {
         var type = TypeRelations.Materialize(rawType);
         if (type is not ObjectType objectType ||
-            objectType.SourceMappedType is not null ||
-            objectType.IsMaterializedMappedType ||
             !ObjectFlagsClassifier.GetObjectFlags(type).HasAny(ObjectFlags.Anonymous))
         {
             return false;
@@ -7095,7 +7087,7 @@ public sealed partial class Checker
             _diagnosticSuppressionDepth++;
             try
             {
-                calleeType = CheckExpression(call.Expression, contextualType: null, inConstraintPosition: true);
+                calleeType = CheckExpression(call.Expression);
             }
             finally
             {
@@ -8526,62 +8518,13 @@ public sealed partial class Checker
     private TsType NarrowTypeForTruthy(TsType type, bool truthy)
     {
         type = TypeRelations.Materialize(type);
-        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } ||
-            type is DeferredType and not (ConditionalType or InferenceConditionalType))
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
         {
             return type;
         }
 
         if (type.IsNever)
         {
-            return type;
-        }
-
-        if (type is ConditionalType or InferenceConditionalType)
-        {
-            // Provenance: pinned typescript-go internal/checker/checker.go
-            // getTypeFactsWorker / getIntersectionTypeFacts / getAdjustedTypeWithFacts. An
-            // instantiable conditional is tested through its base constraint; when that base
-            // constraint is a union (including the upstream true | false representation of
-            // boolean), filtering follows the Go truthiness facts so contextual reads observe
-            // the narrowed constituent. In strictNullChecks mode a truthy result whose base
-            // constraint may include null or undefined is intersected with NonNullable<T>.
-            var baseConstraint = TypeRelations.GetBaseConstraintForTypeFacts(type) ?? PrimitiveType.Unknown;
-            var facts = GetTruthinessFacts(baseConstraint);
-            if (truthy ? !facts.CanBeTruthy : !facts.CanBeFalsy)
-            {
-                return PrimitiveType.Never;
-            }
-
-            var filtered = FilterTypeByTruthiness(baseConstraint, truthy);
-            if (filtered.IsNever)
-            {
-                return PrimitiveType.Never;
-            }
-
-            if (!TypeRelations.AreEquivalentForConditionalConstraint(filtered, baseConstraint))
-            {
-                return new NarrowedConditionalType(type, filtered);
-            }
-
-            if (baseConstraint is UnionType or PrimitiveType { DisplayName: "boolean" })
-            {
-                return new NarrowedConditionalType(type, baseConstraint);
-            }
-
-            if (truthy && StrictNullChecks && facts.CanBeUndefinedOrNull)
-            {
-                if (_libraries is null ||
-                    !_libraries.TryGetType("NonNullable", out var nonNullableSymbol) ||
-                    nonNullableSymbol is not TypeAliasSymbol nonNullableAlias)
-                {
-                    return new IntersectionType([type, FlowEmptyObjectType]);
-                }
-
-                var nonNullable = TypeRelations.MaterializeFresh(nonNullableAlias.Instantiate([type]));
-                return nonNullable.IsNever ? PrimitiveType.Never : nonNullable;
-            }
-
             return type;
         }
 
@@ -8638,246 +8581,6 @@ public sealed partial class Checker
         }
 
         return CanBeFalsy(type) ? type : PrimitiveType.Never;
-    }
-
-    private readonly record struct TruthinessFacts(
-        bool CanBeTruthy,
-        bool CanBeFalsy,
-        bool CanBeUndefinedOrNull);
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getTypeFactsWorker / getIntersectionTypeFacts. Only truthiness and nullish
-    // equality facts are represented; strictNullChecks changes string/number/object
-    // facts the same way it does upstream.
-    private TruthinessFacts GetTruthinessFacts(TsType rawType, int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return new TruthinessFacts(true, true, true);
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        switch (type)
-        {
-            case ErrorType:
-                return new TruthinessFacts(true, true, true);
-            case PrimitiveType primitive:
-                return primitive.DisplayName switch
-                {
-                    "any" or "unknown" => new TruthinessFacts(true, true, true),
-                    "never" => new TruthinessFacts(false, false, false),
-                    "null" or "undefined" or "void" => new TruthinessFacts(false, true, true),
-                    "boolean" => new TruthinessFacts(true, true, false),
-                    "string" or "number" or "bigint" or "symbol" =>
-                        new TruthinessFacts(true, true, !StrictNullChecks),
-                    "object" => new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks),
-                    _ => new TruthinessFacts(true, true, true),
-                };
-            case LiteralType literal:
-                return literal.BaseType.DisplayName switch
-                {
-                    "boolean" => literal.Value == "true"
-                        ? new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks)
-                        : new TruthinessFacts(false, true, !StrictNullChecks),
-                    "string" => TypeOperations.Unquote(literal.Value).Length > 0
-                        ? new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks)
-                        : new TruthinessFacts(false, true, !StrictNullChecks),
-                    "number" => IsZeroNumberLiteral(literal)
-                        ? new TruthinessFacts(false, true, !StrictNullChecks)
-                        : new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks),
-                    "bigint" => literal.Value is "0n" or "0"
-                        ? new TruthinessFacts(false, true, !StrictNullChecks)
-                        : new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks),
-                    "symbol" => new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks),
-                    _ => new TruthinessFacts(true, true, true),
-                };
-            case EnumType:
-                return new TruthinessFacts(true, true, !StrictNullChecks);
-            case TemplateLiteralType:
-                return new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks);
-            case UnionType union:
-            {
-                var canBeTruthy = false;
-                var canBeFalsy = false;
-                var canBeUndefinedOrNull = false;
-                foreach (var member in union.Types)
-                {
-                    var memberFacts = GetTruthinessFacts(member, depth + 1);
-                    canBeTruthy |= memberFacts.CanBeTruthy;
-                    canBeFalsy |= memberFacts.CanBeFalsy;
-                    canBeUndefinedOrNull |= memberFacts.CanBeUndefinedOrNull;
-                }
-
-                return new TruthinessFacts(canBeTruthy, canBeFalsy, canBeUndefinedOrNull);
-            }
-            case IntersectionType intersection:
-            {
-                // getIntersectionTypeFacts: when an intersection contains a primitive
-                // constituent, object constituents are ignored as type tags (for example
-                // `string & { tag: 1 }`); truthiness facts are otherwise ANDed.
-                var ignoreObjects = ContainsPrimitiveConstituent(type, depth + 1);
-                var canBeTruthy = true;
-                var canBeFalsy = true;
-                var canBeUndefinedOrNull = true;
-                var processed = false;
-                foreach (var member in intersection.Types)
-                {
-                    var materializedMember = TypeRelations.Materialize(member);
-                    if (ignoreObjects &&
-                        (TypeFlagsClassifier.GetFlags(materializedMember) & TypeFlags.Object) != 0)
-                    {
-                        continue;
-                    }
-
-                    var memberFacts = GetTruthinessFacts(materializedMember, depth + 1);
-                    canBeTruthy &= memberFacts.CanBeTruthy;
-                    canBeFalsy &= memberFacts.CanBeFalsy;
-                    canBeUndefinedOrNull &= memberFacts.CanBeUndefinedOrNull;
-                    processed = true;
-                }
-
-                return processed
-                    ? new TruthinessFacts(canBeTruthy, canBeFalsy, canBeUndefinedOrNull)
-                    : new TruthinessFacts(false, false, false);
-            }
-            case ConditionalType or InferenceConditionalType or TypeParameterType or
-                IndexedAccessType or IntersectionAwareIndexedAccess or KeyOfType:
-            {
-                var constraint = TypeRelations.GetBaseConstraintForTypeFacts(type);
-                if (constraint is null || ReferenceEquals(constraint, type))
-                {
-                    return new TruthinessFacts(true, true, true);
-                }
-
-                return GetTruthinessFacts(constraint, depth + 1);
-            }
-            case ObjectType objectType:
-            {
-                // Only anonymous empty object types (and the synthetic unknown empty object)
-                // use TypeFactsEmptyObjectStrictFacts, which still includes Falsy. Named empty
-                // interfaces keep ordinary object facts, matching Go IsEmptyAnonymousObjectType.
-                var isEmptyObject = IsEmptyAnonymousObjectType(objectType);
-                return isEmptyObject
-                    ? new TruthinessFacts(true, true, !StrictNullChecks)
-                    : new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks);
-            }
-            case ArrayType or TupleType or FunctionType or ConstructorType or
-                ModuleNamespaceType or MappedType or NamedObjectReference or OpaqueType:
-                return new TruthinessFacts(true, !StrictNullChecks, !StrictNullChecks);
-            case DeferredType:
-                return new TruthinessFacts(true, true, true);
-            default:
-                return new TruthinessFacts(true, true, true);
-        }
-    }
-
-    private static bool IsZeroNumberLiteral(LiteralType literal) =>
-        double.TryParse(
-            literal.Value,
-            System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture,
-            out var number) && number == 0;
-
-    private static bool ContainsPrimitiveConstituent(TsType rawType, int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if ((TypeFlagsClassifier.GetFlags(type) & TypeFlags.Primitive) != 0)
-        {
-            return true;
-        }
-
-        return type switch
-        {
-            UnionType union => union.Types.Any(member => ContainsPrimitiveConstituent(member, depth + 1)),
-            IntersectionType intersection => intersection.Types.Any(member => ContainsPrimitiveConstituent(member, depth + 1)),
-            _ => false,
-        };
-    }
-
-    private TsType FilterTypeByTruthiness(TsType rawType, bool truthy, int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return rawType;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (type.IsNever)
-        {
-            return PrimitiveType.Never;
-        }
-
-        switch (type)
-        {
-            case UnionType union:
-            {
-                var kept = new List<TsType>(union.Types.Count);
-                var changed = false;
-                foreach (var rawMember in union.Types)
-                {
-                    var member = TypeRelations.Materialize(rawMember);
-                    var narrowedMember = FilterTypeByTruthiness(member, truthy, depth + 1);
-                    if (narrowedMember.IsNever)
-                    {
-                        changed = true;
-                        continue;
-                    }
-
-                    if (!ReferenceEquals(narrowedMember, member) &&
-                        !TypeRelations.AreEquivalentForConditionalConstraint(narrowedMember, member))
-                    {
-                        changed = true;
-                    }
-
-                    kept.Add(narrowedMember);
-                }
-
-                if (kept.Count == 0)
-                {
-                    return PrimitiveType.Never;
-                }
-
-                if (!changed)
-                {
-                    return union;
-                }
-
-                return kept.Count == 1 ? kept[0] : UnionType.CreateFromResolvedTypes(kept.ToArray());
-            }
-            case PrimitiveType { DisplayName: "boolean" }:
-                if (truthy)
-                {
-                    return BooleanTrueLiteral;
-                }
-
-                return StrictNullChecks ? BooleanFalseLiteral : type;
-            case ConditionalType or InferenceConditionalType or TypeParameterType or
-                IndexedAccessType or IntersectionAwareIndexedAccess or KeyOfType:
-            {
-                var constraint = TypeRelations.GetBaseConstraintForTypeFacts(type);
-                if (constraint is null || ReferenceEquals(constraint, type))
-                {
-                    var facts = GetTruthinessFacts(type);
-                    return (truthy ? facts.CanBeTruthy : facts.CanBeFalsy)
-                        ? type
-                        : PrimitiveType.Never;
-                }
-
-                return FilterTypeByTruthiness(constraint, truthy, depth + 1);
-            }
-            default:
-            {
-                var facts = GetTruthinessFacts(type);
-                return (truthy ? facts.CanBeTruthy : facts.CanBeFalsy)
-                    ? type
-                    : PrimitiveType.Never;
-            }
-        }
     }
 
     private static bool CanBeTruthy(TsType type) => TypeRelations.Materialize(type) switch

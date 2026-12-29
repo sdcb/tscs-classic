@@ -3280,12 +3280,6 @@ public static class TypeRelations
     private static Stack<Dictionary<RelationFamilyKey, int>>? t_relationFamilyCountPool;
 
     [ThreadStatic]
-    private static Dictionary<object, int>? t_conditionalRecursionCounts;
-
-    [ThreadStatic]
-    private static Stack<Dictionary<object, int>>? t_conditionalRecursionCountPool;
-
-    [ThreadStatic]
     private static int t_relationDepth;
 
     [ThreadStatic]
@@ -3324,7 +3318,6 @@ public static class TypeRelations
     private static InferredVariance t_varianceProbeReliability;
 
     private const int MaxRelationFamilyDepth = 5;
-    private const int MaxConditionalRecursionDepth = 10;
     private const int MaxRelationRecursionDepth = 100;
 
     private enum RelationFamilySide : byte
@@ -3360,29 +3353,6 @@ public static class TypeRelations
             else
             {
                 counts[relationKey] = remaining;
-            }
-        }
-    }
-
-    private readonly struct ConditionalRecursionScope(
-        Dictionary<object, int>? counts,
-        object? identity) : IDisposable
-    {
-        public void Dispose()
-        {
-            if (counts is null || identity is null)
-            {
-                return;
-            }
-
-            var remaining = counts[identity] - 1;
-            if (remaining == 0)
-            {
-                counts.Remove(identity);
-            }
-            else
-            {
-                counts[identity] = remaining;
             }
         }
     }
@@ -3788,14 +3758,9 @@ public static class TypeRelations
         var families = t_relationFamilyCountPool is { Count: > 0 } familyPool
             ? familyPool.Pop()
             : new Dictionary<RelationFamilyKey, int>();
-        var conditionalRecursions = t_conditionalRecursionCountPool is { Count: > 0 } conditionalPool
-            ? conditionalPool.Pop()
-            : new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
         var previousFamilies = t_relationFamilyCounts;
-        var previousConditionalRecursions = t_conditionalRecursionCounts;
         var previousDepth = t_relationDepth;
         t_relationFamilyCounts = families;
-        t_conditionalRecursionCounts = conditionalRecursions;
         t_relationDepth = 0;
         try
         {
@@ -3805,13 +3770,10 @@ public static class TypeRelations
         {
             t_relationDepth = previousDepth;
             t_relationFamilyCounts = previousFamilies;
-            t_conditionalRecursionCounts = previousConditionalRecursions;
             active.Clear();
             (t_activePool ??= new Stack<HashSet<ComparisonPair>>()).Push(active);
             families.Clear();
             (t_relationFamilyCountPool ??= new Stack<Dictionary<RelationFamilyKey, int>>()).Push(families);
-            conditionalRecursions.Clear();
-            (t_conditionalRecursionCountPool ??= new Stack<Dictionary<object, int>>()).Push(conditionalRecursions);
         }
     }
 
@@ -3846,45 +3808,6 @@ public static class TypeRelations
             UnionType { AliasDisplayName: not null } union => "union:" + BaseGenericName(union.AliasDisplayName),
             _ => null,
         };
-    }
-
-    private static object? GetConditionalRecursionIdentity(TsType type) => type switch
-    {
-        ConditionalType conditional =>
-            conditional.RecursionIdentity ?? (object?)conditional.InstantiationIdentity?.Symbol ?? conditional,
-        InferenceConditionalType inference =>
-            inference.RecursionIdentity ?? (object?)inference.InstantiationIdentity?.Symbol ?? inference,
-        IndexedAccessType indexedAccess => GetConditionalRecursionIdentity(indexedAccess.ObjectType),
-        IntersectionAwareIndexedAccess indexedAccess => GetConditionalRecursionIdentity(indexedAccess.ObjectType),
-        NoInferType noInfer => GetConditionalRecursionIdentity(noInfer.Inner),
-        DeferredTypeReference deferredReference => GetConditionalRecursionIdentity(deferredReference.Target),
-        _ => null,
-    };
-
-    private static ConditionalRecursionScope EnterConditionalRecursion(TsType type)
-    {
-        var identity = GetConditionalRecursionIdentity(type);
-        var counts = t_conditionalRecursionCounts;
-        if (identity is null || counts is null)
-        {
-            return default;
-        }
-
-        counts.TryGetValue(identity, out var count);
-        counts[identity] = count + 1;
-        return new ConditionalRecursionScope(counts, identity);
-    }
-
-    private static bool IsDeeplyNestedConditionalSource(TsType type)
-    {
-        if (GetConditionalRecursionIdentity(type) is not { } identity ||
-            t_conditionalRecursionCounts is not { } counts)
-        {
-            return false;
-        }
-
-        return counts.TryGetValue(identity, out var count) &&
-            count >= MaxConditionalRecursionDepth;
     }
 
     private static RelationFamilyScope EnterRelationFamily(object? family, RelationFamilySide side)
@@ -3942,69 +3865,10 @@ public static class TypeRelations
     private static bool IsDepthLimitLeafRelationType(TsType type) =>
         type is PrimitiveType or LiteralType or EnumType or ErrorType;
 
-    /// <summary>
-    /// Constraint relations of a source conditional mirror upstream
-    /// <c>isRelatedTo(..., RecursionFlagsSource, reportErrors)</c>: only the source recursion
-    /// stack grows, so a repeated concrete target (for example the object type in the blind
-    /// <c>ReturnType&lt;T[M]&gt; -&gt; A</c> chain) does not trip the family-depth shortcut.
-    /// </summary>
-    private static bool IsAssignableToFromConditionalConstraint(
-        TsType rawSource,
-        TsType rawTarget,
-        HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
-    {
-        failure = null;
-        if (t_relationDepth >= MaxRelationRecursionDepth)
-        {
-            var depthLimitedSource = MaterializeIfDeferred(rawSource);
-            var depthLimitedTarget = MaterializeIfDeferred(rawTarget);
-            if (IsDepthLimitLeafRelationType(depthLimitedSource) &&
-                IsDepthLimitLeafRelationType(depthLimitedTarget))
-            {
-                return IsAssignableToCore(rawSource, rawTarget, active, out failure);
-            }
-
-            return true;
-        }
-
-        t_relationDepth++;
-        try
-        {
-            var sourceFamilyScope = EnterRelationFamily(GetRelationFamilyKey(rawSource), RelationFamilySide.Source);
-            using (sourceFamilyScope)
-            {
-                return IsAssignableToCore(rawSource, rawTarget, active, out failure);
-            }
-        }
-        finally
-        {
-            t_relationDepth--;
-        }
-    }
-
     private static bool IsAssignableToCore(TsType rawSource, TsType rawTarget, HashSet<ComparisonPair> active, out RelationFailure? failure)
     {
-        var source = MaterializeIfDeferred(rawSource);
-        var conditionalScope = EnterConditionalRecursion(source);
-        try
-        {
-            return IsAssignableToCoreWorker(rawSource, rawTarget, source, active, out failure);
-        }
-        finally
-        {
-            conditionalScope.Dispose();
-        }
-    }
-
-    private static bool IsAssignableToCoreWorker(
-        TsType rawSource,
-        TsType rawTarget,
-        TsType source,
-        HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
-    {
         failure = null;
+        var source = MaterializeIfDeferred(rawSource);
         var target = MaterializeIfDeferred(rawTarget);
         // Compare identities before UnwrapMappedIntersectionObject below drops the mapped
         // intersection view that carries them. Independently resolved instances of the same
@@ -4399,45 +4263,36 @@ public static class TypeRelations
                 return false;
             }
 
-            if (source is IntersectionType sourceIntersectionInUnion &&
-                TryRelateEffectiveIntersectionConstraint(sourceIntersectionInUnion, targetUnion, active))
+            var unionMismatch = Mismatch(source, target);
+            if (bestNestedFailure is not null)
             {
-                return true;
-            }
-
-            if (source is not (ConditionalType or InferenceConditionalType))
-            {
-                var unionMismatch = Mismatch(source, target);
-                if (bestNestedFailure is not null)
-                {
-                    failure = new RelationFailure(
-                        unionMismatch.Message,
-                        new[] { "  " + bestNestedFailure.Message }
-                            .Concat(bestNestedFailure.Chain.Select(static line => "  " + line))
-                            .ToArray(),
-                        unionMismatch.PreferredCode);
-                    return false;
-                }
-
-                if (bestSpecializedFailure is not null && bestSpecializedTarget is ArrayType)
-                {
-                    var chain = new List<string>();
-                    if (!string.Equals(bestSpecializedFailure.Message, unionMismatch.Message, StringComparison.Ordinal))
-                    {
-                        chain.Add("  " + bestSpecializedFailure.Message);
-                    }
-
-                    chain.AddRange(bestSpecializedFailure.Chain.Select(static line => "  " + line));
-                    if (chain.Count > 0)
-                    {
-                        failure = new RelationFailure(unionMismatch.Message, chain.ToArray(), unionMismatch.PreferredCode);
-                        return false;
-                    }
-                }
-
-                failure = unionMismatch;
+                failure = new RelationFailure(
+                    unionMismatch.Message,
+                    new[] { "  " + bestNestedFailure.Message }
+                        .Concat(bestNestedFailure.Chain.Select(static line => "  " + line))
+                        .ToArray(),
+                    unionMismatch.PreferredCode);
                 return false;
             }
+
+            if (bestSpecializedFailure is not null && bestSpecializedTarget is ArrayType)
+            {
+                var chain = new List<string>();
+                if (!string.Equals(bestSpecializedFailure.Message, unionMismatch.Message, StringComparison.Ordinal))
+                {
+                    chain.Add("  " + bestSpecializedFailure.Message);
+                }
+
+                chain.AddRange(bestSpecializedFailure.Chain.Select(static line => "  " + line));
+                if (chain.Count > 0)
+                {
+                    failure = new RelationFailure(unionMismatch.Message, chain.ToArray(), unionMismatch.PreferredCode);
+                    return false;
+                }
+            }
+
+            failure = unionMismatch;
+            return false;
         }
 
         // Provenance: relater.go unionOrIntersectionRelatedTo deconstructs a source
@@ -4454,11 +4309,6 @@ public static class TypeRelations
                 {
                     return true;
                 }
-            }
-
-            if (TryRelateEffectiveIntersectionConstraint(sourceIntersectionForPrimitive, target, active))
-            {
-                return true;
             }
 
             failure = Mismatch(source, target);
@@ -4638,64 +4488,6 @@ public static class TypeRelations
             IsUnconstrainedIndexedAccessObject(sourceIndexedDeferred.ObjectType))
         {
             return RelateSourceIndexedAccessToTarget(sourceIndexedDeferred, target, active, out failure);
-        }
-
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // structuredTypeRelatedToWorker source TypeFlagsConditional fallback. Upstream relates a
-        // deferred source conditional through its default constraint first (eliding an `any`
-        // branch) and then through its distributive constraint for a non-conditional target.
-        // Falling through to the generic deferred-compatible shortcut here masks concrete
-        // targets such as `ReturnType<T[M]> -> A` when the conditional's constraint is `unknown`.
-        if (source is ConditionalType or InferenceConditionalType &&
-            IsDeeplyNestedConditionalSource(source))
-        {
-            // Provenance: pinned typescript-go internal/checker/relater.go
-            // structuredTypeRelatedToWorker TypeFlagsConditional deep-nesting bailout. Upstream
-            // returns Maybe when the source stack contains 10 conditionals with the same
-            // recursion identity; distinct aliases therefore keep their own source count.
-            return true;
-        }
-
-        if (source is ConditionalType or InferenceConditionalType &&
-            target is not DeferredType &&
-            IsDeferredConditionalCheckType(
-                GetConditionalCheckType(source),
-                GetConditionalExtendsType(source)))
-        {
-            var defaultConstraint = source is ConditionalType conditionalSource
-                ? conditionalSource.GetDefaultConstraint()
-                : ((InferenceConditionalType)source).GetDefaultConstraint();
-            if (defaultConstraint is not null)
-            {
-                if (IsAssignableToFromConditionalConstraint(defaultConstraint, target, active, out var defaultFailure))
-                {
-                    return true;
-                }
-
-                var distributiveConstraint = source is ConditionalType distributiveConditional
-                    ? distributiveConditional.GetDistributiveConstraint()
-                    : ((InferenceConditionalType)source).GetDistributiveConstraint();
-                if (distributiveConstraint is not null)
-                {
-                    if (IsAssignableToFromConditionalConstraint(distributiveConstraint, target, active, out var distributiveFailure))
-                    {
-                        return true;
-                    }
-
-                    failure = NestFailure(
-                        Mismatch(source, target),
-                        distributiveFailure ?? Mismatch(distributiveConstraint, target));
-                    return false;
-                }
-
-                failure = NestFailure(
-                    Mismatch(source, target),
-                    defaultFailure ?? Mismatch(defaultConstraint, target));
-                return false;
-            }
-
-            // Constraint resolution could not complete (recursive/guarded); retain the
-            // existing deferred-compatible behavior below.
         }
 
         if ((source is DeferredType && source is not TemplateLiteralType) ||
@@ -5035,11 +4827,6 @@ public static class TypeRelations
                         return true;
                     }
 
-                    if (TryRelateEffectiveIntersectionConstraint(sourceIntersection, target, active))
-                    {
-                        return true;
-                    }
-
                     failure = intersectionObjectFailure ?? Mismatch(source, target);
                     return false;
                 }
@@ -5050,11 +4837,6 @@ public static class TypeRelations
                     {
                         return true;
                     }
-                }
-
-                if (TryRelateEffectiveIntersectionConstraint(sourceIntersection, target, active))
-                {
-                    return true;
                 }
 
                 failure = Mismatch(source, target);
@@ -7184,95 +6966,6 @@ public static class TypeRelations
         };
     }
 
-    private static bool TryRelateEffectiveIntersectionConstraint(
-        IntersectionType source,
-        TsType target,
-        HashSet<ComparisonPair> active)
-    {
-        var targetIsUnion = target is UnionType;
-        var constraint = GetEffectiveConstraintOfIntersection(source.Types, targetIsUnion);
-        return constraint is not null &&
-            !ReferenceEquals(constraint, source) &&
-            !AreStructurallyEquivalent(constraint, source) &&
-            IsAssignableTo(constraint, target, active, out _);
-    }
-
-    // Provenance: pinned typescript-go internal/checker/relater.go
-    // getEffectiveConstraintOfIntersection and structuredTypeRelatedTo post-structural fallback.
-    // Intersections containing an instantiable type and a disjoint-domain or empty-object type
-    // (for example NonNullable<T> = T & {}) relate through their combined normalized constraint.
-    private static TsType? GetEffectiveConstraintOfIntersection(
-        IReadOnlyList<TsType> rawTypes,
-        bool targetIsUnion)
-    {
-        var types = new TsType[rawTypes.Count];
-        for (var i = 0; i < types.Length; i++)
-        {
-            types[i] = Materialize(rawTypes[i]);
-        }
-
-        List<TsType>? constraints = null;
-        var hasDisjointDomainType = false;
-        foreach (var type in types)
-        {
-            var flags = TypeFlagsClassifier.GetFlags(type);
-            if ((flags & TypeFlags.Instantiable) != TypeFlags.None)
-            {
-                var constraint = GetConstraintForConditional(type);
-                for (var depth = 0; constraint is not null && depth < 8; depth++)
-                {
-                    var materializedConstraint = Materialize(constraint);
-                    while (materializedConstraint is UnionType { Types.Count: 1 } singletonUnion)
-                    {
-                        materializedConstraint = Materialize(singletonUnion.Types[0]);
-                    }
-
-                    var constraintFlags = TypeFlagsClassifier.GetFlags(materializedConstraint);
-                    if ((constraintFlags & (TypeFlags.TypeParameter | TypeFlags.Index | TypeFlags.Conditional)) == TypeFlags.None)
-                    {
-                        constraint = materializedConstraint;
-                        break;
-                    }
-
-                    constraint = GetConstraintForConditional(materializedConstraint);
-                }
-
-                if (constraint is not null)
-                {
-                    constraints ??= [];
-                    constraints.Add(constraint);
-                    if (targetIsUnion)
-                    {
-                        constraints.Add(type);
-                    }
-                }
-            }
-            else if ((flags & TypeFlags.DisjointDomains) != TypeFlags.None || IsEmptyAnonymousObjectType(type))
-            {
-                hasDisjointDomainType = true;
-            }
-        }
-
-        if (constraints is null || (!targetIsUnion && !hasDisjointDomainType))
-        {
-            return null;
-        }
-
-        if (hasDisjointDomainType)
-        {
-            foreach (var type in types)
-            {
-                var flags = TypeFlagsClassifier.GetFlags(type);
-                if ((flags & TypeFlags.DisjointDomains) != TypeFlags.None || IsEmptyAnonymousObjectType(type))
-                {
-                    constraints.Add(type);
-                }
-            }
-        }
-
-        return MaterializeFresh(IntersectionType.CreateNormalized(constraints));
-    }
-
     private static TsType? GetBaseConstraintOfKeyOf(KeyOfType keyOf, int depth)
     {
         if (depth > 8)
@@ -7528,21 +7221,6 @@ public static class TypeRelations
             ConstructSignatures.Count: 0,
             Properties.Count: 0,
         };
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // IsEmptyAnonymousObjectType. Named empty interfaces remain distinct from the empty
-    // object literal type and therefore do not receive TypeFactsEmptyObject* truthiness.
-    private static bool IsEmptyAnonymousObjectType(TsType type) =>
-        type is ObjectType
-        {
-            SourceMappedType: null,
-            IsMaterializedMappedType: false,
-            IndexSignatures.Count: 0,
-            CallSignatures.Count: 0,
-            ConstructSignatures.Count: 0,
-            Properties.Count: 0,
-        } &&
-        ObjectFlagsClassifier.GetObjectFlags(type).HasAny(ObjectFlags.Anonymous);
 
     private static bool IsGlobalObjectType(ObjectType type) =>
         type.Name == "Object" &&
@@ -8005,570 +7683,6 @@ public static class TypeRelations
         }
 
         return null;
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getSimplifiedTypeOrConstraint / getConstraintOfType / getConstraintFromIndexedAccess,
-    // shared by getConstraintOfDistributiveConditionalType and the source conditional relation.
-    internal static TsType? GetSimplifiedOrConstraintForConditional(TsType rawType, int depth = 0)
-    {
-        if (depth > 8)
-        {
-            return null;
-        }
-
-        var simplified = SimplifyForConditionalConstraint(rawType, depth + 1);
-        if (!ReferenceEquals(simplified, rawType) && !AreStructurallyEquivalent(simplified, rawType))
-        {
-            return simplified;
-        }
-
-        return GetConstraintForConditional(simplified, depth + 1);
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go getSimplifiedType /
-    // getSimplifiedIndexedAccessType. The distributive constraint of a conditional type is
-    // derived from the simplified check type first: T[A | B] distributes over the index union
-    // and a generic mapped type indexed by a concrete key substitutes its template value.
-    internal static TsType SimplifyForConditionalConstraint(TsType rawType, int depth = 0)
-    {
-        if (depth > 8)
-        {
-            return rawType;
-        }
-
-        var type = Materialize(rawType);
-        if (!TryGetIndexedAccessLikeParts(type, out var objectType, out var indexType))
-        {
-            return type;
-        }
-
-        var materializedIndex = Materialize(indexType);
-        if (materializedIndex is UnionType indexUnion)
-        {
-            var members = new TsType[indexUnion.Types.Count];
-            for (var i = 0; i < members.Length; i++)
-            {
-                members[i] = SimplifyForConditionalConstraint(
-                    CreateIndexedAccessLike(type, objectType, indexUnion.Types[i]),
-                    depth + 1);
-            }
-
-            return UnionType.CreateFromResolvedTypes(members);
-        }
-
-        var materializedObject = Materialize(objectType);
-        if (materializedObject is UnionType objectUnion)
-        {
-            var members = new TsType[objectUnion.Types.Count];
-            for (var i = 0; i < members.Length; i++)
-            {
-                members[i] = SimplifyForConditionalConstraint(
-                    CreateIndexedAccessLike(type, objectUnion.Types[i], indexType),
-                    depth + 1);
-            }
-
-            return UnionType.CreateFromResolvedTypes(members);
-        }
-
-        var mapped = materializedObject as MappedType ??
-            (materializedObject as ObjectType)?.SourceMappedType;
-        if (mapped is { NameType: null } &&
-            IsGenericIndexTypeForConditionalDeferral(mapped.Constraint, 0))
-        {
-            var substituted = TypeOperations.SubstituteMappedParameter(mapped, materializedIndex);
-            return SimplifyForConditionalConstraint(substituted, depth + 1);
-        }
-
-        return type;
-    }
-
-    private static bool TryGetIndexedAccessLikeParts(
-        TsType type,
-        out TsType objectType,
-        out TsType indexType)
-    {
-        switch (type)
-        {
-            case IndexedAccessType indexed:
-                objectType = indexed.ObjectType;
-                indexType = indexed.IndexType;
-                return true;
-            case IntersectionAwareIndexedAccess intersectionAware:
-                objectType = intersectionAware.ObjectType;
-                indexType = intersectionAware.IndexType;
-                return true;
-            default:
-                objectType = type;
-                indexType = type;
-                return false;
-        }
-    }
-
-    private static TsType CreateIndexedAccessLike(TsType template, TsType objectType, TsType indexType) =>
-        template is IntersectionAwareIndexedAccess intersectionAware
-            ? new IntersectionAwareIndexedAccess(objectType, indexType, intersectionAware.UniqueSymbolPropertyName)
-            : new IndexedAccessType(objectType, indexType);
-
-    // Provenance: pinned typescript-go internal/checker/checker.go getConstraintOfType /
-    // getConstraintFromIndexedAccess. Only the pieces reachable from conditional check types
-    // are mirrored: type parameters, indexed access, keyof, and nested conditionals.
-    internal static TsType? GetConstraintForConditional(TsType rawType, int depth = 0)
-    {
-        if (depth > 8)
-        {
-            return null;
-        }
-
-        var type = Materialize(rawType);
-        switch (type)
-        {
-            case TypeParameterType { ActualConstraint: { } declared } parameter
-                when !ReferenceEquals(declared, parameter):
-                return Materialize(declared);
-
-            case IndexedAccessType or IntersectionAwareIndexedAccess
-                when TryGetIndexedAccessLikeParts(type, out var objectType, out var indexType):
-            {
-                var materializedIndex = Materialize(indexType);
-                var indexConstraint = GetSimplifiedOrConstraintForConditional(materializedIndex, depth + 1);
-                if (indexConstraint is not null &&
-                    !ReferenceEquals(indexConstraint, materializedIndex) &&
-                    !AreStructurallyEquivalent(indexConstraint, materializedIndex))
-                {
-                    if (indexConstraint is PrimitiveType { IsNever: true })
-                    {
-                        return PrimitiveType.Never;
-                    }
-
-                    return CreateIndexedAccessLike(type, objectType, indexConstraint);
-                }
-
-                var materializedObject = Materialize(objectType);
-                var objectConstraint = GetSimplifiedOrConstraintForConditional(materializedObject, depth + 1);
-                if (objectConstraint is not null &&
-                    !ReferenceEquals(objectConstraint, materializedObject) &&
-                    !AreStructurallyEquivalent(objectConstraint, materializedObject))
-                {
-                    return CreateIndexedAccessLike(type, objectConstraint, materializedIndex);
-                }
-
-                return null;
-            }
-
-            case KeyOfType keyOf:
-                return GetBaseConstraintOfKeyOf(keyOf, depth + 1);
-
-            case ConditionalType conditional:
-                return GetConstraintOfConditionalForConstraint(conditional, depth + 1);
-
-            case InferenceConditionalType inferenceConditional:
-                return GetConstraintOfConditionalForConstraint(inferenceConditional, depth + 1);
-
-            default:
-                return null;
-        }
-    }
-
-    [ThreadStatic]
-    private static HashSet<TsType>? t_conditionalConstraintActive;
-
-    private static TsType? GetConstraintOfConditionalForConstraint(TsType conditionalType, int depth)
-    {
-        if (depth > 8)
-        {
-            return null;
-        }
-
-        var active = t_conditionalConstraintActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
-        if (!active.Add(conditionalType))
-        {
-            return null;
-        }
-
-        try
-        {
-            if (conditionalType is ConditionalType conditional)
-            {
-                return conditional.GetDistributiveConstraint(depth + 1) ?? conditional.GetDefaultConstraint();
-            }
-
-            var inferenceConditional = (InferenceConditionalType)conditionalType;
-            return inferenceConditional.GetDistributiveConstraint(depth + 1) ?? inferenceConditional.GetDefaultConstraint();
-        }
-        finally
-        {
-            active.Remove(conditionalType);
-        }
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go
-    // getBaseConstraintOfType / computeBaseConstraint. Control-flow type facts use the base
-    // constraint of instantiable types, including recursive conditional constraints and the
-    // constraint intersection contributed by an implied true-branch substitution.
-    internal static TsType? GetBaseConstraintForTypeFacts(TsType rawType, int depth = 0)
-    {
-        if (depth > 8)
-        {
-            return null;
-        }
-
-        var type = Materialize(rawType);
-        switch (type)
-        {
-            case TypeParameterType parameter:
-            {
-                var constraint = parameter.ActualConstraint ?? parameter.Constraint;
-                return constraint is null || ReferenceEquals(constraint, parameter)
-                    ? null
-                    : GetBaseConstraintForTypeFacts(constraint, depth + 1);
-            }
-            case ConditionalType or InferenceConditionalType:
-                return GetConstraintForConditional(type, depth + 1) is { } conditionalConstraint
-                    ? GetBaseConstraintForTypeFacts(conditionalConstraint, depth + 1)
-                    : null;
-            case UnionType union:
-            {
-                var members = new TsType[union.Types.Count];
-                for (var i = 0; i < members.Length; i++)
-                {
-                    var memberConstraint = GetBaseConstraintForTypeFacts(union.Types[i], depth + 1);
-                    if (memberConstraint is null)
-                    {
-                        return null;
-                    }
-
-                    members[i] = memberConstraint;
-                }
-
-                var deduplicated = new List<TsType>(members.Length);
-                foreach (var member in members)
-                {
-                    if (!deduplicated.Any(existing => AreEquivalentForConditionalConstraint(existing, member)))
-                    {
-                        deduplicated.Add(member);
-                    }
-                }
-
-                return deduplicated.Count == 1
-                    ? deduplicated[0]
-                    : UnionType.CreateFromResolvedTypes(deduplicated.ToArray());
-            }
-            case IntersectionType intersection:
-            {
-                var members = new List<TsType>(intersection.Types.Count);
-                foreach (var member in intersection.Types)
-                {
-                    var memberConstraint = GetBaseConstraintForTypeFacts(member, depth + 1);
-                    if (memberConstraint is not null)
-                    {
-                        members.Add(memberConstraint);
-                    }
-                }
-
-                return members.Count == 0 ? null : IntersectionType.CreateNormalized(members);
-            }
-            case IndexedAccessType or IntersectionAwareIndexedAccess:
-            {
-                var constraint = GetConstraintForConditional(type, depth + 1);
-                return constraint is null || ReferenceEquals(constraint, type)
-                    ? null
-                    : GetBaseConstraintForTypeFacts(constraint, depth + 1);
-            }
-            case KeyOfType keyOf:
-                return GetBaseConstraintOfKeyOf(keyOf, depth + 1);
-            default:
-                return type;
-        }
-    }
-
-    internal static bool AreEquivalentForConditionalConstraint(TsType left, TsType right) =>
-        ReferenceEquals(left, right) || AreStructurallyEquivalent(left, right);
-
-    internal enum ConditionalResolutionDecision
-    {
-        Defer,
-        True,
-        False,
-        TrueOrFalse,
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType.
-    // Once both operands are non-deferred, the permissive instantiation can prove a definite
-    // false result and the restrictive instantiation can prove a definite true result. Otherwise
-    // the conditional remains deferred. This is what allows a concrete check such as a fixed-rest
-    // tuple to decide `extends { tag: T }` even though the extends type mentions a type parameter.
-    internal static ConditionalResolutionDecision DecideNonDeferredConditional(
-        TsType rawCheckType,
-        TsType rawExtendsType)
-    {
-        var checkType = Materialize(rawCheckType);
-        var extendsType = Materialize(rawExtendsType);
-        if (checkType.IsAny)
-        {
-            return extendsType is PrimitiveType { DisplayName: "any" or "unknown" }
-                ? ConditionalResolutionDecision.True
-                : ConditionalResolutionDecision.TrueOrFalse;
-        }
-
-        if (extendsType is PrimitiveType { DisplayName: "any" or "unknown" })
-        {
-            return ConditionalResolutionDecision.True;
-        }
-
-        var permissiveMapping = new ConditionalProofMapping(permissive: true);
-
-        var permissiveCheck = Substitute(checkType, permissiveMapping);
-        var permissiveExtends = Substitute(extendsType, permissiveMapping);
-        if (TypeOperations.ContainsUnresolved(permissiveCheck) ||
-            TypeOperations.ContainsUnresolved(permissiveExtends))
-        {
-            return ConditionalResolutionDecision.Defer;
-        }
-
-        if (!IsAssignableTo(permissiveCheck, permissiveExtends))
-        {
-            return ConditionalResolutionDecision.False;
-        }
-
-        var restrictiveMapping = new ConditionalProofMapping(permissive: false);
-        var restrictiveCheck = Substitute(checkType, restrictiveMapping);
-        var restrictiveExtends = Substitute(extendsType, restrictiveMapping);
-
-        return IsAssignableTo(restrictiveCheck, restrictiveExtends)
-            ? ConditionalResolutionDecision.True
-            : ConditionalResolutionDecision.Defer;
-    }
-
-    // Mirrors upstream permissiveMapperWorker / restrictiveMapperWorker: every type parameter
-    // maps to the same wildcard (modeled by any in C# relations) or to a fresh unconstrained
-    // parameter sharing the original identity, so occurrences in both operands correspond.
-    private sealed class ConditionalProofMapping(bool permissive) : IReadOnlyDictionary<object, TsType>
-    {
-        private readonly Dictionary<object, TypeParameterType> _restrictive =
-            new(ReferenceEqualityComparer.Instance);
-
-        public TsType this[object key] =>
-            TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
-
-        public IEnumerable<object> Keys => [];
-
-        public IEnumerable<TsType> Values => [];
-
-        // TypeRelations.Substitute skips a substitution when Count is zero. ContainsKey and
-        // TryGetValue are the only members queried by TypeSubstituter and ContainsIdentity.
-        public int Count => 1;
-
-        public bool ContainsKey(object key) => true;
-
-        public bool TryGetValue(object key, out TsType value)
-        {
-            if (permissive)
-            {
-                value = PrimitiveType.Any;
-                return true;
-            }
-
-            if (!_restrictive.TryGetValue(key, out var parameter))
-            {
-                parameter = new TypeParameterType("T", identity: key);
-                _restrictive[key] = parameter;
-            }
-
-            value = parameter;
-            return true;
-        }
-
-        public IEnumerator<KeyValuePair<object, TsType>> GetEnumerator() =>
-            Enumerable.Empty<KeyValuePair<object, TsType>>().GetEnumerator();
-
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go isDeferredType /
-    // getGenericObjectFlags / isGenericIndexType. A conditional type is deferred only when
-    // its instantiated check type is generic: type variables, indexed accesses, conditional
-    // types, keyof/template-literal instantiables, unions/intersections containing those, or
-    // generic mapped/tuple types. Concrete object/function check types that merely contain a
-    // type parameter are evaluated eagerly upstream; C#'s conservative HasUnresolved may keep
-    // them deferred, so the source-conditional constraint fallback must not reject them.
-    internal static bool IsGenericTypeForConditionalDeferral(TsType rawType, int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var type = Materialize(rawType);
-        switch (type)
-        {
-            case TypeParameterType:
-            case InferTypePlaceholder:
-            case IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType:
-            case ConditionalType or InferenceConditionalType or DistributedConditionalType:
-            case KeyOfType:
-                return true;
-            case TemplateLiteralType templateLiteral:
-                // Provenance: pinned typescript-go checker.go isGenericStringLikeType /
-                // isPatternLiteralType: pattern templates such as `a${string}` are concrete,
-                // not generic template-literal instantiations.
-                return !TemplateLiteralTypes.IsPatternLiteralType(templateLiteral);
-            case NoInferType noInfer:
-                return IsGenericTypeForConditionalDeferral(noInfer.Inner, depth + 1);
-            case UnionType union:
-                return union.Types.Any(member => IsGenericTypeForConditionalDeferral(member, depth + 1));
-            case IntersectionType intersection:
-                return intersection.Types.Any(member => IsGenericTypeForConditionalDeferral(member, depth + 1));
-            case MappedType mapped:
-                return IsGenericMappedTypeForConditionalDeferral(mapped, depth + 1);
-            case ObjectType { SourceMappedType: { } sourceMapped }:
-                return IsGenericMappedTypeForConditionalDeferral(sourceMapped, depth + 1);
-            case TupleType tuple:
-                return IsGenericTupleTypeForConditionalDeferral(tuple, depth + 1);
-            default:
-                return false;
-        }
-    }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go isDeferredType /
-    // isSimpleTupleType (getConditionalType calls isDeferredType on both the check and
-    // inferred extends operands with the shared checkTuples flag). A conditional remains
-    // deferred when either operand is generic, or when both operands are matching non-empty
-    // fixed tuples and any element on either side is generic, even though a fixed tuple
-    // itself is not a generic tuple type.
-    internal static bool IsDeferredConditionalCheckType(
-        TsType rawCheckType,
-        TsType rawExtendsType,
-        int depth = 0)
-    {
-        if (IsGenericTypeForConditionalDeferral(rawCheckType, depth + 1) ||
-            IsGenericTypeForConditionalDeferral(rawExtendsType, depth + 1))
-        {
-            return true;
-        }
-
-        return IsDeferredSimpleTupleConditional(rawCheckType, rawExtendsType, depth + 1);
-    }
-
-    internal static bool IsDeferredSimpleTupleConditional(
-        TsType rawCheckType,
-        TsType rawExtendsType,
-        int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var checkType = Materialize(rawCheckType);
-        var extendsType = Materialize(rawExtendsType);
-        return checkType is TupleType checkTuple &&
-            extendsType is TupleType extendsTuple &&
-            checkTuple.ElementTypes.Count > 0 &&
-            checkTuple.ElementTypes.Count == extendsTuple.ElementTypes.Count &&
-            IsSimpleTupleTypeForConditionalDeferral(checkTuple) &&
-            IsSimpleTupleTypeForConditionalDeferral(extendsTuple) &&
-            (checkTuple.ElementTypes.Any(element => IsGenericTypeForConditionalDeferral(element, depth + 1)) ||
-             extendsTuple.ElementTypes.Any(element => IsGenericTypeForConditionalDeferral(element, depth + 1)));
-    }
-
-    private static bool IsSimpleTupleTypeForConditionalDeferral(TupleType tuple) =>
-        tuple.ElementTypes.Count > 0 &&
-        (tuple.OptionalElements is null || !tuple.OptionalElements.Any(static optional => optional)) &&
-        (tuple.RestElements is null || !tuple.RestElements.Any(static rest => rest));
-
-    private static TsType GetConditionalCheckType(TsType source) =>
-        (source is ConditionalType conditional) ? conditional.CheckType : ((InferenceConditionalType)source).CheckType;
-
-    private static TsType GetConditionalExtendsType(TsType source) =>
-        (source is ConditionalType conditional) ? conditional.ExtendsType : ((InferenceConditionalType)source).ExtendsType;
-
-    // Provenance: pinned typescript-go internal/checker/checker.go isGenericTupleType /
-    // TupleNormalizer.normalize. ElementFlagsVariadic survives normalization only for the
-    // instantiable-nonprimitive and generic-mapped branch, or when a nested tuple spread itself
-    // contains a surviving variadic element. Concrete arrays, array aliases, array unions, and
-    // concrete tuple spreads normalize to fixed/rest elements and are not generic tuple types.
-    private static bool IsGenericTupleTypeForConditionalDeferral(TupleType tuple, int depth)
-    {
-        if (depth > 16 || tuple.RestElements is not { Count: > 0 } restElements)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < restElements.Count && i < tuple.ElementTypes.Count; i++)
-        {
-            if (restElements[i] && IsVariadicTupleElementAfterNormalization(tuple.ElementTypes[i], depth + 1))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsVariadicTupleElementAfterNormalization(TsType rawType, int depth)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var type = Materialize(rawType);
-        return type switch
-        {
-            TupleType nestedTuple => IsGenericTupleTypeForConditionalDeferral(nestedTuple, depth + 1),
-            TypeParameterType or InferTypePlaceholder or IndexedAccessType or
-                IntersectionAwareIndexedAccess or MappedIndexedAccessType or ConditionalType or
-                InferenceConditionalType => true,
-            MappedType mapped => IsGenericMappedTypeForConditionalDeferral(mapped, depth + 1),
-            ObjectType { SourceMappedType: { } sourceMapped } =>
-                IsGenericMappedTypeForConditionalDeferral(sourceMapped, depth + 1),
-            _ => false,
-        };
-    }
-
-    private static bool IsGenericMappedTypeForConditionalDeferral(MappedType mapped, int depth)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        if (IsGenericIndexTypeForConditionalDeferral(mapped.Constraint, depth + 1))
-        {
-            return true;
-        }
-
-        if (mapped.NameType is null)
-        {
-            return false;
-        }
-
-        var instantiatedNameType = Substitute(
-            mapped.NameType,
-            TypeMapper.Simple(mapped.Parameter, Materialize(mapped.Constraint)));
-        return IsGenericIndexTypeForConditionalDeferral(instantiatedNameType, depth + 1);
-    }
-
-    private static bool IsGenericIndexTypeForConditionalDeferral(TsType rawType, int depth)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var type = Materialize(rawType);
-        return type switch
-        {
-            TypeParameterType or InferTypePlaceholder or KeyOfType => true,
-            IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType => true,
-            ConditionalType or InferenceConditionalType or DistributedConditionalType => true,
-            TemplateLiteralType templateLiteral => !TemplateLiteralTypes.IsPatternLiteralType(templateLiteral),
-            NoInferType noInfer => IsGenericIndexTypeForConditionalDeferral(noInfer.Inner, depth + 1),
-            UnionType union => union.Types.Any(member => IsGenericIndexTypeForConditionalDeferral(member, depth + 1)),
-            IntersectionType intersection => intersection.Types.Any(member => IsGenericIndexTypeForConditionalDeferral(member, depth + 1)),
-            _ => false,
-        };
     }
 
     private static TsType? GetConstraintOfIndexTypeForRelation(TsType rawIndexType, int depth)
@@ -16524,12 +15638,6 @@ public static class TypeRelations
                     break;
                 case MappedType { AliasDisplayName: not null } mapped:
                     mapped.AliasDisplayName = displayName;
-                    break;
-                case ConditionalType { AliasDisplayName: not null } conditional:
-                    conditional.AliasDisplayName = displayName;
-                    break;
-                case InferenceConditionalType { AliasDisplayName: not null } inferenceConditional:
-                    inferenceConditional.AliasDisplayName = displayName;
                     break;
             }
         }
