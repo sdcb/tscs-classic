@@ -876,4 +876,3 @@ public sealed class ConditionalSourceConstraintRegressionTests
             noErrorTruncation: noErrorTruncation,
             sortByFile: false);
 }
-
