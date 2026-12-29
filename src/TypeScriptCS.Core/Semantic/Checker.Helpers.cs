@@ -3502,6 +3502,60 @@ public sealed partial class Checker
         }
     }
 
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getTypeWithThisArgument supplies the hidden this argument of the contextual type;
+    // a this type that entered a property type through a generic type argument (for example
+    // ZodEffectsDef<this>.schema where schema: T) belongs to the outer receiver and must not
+    // be rebound to the contextual object itself.
+    private static bool ContextualPropertyDeclarationUsesOwnThis(TsProperty property)
+    {
+        var stack = new Stack<SyntaxNode>();
+        switch (property.Declaration)
+        {
+            case PropertySignatureSyntax propertySignature:
+                PushIfNotNull(stack, propertySignature.Type);
+                break;
+            case PropertyDeclarationSyntax propertyDeclaration:
+                PushIfNotNull(stack, propertyDeclaration.Type);
+                break;
+            case MethodSignatureSyntax methodSignature:
+                PushIfNotNull(stack, methodSignature.ReturnType);
+                PushReverse(stack, methodSignature.Parameters);
+                PushReverse(stack, methodSignature.TypeParameters);
+                break;
+            case MethodDeclarationSyntax methodDeclaration:
+                PushIfNotNull(stack, methodDeclaration.ReturnType);
+                PushReverse(stack, methodDeclaration.Parameters);
+                PushReverse(stack, methodDeclaration.TypeParameters);
+                break;
+            case GetAccessorDeclarationSyntax getter:
+                PushIfNotNull(stack, getter.ReturnType);
+                PushReverse(stack, getter.Parameters);
+                break;
+            case SetAccessorDeclarationSyntax setter:
+                PushIfNotNull(stack, setter.ReturnType);
+                PushReverse(stack, setter.Parameters);
+                break;
+            case null:
+                return true;
+            default:
+                return true;
+        }
+
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node is ThisTypeSyntax)
+            {
+                return true;
+            }
+
+            PushBinderChildren(stack, node);
+        }
+
+        return false;
+    }
+
     private static bool IsAritySmaller(FunctionType signature, MethodDeclarationSyntax method)
         => IsAritySmaller(signature, method.Parameters);
 
@@ -6629,7 +6683,8 @@ public sealed partial class Checker
             var validationType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
                 : targetType;
-            if (context is not null)
+            if (context is not null &&
+                (targetProperty is null || ContextualPropertyDeclarationUsesOwnThis(targetProperty)))
             {
                 // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
                 // getTypeOfPropertyOfConcretePropertyType / getTypeWithThisArgument. A
