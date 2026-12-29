@@ -810,31 +810,11 @@ internal sealed class ModuleLinkContext
     // internal/checker/checker.go createFileIndexMap assigns each file's program index.
     // This index is diagnostic-only: it leaves project loading, module graph order, and
     // emission untouched while matching Go's declaration ordering for diagnostics.
-    private IReadOnlyList<SourceText> BuildDiagnosticFileOrder()
+    internal IReadOnlyList<SourceText> BuildDiagnosticFileOrder()
     {
         var result = new List<SourceText>(_orderedModuleList.Count);
         var visited = new HashSet<SourceModule>(ReferenceEqualityComparer.Instance);
-
-        void Visit(SourceModule module)
-        {
-            if (!visited.Add(module))
-            {
-                return;
-            }
-
-            if (module.DiagnosticDependencies is { } dependencies)
-            {
-                for (var i = 0; i < dependencies.Count; i++)
-                {
-                    if (_modules.TryGetValue(dependencies[i], out var dependency))
-                    {
-                        Visit(dependency);
-                    }
-                }
-            }
-
-            result.Add(module.Source);
-        }
+        Stack<DiagnosticVisitFrame>? stack = null;
 
         if (_diagnosticRootFiles is not null)
         {
@@ -846,19 +826,82 @@ internal sealed class ModuleLinkContext
                     _modules.TryGetValue(PathUtilities.GetFullPath(rootPath), out module);
                 }
 
-                if (module is not null)
+                if (module is not null && visited.Add(module))
                 {
-                    Visit(module);
+                    VisitDiagnosticModule(module, result, visited, ref stack);
                 }
             }
         }
 
         for (var i = 0; i < _orderedModuleList.Count; i++)
         {
-            Visit(_orderedModuleList[i]);
+            var module = _orderedModuleList[i];
+            if (visited.Add(module))
+            {
+                VisitDiagnosticModule(module, result, visited, ref stack);
+            }
         }
 
         return result;
+    }
+
+    private void VisitDiagnosticModule(
+        SourceModule root,
+        List<SourceText> result,
+        HashSet<SourceModule> visited,
+        ref Stack<DiagnosticVisitFrame>? stack)
+    {
+        if (root.DiagnosticDependencies is not { Count: > 0 })
+        {
+            result.Add(root.Source);
+            return;
+        }
+
+        var visitStack = stack ??= new Stack<DiagnosticVisitFrame>();
+        visitStack.Push(new DiagnosticVisitFrame(root, 0));
+
+        while (visitStack.Count > 0)
+        {
+            var frame = visitStack.Pop();
+            var module = frame.Module;
+            var pushedDependency = false;
+            if (module.DiagnosticDependencies is { Count: > 0 } dependencies)
+            {
+                for (var dependencyIndex = frame.NextDependencyIndex;
+                     dependencyIndex < dependencies.Count;
+                     dependencyIndex++)
+                {
+                    if (!_modules.TryGetValue(dependencies[dependencyIndex], out var dependency) ||
+                        !visited.Add(dependency))
+                    {
+                        continue;
+                    }
+
+                    if (dependency.DiagnosticDependencies is not { Count: > 0 })
+                    {
+                        result.Add(dependency.Source);
+                        continue;
+                    }
+
+                    visitStack.Push(new DiagnosticVisitFrame(module, dependencyIndex + 1));
+                    visitStack.Push(new DiagnosticVisitFrame(dependency, 0));
+                    pushedDependency = true;
+                    break;
+                }
+            }
+
+            if (!pushedDependency)
+            {
+                result.Add(module.Source);
+            }
+        }
+    }
+
+    private readonly struct DiagnosticVisitFrame(SourceModule module, int nextDependencyIndex)
+    {
+        public SourceModule Module { get; } = module;
+
+        public int NextDependencyIndex { get; } = nextDependencyIndex;
     }
 
     private static void BindUmdGlobalNamespaces(IReadOnlyList<ModuleBinder> binders)
