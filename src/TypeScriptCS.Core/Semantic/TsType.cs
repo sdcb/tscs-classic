@@ -22,6 +22,11 @@ public abstract class TsType
     // generic parameters declared by function signatures while this query does not.
     internal sbyte ContainsUnresolvedTypeParameterCache { get; set; }
 
+    // 0 = unknown, 1 = no unresolved inference type parameter, 2 = contains one. Polymorphic
+    // this is excluded while FunctionType.ContextualThisType participates, so this result is
+    // kept separate from ContainsUnresolvedTypeParameterCache.
+    internal sbyte ContainsUnresolvedInferenceTypeParameterCache { get; set; }
+
     // 0 = unknown, 1 = no conditional types, 2 = contains conditional types.
     internal sbyte ContainsConditionalTypeCache { get; set; }
 

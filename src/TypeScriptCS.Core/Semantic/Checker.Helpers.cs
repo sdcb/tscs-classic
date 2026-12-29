@@ -5994,19 +5994,46 @@ public sealed partial class Checker
     // Contextual receiver fallback still needs to suppress genuinely unresolved inference types,
     // but must not replace a bound receiver object merely because its own members contain `this`
     // (for example an interface whose call signature returns `this`).
-    private static bool ContainsUnresolvedInferenceTypeParameter(TsType rawType) =>
-        ContainsUnresolvedTypeParameter(
-            rawType,
-            identities: null,
-            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-            depth: 0,
-            ignorePolymorphicThis: true);
+    private static bool ContainsUnresolvedInferenceTypeParameter(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var cached = type.ContainsUnresolvedInferenceTypeParameterCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
+        var search = new ContainsUnresolvedTypeParameterSearch { IgnorePolymorphicThis = true };
+        var result = ContainsUnresolvedTypeParameterCached(rawType, search, depth: 0, out var cachePositive);
+        if (!result)
+        {
+            if (!search.CannotCache)
+            {
+                var visited = search.VisitedOrder;
+                for (var i = 0; i < visited.Count; i++)
+                {
+                    visited[i].ContainsUnresolvedInferenceTypeParameterCache = 1;
+                }
+            }
+
+            return false;
+        }
+
+        if (cachePositive)
+        {
+            type.ContainsUnresolvedInferenceTypeParameterCache = 2;
+        }
+
+        return true;
+    }
 
     private sealed class ContainsUnresolvedTypeParameterSearch
     {
         public HashSet<TsType> Visited { get; } = new(TypeRelations.TypeIdentityComparer.Instance);
 
         public List<TsType> VisitedOrder { get; } = [];
+
+        public bool IgnorePolymorphicThis { get; init; }
 
         // Provisional/dynamic object members, unresolved deferred types, and the recursion
         // bound make the result context-sensitive or time-sensitive, so only complete
@@ -6028,7 +6055,10 @@ public sealed partial class Checker
         }
 
         var type = TypeRelations.Materialize(rawType);
-        var cached = type.ContainsUnresolvedTypeParameterCache;
+        var ignorePolymorphicThis = search.IgnorePolymorphicThis;
+        var cached = ignorePolymorphicThis
+            ? type.ContainsUnresolvedInferenceTypeParameterCache
+            : type.ContainsUnresolvedTypeParameterCache;
         if (cached != 0)
         {
             cachePositive = cached == 2;
@@ -6043,8 +6073,22 @@ public sealed partial class Checker
         search.VisitedOrder.Add(type);
         switch (type)
         {
-            case TypeParameterType:
-                type.ContainsUnresolvedTypeParameterCache = 2;
+            case TypeParameterType parameter:
+                if (ignorePolymorphicThis &&
+                    ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity))
+                {
+                    return false;
+                }
+
+                if (ignorePolymorphicThis)
+                {
+                    type.ContainsUnresolvedInferenceTypeParameterCache = 2;
+                }
+                else
+                {
+                    type.ContainsUnresolvedTypeParameterCache = 2;
+                }
+
                 cachePositive = true;
                 return true;
             case DeferredType:
@@ -6054,6 +6098,7 @@ public sealed partial class Checker
             case ArrayType array:
                 return FinishContainsUnresolvedTypeParameter(
                     type,
+                    ignorePolymorphicThis,
                     ContainsUnresolvedTypeParameterCached(array.ElementType, search, depth + 1, out var arrayCachePositive),
                     arrayCachePositive,
                     out cachePositive);
@@ -6062,7 +6107,7 @@ public sealed partial class Checker
                 {
                     if (ContainsUnresolvedTypeParameterCached(tuple.ElementTypes[i], search, depth + 1, out var elementCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(type, true, elementCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, elementCachePositive, out cachePositive);
                     }
                 }
 
@@ -6072,7 +6117,7 @@ public sealed partial class Checker
                 {
                     if (ContainsUnresolvedTypeParameterCached(union.Types[i], search, depth + 1, out var memberCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(type, true, memberCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, memberCachePositive, out cachePositive);
                     }
                 }
 
@@ -6082,7 +6127,7 @@ public sealed partial class Checker
                 {
                     if (ContainsUnresolvedTypeParameterCached(intersection.Types[i], search, depth + 1, out var memberCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(type, true, memberCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, memberCachePositive, out cachePositive);
                     }
                 }
 
@@ -6090,29 +6135,36 @@ public sealed partial class Checker
             case FunctionType function:
                 if (ContainsUnresolvedTypeParameterCached(function.ReturnType, search, depth + 1, out var returnCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(type, true, returnCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, returnCachePositive, out cachePositive);
                 }
 
                 for (var i = 0; i < function.Parameters.Count; i++)
                 {
                     if (ContainsUnresolvedTypeParameterCached(function.Parameters[i].Type, search, depth + 1, out var parameterCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(type, true, parameterCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, parameterCachePositive, out cachePositive);
                     }
+                }
+
+                if (ignorePolymorphicThis &&
+                    function.ContextualThisType is not null &&
+                    ContainsUnresolvedTypeParameterCached(function.ContextualThisType, search, depth + 1, out var contextualThisCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, contextualThisCachePositive, out cachePositive);
                 }
 
                 return false;
             case ConstructorType constructor:
                 if (ContainsUnresolvedTypeParameterCached(constructor.InstanceType, search, depth + 1, out var instanceCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(type, true, instanceCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, instanceCachePositive, out cachePositive);
                 }
 
                 for (var i = 0; i < constructor.Parameters.Count; i++)
                 {
                     if (ContainsUnresolvedTypeParameterCached(constructor.Parameters[i].Type, search, depth + 1, out var parameterCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(type, true, parameterCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(type, ignorePolymorphicThis, true, parameterCachePositive, out cachePositive);
                     }
                 }
 
@@ -6120,6 +6172,7 @@ public sealed partial class Checker
             case ObjectType obj:
                 return FinishContainsUnresolvedTypeParameter(
                     type,
+                    ignorePolymorphicThis,
                     ContainsUnresolvedTypeParameterInObjectCached(obj, search, depth + 1, out var objectCachePositive),
                     objectCachePositive,
                     out cachePositive);
@@ -6130,6 +6183,7 @@ public sealed partial class Checker
 
     private static bool FinishContainsUnresolvedTypeParameter(
         TsType type,
+        bool ignorePolymorphicThis,
         bool result,
         bool childCachePositive,
         out bool cachePositive)
@@ -6137,7 +6191,14 @@ public sealed partial class Checker
         cachePositive = result && childCachePositive;
         if (cachePositive)
         {
-            type.ContainsUnresolvedTypeParameterCache = 2;
+            if (ignorePolymorphicThis)
+            {
+                type.ContainsUnresolvedInferenceTypeParameterCache = 2;
+            }
+            else
+            {
+                type.ContainsUnresolvedTypeParameterCache = 2;
+            }
         }
 
         return result;
@@ -6149,6 +6210,7 @@ public sealed partial class Checker
         int depth,
         out bool cachePositive)
     {
+        var ignorePolymorphicThis = search.IgnorePolymorphicThis;
         cachePositive = false;
         if (obj.GenericArguments is { Count: > 0 } genericArguments)
         {
@@ -6156,7 +6218,7 @@ public sealed partial class Checker
             {
                 if (ContainsUnresolvedTypeParameterCached(genericArguments[i], search, depth, out var argumentCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, argumentCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, argumentCachePositive, out cachePositive);
                 }
             }
         }
@@ -6167,7 +6229,7 @@ public sealed partial class Checker
             {
                 if (ContainsUnresolvedTypeParameterCached(argument, search, depth, out var argumentCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, argumentCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, argumentCachePositive, out cachePositive);
                 }
             }
         }
@@ -6175,7 +6237,7 @@ public sealed partial class Checker
         if (obj.ArrayElementType is { } arrayElement &&
             ContainsUnresolvedTypeParameterCached(arrayElement, search, depth, out var arrayCachePositive))
         {
-            return FinishContainsUnresolvedTypeParameter(obj, true, arrayCachePositive, out cachePositive);
+            return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, arrayCachePositive, out cachePositive);
         }
 
         if (obj.HasDynamicPropertyLookup)
@@ -6194,7 +6256,7 @@ public sealed partial class Checker
             {
                 if (ContainsUnresolvedTypeParameterCached(properties[i].Type, search, depth, out var propertyCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, propertyCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, propertyCachePositive, out cachePositive);
                 }
             }
         }
@@ -6210,7 +6272,7 @@ public sealed partial class Checker
             {
                 if (ContainsUnresolvedTypeParameterCached(indexSignatures[i].ValueType, search, depth, out var indexCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, indexCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, indexCachePositive, out cachePositive);
                 }
             }
         }
@@ -6218,7 +6280,7 @@ public sealed partial class Checker
         if (obj.IndexValueType is { } indexValue &&
             ContainsUnresolvedTypeParameterCached(indexValue, search, depth, out var indexValueCachePositive))
         {
-            return FinishContainsUnresolvedTypeParameter(obj, true, indexValueCachePositive, out cachePositive);
+            return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, indexValueCachePositive, out cachePositive);
         }
 
         var callSignatures = obj.CallSignatures;
@@ -6233,21 +6295,28 @@ public sealed partial class Checker
                 var callSignature = callSignatures[i];
                 if (ContainsUnresolvedTypeParameterCached(callSignature.ReturnType, search, depth, out var callCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, callCachePositive, out cachePositive);
                 }
 
                 for (var j = 0; j < callSignature.Parameters.Count; j++)
                 {
                     if (ContainsUnresolvedTypeParameterCached(callSignature.Parameters[j].Type, search, depth, out callCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, callCachePositive, out cachePositive);
                     }
                 }
 
                 if (callSignature.TypePredicate is { } predicate &&
                     ContainsUnresolvedTypeParameterCached(predicate.AssertedType, search, depth, out callCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, callCachePositive, out cachePositive);
+                }
+
+                if (ignorePolymorphicThis &&
+                    callSignature.ContextualThisType is not null &&
+                    ContainsUnresolvedTypeParameterCached(callSignature.ContextualThisType, search, depth, out callCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, callCachePositive, out cachePositive);
                 }
             }
         }
@@ -6264,14 +6333,14 @@ public sealed partial class Checker
                 var constructSignature = constructSignatures[i];
                 if (ContainsUnresolvedTypeParameterCached(constructSignature.InstanceType, search, depth, out var constructCachePositive))
                 {
-                    return FinishContainsUnresolvedTypeParameter(obj, true, constructCachePositive, out cachePositive);
+                    return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, constructCachePositive, out cachePositive);
                 }
 
                 for (var j = 0; j < constructSignature.Parameters.Count; j++)
                 {
                     if (ContainsUnresolvedTypeParameterCached(constructSignature.Parameters[j].Type, search, depth, out constructCachePositive))
                     {
-                        return FinishContainsUnresolvedTypeParameter(obj, true, constructCachePositive, out cachePositive);
+                        return FinishContainsUnresolvedTypeParameter(obj, ignorePolymorphicThis, true, constructCachePositive, out cachePositive);
                     }
                 }
             }
