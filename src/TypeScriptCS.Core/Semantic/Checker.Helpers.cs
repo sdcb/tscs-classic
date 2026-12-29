@@ -9405,6 +9405,23 @@ public sealed partial class Checker
                 keyType);
         }
 
+        if (IsWellKnownSymbolPropertyExpression(computed.Expression) &&
+            (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(keyType)) & TypeFlags.ESSymbolLike) !=
+            TypeFlags.None)
+        {
+            // Match TypeResolver's ResolvePropertyKey for non-literal symbol-like computed
+            // keys (for example `[Symbol.iterator]`): keep a named well-known symbol key
+            // instead of downgrading it to a dynamic symbol index signature.
+            var symbolPropertyName = GetPropertyName(name);
+            return new ObjectLiteralResolvedKey(
+                symbolPropertyName,
+                null,
+                true,
+                true,
+                TsPropertyKey.Symbol(symbolPropertyName),
+                keyType);
+        }
+
         var indexKind = TypeRelations.IsAssignableTo(keyType, PrimitiveType.Number)
             ? "number"
             : TypeRelations.IsAssignableTo(keyType, PrimitiveType.Symbol)
@@ -9417,6 +9434,20 @@ public sealed partial class Checker
             false,
             true,
             TsPropertyKey.Named(fallbackName));
+    }
+
+    private static bool IsWellKnownSymbolPropertyExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is PropertyAccessExpressionSyntax
+        {
+            Expression: IdentifierExpressionSyntax { Value: "Symbol" },
+            Name: IdentifierNameSyntax,
+        };
     }
 
     private TsType EvaluateBindingComputedPropertyName(ComputedPropertyNameSyntax computed)
