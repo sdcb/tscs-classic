@@ -1638,6 +1638,12 @@ public sealed partial class JavaScriptEmitter
                 EmitExportPrefix(declaration.Modifiers, declaration);
             }
 
+            // Provenance: pinned typescript-go
+            // internal/transformers/tstransforms/runtimesyntax.go
+            // (RuntimeSyntaxTransformer.addVarForDeclaration). Go assigns the enum's
+            // VariableDeclarationList a source-map range of node.Loc, so the leading map
+            // is emitted after export modifiers and immediately before the var/let token.
+            MapSourcePosition(SourceMapRanges.GetStart(declaration));
             _writer.Write(_blockScopedStatementDepth > 0 && IsTargetAtLeast(2015) ? "let " : "var ");
             WriteIdentifier(declaration.Name);
             MapSourcePosition(SourceMapRanges.GetEnd(declaration));
