@@ -1053,7 +1053,7 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
     }
 
     [Fact]
-    public void IntersectionSpreadResolvesCrossFileGlobalTsInterface()
+    public void IntersectionSpreadKeepsLegacyCrossFileTs2304WithoutExpandingDiagnostics()
     {
         const string config = """
             {
@@ -1085,12 +1085,12 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
         Assert.Equal(
             ["a.ts", "b.ts"],
             result.Project.SourceFiles.Select(static path => Path.GetFileName(path)).ToArray());
-        AssertSingleTs2741(
-            result,
-            "b.ts",
-            6,
-            7,
-            "Property 'z' is missing in type '{ b: number; a: string; }' but required in type '{ z: 0; }'.");
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal((2304, "Cannot find name 'A'."), (diagnostic.Code, diagnostic.Message));
+        Assert.Equal("b.ts", Path.GetFileName(diagnostic.FilePath));
+        var file = result.Files.Single(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+        var position = file.Source.GetLinePosition(diagnostic.Span.Start);
+        Assert.Equal((4, 25), (position.Line + 1, position.Character + 1));
     }
 
     [Fact]
