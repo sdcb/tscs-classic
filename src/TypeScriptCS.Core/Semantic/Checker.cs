@@ -231,6 +231,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ExpressionSyntax>.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualObjectThisTypes =
         new(SyntaxIdentityComparer<ExpressionSyntax>.Instance);
+    private readonly HashSet<ObjectLiteralExpressionSyntax> _contextualObjectThisTypeMarkers =
+        new(SyntaxIdentityComparer<ObjectLiteralExpressionSyntax>.Instance);
     private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
     private readonly HashSet<SyntaxNode> _reportedDuplicateParameterLists =
@@ -3874,7 +3876,7 @@ public sealed partial class Checker
         var effectiveBodyThisType = (allowThisType || allowThisTypeInBody) && thisType is not null
             ? TypeResolver.CreatePolymorphicThisType(thisType)
             : thisType;
-        _currentThisType = explicitThisType ?? effectiveBodyThisType ?? thisTypeBeforeParameterBinding;
+        _currentThisType = explicitThisType ?? effectiveBodyThisType;
         _typeEnvironments.Push(environment);
         try
         {
@@ -4004,7 +4006,7 @@ public sealed partial class Checker
                     typeParameters: parameters.TypeParameters,
                     typePredicate: parameters.TypePredicate,
                     aliasDisplayName: parameters.AliasDisplayName);
-        _currentThisType = explicitThisType ?? effectiveBodyThisType ?? previousThis;
+        _currentThisType = explicitThisType ?? effectiveBodyThisType;
         _constructorWritablePropertyNames = isConstructor
             ? CollectConstructorWritablePropertyNames(thisType)
             : null;
@@ -7495,14 +7497,70 @@ public sealed partial class Checker
             ? directContextualThis
             : inheritedThisType;
         var context = NormalizeContextualType(rawContext);
-        if (context is PrimitiveType { IsAny: true } || context is ErrorType)
+        if (context is ErrorType)
         {
             return;
         }
 
-        if (expression is ObjectLiteralExpressionSyntax && effectiveThisType is not null)
+        var isAnyContext = context is PrimitiveType { IsAny: true };
+        if (expression is ObjectLiteralExpressionSyntax objectLiteralExpression)
         {
-            _contextualObjectThisTypes[expression] = effectiveThisType;
+            if (effectiveThisType is not null)
+            {
+                _contextualObjectThisTypes[objectLiteralExpression] = effectiveThisType;
+                _contextualObjectThisTypeMarkers.Add(objectLiteralExpression);
+            }
+            else if (isAnyContext)
+            {
+                _contextualObjectThisTypes[objectLiteralExpression] = PrimitiveType.Any;
+                _contextualObjectThisTypeMarkers.Remove(objectLiteralExpression);
+            }
+        }
+
+        if (isAnyContext)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getContextualThisParameterType / getApparentTypeOfContextualType.
+            // A non-null contextual type, including any, supplies the receiver for
+            // methods in the containing object literal. Do not register any as a
+            // general contextual expression type or let it leak into ordinary
+            // object/function expression members.
+            switch (expression)
+            {
+                case ConditionalExpressionSyntax conditional:
+                    RegisterContextualExpressionTypes(conditional.WhenTrue, context);
+                    RegisterContextualExpressionTypes(conditional.WhenFalse, context);
+                    return;
+                case BinaryExpressionSyntax binary when binary.OperatorToken is
+                    SyntaxKind.AmpersandAmpersandToken or
+                    SyntaxKind.BarBarToken or
+                    SyntaxKind.QuestionQuestionToken or
+                    SyntaxKind.CommaToken:
+                    RegisterContextualExpressionTypes(binary.Right, context);
+                    return;
+                case SpreadElementSyntax spreadElement:
+                    RegisterContextualExpressionTypes(spreadElement.Expression, context);
+                    return;
+                case NonNullExpressionSyntax nonNull:
+                    RegisterContextualExpressionTypes(nonNull.Expression, context);
+                    return;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    foreach (var element in arrayLiteral.Elements)
+                    {
+                        if (element is SpreadElementSyntax spread)
+                        {
+                            RegisterContextualExpressionTypes(spread.Expression, context);
+                        }
+                        else
+                        {
+                            RegisterContextualExpressionTypes(element, context);
+                        }
+                    }
+
+                    return;
+                default:
+                    return;
+            }
         }
 
         if (registerExpression && CanUseRegisteredContextualType(expression))

@@ -6164,6 +6164,11 @@ public sealed partial class Checker
         contextualThisType ??= GetRegisteredContextualThisType(literal) ??
             context ??
             new ObjectType(null, () => properties);
+        var nestedContextualThisType =
+            _contextualObjectThisTypeMarkers.Contains(literal) ||
+            contextualThisType is not PrimitiveType { IsAny: true }
+                ? contextualThisType
+                : null;
         Dictionary<string, TextSpan>? propertySpans = null;
         Dictionary<string, TextSpan>? directExcessSpans = null;
         List<TsType>? dynamicStringValues = null;
@@ -6406,6 +6411,16 @@ public sealed partial class Checker
                     TryGetContextualObjectType(targetType, out var nestedObjectContext)
                         ? nestedObjectContext
                         : null;
+                if (nestedContextualThisType is not null &&
+                    !_contextualObjectThisTypes.ContainsKey(nestedObject))
+                {
+                    _contextualObjectThisTypes[nestedObject] = nestedContextualThisType;
+                    if (_contextualObjectThisTypeMarkers.Contains(literal))
+                    {
+                        _contextualObjectThisTypeMarkers.Add(nestedObject);
+                    }
+                }
+
                 valueResult = CheckObjectLiteralWithContext(
                     nestedObject,
                     nestedContext,
@@ -6413,15 +6428,19 @@ public sealed partial class Checker
                     inConstContext: true,
                     reportSpreadOverwriteErrors: reportSpreadOverwriteErrors,
                     reportDirectExcessErrors: effectiveReportDirectExcessErrors,
-                    contextualThisType: contextualThisType);
+                    contextualThisType: nestedContextualThisType);
             }
             else
             {
-                if (contextualThisType is not null &&
+                if (nestedContextualThisType is not null &&
                     UnwrapParentheses(valueExpression) is ObjectLiteralExpressionSyntax nestedThisLiteral &&
                     !_contextualObjectThisTypes.ContainsKey(nestedThisLiteral))
                 {
-                    _contextualObjectThisTypes[nestedThisLiteral] = contextualThisType;
+                    _contextualObjectThisTypes[nestedThisLiteral] = nestedContextualThisType;
+                    if (_contextualObjectThisTypeMarkers.Contains(literal))
+                    {
+                        _contextualObjectThisTypeMarkers.Add(nestedThisLiteral);
+                    }
                 }
 
                 valueResult = targetType is not null && context is not null
