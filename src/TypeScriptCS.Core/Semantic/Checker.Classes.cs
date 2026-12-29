@@ -2955,6 +2955,15 @@ public sealed partial class Checker
                 return;
             }
 
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkVariableLikeDeclaration validates a class field initializer against the
+            // property symbol type produced by getTypeForVariableLikeDeclaration. That type
+            // includes the optional missing/undefined constituent under strictNullChecks,
+            // including exactOptionalPropertyTypes; later writes use getWriteTypeOfSymbol.
+            // Contextual typing above still uses the raw annotation, as upstream does.
+            var initializerTargetType = TypeRelations.GetOptionalPropertyInitializerTargetType(
+                declaredType,
+                property.IsOptional && (property.Modifiers & SyntaxModifiers.Accessor) == 0);
             var checkedInitializerType = WidenForAssignmentPreservingUniqueSymbols(result.Type, declaredType);
             var hadError = result.HadError;
             if (!hadError)
@@ -2965,7 +2974,7 @@ public sealed partial class Checker
                     initializer);
             }
 
-            if (!hadError && !IsSameInstantiationOrAssignable(checkedInitializerType, declaredType))
+            if (!hadError && !IsSameInstantiationOrAssignable(checkedInitializerType, initializerTargetType))
             {
                 var displayedInitializerType = GetFreshLiteralRelationDisplayType(
                     result.Type is LiteralType ? result.Type : checkedInitializerType,
@@ -2973,7 +2982,7 @@ public sealed partial class Checker
                     initializer);
                 ReportRelationFailure(
                     displayedInitializerType,
-                    declaredType,
+                    initializerTargetType,
                     property.Name.Span,
                     2322);
             }

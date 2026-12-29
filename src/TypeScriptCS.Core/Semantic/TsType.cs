@@ -3018,6 +3018,37 @@ public static class TypeRelations
     }
 
     /// <summary>
+    /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/checker.go getTypeForVariableLikeDeclaration (16768-16790) calls
+    /// addOptionalityEx for the declaration symbol type, and checkVariableLikeDeclaration
+    /// (5983-5989) validates declaration initializers against that complete type. Exact
+    /// optional properties include the missing/undefined constituent for this check, while
+    /// subsequent assignments use getWriteTypeOfSymbol (16528-16538).
+    /// </summary>
+    internal static TsType GetOptionalPropertyInitializerTargetType(TsType declaredType, bool isOptional)
+    {
+        if (!isOptional || !StrictNullChecks)
+        {
+            return declaredType;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getOptionalType (18754-18761) returns an existing
+        // union unchanged when it already contains the missing/undefined constituent.
+        // addTypesToUnion (25884-25932) deduplicates constituents by type identity, so
+        // distinct anonymous object members retain their diagnostic display identity.
+        // Declaration targets therefore keep the original union; relation views keep
+        // their existing semantic deduplication through AddOptionalPropertyUndefined.
+        if (declaredType is UnionType union &&
+            union.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return declaredType;
+        }
+
+        return AddOptionalPropertyUndefined(declaredType, isOptional: true);
+    }
+
+    /// <summary>
     /// Relation checks build temporary optional-property views and never expose them as
     /// declared property types. Reuse those views inside the active semantic program while
     /// validating the mutable alias identity that the original path reads. Fresh-literal
