@@ -9,6 +9,11 @@ Date: 2026-12-30 (Asia/Shanghai)
 - Candidate source/test commit:
   `f82cd8a24d3d0fa2a49fee49eb46f766220edc65`
   (`fix: integrate optional-property relation view cache`).
+- Documentation commit: `f39565cffb26d8a83da50d2903670016c0beaabe`.
+- Final whitespace-only follow-up: `6a6555bd99cda5f605283c8a6b8036ab04821218`
+  (`style: trim trailing blank line in cache regression test`); it removes
+  one empty line at EOF from the new test file without changing compiled or
+  test behavior. All gates below ran on clean candidate `f82cd8a`.
 - Status: **ACCEPTED**. No new regression relative to adjacent `dawn2`
   (`86c0f14`) or `night2` (`3c65a48`); all frozen gate outputs are
   unchanged. No push, release, remote access or performance claim.
@@ -42,6 +47,8 @@ Integrated source hashes:
 - `SemanticProgramContext.cs`: `E45082CECA5BE1DDEAB3265A8B124B2765092C59E0BE8D703EF7268B15D28182`
 - `TsType.cs`: `66327FD33117C3063A112D661750CEF7DA7F05BB668B158985E5684F72FDEE20`
 - `OptionalPropertyUndefinedCacheRegressionTests.cs`: `ABF9C872085A2625564EB050D3A3CA9B980F66F8226A7F07793070FC160E72D6`
+  (before the final newline-only trim; final hash is recorded under
+  `artifacts/plan-b/dawn3/starting-state/source-hashes-final.json`).
 
 ## Relation-only boundary and invalidation review
 
