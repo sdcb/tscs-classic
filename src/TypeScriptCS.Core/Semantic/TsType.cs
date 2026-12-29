@@ -1363,7 +1363,12 @@ public sealed record TsProperty(
     bool IsObjectLiteralDirectProperty = false,
     bool IsSymbolKey = false,
     bool IsMethod = false,
-    TsType? WriteType = null);
+    TsType? WriteType = null,
+    // Provenance: pinned typescript-go internal/checker/utilities.go compareSymbolsWorker
+    // orders merged symbols by Symbol.Declarations[0]. Declaration stays the accessor-kind
+    // source (a getter for a get/set pair), while FirstDeclaration preserves the earliest
+    // source declaration for spread ordering when accessors merge.
+    SyntaxNode? FirstDeclaration = null);
 
 public sealed record IndexSignatureType(
     TsType KeyType,

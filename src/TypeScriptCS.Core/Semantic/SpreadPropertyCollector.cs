@@ -24,7 +24,8 @@ internal static class SpreadPropertyCollector
         Func<ObjectType, bool> canCollectObject,
         Func<TsProperty, TsProperty>? finalizeProperty = null,
         HashSet<TsType>? active = null,
-        int depth = 0)
+        int depth = 0,
+        bool skipUnsupportedIntersectionMembers = false)
     {
         if (depth > MaxDepth)
         {
@@ -59,7 +60,8 @@ internal static class SpreadPropertyCollector
                         canCollectObject,
                         finalizeProperty,
                         active,
-                        depth);
+                        depth,
+                        skipUnsupportedIntersectionMembers);
                 default:
                     return false;
             }
@@ -78,7 +80,8 @@ internal static class SpreadPropertyCollector
         Func<ObjectType, bool> canCollectObject,
         Func<TsProperty, TsProperty>? finalizeProperty,
         HashSet<TsType> active,
-        int depth)
+        int depth,
+        bool skipUnsupportedIntersectionMembers)
     {
         var flattenedObjects = new List<ObjectType>();
         if (!TryFlattenIntersectionMembers(
@@ -86,7 +89,8 @@ internal static class SpreadPropertyCollector
                 flattenedObjects,
                 canCollectObject,
                 active,
-                depth + 1))
+                depth + 1,
+                skipUnsupportedIntersectionMembers))
         {
             return false;
         }
@@ -167,8 +171,9 @@ internal static class SpreadPropertyCollector
         foreach (var entry in collected)
         {
             var property = entry.IsSetterOnly
-                ? NormalizeSetonlyAccessor(entry.Property)
+                ? PreserveFirstDeclaration(entry.Property, NormalizeSetonlyAccessor(entry.Property))
                 : entry.Property;
+            property = PreserveFirstDeclaration(entry.FirstContributor, property);
             target.Add(finalizeProperty is null ? property : finalizeProperty(property));
         }
 
@@ -180,7 +185,8 @@ internal static class SpreadPropertyCollector
         List<ObjectType> objects,
         Func<ObjectType, bool> canCollectObject,
         HashSet<TsType> active,
-        int depth)
+        int depth,
+        bool skipUnsupportedIntersectionMembers)
     {
         if (depth > MaxDepth)
         {
@@ -213,14 +219,20 @@ internal static class SpreadPropertyCollector
                                 objects,
                                 canCollectObject,
                                 active,
-                                depth + 1))
+                                depth + 1,
+                                skipUnsupportedIntersectionMembers))
                         {
                             return false;
                         }
 
                         break;
                     default:
-                        return false;
+                        if (!skipUnsupportedIntersectionMembers)
+                        {
+                            return false;
+                        }
+
+                        break;
                 }
             }
             finally
@@ -273,10 +285,12 @@ internal static class SpreadPropertyCollector
         CollectedIntersectionProperty right)
     {
         // Provenance: pinned typescript-go internal/checker/utilities.go compareSymbolsWorker /
-        // checker.go getNamedMembers. Anonymous spread types order members by their first
-        // declaration's file and position, falling back to the property name.
-        var leftDeclaration = left.FirstContributor.Declaration;
-        var rightDeclaration = right.FirstContributor.Declaration;
+        // checker.go getNamedMembers. Anonymous spread types order members by
+        // Symbol.Declarations[0]'s file and position, falling back to the property name.
+        // FirstDeclaration keeps the earliest source declaration when Declaration is the
+        // paired-accessor getter; object-literal properties carry no accessor Declaration.
+        var leftDeclaration = left.FirstContributor.FirstDeclaration ?? left.FirstContributor.Declaration;
+        var rightDeclaration = right.FirstContributor.FirstDeclaration ?? right.FirstContributor.Declaration;
         if (leftDeclaration is not null || rightDeclaration is not null)
         {
             if (leftDeclaration is null)
@@ -321,10 +335,21 @@ internal static class SpreadPropertyCollector
             }
 
             var collected = IsSetterOnlyAccessor(property)
-                ? NormalizeSetonlyAccessor(property)
+                ? PreserveFirstDeclaration(property, NormalizeSetonlyAccessor(property))
                 : property;
             target.Add(finalizeProperty is null ? collected : finalizeProperty(collected));
         }
+    }
+
+    private static TsProperty PreserveFirstDeclaration(TsProperty source, TsProperty result)
+    {
+        if (result.FirstDeclaration is not null)
+        {
+            return result;
+        }
+
+        var firstDeclaration = source.FirstDeclaration ?? source.Declaration;
+        return firstDeclaration is null ? result : result with { FirstDeclaration = firstDeclaration };
     }
 
     private static bool IsMergedPropertySpreadable(

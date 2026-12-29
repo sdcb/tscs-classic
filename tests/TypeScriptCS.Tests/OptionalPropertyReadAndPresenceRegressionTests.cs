@@ -513,6 +513,203 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
             diagnostics[1].Message);
     }
 
+    [Fact]
+    public void OptionalUnionIntersectionSpreadWithArrayKeepsConcreteObjectProperties()
+    {
+        const string source = """
+            declare const v: ({ a: number } & number[]) | undefined;
+            const s = { ...v };
+            const ok: number | undefined = s.a;
+            const bad: { q: 0 } = s;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(4, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'q' is missing in type '{ a?: number | undefined; }' but required in type '{ q: 0; }'.",
+            diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void OptionalUnionIntersectionSpreadWithTypeParameterKeepsConcreteObjectProperties()
+    {
+        const string source = """
+            function f<T extends object>(v: ({ a: number } & T) | undefined) {
+              const s = { ...v };
+              const ok: number | undefined = s.a;
+              const bad: { q: 0 } = s;
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(4, 9, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'q' is missing in type '{ a?: number | undefined; }' but required in type '{ q: 0; }'.",
+            diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void UnionBranchIntersectionSpreadWithArrayKeepsConcreteObjectProperties()
+    {
+        const string source = """
+            declare const v: ({ a: number } & number[]) | { b: string };
+            const s = { ...v };
+            const ok: { a: number } | { b: string } = s;
+            const bad: { q: 0 } = s;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(4, 7, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.StartsWith(
+            "Type '{ b: string; } | { a: number; }' is not assignable to type '{ q: 0; }'.",
+            diagnostics[0].Message,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersObjectLiteralPropertiesByFirstDeclaration()
+    {
+        const string source = """
+            const x = { z: 1, a: 2 };
+            const y = { m: 3 };
+            declare const both: typeof x & typeof y;
+            const s = { ...both };
+            const bad: { q: 0 } = s;
+
+            function make() {
+              return { ...both };
+            }
+            const badReturn: { q: 0 } = make();
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(5, 7, 2741), (10, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'q' is missing in type '{ z: number; a: number; m: number; }' but required in type '{ q: 0; }'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Property 'q' is missing in type '{ z: number; a: number; m: number; }' but required in type '{ q: 0; }'.",
+            diagnostics[1].Message);
+    }
+
+    [Fact]
+    public void IntersectionSpreadPreservesFirstDeclarationOrderAcrossNestedSpreads()
+    {
+        const string source = """
+            const x = { z: 1, a: 2 };
+            const y = { m: 3 };
+            declare const both: typeof x & typeof y;
+            const first = { ...both };
+            declare const second: typeof first & { q: boolean };
+            const s = { ...second };
+            const bad: { w: 0 } = s;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(7, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'w' is missing in type '{ z: number; a: number; m: number; q: boolean; }' but required in type '{ w: 0; }'.",
+            diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersOptionalMergedPropertyByLeftDeclaration()
+    {
+        const string source = """
+            declare const a: { x?: number; y: number };
+            declare const b: { x?: string; z: string };
+            const s = { ...a, ...b };
+            declare const both: typeof s & { w: boolean };
+            const t = { ...both };
+            const bad: { k: 0 } = t;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(6, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'k' is missing in type '{ x?: string | number | undefined; y: number; z: string; w: boolean; }' but required in type '{ k: 0; }'.",
+            diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersSetterFirstPropertiesByFirstDeclaration()
+    {
+        const string source = """
+            interface A {
+              set p(v: number);
+              q: string;
+              get p(): number;
+            }
+            interface B {
+              m: boolean;
+            }
+            declare const both: A & B;
+            const s = { ...both };
+            const badInterface: { z: 0 } = s;
+
+            const x = { set p(v: number) { }, q: "s", get p(): number { return 1; } };
+            const y = { m: true };
+            declare const literals: typeof x & typeof y;
+            const literalSpread = { ...literals };
+            const badLiteral: { z: 0 } = literalSpread;
+
+            function make() {
+              return { ...literals };
+            }
+            const badReturn: { z: 0 } = make();
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(11, 7, 2741), (17, 7, 2741), (22, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.All(
+            diagnostics,
+            diagnostic => Assert.Equal(
+                "Property 'z' is missing in type '{ p: number; q: string; m: boolean; }' but required in type '{ z: 0; }'.",
+                diagnostic.Message));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileJsxDiagnostics(
         string source,
         bool strict,

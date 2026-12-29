@@ -7872,6 +7872,11 @@ public sealed class TypeResolver
                             : ResolveType(
                                 getter.ReturnType,
                                 GetInstanceTypeEnvironment(environment));
+                        var existingGetterProperty = properties.Find(candidate => candidate.Name == getterName);
+                        var existingGetterFirstDeclaration =
+                            existingGetterProperty is { Declaration: SetAccessorDeclarationSyntax }
+                                ? existingGetterProperty.FirstDeclaration ?? existingGetterProperty.Declaration
+                                : null;
                         AddOrReplaceProperty(
                             properties,
                             getterName,
@@ -7881,7 +7886,8 @@ public sealed class TypeResolver
                             GetAccessibilityCheckFlags(getter.Modifiers),
                             nameSpan: getter.Name.Span,
                             typeSpan: getter.ReturnType?.Span,
-                            declaration: getter);
+                            declaration: getter,
+                            firstDeclaration: existingGetterFirstDeclaration);
                         RecordOwnProperty(getterName);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
@@ -8959,6 +8965,9 @@ public sealed class TypeResolver
             }
 
             var existing = properties[existingIndex];
+            var firstDeclaration = property.IsOptional
+                ? existing.FirstDeclaration ?? existing.Declaration ?? property.FirstDeclaration ?? property.Declaration
+                : property.FirstDeclaration ?? property.Declaration;
             properties[existingIndex] = property with
             {
                 Type = property.IsOptional
@@ -8966,6 +8975,7 @@ public sealed class TypeResolver
                     : property.Type,
                 IsOptional = existing.IsOptional && property.IsOptional,
                 IsReadonly = existing.IsReadonly && property.IsReadonly,
+                FirstDeclaration = firstDeclaration,
             };
         }
 
@@ -8979,7 +8989,8 @@ public sealed class TypeResolver
                         InferSimpleReturnExpressionType(property.Initializer, environment),
                         false,
                         false,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: property));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = TryResolveSimpleValueType(shorthand.Name.Value, environment, out var simpleShorthandType)
@@ -8991,7 +9002,8 @@ public sealed class TypeResolver
                         shorthandType,
                         false,
                         false,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: shorthand));
                     break;
                 case MethodDeclarationSyntax method:
                     var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
@@ -9012,7 +9024,8 @@ public sealed class TypeResolver
                             typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters)),
                         method.IsOptional,
                         false,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: method));
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     var getterType = getter.ReturnType is not null
@@ -9023,7 +9036,8 @@ public sealed class TypeResolver
                         getterType,
                         false,
                         true,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: getter));
                     break;
                 case SpreadAssignmentSyntax spread:
                     var spreadType = TypeRelations.Materialize(
@@ -13267,7 +13281,8 @@ public sealed class TypeResolver
         string? declarationName = null,
         TextSpan? nameSpan = null,
         TextSpan? typeSpan = null,
-        SyntaxNode? declaration = null)
+        SyntaxNode? declaration = null,
+        SyntaxNode? firstDeclaration = null)
     {
         var index = -1;
         for (var i = 0; i < properties.Count; i++)
@@ -13288,7 +13303,8 @@ public sealed class TypeResolver
             nameSpan,
             typeSpan,
             checkFlags,
-            declaration);
+            declaration,
+            FirstDeclaration: firstDeclaration);
         if (index >= 0)
         {
             properties[index] = property;
@@ -16392,6 +16408,8 @@ public sealed class TypeResolver
             {
                 IsReadonly = existingProperty.IsReadonly && property.IsReadonly,
                 IsSymbolKey = existingProperty.IsSymbolKey || property.IsSymbolKey,
+                FirstDeclaration = existingProperty.FirstDeclaration ?? existingProperty.Declaration ??
+                    property.FirstDeclaration ?? property.Declaration,
             };
             return;
         }
@@ -16411,6 +16429,8 @@ public sealed class TypeResolver
                 {
                     IsSyntheticOverloadHolder = true,
                 },
+                FirstDeclaration = existingProperty.FirstDeclaration ?? existingProperty.Declaration ??
+                    property.FirstDeclaration ?? property.Declaration,
             };
         }
         else

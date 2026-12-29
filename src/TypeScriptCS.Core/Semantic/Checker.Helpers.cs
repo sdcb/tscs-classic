@@ -6306,6 +6306,9 @@ public sealed partial class Checker
             }
 
             var existing = properties[index];
+            var firstDeclaration = property.IsOptional
+                ? existing.FirstDeclaration ?? existing.Declaration ?? property.FirstDeclaration ?? property.Declaration
+                : property.FirstDeclaration ?? property.Declaration;
             properties[index] = property with
             {
                 Type = property.IsOptional
@@ -6313,6 +6316,7 @@ public sealed partial class Checker
                     : property.Type,
                 IsOptional = existing.IsOptional && property.IsOptional,
                 IsReadonly = existing.IsReadonly && property.IsReadonly,
+                FirstDeclaration = firstDeclaration,
             };
         }
 
@@ -6602,7 +6606,8 @@ public sealed partial class Checker
                     false,
                     inConstContext,
                     NameSpan: nameSpan,
-                    IsObjectLiteralDirectProperty: true));
+                    IsObjectLiteralDirectProperty: true,
+                    FirstDeclaration: literal.Properties[index]));
                 if (propertySpans is not null)
                 {
                     propertySpans.TryAdd(name, nameSpan);
@@ -6887,7 +6892,8 @@ public sealed partial class Checker
                         false,
                         inConstContext,
                         NameSpan: shorthand.Name.Span,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: shorthand));
                     if (propertySpans is not null)
                     {
                         propertySpans.TryAdd(shorthand.Name.Value, shorthand.Name.Span);
@@ -7021,7 +7027,8 @@ public sealed partial class Checker
                             inConstContext,
                             NameSpan: method.Name.Span,
                             IsObjectLiteralDirectProperty: true,
-                            IsMethod: true));
+                            IsMethod: true,
+                            FirstDeclaration: method));
                         if (propertySpans is not null)
                         {
                             propertySpans.TryAdd(methodName, method.Name.Span);
@@ -7062,13 +7069,22 @@ public sealed partial class Checker
                             getterType = checkedGetter.ReturnType;
                         }
                     }
+                    var existingGetterPropertyIndex = FindPropertyIndex(getterName);
+                    var existingGetterFirstDeclaration =
+                        existingGetterPropertyIndex >= 0 &&
+                        properties[existingGetterPropertyIndex].IsObjectLiteralDirectProperty &&
+                        properties[existingGetterPropertyIndex].Declaration is SetAccessorDeclarationSyntax
+                            ? properties[existingGetterPropertyIndex].FirstDeclaration ??
+                                properties[existingGetterPropertyIndex].Declaration
+                            : null;
                     SetProperty(new TsProperty(
                         getterName,
                         getterType,
                         false,
                         !hasPairedSetter,
                         NameSpan: getter.Name.Span,
-                        IsObjectLiteralDirectProperty: true));
+                        IsObjectLiteralDirectProperty: true,
+                        FirstDeclaration: existingGetterFirstDeclaration ?? getter));
                     if (propertySpans is not null)
                     {
                         propertySpans.TryAdd(getterName, getter.Name.Span);
@@ -7150,7 +7166,8 @@ public sealed partial class Checker
                             false,
                             NameSpan: setter.Name.Span,
                             Declaration: setter,
-                            IsObjectLiteralDirectProperty: true));
+                            IsObjectLiteralDirectProperty: true,
+                            FirstDeclaration: setter));
                     }
 
                     if (propertySpans is not null)
@@ -8315,7 +8332,8 @@ public sealed partial class Checker
             _unionOrIntersectionPropertyResolver,
             IsSpreadableProperty,
             static _ => true,
-            NormalizeDistributedSpreadProperty);
+            NormalizeDistributedSpreadProperty,
+            skipUnsupportedIntersectionMembers: true);
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // isSpreadableProperty. Class methods/accessors live on the prototype and are not own
