@@ -23,6 +23,7 @@ internal sealed class SemanticProgramContext
     private readonly ConditionalWeakTable<ClassSymbol, object> _registeredClassSymbols = new();
     private readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> _classesBySource = new();
     private readonly ConditionalWeakTable<TypeSymbol, TypeRelations.GenericVarianceCacheEntry> _genericVarianceCaches = new();
+    private readonly ConditionalWeakTable<TsType, OptionalPropertyUndefinedCacheSlot> _optionalPropertyUndefinedCaches = new();
     private IReadOnlyDictionary<SourceText, int>? _programFileIndices;
 
     internal static SemanticProgramContext? Current => t_current;
@@ -170,6 +171,46 @@ internal sealed class SemanticProgramContext
         _genericVarianceCaches.GetValue(
             symbol,
             static _ => new TypeRelations.GenericVarianceCacheEntry());
+
+    /// <summary>
+    /// Reuses the original <see cref="TypeRelations.AddOptionalPropertyUndefined"/> result for
+    /// relation-only optional property views. Keys are weak and scoped to this semantic
+    /// program; entries validate the mutable alias identity they were computed from.
+    /// Publication is lock-free so <see cref="TypeRelations.OptionalPropertyUndefinedCacheEntry.Matches"/>
+    /// (which may resolve a lazy object display name) never runs while holding a cache lock.
+    /// </summary>
+    internal TsType GetOrAddOptionalPropertyUndefined(TsType type)
+    {
+        var slot = _optionalPropertyUndefinedCaches.GetValue(
+            type,
+            static _ => new OptionalPropertyUndefinedCacheSlot());
+
+        while (true)
+        {
+            var cached = Volatile.Read(ref slot.Entry);
+            if (cached is not null && cached.Matches(type))
+            {
+                return cached.Result;
+            }
+
+            var entry = TypeRelations.CreateOptionalPropertyUndefinedCacheEntry(type);
+            var observed = Interlocked.CompareExchange(ref slot.Entry, entry, cached);
+            if (ReferenceEquals(observed, cached))
+            {
+                return entry.Result;
+            }
+
+            if (observed is not null && observed.Matches(type))
+            {
+                return observed.Result;
+            }
+        }
+    }
+
+    private sealed class OptionalPropertyUndefinedCacheSlot
+    {
+        internal TypeRelations.OptionalPropertyUndefinedCacheEntry? Entry;
+    }
 
     // Provenance: pinned typescript-go internal/checker/checker.go createFileIndexMap
     // and internal/checker/utilities.go compareNodes order declarations by their source

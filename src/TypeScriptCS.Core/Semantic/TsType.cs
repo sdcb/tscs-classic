@@ -913,7 +913,7 @@ public sealed class UnionType : TsType
     // Provenance: pinned typescript-go internal/checker/utilities.go CompareTypes diagnostic order.
     // Arrays precede anonymous objects/callables/construct signatures, which share a stable tie
     // rank ahead of tuples.
-    private static double GetUnionRank(TsType type) => type switch
+    internal static double GetUnionRank(TsType type) => type switch
     {
         PrimitiveType primitive => GetPrimitiveUnionRank(primitive),
         LiteralType literal => GetLiteralUnionRank(literal.BaseType),
@@ -2983,6 +2983,181 @@ public static class TypeRelations
         var combined = UnionType.CreateFromResolvedTypes([type, PrimitiveType.Undefined]);
         return combined.Types.Count == 1 ? combined.Types[0] : combined;
     }
+
+    /// <summary>
+    /// Relation checks build temporary optional-property views and never expose them as
+    /// declared property types. Reuse those views inside the active semantic program while
+    /// validating the mutable alias identity that the original path reads. Fresh-literal
+    /// clearing, anonymous-object display order, and already-present undefined behavior stay
+    /// defined by <see cref="AddOptionalPropertyUndefined"/> on the first call for each key.
+    /// </summary>
+    internal static TsType AddOptionalPropertyUndefinedForRelation(TsType type, bool isOptional)
+    {
+        if (!isOptional || !StrictNullChecks)
+        {
+            return type;
+        }
+
+        if (type.IsAny ||
+            type is PrimitiveType { DisplayName: "unknown" or "undefined" })
+        {
+            return type;
+        }
+
+        return SemanticProgramContext.Current is { } context
+            ? context.GetOrAddOptionalPropertyUndefined(type)
+            : AddOptionalPropertyUndefined(type, isOptional: true);
+    }
+
+    internal sealed class OptionalPropertyUndefinedCacheEntry
+    {
+        private readonly string? _inputAliasDisplayName;
+        private readonly bool _inputUsesReferenceKey;
+        private readonly (int Index, UnionMemberCacheSnapshot Snapshot)[]? _memberSnapshots;
+
+        internal OptionalPropertyUndefinedCacheEntry(TsType result, TsType input)
+        {
+            Result = result;
+            _inputAliasDisplayName = GetCacheAliasDisplayName(input);
+            _inputUsesReferenceKey = UsesReferenceDistinctKey(input);
+            // Only unnamed unions flatten their members on this path. Aliased unions stay
+            // atomic, so their original result and ordering do not depend on member aliases.
+            // A flattened member can still derive its display order from aliases or lazy
+            // properties nested below it, and an aliased union's rank can depend on nested
+            // ranks. Snapshot that observable state rather than only the direct alias.
+            if (input is UnionType { AliasDisplayName: null } union)
+            {
+                var members = union.Types;
+                List<(int Index, UnionMemberCacheSnapshot Snapshot)>? snapshots = null;
+                for (var i = 0; i < members.Count; i++)
+                {
+                    if (IsImmutableUnionMember(members[i]))
+                    {
+                        continue;
+                    }
+
+                    (snapshots ??= []).Add((i, new UnionMemberCacheSnapshot(members[i])));
+                }
+
+                _memberSnapshots = snapshots?.ToArray();
+            }
+        }
+
+        internal TsType Result { get; }
+
+        internal bool Matches(TsType input)
+        {
+            if (!string.Equals(_inputAliasDisplayName, GetCacheAliasDisplayName(input), StringComparison.Ordinal) ||
+                _inputUsesReferenceKey != UsesReferenceDistinctKey(input))
+            {
+                return false;
+            }
+
+            var snapshots = _memberSnapshots;
+            if (input is not UnionType { AliasDisplayName: null } union || snapshots is null)
+            {
+                return true;
+            }
+
+            var members = union.Types;
+            if (snapshots.Length > members.Count)
+            {
+                return false;
+            }
+
+            foreach (var (index, snapshot) in snapshots)
+            {
+                if (index >= members.Count || !snapshot.Matches(members[index]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private readonly struct UnionMemberCacheSnapshot
+        {
+            private readonly string? _aliasDisplayName;
+            private readonly bool _usesReferenceKey;
+            private readonly bool _tracksUnionRank;
+            private readonly double _unionRank;
+            private readonly string? _mutableDisplayName;
+
+            internal UnionMemberCacheSnapshot(TsType member)
+            {
+                _aliasDisplayName = GetCacheAliasDisplayName(member);
+                _usesReferenceKey = UsesReferenceDistinctKey(member);
+                if (member is UnionType)
+                {
+                    _tracksUnionRank = true;
+                    _unionRank = UnionType.GetUnionRank(member);
+                }
+
+                _mutableDisplayName = HasIndirectlyMutableDisplayName(member)
+                    ? member.DisplayName
+                    : null;
+            }
+
+            internal bool Matches(TsType member)
+            {
+                if (_usesReferenceKey != UsesReferenceDistinctKey(member) ||
+                    !string.Equals(_aliasDisplayName, GetCacheAliasDisplayName(member), StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                if (_tracksUnionRank &&
+                    (member is not UnionType union || _unionRank != UnionType.GetUnionRank(union)))
+                {
+                    return false;
+                }
+
+                return _mutableDisplayName is null ||
+                    string.Equals(_mutableDisplayName, member.DisplayName, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    internal static OptionalPropertyUndefinedCacheEntry CreateOptionalPropertyUndefinedCacheEntry(TsType type) =>
+        new(AddOptionalPropertyUndefined(type, isOptional: true), type);
+
+    private static string? GetCacheAliasDisplayName(TsType type) => type switch
+    {
+        UnionType union => union.AliasDisplayName,
+        ObjectType obj => obj.AliasDisplayName,
+        FunctionType function => function.AliasDisplayName,
+        IntersectionType intersection => intersection.AliasDisplayName,
+        TupleType tuple => tuple.AliasDisplayName,
+        MappedType mapped => mapped.AliasDisplayName,
+        _ => null,
+    };
+
+    private static bool HasIndirectlyMutableDisplayName(TsType type) => type switch
+    {
+        PrimitiveType or LiteralType or EnumType or OpaqueType => false,
+        TypeParameterType { DisplayConstraint: false } => false,
+        ObjectType { AliasDisplayName: null, Name: not null } => false,
+        TupleType or
+            ObjectType { GenericSymbol: not null } or
+            ObjectType { InstantiationIdentity: not null } => false,
+        UnionType { AliasDisplayName: not null } or
+            ObjectType { AliasDisplayName: not null } or
+            FunctionType { AliasDisplayName: not null } or
+            IntersectionType { AliasDisplayName: not null } or
+            TupleType { AliasDisplayName: not null } or
+            MappedType { AliasDisplayName: not null } => false,
+        _ => true,
+    };
+
+    private static bool IsImmutableUnionMember(TsType type) =>
+        type is PrimitiveType or LiteralType or EnumType or OpaqueType or
+            TypeParameterType { DisplayConstraint: false };
+
+    private static bool UsesReferenceDistinctKey(TsType type) =>
+        type is TupleType or
+            ObjectType { GenericSymbol: not null } or
+            ObjectType { InstantiationIdentity: not null };
 
     /// <summary>
     /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
@@ -5578,12 +5753,12 @@ public static class TypeRelations
             // isPropertySymbolTypeRelated / getNonMissingTypeOfSymbol. Non-exact strict
             // relations compare implicit undefined on optional properties; non-strict reads
             // keep the declared type; exact relations compare the non-missing type.
-            var targetPropertyType = AddOptionalPropertyUndefined(
+            var targetPropertyType = AddOptionalPropertyUndefinedForRelation(
                 targetPropertyTypeBound,
                 targetProperty.IsOptional && !ExactOptionalPropertyTypes);
             if (sourcePropertyIsOptional && !ExactOptionalPropertyTypes)
             {
-                sourcePropertyType = AddOptionalPropertyUndefined(sourcePropertyType, isOptional: true);
+                sourcePropertyType = AddOptionalPropertyUndefinedForRelation(sourcePropertyType, isOptional: true);
             }
 
             if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var propertyFailure))
@@ -7690,7 +7865,7 @@ public static class TypeRelations
                 return false;
             }
 
-            resolved = AddOptionalPropertyUndefined(
+            resolved = AddOptionalPropertyUndefinedForRelation(
                 result,
                 mappedType.IsOptional && !mappedType.RemoveOptional);
             return true;
@@ -8687,11 +8862,11 @@ public static class TypeRelations
             // keep the declared type; exact relations compare the non-missing type.
             if (sourceProperty is { IsOptional: true } && !ExactOptionalPropertyTypes)
             {
-                sourcePropertyTypeBound = AddOptionalPropertyUndefined(sourcePropertyTypeBound, isOptional: true);
+                sourcePropertyTypeBound = AddOptionalPropertyUndefinedForRelation(sourcePropertyTypeBound, isOptional: true);
             }
 
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
-            var targetPropertyType = AddOptionalPropertyUndefined(
+            var targetPropertyType = AddOptionalPropertyUndefinedForRelation(
                 targetPropertyTypeBound,
                 targetProperty.IsOptional && !ExactOptionalPropertyTypes);
             var methodLikePair = IsMethodLikeProperty(targetProperty) ||
