@@ -12920,37 +12920,120 @@ public sealed partial class Checker
             SyntaxKind.CaretEqualsToken or SyntaxKind.LessThanLessThanEqualsToken or SyntaxKind.GreaterThanGreaterThanEqualsToken or
             SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken;
 
-    private void CheckArithmeticCompoundAssignmentOperands(
+    private (bool ShouldCheckTarget, TsType TargetType, TsType ResultType) CheckCompoundAssignmentOperands(
         AssignmentExpressionSyntax assignment,
         TsType? rawLeftType,
-        TsType rawRightType)
+        TsType rawRightType,
+        TsType? propertyWriteType)
     {
         var leftType = rawLeftType is null ? ErrorType.Instance : TypeRelations.Materialize(rawLeftType);
         var rightType = TypeRelations.Materialize(rawRightType);
-        leftType = CheckNonNullishBinaryOperand(assignment.Left, leftType);
-        rightType = CheckNonNullishBinaryOperand(assignment.Right, rightType);
-        if (TryReportBooleanBitwiseOperator(
+        var originalLeftType = leftType;
+        var originalRightType = rightType;
+        var isPlusAssignment = assignment.OperatorToken == SyntaxKind.PlusEqualsToken;
+        if (!isPlusAssignment ||
+            !IsStringLike(leftType) && !IsStringLike(rightType))
+        {
+            leftType = CheckNonNullishBinaryOperand(assignment.Left, leftType);
+            rightType = CheckNonNullishBinaryOperand(assignment.Right, rightType);
+        }
+
+        if (!isPlusAssignment && TryReportBooleanBitwiseOperator(
                 assignment.Left,
                 assignment.OperatorToken,
                 assignment.Right,
                 leftType,
                 rightType))
         {
-            return;
+            return (false, leftType, PrimitiveType.Number);
         }
 
-        if (!IsArithmeticOperandTypeAllowed(leftType))
+        if (!isPlusAssignment)
         {
-            Report(assignment.Left.Span, 2362, DiagnosticMessages.Format(2362));
+            var leftAllowed = IsArithmeticOperandTypeAllowed(leftType);
+            var rightAllowed = IsArithmeticOperandTypeAllowed(rightType);
+            if (!leftAllowed)
+            {
+                Report(assignment.Left.Span, 2362, DiagnosticMessages.Format(2362));
+            }
+
+            if (!rightAllowed)
+            {
+                Report(assignment.Right.Span, 2363, DiagnosticMessages.Format(2363));
+            }
+
+            var bigIntFailed = TryReportBigIntCompoundAssignmentError(assignment, leftType, rightType);
+            var resultType = IsBigIntBinaryOperand(leftType) && IsBigIntBinaryOperand(rightType)
+                ? PrimitiveType.BigInt
+                : PrimitiveType.Number;
+            if (!leftAllowed || !rightAllowed || bigIntFailed ||
+                IsNullishOnlyType(originalLeftType) && leftType.IsNever ||
+                IsNullishOnlyType(originalRightType) && rightType.IsNever)
+            {
+                return (false, leftType, resultType);
+            }
+
+            return (true, propertyWriteType ?? leftType, resultType);
         }
 
-        if (!IsArithmeticOperandTypeAllowed(rightType))
+        if (TryReportBigIntCompoundAssignmentError(assignment, leftType, rightType))
         {
-            Report(assignment.Right.Span, 2363, DiagnosticMessages.Format(2363));
+            return (false, leftType, ErrorType.Instance);
         }
+
+        TsType result;
+        if (IsNullishOnlyType(originalLeftType) && leftType.IsNever ||
+                 IsNullishOnlyType(originalRightType) && rightType.IsNever)
+        {
+            return (false, leftType, ErrorType.Instance);
+        }
+        else if ((IsStrictNumberLike(leftType) || leftType.IsNever) &&
+                 (IsStrictNumberLike(rightType) || rightType.IsNever))
+        {
+            result = PrimitiveType.Number;
+        }
+        else if (IsBigIntBinaryOperand(leftType) && IsBigIntBinaryOperand(rightType))
+        {
+            result = PrimitiveType.BigInt;
+        }
+        else if (IsStrictStringLike(leftType) || IsStrictStringLike(rightType))
+        {
+            result = PrimitiveType.String;
+        }
+        else if (IsAnyBinaryOperand(leftType) || IsAnyBinaryOperand(rightType) ||
+                 leftType is ErrorType || rightType is ErrorType)
+        {
+            if (leftType is ErrorType || rightType is ErrorType)
+            {
+                return (false, leftType, ErrorType.Instance);
+            }
+
+            result = PrimitiveType.Any;
+        }
+        else
+        {
+            var displayLeft = GetBaseTypeOfLiteralTypeForComparison(leftType);
+            var displayRight = GetBaseTypeOfLiteralTypeForComparison(rightType);
+            Report(
+                assignment.Span,
+                2365,
+                DiagnosticMessages.Format(
+                    2365,
+                    assignment.OperatorToken.GetText(),
+                    displayLeft.DisplayName,
+                    displayRight.DisplayName));
+            return (false, leftType, ErrorType.Instance);
+        }
+
+        if (result.IsAny || result is ErrorType)
+        {
+            return (false, leftType, result);
+        }
+
+        return (true, propertyWriteType ?? leftType, result);
     }
 
-    private void TryReportBigIntCompoundAssignmentError(
+    private bool TryReportBigIntCompoundAssignmentError(
         AssignmentExpressionSyntax assignment,
         TsType? rawLeftType,
         TsType rawRightType)
@@ -12959,34 +13042,34 @@ public sealed partial class Checker
             assignment.OperatorToken != SyntaxKind.PlusEqualsToken &&
             !IsArithmeticCompoundAssignmentOperator(assignment.OperatorToken))
         {
-            return;
+            return false;
         }
 
         var left = TypeRelations.Materialize(rawLeftType);
         var right = TypeRelations.Materialize(rawRightType);
         if (IsAnyBinaryOperand(left) || IsAnyBinaryOperand(right))
         {
-            return;
+            return false;
         }
 
         var leftBigInt = IsBigIntBinaryOperand(left);
         var rightBigInt = IsBigIntBinaryOperand(right);
         if (!leftBigInt && !rightBigInt)
         {
-            return;
+            return false;
         }
 
         if (leftBigInt && rightBigInt)
         {
             if (assignment.OperatorToken != SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken)
             {
-                return;
+                return false;
             }
         }
         else if (assignment.OperatorToken == SyntaxKind.PlusEqualsToken &&
                  (IsStringLike(left) || IsStringLike(right)))
         {
-            return;
+            return false;
         }
 
         var diagnosticLeft = left is LiteralType
@@ -13001,7 +13084,16 @@ public sealed partial class Checker
                 assignment.OperatorToken.GetText(),
                 diagnosticLeft.DisplayName,
                 right.DisplayName));
+        return true;
     }
+
+    private static bool IsNullishOnlyType(TsType rawType) =>
+        TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" } => true,
+            UnionType union => union.Types.Count > 0 && union.Types.All(IsNullishOnlyType),
+            _ => false,
+        };
 
     private bool IsArithmeticOperandTypeAllowed(TsType rawType)
     {
@@ -28711,6 +28803,205 @@ public sealed partial class Checker
         out bool usedIndexSignatureFallback) =>
         ResolveElementAccessTypeCore(rawExpressionType, indexType, resolveExplicitArrayLikeKeys: true, out usedIndexSignatureFallback);
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getIndexedAccessTypeOrUndefined/getPropertyTypeForIndexType. In a writing position a
+    // union index distributes over its literal constituents and intersects the resulting
+    // write types. Reading uses the ordinary union projection instead.
+    private TsType ResolveElementAccessWriteType(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        out bool usedIndexSignatureFallback) =>
+        ResolveElementAccessWriteTypeCore(rawBaseType, rawIndexType, out usedIndexSignatureFallback, depth: 0);
+
+    private TsType ResolveElementAccessWriteTypeCore(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        out bool usedIndexSignatureFallback,
+        int depth)
+    {
+        usedIndexSignatureFallback = false;
+        if (depth > 16)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (indexType is TypeParameterType { ActualConstraint: { } indexConstraint } indexParameter &&
+            !ReferenceEquals(indexConstraint, indexParameter))
+        {
+            var resolvedConstraint = TypeRelations.Materialize(indexConstraint);
+            if (resolvedConstraint is not TypeParameterType &&
+                !ReferenceEquals(resolvedConstraint, indexParameter) &&
+                resolvedConstraint is not DeferredType &&
+                !TypeOperations.ContainsUnresolved(resolvedConstraint))
+            {
+                return ResolveElementAccessWriteTypeCore(
+                    rawBaseType,
+                    resolvedConstraint,
+                    out usedIndexSignatureFallback,
+                    depth + 1);
+            }
+        }
+
+        // Outside exactOptionalPropertyTypes a single-key read and write have the same
+        // property type: optional writes already admit undefined. Only union-key
+        // distribution and deferred generic targets need the dedicated write resolver.
+        if (!ExactOptionalPropertyTypes &&
+            indexType is not UnionType &&
+            !IsGenericIndexTypeForElementAccess(indexType))
+        {
+            return ResolveElementAccessTypeCore(
+                rawBaseType,
+                indexType,
+                resolveExplicitArrayLikeKeys: true,
+                out usedIndexSignatureFallback);
+        }
+
+        if (indexType is UnionType indexUnion &&
+            indexUnion.Types.Count > 0 &&
+            !IsBooleanLike(indexUnion))
+        {
+            var anyIndexSignatureFallback = false;
+            TsType? combinedWriteType = null;
+            foreach (var member in indexUnion.Types)
+            {
+                var memberWriteType = ResolveElementAccessWriteTypeCore(
+                    rawBaseType,
+                    member,
+                    out var memberFallback,
+                    depth + 1);
+                anyIndexSignatureFallback |= memberFallback;
+                if (combinedWriteType is null)
+                {
+                    combinedWriteType = memberWriteType;
+                }
+                else
+                {
+                    combinedWriteType = IntersectionType.CreateNormalized(
+                        [combinedWriteType, memberWriteType]);
+                }
+
+                if (combinedWriteType.IsNever)
+                {
+                    usedIndexSignatureFallback = anyIndexSignatureFallback;
+                    return PrimitiveType.Never;
+                }
+            }
+
+            usedIndexSignatureFallback = anyIndexSignatureFallback;
+            return combinedWriteType ?? PrimitiveType.Never;
+        }
+
+        if (baseType is MappedType genericMapped &&
+            IsGenericIndexTypeForElementAccess(indexType) &&
+            TryGetHomomorphicTypeParameter(genericMapped, out _) &&
+            genericMapped.NameType is null &&
+            genericMapped.ValueType is not null)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getSimplifiedIndexedAccessTypeWorker/substituteIndexedMappedType. A
+            // generic homomorphic mapped access simplifies through its template in a
+            // writing position too; optionality always adds the property's undefined
+            // constituent, regardless of exactOptionalPropertyTypes. Nested generic
+            // indexed accesses remain write targets so a concrete value cannot use the
+            // ordinary deferred-target relation fallback.
+            return TypeRelations.ResolveGenericMappedElementAccessForWrite(
+                genericMapped,
+                indexType);
+        }
+
+        if (IsDeferredGenericIndexTypeForWrite(indexType))
+        {
+            return new IndexedAccessType(baseType, indexType, isWriteTarget: true);
+        }
+
+        if (baseType is TypeParameterType baseParameter)
+        {
+            if (baseParameter.Constraint is not null)
+            {
+                return ResolveElementAccessWriteTypeCore(
+                    baseParameter.Constraint,
+                    rawIndexType,
+                    out usedIndexSignatureFallback,
+                    depth + 1);
+            }
+        }
+
+        if (TypeOperations.TryGetLiteralKey(indexType, out var keyName) &&
+            baseType is TupleType tuple &&
+            int.TryParse(
+                keyName,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var tupleIndex) &&
+            tupleIndex >= 0)
+        {
+            if (tupleIndex < tuple.ElementTypes.Count)
+            {
+                var elementType = tuple.IsOptionalElement(tupleIndex) &&
+                    tuple.DeclaredElementTypes is { } declaredElements &&
+                    tupleIndex < declaredElements.Count
+                    ? declaredElements[tupleIndex]
+                    : tuple.ElementTypes[tupleIndex];
+                if (tuple.IsRestElement(tupleIndex) &&
+                    TryGetIterableElementType(elementType, out var projectedRestElement))
+                {
+                    elementType = projectedRestElement;
+                }
+
+                return TypeRelations.GetOptionalPropertyWriteType(
+                    elementType,
+                    tuple.IsOptionalElement(tupleIndex));
+            }
+
+            return TryGetTupleRestElementType(tuple, out var restElementType)
+                ? restElementType
+                : PrimitiveType.Undefined;
+        }
+
+        if (TsPropertyKey.TryFromType(indexType, out var directPropertyKey) &&
+            TryGetPropertyMetadataForWrite(baseType, directPropertyKey, out var property))
+        {
+            var declaredType = TypeRelations.Materialize(property.WriteType ?? property.Type);
+            if (baseType is ObjectType objectReceiver)
+            {
+                declaredType = WithResolvedDeclaredDefaults(
+                    BindContextualPropertyThis(declaredType, objectReceiver),
+                    objectReceiver);
+            }
+
+            return TypeRelations.GetOptionalPropertyWriteType(declaredType, property.IsOptional);
+        }
+
+        // Index signatures, arrays, tuples, and unresolved fallbacks have the same access
+        // projection in reading and writing positions. Optionality above was handled on the
+        // property path, which is where exactOptionalPropertyTypes removes the missing type.
+        return ResolveElementAccessTypeCore(
+            rawBaseType,
+            indexType,
+            resolveExplicitArrayLikeKeys: true,
+            out usedIndexSignatureFallback);
+    }
+
+    private static bool IsDeferredGenericIndexTypeForWrite(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            TypeParameterType or KeyOfType or InferTypePlaceholder => true,
+            TemplateLiteralType or LiteralType or PrimitiveType => false,
+            DeferredType => true,
+            UnionType union => union.Types.Any(member => IsDeferredGenericIndexTypeForWrite(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => IsDeferredGenericIndexTypeForWrite(member, depth + 1)),
+            _ => false,
+        };
+    }
+
     private TsType ResolveElementAccessTypeCore(
         TsType rawExpressionType,
         TsType indexType,
@@ -28752,7 +29043,7 @@ public sealed partial class Checker
         // template (for example T[K] | undefined).
         if (IsGenericIndexTypeForElementAccess(indexType))
         {
-            if (expressionType is TypeParameterType genericParameter && !HasConcreteTypeParameterConstraint(genericParameter))
+            if (expressionType is TypeParameterType genericParameter)
             {
                 return new IndexedAccessType(genericParameter, indexType);
             }
@@ -28912,7 +29203,8 @@ public sealed partial class Checker
         TsType rawIndexType,
         TextSpan span,
         bool isAssignmentTarget,
-        TextSpan? indexSpan = null)
+        TextSpan? indexSpan = null,
+        bool includeIndexSignatureUndefined = false)
     {
         var baseType = TypeRelations.Materialize(rawBaseType);
         var indexType = TypeRelations.Materialize(rawIndexType);
@@ -28921,7 +29213,10 @@ public sealed partial class Checker
             return ErrorType.Instance;
         }
 
-        var elementType = ResolveElementAccessTypeForExpression(rawBaseType, rawIndexType, out var usedIndexSignatureFallback);
+        bool usedIndexSignatureFallback;
+        var elementType = isAssignmentTarget
+            ? ResolveElementAccessWriteType(rawBaseType, rawIndexType, out usedIndexSignatureFallback)
+            : ResolveElementAccessTypeForExpression(rawBaseType, rawIndexType, out usedIndexSignatureFallback);
         if (elementType is ErrorType)
         {
             return elementType;
@@ -28940,7 +29235,7 @@ public sealed partial class Checker
             Report(fallbackSpan, 7015, DiagnosticMessages.Format(7015));
         }
 
-        if (!isAssignmentTarget && usedIndexSignatureFallback)
+        if ((!isAssignmentTarget || includeIndexSignatureUndefined) && usedIndexSignatureFallback)
         {
             elementType = IncludeIndexSignatureUndefined(elementType);
         }
@@ -30090,7 +30385,10 @@ public sealed partial class Checker
                 SyntaxKind.AmpersandAmpersandEqualsToken or
                 SyntaxKind.QuestionQuestionEqualsToken)
             {
-                var logicalTarget = ResolveAssignmentTarget(assignment.Left, recordRead: true);
+                var logicalTarget = ResolveAssignmentTarget(
+                    assignment.Left,
+                    recordRead: true,
+                    preferWritePropertyType: true);
                 var rightContext = logicalTarget.Type ?? contextualType;
                 var logicalRightType = rightContext is null
                     ? CheckExpression(assignment.Right)
@@ -30099,6 +30397,26 @@ public sealed partial class Checker
                 {
                     Report(logicalTarget.ReadonlyNameSpan, 2540, DiagnosticMessages.Format(2540, logicalTarget.ReadonlyName!));
                     return logicalRightType;
+                }
+
+                if (logicalTarget.Symbol is null &&
+                    (UnwrapParentheses(assignment.Left) is ElementAccessExpressionSyntax ||
+                     ExactOptionalPropertyTypes) &&
+                    logicalTarget.Type is not null)
+                {
+                    var checkedLogicalRightType = WidenForAssignmentPreservingUniqueSymbols(
+                        logicalRightType,
+                        logicalTarget.Type);
+                    if (!IsSameInstantiationOrAssignable(checkedLogicalRightType, logicalTarget.Type))
+                    {
+                        ReportAssignmentRelationFailure(
+                            assignment.Left,
+                            assignment.Right,
+                            logicalRightType,
+                            checkedLogicalRightType,
+                            logicalTarget.Type,
+                            logicalTarget.IsExactOptionalPropertyWrite);
+                    }
                 }
 
                 if (logicalTarget.Symbol is { } logicalSymbol)
@@ -30110,16 +30428,28 @@ public sealed partial class Checker
                 else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
                 {
                     ClearFlowPathAndDescendants(_flow, logicalPath, includeSelf: false);
-                    _flow.Paths[logicalPath] = WidenForAssignmentPreservingUniqueSymbols(logicalRightType, logicalTarget.Type, reduceToDeclared: true);
+                    if (UnwrapParentheses(assignment.Left) is ElementAccessExpressionSyntax &&
+                        logicalTarget.FlowType is { } logicalFlowType)
+                    {
+                        _flow.Paths[logicalPath] = GetAssignmentReducedType(logicalFlowType, logicalRightType);
+                    }
+                    else
+                    {
+                        _flow.Paths[logicalPath] = WidenForAssignmentPreservingUniqueSymbols(
+                            logicalRightType,
+                            logicalTarget.Type,
+                            reduceToDeclared: true);
+                    }
                 }
 
                 return logicalRightType;
             }
 
-            if (UnwrapParentheses(assignment.Left) is PropertyAccessExpressionSyntax compoundAccess)
+            var compoundLeft = UnwrapParentheses(assignment.Left);
+            if (compoundLeft is PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax)
             {
                 var compoundTarget = ResolveAssignmentTarget(
-                    compoundAccess,
+                    compoundLeft,
                     recordRead: true,
                     includeIndexSignatureUndefined: true);
                 var compoundLeftType = compoundTarget.Type;
@@ -30131,12 +30461,45 @@ public sealed partial class Checker
                 var compoundRightType = contextualType is null
                     ? CheckExpression(assignment.Right)
                     : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
-                if (IsArithmeticCompoundAssignmentOperator(assignment.OperatorToken))
+                if (compoundLeft is ElementAccessExpressionSyntax)
                 {
-                    CheckArithmeticCompoundAssignmentOperands(assignment, compoundLeftType, compoundRightType);
+                    var compoundOperands = CheckCompoundAssignmentOperands(
+                        assignment,
+                        compoundLeftType,
+                        compoundRightType,
+                        propertyWriteType: null);
+                    if (compoundOperands.ShouldCheckTarget)
+                    {
+                        var checkedCompoundResult = WidenForAssignmentPreservingUniqueSymbols(
+                            compoundOperands.ResultType,
+                            compoundOperands.TargetType);
+                        if (!IsSameInstantiationOrAssignable(checkedCompoundResult, compoundOperands.TargetType))
+                        {
+                            ReportAssignmentRelationFailure(
+                                assignment.Left,
+                                assignment.Right,
+                                compoundOperands.ResultType,
+                                checkedCompoundResult,
+                                compoundOperands.TargetType,
+                                isExactOptionalPropertyWrite: false);
+                        }
+                    }
+
+                    return compoundOperands.ResultType;
                 }
 
-                TryReportBigIntCompoundAssignmentError(assignment, compoundLeftType, compoundRightType);
+                if (assignment.OperatorToken == SyntaxKind.PlusEqualsToken)
+                {
+                    TryReportBigIntCompoundAssignmentError(assignment, compoundLeftType, compoundRightType);
+                }
+                else
+                {
+                    _ = CheckCompoundAssignmentOperands(
+                        assignment,
+                        compoundLeftType,
+                        compoundRightType,
+                        propertyWriteType: null);
+                }
 
                 return compoundRightType;
             }
@@ -30145,18 +30508,21 @@ public sealed partial class Checker
             var compoundRightExpressionType = contextualType is null
                 ? CheckExpression(assignment.Right)
                 : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
-            if (IsArithmeticCompoundAssignmentOperator(assignment.OperatorToken))
+            if (assignment.OperatorToken == SyntaxKind.PlusEqualsToken)
             {
-                CheckArithmeticCompoundAssignmentOperands(
+                TryReportBigIntCompoundAssignmentError(
                     assignment,
                     compoundLeftExpressionType,
                     compoundRightExpressionType);
             }
-
-            TryReportBigIntCompoundAssignmentError(
-                assignment,
-                compoundLeftExpressionType,
-                compoundRightExpressionType);
+            else
+            {
+                _ = CheckCompoundAssignmentOperands(
+                    assignment,
+                    compoundLeftExpressionType,
+                    compoundRightExpressionType,
+                    propertyWriteType: null);
+            }
 
             return compoundRightExpressionType;
         }
@@ -30290,32 +30656,13 @@ public sealed partial class Checker
 
         if (relationFailed && !hadContextualError)
         {
-            if (target.IsExactOptionalPropertyWrite && ContainsUndefined(rightType))
-            {
-                var displayedRightType = GetFreshLiteralRelationDisplayType(
-                    rightType is LiteralType ? rightType : checkedRightType,
-                    target.Type!,
-                    assignment.Right);
-                var message = DiagnosticMessages.Format(
-                    2412,
-                    displayedRightType.DisplayName,
-                    target.Type!.DisplayName);
-                if (!TypeRelations.TryCheckAssignable(displayedRightType, target.Type!, out var failure) &&
-                    failure.Chain.Count > 0)
-                {
-                    message += "\n" + string.Join("\n", failure.Chain);
-                }
-
-                Report(leftExpression.Span, 2412, message);
-            }
-            else if (!TryElaborateRelationFailure(assignment.Right, rightType, target.Type!))
-            {
-                var displayedRightType = GetFreshLiteralRelationDisplayType(
-                    rightType is LiteralType ? rightType : checkedRightType,
-                    target.Type!,
-                    assignment.Right);
-                ReportRelationFailure(displayedRightType, target.Type!, leftExpression.Span, 2322);
-            }
+            ReportAssignmentRelationFailure(
+                leftExpression,
+                assignment.Right,
+                rightType,
+                checkedRightType,
+                target.Type!,
+                target.IsExactOptionalPropertyWrite);
         }
 
         if (target.Symbol is { } symbol)
@@ -30354,7 +30701,18 @@ public sealed partial class Checker
         else if (target.Path is { Root: not null } path && target.Type is not null)
         {
             ClearFlowPathAndDescendants(_flow, path, includeSelf: false);
-            if (relationFailed)
+            if (leftExpression is ElementAccessExpressionSyntax &&
+                target.FlowType is { } elementFlowType &&
+                TypeRelations.Materialize(elementFlowType) is UnionType)
+            {
+                if (!relationFailed)
+                {
+                    AddEvolvingArrayElementFromAssignment(leftExpression, rightType);
+                }
+
+                _flow.Paths[path] = GetAssignmentReducedType(elementFlowType, rightType);
+            }
+            else if (relationFailed)
             {
                 _flow.Paths.Remove(path);
             }
@@ -30374,10 +30732,47 @@ public sealed partial class Checker
         return rightType;
     }
 
-    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName, bool IsExactOptionalPropertyWrite) ResolveAssignmentTarget(
+    private void ReportAssignmentRelationFailure(
+        ExpressionSyntax leftExpression,
+        ExpressionSyntax rightExpression,
+        TsType rawRightType,
+        TsType checkedRightType,
+        TsType targetType,
+        bool isExactOptionalPropertyWrite)
+    {
+        if (isExactOptionalPropertyWrite && ContainsUndefined(rawRightType))
+        {
+            var displayedRightType = GetFreshLiteralRelationDisplayType(
+                rawRightType is LiteralType ? rawRightType : checkedRightType,
+                targetType,
+                rightExpression);
+            var message = DiagnosticMessages.Format(
+                2412,
+                displayedRightType.DisplayName,
+                targetType.DisplayName);
+            if (!TypeRelations.TryCheckAssignable(displayedRightType, targetType, out var failure) &&
+                failure.Chain.Count > 0)
+            {
+                message += "\n" + string.Join("\n", failure.Chain);
+            }
+
+            Report(leftExpression.Span, 2412, message);
+        }
+        else if (!TryElaborateRelationFailure(rightExpression, rawRightType, targetType))
+        {
+            var displayedRightType = GetFreshLiteralRelationDisplayType(
+                rawRightType is LiteralType ? rawRightType : checkedRightType,
+                targetType,
+                rightExpression);
+            ReportRelationFailure(displayedRightType, targetType, leftExpression.Span, 2322);
+        }
+    }
+
+    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName, bool IsExactOptionalPropertyWrite, TsType? FlowType, TsType? WriteType) ResolveAssignmentTarget(
         ExpressionSyntax expression,
         bool recordRead = false,
-        bool includeIndexSignatureUndefined = false)
+        bool includeIndexSignatureUndefined = false,
+        bool preferWritePropertyType = false)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -30398,7 +30793,9 @@ public sealed partial class Checker
                 false,
                 default,
                 null,
-                false);
+                false,
+                readType,
+                readType);
         }
 
         if (expression is IdentifierExpressionSyntax identifier)
@@ -30419,7 +30816,7 @@ public sealed partial class Checker
                     ResolveValueSymbolType(symbol, topLevel: false);
                 }
 
-                return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null, false);
+                return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null, false, symbol.Type, symbol.Type);
             }
 
             if (identifier.Value == "let" && Strict)
@@ -30429,7 +30826,7 @@ public sealed partial class Checker
             }
 
             Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
-            return (ErrorType.Instance, null, null, false, default, null, false);
+            return (ErrorType.Instance, null, null, false, default, null, false, ErrorType.Instance, ErrorType.Instance);
         }
 
         if (expression is PropertyAccessExpressionSyntax access)
@@ -30439,6 +30836,8 @@ public sealed partial class Checker
             CheckClassMemberAccessibility(access, baseType);
             var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
             TsType targetType;
+            TsType flowType;
+            TsType writeType;
             var isExactOptionalWrite = false;
             if (!hasExplicitProperty &&
                 TryGetFunctionExpandoTarget(access, out var expandoSymbol, out var expandoName))
@@ -30448,6 +30847,9 @@ public sealed partial class Checker
                 {
                     targetType = PrimitiveType.Any;
                 }
+
+                flowType = targetType;
+                writeType = targetType;
             }
             else
             {
@@ -30459,11 +30861,16 @@ public sealed partial class Checker
                     GetExpressionDisplayName(access.Expression),
                     access.Expression,
                     includeIndexSignatureUndefined);
-                if (!recordRead &&
-                    TryGetExactOptionalPropertyWriteType(baseType, access.Name.Value, out var writeType))
+                flowType = targetType;
+                writeType = targetType;
+                if (TryGetExactOptionalPropertyWriteType(baseType, access.Name.Value, out var exactOptionalWriteType))
                 {
-                    targetType = writeType;
-                    isExactOptionalWrite = true;
+                    writeType = exactOptionalWriteType;
+                    if (!recordRead || preferWritePropertyType)
+                    {
+                        targetType = exactOptionalWriteType;
+                        isExactOptionalWrite = true;
+                    }
                 }
             }
 
@@ -30491,7 +30898,9 @@ public sealed partial class Checker
                 isReadonlyProperty,
                 isReadonlyProperty ? access.Name.Span : default,
                 isReadonlyProperty ? access.Name.Value : null,
-                isExactOptionalWrite);
+                isExactOptionalWrite,
+                flowType,
+                writeType);
         }
 
         if (expression is ElementAccessExpressionSyntax element)
@@ -30507,17 +30916,34 @@ public sealed partial class Checker
                 indexType,
                 element.Span,
                 isAssignmentTarget: true,
-                indexSpan: element.ArgumentExpression.Span);
+                indexSpan: element.ArgumentExpression.Span,
+                includeIndexSignatureUndefined: includeIndexSignatureUndefined);
             var materializedElementIndex = TypeRelations.Materialize(indexType);
-            string? elementPropertyName = null;
-            if (!recordRead &&
-                targetType is not ErrorType &&
-                TypeOperations.TryGetLiteralKey(materializedElementIndex, out elementPropertyName) &&
-                TryGetExactOptionalPropertyWriteType(baseType, elementPropertyName, out var writeType))
+            var flowType = targetType;
+            if (ExactOptionalPropertyTypes ||
+                materializedElementIndex is UnionType ||
+                IsGenericIndexTypeForElementAccess(indexType) ||
+                baseType is TupleType ||
+                NoUncheckedIndexedAccess)
             {
-                targetType = writeType;
-                // Upstream applyExactOptionalPropertyTypesHeadMessage applies TS2412 only
-                // to property-access assignment targets; bracket writes report TS2322.
+                flowType = ResolveElementAccessTypeForExpression(baseType, indexType, out var flowIndexFallback);
+                if (flowIndexFallback)
+                {
+                    flowType = IncludeIndexSignatureUndefined(flowType);
+                }
+            }
+
+            TsPropertyKey? elementPropertyKey = null;
+            string? elementPropertyName = null;
+            if (TsPropertyKey.TryFromType(materializedElementIndex, out var directElementPropertyKey))
+            {
+                elementPropertyKey = directElementPropertyKey;
+                elementPropertyName = GetElementPropertyDisplayName(materializedElementIndex, directElementPropertyKey);
+            }
+            else if (TypeOperations.TryGetLiteralKey(materializedElementIndex, out var literalElementPropertyName))
+            {
+                elementPropertyKey = TsPropertyKey.Named(literalElementPropertyName);
+                elementPropertyName = literalElementPropertyName;
             }
 
             RecordPrivateElementAccessReads(
@@ -30526,11 +30952,19 @@ public sealed partial class Checker
                 element,
                 element.Expression,
                 writeOnly: !recordRead);
-            if (elementPropertyName is not null &&
-                TryGetPropertyMetadataForWrite(baseType, elementPropertyName, out var elementProperty))
+            var reportedReadonlyElement = false;
+            var allUnionKeysResolvedToProperties = materializedElementIndex is UnionType;
+            var elementPropertyResolved = false;
+            if (elementPropertyKey is { } directElementKey &&
+                TryGetPropertyMetadataForWrite(
+                    baseType,
+                    directElementKey,
+                    out var elementProperty,
+                    elementPropertyName))
             {
+                elementPropertyResolved = true;
                 var constructorWritable = _constructorWritablePropertyNames is not null &&
-                    _constructorWritablePropertyNames.Contains(elementPropertyName) &&
+                    _constructorWritablePropertyNames.Contains(elementProperty.Name) &&
                     UnwrapParentheses(element.Expression) is ThisExpressionSyntax;
                 if (elementProperty.IsReadonly && !constructorWritable)
                 {
@@ -30538,19 +30972,65 @@ public sealed partial class Checker
                         element.ArgumentExpression.Span,
                         2540,
                         DiagnosticMessages.Format(2540, elementProperty.Name));
+                    reportedReadonlyElement = true;
                 }
             }
-            else if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
+            else if (materializedElementIndex is UnionType elementIndexUnion &&
+                     !IsBooleanLike(elementIndexUnion))
+            {
+                foreach (var member in elementIndexUnion.Types)
+                {
+                    if (!TsPropertyKey.TryFromType(member, out var unionKey))
+                    {
+                        if (!TypeOperations.TryGetLiteralKey(member, out var unionKeyName))
+                        {
+                            allUnionKeysResolvedToProperties = false;
+                            continue;
+                        }
+
+                        unionKey = TsPropertyKey.Named(unionKeyName);
+                    }
+
+                    var unionKeyDisplayName = GetElementPropertyDisplayName(member, unionKey);
+                    if (!TryGetPropertyMetadataForWrite(baseType, unionKey, out var unionProperty, unionKeyDisplayName))
+                    {
+                        allUnionKeysResolvedToProperties = false;
+                        continue;
+                    }
+
+                    var constructorWritable = _constructorWritablePropertyNames is not null &&
+                        _constructorWritablePropertyNames.Contains(unionProperty.Name) &&
+                        UnwrapParentheses(element.Expression) is ThisExpressionSyntax;
+                    if (unionProperty.IsReadonly && !constructorWritable)
+                    {
+                        Report(
+                            element.ArgumentExpression.Span,
+                            2540,
+                            DiagnosticMessages.Format(2540, unionProperty.Name));
+                        reportedReadonlyElement = true;
+                    }
+                }
+            }
+
+            if (!elementPropertyResolved &&
+                !allUnionKeysResolvedToProperties &&
+                TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
             {
                 Report(element.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
+                reportedReadonlyElement = true;
+            }
+
+            if (reportedReadonlyElement)
+            {
+                targetType = ErrorType.Instance;
             }
 
             FlowPath? path = TryGetFlowPath(element, out var flowPath) && flowPath.Root is not null ? flowPath : null;
-            return (targetType, null, path, false, default, null, false);
+            return (targetType, null, path, false, default, null, false, flowType, targetType);
         }
 
         var fallbackType = CheckExpression(expression);
-        return (fallbackType, null, null, false, default, null, false);
+        return (fallbackType, null, null, false, default, null, false, fallbackType, fallbackType);
     }
 
     private bool TryGetExactOptionalPropertyWriteType(
@@ -30659,12 +31139,28 @@ public sealed partial class Checker
                 property = null!;
                 return false;
             case ObjectType objectType:
-                var matches = objectType.Properties.Where(item => item.Name == propertyName).ToArray();
-                if (matches.Length > 0)
+                TsProperty? firstMatch = null;
+                foreach (var item in objectType.Properties)
                 {
+                    if (item.Name != propertyName)
+                    {
+                        continue;
+                    }
+
                     // An accessor pair contributes a getter (read-only) entry followed by a
                     // setter entry for interface declarations; prefer the writable entry.
-                    property = matches.FirstOrDefault(static item => !item.IsReadonly) ?? matches[0];
+                    if (!item.IsReadonly)
+                    {
+                        property = item;
+                        return true;
+                    }
+
+                    firstMatch ??= item;
+                }
+
+                if (firstMatch is not null)
+                {
+                    property = firstMatch;
                     return true;
                 }
 
@@ -30722,6 +31218,131 @@ public sealed partial class Checker
                 property = null!;
                 return false;
         }
+    }
+
+    // Key-identity variant used by element-access writes so string literals and unique-symbol
+    // properties with the same display name stay distinct while preserving WriteType/readonly.
+    private bool TryGetPropertyMetadataForWrite(
+        TsType rawType,
+        TsPropertyKey propertyKey,
+        out TsProperty property,
+        string? displayName = null)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var name = displayName ?? propertyKey.Value;
+        switch (type)
+        {
+            case PrimitiveType { IsAny: true }:
+            case PrimitiveType { DisplayName: "unknown" }:
+            case ErrorType:
+                property = null!;
+                return false;
+            case ObjectType objectType:
+                TsProperty? firstMatch = null;
+                foreach (var item in objectType.Properties)
+                {
+                    if (item.Key != propertyKey)
+                    {
+                        continue;
+                    }
+
+                    if (!item.IsReadonly)
+                    {
+                        property = item;
+                        return true;
+                    }
+
+                    firstMatch ??= item;
+                }
+
+                if (firstMatch is not null)
+                {
+                    property = firstMatch;
+                    return true;
+                }
+
+                if (objectType.GetProperty(propertyKey) is { } resolvedObjectProperty)
+                {
+                    property = resolvedObjectProperty;
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            case MappedType mappedType
+                when propertyKey.Kind == TsPropertyKeyKind.String &&
+                     TypeOperations.TryResolveMappedProperty(mappedType, propertyKey.Value, out var mappedProperty):
+                property = mappedProperty;
+                return true;
+            case ModuleNamespaceType when propertyKey.Kind == TsPropertyKeyKind.String:
+                return TryGetPropertyMetadataForWrite(rawType, propertyKey.Value, out property);
+            case UnionType union:
+                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+                        union,
+                        propertyKey,
+                        name) is { } resolvedUnion)
+                {
+                    property = resolvedUnion.Property;
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            case IntersectionType intersection:
+            {
+                var resolvedIntersection = _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+                    intersection,
+                    propertyKey,
+                    name,
+                    skipObjectFunctionPropertyAugment: true) ??
+                    _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+                        intersection,
+                        propertyKey,
+                        name,
+                        skipObjectFunctionPropertyAugment: false);
+                if (resolvedIntersection is not null)
+                {
+                    property = resolvedIntersection.Property;
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            }
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetPropertyMetadataForWrite(constraint, propertyKey, out property, displayName);
+            case LiteralType literal when propertyKey.Kind == TsPropertyKeyKind.String:
+                return TryGetPropertyMetadataForWrite(literal.BaseType, propertyKey, out property, displayName);
+            case ArrayType { IsReadonly: true }
+                when propertyKey.Kind == TsPropertyKeyKind.String && propertyKey.Value == "length":
+            case TupleType { IsReadonly: true }
+                when propertyKey.Kind == TsPropertyKeyKind.String && propertyKey.Value == "length":
+                property = new TsProperty(propertyKey.Value, PrimitiveType.Number, false, true);
+                return true;
+            default:
+                if (propertyKey.Kind == TsPropertyKeyKind.String)
+                {
+                    return TryGetPropertyMetadataForWrite(rawType, propertyKey.Value, out property);
+                }
+
+                property = null!;
+                return false;
+        }
+    }
+
+    private static string GetElementPropertyDisplayName(TsType rawIndexType, TsPropertyKey key)
+    {
+        if (key.Kind == TsPropertyKeyKind.UniqueSymbol &&
+            TypeRelations.Materialize(rawIndexType) is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            } literal)
+        {
+            return TypeOperations.GetUniqueSymbolPropertyName(literal);
+        }
+
+        return key.Value;
     }
 
     private HashSet<string>? CollectConstructorWritablePropertyNames(TsType? thisType)

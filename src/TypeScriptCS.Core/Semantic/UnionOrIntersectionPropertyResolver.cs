@@ -68,17 +68,17 @@ public sealed class UnionOrIntersectionPropertyResolver
         GetPropertyOfUnionOrIntersectionType((TsType)intersection, name, skipObjectFunctionPropertyAugment);
 
     /// <summary>
-    /// Key-identity lookup on an intersection type. Preserves distinct string, well-known
+    /// Key-identity lookup on a union or intersection type. Preserves distinct string, well-known
     /// symbol, and unique-symbol members that share the same display name.
     /// </summary>
     internal UnionOrIntersectionPropertyResult? GetPropertyOfUnionOrIntersectionType(
-        IntersectionType intersection,
+        TsType containingType,
         TsPropertyKey key,
         string displayName,
         bool skipObjectFunctionPropertyAugment = false)
     {
         var prop = GetUnionOrIntersectionProperty(
-            intersection,
+            containingType,
             key,
             displayName,
             skipObjectFunctionPropertyAugment);
@@ -133,17 +133,22 @@ public sealed class UnionOrIntersectionPropertyResolver
         GetUnionOrIntersectionProperty((TsType)intersection, name, skipObjectFunctionPropertyAugment);
 
     /// <summary>
-    /// Raw key-identity lookup on an intersection type.
+    /// Raw key-identity lookup on a union or intersection type.
     /// </summary>
     internal UnionOrIntersectionPropertyResult? GetUnionOrIntersectionProperty(
-        IntersectionType intersection,
+        TsType containingType,
         TsPropertyKey key,
         string displayName,
         bool skipObjectFunctionPropertyAugment = false)
     {
-        ArgumentNullException.ThrowIfNull(intersection);
+        ArgumentNullException.ThrowIfNull(containingType);
         ArgumentNullException.ThrowIfNull(displayName);
-        var cache = GetTypeCache(intersection);
+        if (containingType is not (UnionType or IntersectionType))
+        {
+            return null;
+        }
+
+        var cache = GetTypeCache(containingType);
         var map = skipObjectFunctionPropertyAugment
             ? cache.KeyedWithoutFunctionPropertyAugment
             : cache.KeyedAugmented;
@@ -153,7 +158,7 @@ public sealed class UnionOrIntersectionPropertyResolver
         }
 
         var prop = CreateUnionOrIntersectionProperty(
-            intersection,
+            containingType,
             displayName,
             skipObjectFunctionPropertyAugment,
             key);

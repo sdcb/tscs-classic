@@ -132,11 +132,18 @@ internal sealed class KeyOfType(TsType target, TypeResolver? resolver = null) : 
     }
 }
 
-internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : DeferredType
+internal sealed class IndexedAccessType(TsType objectType, TsType indexType, bool isWriteTarget = false) : DeferredType
 {
     public TsType ObjectType { get; } = objectType;
 
     public TsType IndexType { get; } = indexType;
+
+    /// <summary>
+    /// Marks a deferred indexed access produced by the writing path of element-access
+    /// checking. Relation checks must not accept a concrete source merely because the target
+    /// is deferred; a constrained generic T[K] can still be instantiated with a narrower type.
+    /// </summary>
+    public bool IsWriteTarget { get; } = isWriteTarget;
 
     public override string DisplayName => $"{ObjectType.DisplayName}[{IndexType.DisplayName}]";
 
@@ -148,7 +155,7 @@ internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : D
         var indexType = substituter.Apply(IndexType);
         return ReferenceEquals(objectType, ObjectType) && ReferenceEquals(indexType, IndexType)
             ? this
-            : new IndexedAccessType(objectType, indexType);
+            : new IndexedAccessType(objectType, indexType, IsWriteTarget);
     }
 }
 

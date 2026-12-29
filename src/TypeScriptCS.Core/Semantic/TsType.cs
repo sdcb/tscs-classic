@@ -4241,6 +4241,17 @@ public static class TypeRelations
             return IsAssignableTo(source, targetSingletonIntersection.Types[0], active, out failure);
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getSimplifiedIndexedAccessTypeWorker/substituteIndexedMappedType. Generic
+        // homomorphic mapped accesses normalize through their mapped template before
+        // relation, so Partial<T>[K] participates as T[K] | undefined like the pinned
+        // checker instead of retaining a mapped-object comparison.
+        if (TryResolveGenericMappedSourceForRelation(source, out var resolvedMappedSource) &&
+            !ReferenceEquals(resolvedMappedSource, source))
+        {
+            return IsAssignableTo(resolvedMappedSource, target, active, out failure);
+        }
+
         if (source.IsAny || target.IsAny || source.IsNever || target is PrimitiveType { DisplayName: "unknown" })
         {
             // Provenance: pinned typescript-go internal/checker/relater.go isSimpleTypeRelatedTo
@@ -4382,6 +4393,43 @@ public static class TypeRelations
             failure = new RelationFailure(
                 $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
                 [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go target
+        // TypeFlagsIndexedAccess branch (3490-3516). A concrete source first checks the
+        // writing constraint derived from the base constraints of the object and index
+        // (for example `K & string` constrains to `string`). If no concrete writing
+        // constraint exists, the target still defers: T[K] may be instantiated with a
+        // narrower member even when T has a base constraint.
+        if (target is IndexedAccessType { IsWriteTarget: true } writeIndexedAccessTarget &&
+            source is not (IndexedAccessType or IntersectionAwareIndexedAccess))
+        {
+            if (TryResolveIndexedAccessWriteConstraintForRelation(
+                    writeIndexedAccessTarget,
+                    out var indexedAccessWriteConstraint))
+            {
+                if (IsAssignableTo(
+                        source,
+                        indexedAccessWriteConstraint,
+                        active,
+                        out var indexedAccessWriteFailure))
+                {
+                    return true;
+                }
+
+                failure = indexedAccessWriteFailure ??
+                    Mismatch(source, indexedAccessWriteConstraint);
+                return false;
+            }
+
+            var outer = Mismatch(source, writeIndexedAccessTarget);
+            failure = writeIndexedAccessTarget.ObjectType is TypeParameterType
+                ? new RelationFailure(
+                    outer.Message,
+                    [$"  '{writeIndexedAccessTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."],
+                    outer.PreferredCode)
+                : outer;
             return false;
         }
 
@@ -8033,6 +8081,542 @@ public static class TypeRelations
 
         failure = Mismatch(source, target);
         return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go
+    // structuredTypeRelatedToWorker target TypeFlagsIndexedAccess constraint fallback
+    // (3490-3516), internal/checker/checker.go getBaseConstraintOfType /
+    // computeBaseConstraint (27551-27724), and getIndexedAccessTypeOrUndefined
+    // writing distribution (27098-27118). The helper only computes a fallback for an
+    // already-deferred write target; it does not replace the deferred target itself.
+    private static bool TryResolveIndexedAccessWriteConstraintForRelation(
+        IndexedAccessType access,
+        out TsType constraint)
+    {
+        constraint = null!;
+        var baseObjectType = GetBaseConstraintOrTypeForIndexedAccessRelation(access.ObjectType);
+        var baseIndexType = GetBaseConstraintOrTypeForIndexedAccessRelation(access.IndexType);
+        if (IsGenericObjectTypeForRelation(baseObjectType) ||
+            IsGenericIndexTypeForRelation(baseIndexType))
+        {
+            return false;
+        }
+
+        var noIndexSignatures = !ReferenceEquals(
+            Materialize(baseObjectType),
+            Materialize(access.ObjectType));
+        return TryResolveIndexedAccessWriteConstraintForRelation(
+            baseObjectType,
+            baseIndexType,
+            noIndexSignatures,
+            out constraint,
+            depth: 0);
+    }
+
+    private static TsType GetBaseConstraintOrTypeForIndexedAccessRelation(TsType rawType) =>
+        GetBaseConstraintForIndexedAccessRelation(rawType) ?? rawType;
+
+    private static TsType? GetBaseConstraintForIndexedAccessRelation(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        var type = Materialize(rawType);
+        switch (type)
+        {
+            case TypeParameterType parameter:
+                if (parameter.ActualConstraint is null ||
+                    ReferenceEquals(parameter.ActualConstraint, parameter))
+                {
+                    return null;
+                }
+
+                return GetBaseConstraintForIndexedAccessRelation(
+                    parameter.ActualConstraint,
+                    depth + 1);
+
+            case KeyOfType:
+                // computeBaseConstraint returns string | number | symbol for a deferred
+                // generic keyof index. Concrete keyof types are materialized above.
+                return UnionType.CreateFromResolvedTypes(
+                    [PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+
+            case UnionType union:
+            {
+                var constraints = new TsType[union.Types.Count];
+                var different = false;
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    var member = union.Types[i];
+                    var constraint = GetBaseConstraintForIndexedAccessRelation(member, depth + 1);
+                    if (constraint is null)
+                    {
+                        return null;
+                    }
+
+                    constraints[i] = constraint;
+                    different |= !IsSameRelationBaseConstraint(member, constraint);
+                }
+
+                return different ? UnionType.CreateFromResolvedTypes(constraints) : union;
+            }
+
+            case IntersectionType intersection:
+            {
+                var constraints = new List<TsType>(intersection.Types.Count);
+                var different = false;
+                foreach (var member in intersection.Types)
+                {
+                    var constraint = GetBaseConstraintForIndexedAccessRelation(member, depth + 1);
+                    if (constraint is null)
+                    {
+                        different = true;
+                        continue;
+                    }
+
+                    constraints.Add(constraint);
+                    different |= !IsSameRelationBaseConstraint(member, constraint);
+                }
+
+                if (constraints.Count == 0)
+                {
+                    return null;
+                }
+
+                if (!different && constraints.Count == intersection.Types.Count)
+                {
+                    return intersection;
+                }
+
+                return IntersectionType.CreateNormalized(constraints);
+            }
+
+            default:
+                return type;
+        }
+    }
+
+    internal static TsType ResolveGenericMappedElementAccessForWrite(
+        MappedType mapped,
+        TsType indexType) =>
+        ResolveGenericMappedIndexedAccess(mapped, indexType, markWriteTargets: true);
+
+    private static bool TryResolveGenericMappedSourceForRelation(
+        TsType source,
+        out TsType resolved)
+    {
+        resolved = null!;
+        if (!TryGetIndexedAccessParts(source, out var objectType, out var indexType))
+        {
+            return false;
+        }
+
+        var mapped = objectType as MappedType ?? Materialize(objectType);
+        if (mapped is not MappedType mappedType ||
+            !IsGenericMappedAccessShape(mappedType, indexType))
+        {
+            return false;
+        }
+
+        resolved = ResolveGenericMappedIndexedAccess(
+            mappedType,
+            indexType,
+            markWriteTargets: false);
+        return !ReferenceEquals(resolved, source);
+    }
+
+    private static bool IsGenericMappedAccessShape(MappedType mapped, TsType rawIndexType)
+    {
+        if (mapped.NameType is not null ||
+            mapped.ValueType is null ||
+            !IsGenericIndexTypeForRelation(rawIndexType))
+        {
+            return false;
+        }
+
+        return mapped.HomomorphicSource is TypeParameterType ||
+            TryGetHomomorphicMappedBase(mapped, out _);
+    }
+
+    private static TsType ResolveGenericMappedIndexedAccess(
+        MappedType mapped,
+        TsType indexType,
+        bool markWriteTargets)
+    {
+        var substituted = Substitute(
+            mapped.ValueType ?? PrimitiveType.Any,
+            TypeMapper.Simple(mapped.Parameter, indexType));
+        var materialized = Materialize(substituted);
+        if (markWriteTargets)
+        {
+            materialized = MarkIndexedAccessWriteTargets(materialized);
+        }
+
+        return AddOptionalPropertyUndefined(
+            materialized,
+            mapped.IsOptional && !mapped.RemoveOptional);
+    }
+
+    private static TsType MarkIndexedAccessWriteTargets(TsType type, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return type;
+        }
+
+        switch (type)
+        {
+            case IndexedAccessType indexed:
+                return indexed.IsWriteTarget
+                    ? indexed
+                    : new IndexedAccessType(indexed.ObjectType, indexed.IndexType, isWriteTarget: true);
+
+            case IntersectionAwareIndexedAccess indexed:
+                // Generic mapped templates resolve T[P] syntax to the intersection-aware
+                // wrapper even when T is a plain type parameter. Writing needs the deferred
+                // indexed target branch to enforce the base write constraint.
+                return new IndexedAccessType(
+                    indexed.ObjectType,
+                    indexed.IndexType,
+                    isWriteTarget: true);
+
+            case UnionType union:
+            {
+                var members = new TsType[union.Types.Count];
+                var changed = false;
+                for (var i = 0; i < members.Length; i++)
+                {
+                    members[i] = MarkIndexedAccessWriteTargets(union.Types[i], depth + 1);
+                    changed |= !ReferenceEquals(members[i], union.Types[i]);
+                }
+
+                if (!changed)
+                {
+                    return union;
+                }
+
+                var markedUnion = UnionType.CreateFromResolvedTypes(members);
+                markedUnion.AliasDisplayName = union.AliasDisplayName;
+                return markedUnion;
+            }
+
+            case IntersectionType intersection:
+            {
+                var members = new TsType[intersection.Types.Count];
+                var changed = false;
+                for (var i = 0; i < members.Length; i++)
+                {
+                    members[i] = MarkIndexedAccessWriteTargets(intersection.Types[i], depth + 1);
+                    changed |= !ReferenceEquals(members[i], intersection.Types[i]);
+                }
+
+                if (!changed)
+                {
+                    return intersection;
+                }
+
+                var markedIntersection = IntersectionType.CreateNormalized(members);
+                if (markedIntersection is IntersectionType markedIntersectionType)
+                {
+                    markedIntersectionType.AliasDisplayName = intersection.AliasDisplayName;
+                }
+
+                return markedIntersection;
+            }
+
+            default:
+                return type;
+        }
+    }
+
+    private static bool IsSameRelationBaseConstraint(TsType original, TsType constraint)
+    {
+        var materializedOriginal = Materialize(original);
+        var materializedConstraint = Materialize(constraint);
+        return ReferenceEquals(materializedOriginal, materializedConstraint) ||
+            AreStructurallyEquivalent(materializedOriginal, materializedConstraint);
+    }
+
+    private static bool IsGenericObjectTypeForRelation(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        return Materialize(rawType) switch
+        {
+            TypeParameterType or DeferredType => true,
+            UnionType union => union.Types.Any(member =>
+                IsGenericObjectTypeForRelation(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                IsGenericObjectTypeForRelation(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool IsGenericIndexTypeForRelation(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        return Materialize(rawType) switch
+        {
+            TypeParameterType or KeyOfType or DeferredType => true,
+            UnionType union => union.Types.Any(member =>
+                IsGenericIndexTypeForRelation(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                IsGenericIndexTypeForRelation(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool TryResolveIndexedAccessWriteConstraintForRelation(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        bool noIndexSignatures,
+        out TsType constraint,
+        int depth)
+    {
+        constraint = null!;
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var baseType = Materialize(rawBaseType);
+        var indexType = Materialize(rawIndexType);
+        if (indexType is UnionType indexUnion)
+        {
+            if (indexUnion.Types.Count == 0)
+            {
+                return false;
+            }
+
+            var constraints = new List<TsType>(indexUnion.Types.Count);
+            foreach (var member in indexUnion.Types)
+            {
+                if (!TryResolveIndexedAccessWriteConstraintForRelation(
+                        baseType,
+                        member,
+                        noIndexSignatures,
+                        out var memberConstraint,
+                        depth + 1))
+                {
+                    return false;
+                }
+
+                constraints.Add(memberConstraint);
+            }
+
+            // A writing union index intersects the selected property write types.
+            constraint = IntersectionType.CreateNormalized(constraints);
+            return true;
+        }
+
+        if (baseType is UnionType baseUnion)
+        {
+            if (baseUnion.Types.Count == 0)
+            {
+                return false;
+            }
+
+            var constraints = new List<TsType>(baseUnion.Types.Count);
+            foreach (var member in baseUnion.Types)
+            {
+                if (!TryResolveIndexedAccessWriteConstraintForRelation(
+                        member,
+                        indexType,
+                        noIndexSignatures,
+                        out var memberConstraint,
+                        depth + 1))
+                {
+                    return false;
+                }
+
+                constraints.Add(memberConstraint);
+            }
+
+            // Writing distributes over a union object and intersects the member writes.
+            constraint = IntersectionType.CreateNormalized(constraints);
+            return true;
+        }
+
+        if (baseType is IntersectionType baseIntersection)
+        {
+            if (baseIntersection.Types.Count == 0)
+            {
+                return false;
+            }
+
+            var constraints = new List<TsType>(baseIntersection.Types.Count);
+            foreach (var member in baseIntersection.Types)
+            {
+                if (!TryResolveIndexedAccessWriteConstraintForRelation(
+                        member,
+                        indexType,
+                        noIndexSignatures,
+                        out var memberConstraint,
+                        depth + 1))
+                {
+                    return false;
+                }
+
+                constraints.Add(memberConstraint);
+            }
+
+            // The pinned checker distributes a writing indexed access over an
+            // intersection as well, so every member must provide a write type.
+            constraint = IntersectionType.CreateNormalized(constraints);
+            return true;
+        }
+
+        if (baseType is ArrayType arrayType)
+        {
+            if (IsApplicableIndexType(indexType, PrimitiveType.Number))
+            {
+                constraint = arrayType.ElementType;
+                return true;
+            }
+
+            if (TypeOperations.TryGetLiteralKey(indexType, out var arrayKey) && arrayKey == "length")
+            {
+                constraint = PrimitiveType.Number;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (baseType is TupleType tupleType)
+        {
+            if (TypeOperations.TryGetLiteralKey(indexType, out var tupleKey))
+            {
+                if (tupleKey == "length")
+                {
+                    constraint = PrimitiveType.Number;
+                    return true;
+                }
+
+                if (TryGetNumericPropertyIndex(tupleKey, out var tupleIndex))
+                {
+                    if (tupleIndex >= 0 && tupleIndex < tupleType.ElementTypes.Count)
+                    {
+                        var elementType = tupleType.IsOptionalElement(tupleIndex) &&
+                            tupleType.DeclaredElementTypes is { } declaredElements &&
+                            tupleIndex < declaredElements.Count
+                            ? declaredElements[tupleIndex]
+                            : tupleType.ElementTypes[tupleIndex];
+                        if (tupleType.IsRestElement(tupleIndex))
+                        {
+                            elementType = ProjectTupleRestCarrierElementType(elementType);
+                        }
+
+                        constraint = GetOptionalPropertyWriteType(
+                            elementType,
+                            tupleType.IsOptionalElement(tupleIndex));
+                        return true;
+                    }
+
+                    for (var i = tupleType.ElementTypes.Count - 1; i >= 0; i--)
+                    {
+                        if (!tupleType.IsRestElement(i))
+                        {
+                            continue;
+                        }
+
+                        constraint = ProjectTupleRestCarrierElementType(tupleType.ElementTypes[i]);
+                        return true;
+                    }
+
+                    constraint = PrimitiveType.Undefined;
+                    return true;
+                }
+            }
+
+            if (!IsApplicableIndexType(indexType, PrimitiveType.Number))
+            {
+                return false;
+            }
+
+            var tupleMembers = new List<TsType>(tupleType.ElementTypes.Count);
+            for (var i = 0; i < tupleType.ElementTypes.Count; i++)
+            {
+                var elementType = tupleType.ElementTypes[i];
+                if (tupleType.IsRestElement(i))
+                {
+                    elementType = ProjectTupleRestCarrierElementType(elementType);
+                }
+
+                tupleMembers.Add(elementType);
+            }
+
+            constraint = tupleMembers.Count == 0
+                ? PrimitiveType.Never
+                : tupleMembers.Count == 1
+                    ? tupleMembers[0]
+                    : UnionType.CreateFromResolvedTypes(tupleMembers.ToArray());
+            return true;
+        }
+
+        TsPropertyKey? indexedPropertyKey = null;
+        if (TsPropertyKey.TryFromType(indexType, out var typedIndexKey))
+        {
+            indexedPropertyKey = typedIndexKey;
+        }
+        else if (TypeOperations.TryGetLiteralKey(indexType, out var literalKeyName))
+        {
+            indexedPropertyKey = TsPropertyKey.Named(literalKeyName);
+        }
+
+        if (indexedPropertyKey is { } propertyKey)
+        {
+            switch (baseType)
+            {
+                case ObjectType objectType:
+                    if (objectType.GetProperty(propertyKey) is { } property)
+                    {
+                        constraint = GetIndexedAccessWritePropertyType(property);
+                        return true;
+                    }
+
+                    break;
+
+                case MappedType mappedType when propertyKey.Kind == TsPropertyKeyKind.String:
+                    if (TypeOperations.TryResolveMappedProperty(mappedType, propertyKey.Value, out var mappedProperty))
+                    {
+                        constraint = GetIndexedAccessWritePropertyType(mappedProperty);
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        if (baseType is ObjectType indexableObject &&
+            FindApplicableIndexSignature(indexableObject.IndexSignatures, indexType) is { } signature)
+        {
+            if (noIndexSignatures &&
+                Materialize(signature.KeyType) is not PrimitiveType { DisplayName: "number" })
+            {
+                return false;
+            }
+
+            constraint = signature.ValueType;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static TsType GetIndexedAccessWritePropertyType(TsProperty property)
+    {
+        var declaredType = Materialize(property.WriteType ?? property.Type);
+        return GetOptionalPropertyWriteType(declaredType, property.IsOptional);
     }
 
     private static bool RelateIndexedAccessConstraintToTarget(
