@@ -402,6 +402,117 @@ public sealed class OptionalPropertyReadAndPresenceRegressionTests
         Assert.Equal("Type '1' is not assignable to type 'undefined'.", diagnostics[2].Message);
     }
 
+    [Fact]
+    public void SetonlyAccessorIntersectionSpreadMergesPropertiesBeforeNormalization()
+    {
+        const string source = """
+            interface ReadNumber { get x(): number; }
+            interface WriteNumber { set x(v: number); }
+            declare const readWrite: ReadNumber & WriteNumber;
+            const readWriteSpread = { ...readWrite };
+            const rwNumber: number = readWriteSpread.x;
+            declare const writeRead: WriteNumber & ReadNumber;
+            const writeReadSpread = { ...writeRead };
+            const wrNumber: number = writeReadSpread.x;
+
+            interface SetterOnlyNumber { set y(v: number); }
+            interface SetterOnlyString { set y(v: string); }
+            interface DataNumber { y: number; }
+            declare const setterPair: SetterOnlyNumber & SetterOnlyString;
+            const setterPairSpread = { ...setterPair };
+            const pairUndefined: undefined = setterPairSpread.y;
+            declare const setterData: SetterOnlyNumber & DataNumber;
+            const setterDataSpread = { ...setterData };
+            const dataNumber: number = setterDataSpread.y;
+
+            interface GetterOnly { get z(): number; }
+            declare const getterSetter: GetterOnly & { set z(v: number); };
+            const getterSetterSpread = { ...getterSetter };
+            const gsNumber: number = getterSetterSpread.z;
+
+            interface PairSetterFirst { set p(v: number); get p(): number; }
+            declare const pairSetterFirst: PairSetterFirst;
+            const pairSetterFirstSpread = { ...pairSetterFirst };
+            const psfNumber: number = pairSetterFirstSpread.p;
+
+            const pairBad: number = setterPairSpread.y;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true);
+        Assert.Equal(
+            [(30, 7, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal("Type 'undefined' is not assignable to type 'number'.", diagnostics[0].Message);
+    }
+
+    [Fact]
+    public void SetonlyAccessorIntersectionSpreadInSimpleReturnInferenceUsesMergedGetterType()
+    {
+        const string source = """
+            interface ReadNumber { get x(): number; }
+            interface WriteNumber { set x(v: number); }
+            declare const both: ReadNumber & WriteNumber;
+
+            class Holder {
+              value = { ...both };
+            }
+            const holder = new Holder();
+            const fromField: number = holder.value.x;
+
+            function make() {
+              return { ...both };
+            }
+            const made = make();
+            const fromReturn: number = made.x;
+            const badField: string = holder.value.x;
+            const badReturn: string = made.x;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true);
+        Assert.Equal(
+            [(16, 7, 2322), (17, 7, 2322)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostics[0].Message);
+        Assert.Equal("Type 'number' is not assignable to type 'string'.", diagnostics[1].Message);
+    }
+
+    [Fact]
+    public void IntersectionSpreadOrdersMergedPropertiesByFirstDeclaration()
+    {
+        const string source = """
+            interface A { a: string; shared: number; }
+            interface B { b: boolean; shared: string; }
+            declare const ab: A & B;
+            const abSpread = { ...ab };
+            const abTarget: { z: number } = abSpread;
+
+            declare const ba: B & A;
+            const baSpread = { ...ba };
+            const baTarget: { z: number } = baSpread;
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "esnext",
+            strict: true,
+            noErrorTruncation: true);
+        Assert.Equal(
+            [(5, 7, 2741), (9, 7, 2741)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "Property 'z' is missing in type '{ a: string; shared: never; b: boolean; }' but required in type '{ z: number; }'.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "Property 'z' is missing in type '{ a: string; b: boolean; shared: never; }' but required in type '{ z: number; }'.",
+            diagnostics[1].Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileJsxDiagnostics(
         string source,
         bool strict,

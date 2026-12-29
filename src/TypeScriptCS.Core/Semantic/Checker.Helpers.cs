@@ -7570,7 +7570,7 @@ public sealed partial class Checker
         return true;
     }
 
-    private static bool TryCollectPureObjectSpreadProperties(TsType rawType, out List<TsProperty> properties)
+    private bool TryCollectPureObjectSpreadProperties(TsType rawType, out List<TsProperty> properties)
     {
         var collected = new List<TsProperty>();
         if (!TryCollect(rawType, collected))
@@ -7587,7 +7587,7 @@ public sealed partial class Checker
         properties = collected;
         return true;
 
-        static bool TryCollectOptionalObjectUnion(TsType raw, out List<TsProperty> optionalProperties)
+        bool TryCollectOptionalObjectUnion(TsType raw, out List<TsProperty> optionalProperties)
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
             // tryMergeUnionOfObjectTypeAndEmptyObject. Spreading an object-or-nullish union
@@ -7643,32 +7643,13 @@ public sealed partial class Checker
             obj.CallSignatures.Count == 0 &&
             obj.ConstructSignatures.Count == 0;
 
-        static bool TryCollect(TsType raw, List<TsProperty> target)
-        {
-            switch (TypeRelations.Materialize(raw))
-            {
-                case ObjectType { MappedIntersectionSource: not null }:
-                case ObjectType { SourceMappedType: not null }:
-                    return false;
-                case ObjectType obj:
-                    target.AddRange(obj.Properties
-                        .Where(IsSpreadableProperty)
-                        .Select(NormalizeSetonlySpreadProperty));
-                    return true;
-                case IntersectionType intersection:
-                    foreach (var member in intersection.Types)
-                    {
-                        if (!TryCollect(member, target))
-                        {
-                            return false;
-                        }
-                    }
-
-                    return true;
-                default:
-                    return false;
-            }
-        }
+        bool TryCollect(TsType raw, List<TsProperty> target) =>
+            SpreadPropertyCollector.TryCollect(
+                raw,
+                target,
+                _unionOrIntersectionPropertyResolver,
+                IsSpreadableProperty,
+                static obj => obj.MappedIntersectionSource is null && obj.SourceMappedType is null);
     }
 
     private TsType CheckObjectSpreadExpression(ExpressionSyntax expression)
@@ -8327,25 +8308,14 @@ public sealed partial class Checker
         }
     }
 
-    private static void CollectObjectSpreadProperties(TsType rawType, List<TsProperty> properties)
-    {
-        switch (TypeRelations.Materialize(rawType))
-        {
-            case ObjectType obj:
-                properties.AddRange(obj.Properties
-                    .Where(IsSpreadableProperty)
-                    .Select(NormalizeSetonlySpreadProperty)
-                    .Select(NormalizeDistributedSpreadProperty));
-                break;
-            case IntersectionType intersection:
-                foreach (var member in intersection.Types)
-                {
-                    CollectObjectSpreadProperties(member, properties);
-                }
-
-                break;
-        }
-    }
+    private void CollectObjectSpreadProperties(TsType rawType, List<TsProperty> properties) =>
+        _ = SpreadPropertyCollector.TryCollect(
+            rawType,
+            properties,
+            _unionOrIntersectionPropertyResolver,
+            IsSpreadableProperty,
+            static _ => true,
+            NormalizeDistributedSpreadProperty);
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // isSpreadableProperty. Class methods/accessors live on the prototype and are not own
@@ -8397,22 +8367,6 @@ public sealed partial class Checker
                 ? property with { Type = remaining[0] }
                 : property with { Type = new UnionType(remaining) };
     }
-
-    // Provenance: pinned typescript-go internal/checker/checker.go getSpreadSymbol /
-    // getSpreadType. A set-only accessor contributes an uninitialized (undefined) data
-    // property to a spread, even though a direct read of the accessor uses the setter type.
-    private static TsProperty NormalizeSetonlySpreadProperty(TsProperty property) =>
-        property.Declaration is SetAccessorDeclarationSyntax or
-            MethodSignatureSyntax { AccessorKind: AccessorKind.Set }
-            ? property with
-            {
-                Type = PrimitiveType.Undefined,
-                WriteType = null,
-                IsReadonly = false,
-                IsMethod = false,
-                Declaration = null,
-            }
-            : property;
 
     private static IReadOnlyList<string> GetSpreadLiteralPropertyNames(ExpressionSyntax expression)
     {

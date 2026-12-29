@@ -9069,49 +9069,19 @@ public sealed class TypeResolver
     // Provisional counterpart to full object-literal spread collection: concrete object and
     // intersection spreads contribute their own members, while generic spreads are retained
     // as intersections with the inferred literal shape.
-    private static bool TryCollectSimpleObjectSpreadProperties(
+    private bool TryCollectSimpleObjectSpreadProperties(
         TsType rawType,
         List<TsProperty> properties,
         HashSet<TsType> active,
-        int depth)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (!active.Add(type))
-        {
-            return false;
-        }
-
-        try
-        {
-            switch (type)
-            {
-                case ObjectType obj:
-                    properties.AddRange(obj.Properties.Where(IsSimpleSpreadableProperty));
-                    return true;
-                case IntersectionType intersection:
-                    foreach (var member in intersection.Types)
-                    {
-                        if (!TryCollectSimpleObjectSpreadProperties(member, properties, active, depth + 1))
-                        {
-                            return false;
-                        }
-                    }
-
-                    return true;
-                default:
-                    return false;
-            }
-        }
-        finally
-        {
-            active.Remove(type);
-        }
-    }
+        int depth) =>
+        SpreadPropertyCollector.TryCollect(
+            rawType,
+            properties,
+            UnionOrIntersectionPropertyResolver ?? _defaultUnionOrIntersectionPropertyResolver,
+            IsSimpleSpreadableProperty,
+            static _ => true,
+            active: active,
+            depth: depth);
 
     // Mirrors Checker.Helpers IsSpreadableProperty (pinned typescript-go isSpreadableProperty).
     // Private and protected members, private identifiers, and class prototype
