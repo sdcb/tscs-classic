@@ -7030,6 +7030,9 @@ public sealed partial class Checker
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(getter.Name);
                     var getterName = GetPropertyName(getter.Name);
+                    var hasPairedSetter = literal.Properties
+                        .OfType<SetAccessorDeclarationSyntax>()
+                        .Any(setter => GetPropertyName(setter.Name) == getterName);
                     var shouldCheckGetter = _checkedObjectLiteralGetters.Add(getter);
                     if (shouldCheckGetter)
                     {
@@ -7060,7 +7063,7 @@ public sealed partial class Checker
                         getterName,
                         getterType,
                         false,
-                        true,
+                        !hasPairedSetter,
                         NameSpan: getter.Name.Span,
                         IsObjectLiteralDirectProperty: true));
                     if (propertySpans is not null)
@@ -7093,13 +7096,53 @@ public sealed partial class Checker
                             setter.Body,
                             contextualThisType,
                             isSetter: true,
-                            out _);
+                            out var checkedSetter);
+                        if (checkedSetter is { Parameters.Count: > 0 })
+                        {
+                            _checkedObjectLiteralSetterParameterTypes[setter] =
+                                checkedSetter.Parameters[0].Type;
+                        }
                     }
-                    if (!properties.Any(existing => existing.Name == setterName))
+                    var existingSetterProperty = properties.FindIndex(existing => existing.Name == setterName);
+                    if (existingSetterProperty >= 0)
                     {
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // isReadonlySymbol and getTypeOfAccessors. A getter/setter pair is
+                        // writable in either declaration order while retaining the getter type.
+                        if (hasPairedGetter)
+                        {
+                            properties[existingSetterProperty] = properties[existingSetterProperty] with
+                            {
+                                IsReadonly = false,
+                            };
+                        }
+                    }
+                    else
+                    {
+                        TsType setterType = PrimitiveType.Any;
+                        if (setter.Parameters.Count > 0)
+                        {
+                            // Reuse the parameter type resolved by CheckObjectLiteralAccessorBody;
+                            // the same literal can be checked more than once, so cache it here.
+                            if (!_checkedObjectLiteralSetterParameterTypes.TryGetValue(
+                                    setter,
+                                    out var resolvedSetterType))
+                            {
+                                var setterBindings = TypeResolver.CreateTypeQueryBindings();
+                                resolvedSetterType = _resolver.ResolveParameterWithTypeQueryBindings(
+                                    setter.Parameters[0],
+                                    CurrentTypeEnvironment,
+                                    setterBindings,
+                                    reportUnusedRenames: setter.Body is null).Type;
+                                _checkedObjectLiteralSetterParameterTypes[setter] = resolvedSetterType;
+                            }
+
+                            setterType = resolvedSetterType;
+                        }
+
                         SetProperty(new TsProperty(
                             setterName,
-                            PrimitiveType.Undefined,
+                            setterType,
                             false,
                             false,
                             NameSpan: setter.Name.Span,

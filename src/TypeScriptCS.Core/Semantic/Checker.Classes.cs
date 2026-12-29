@@ -411,36 +411,43 @@ public sealed partial class Checker
                ReferenceEquals(classSymbol.Declaration, declaration);
     }
 
-    private void CheckPrivateIdentifierAccess(PropertyAccessExpressionSyntax access, TsType expressionType)
+    private bool CheckPrivateIdentifierAccess(PropertyAccessExpressionSyntax access, TsType expressionType)
     {
         if (!access.Name.Value.StartsWith('#'))
         {
-            return;
+            return false;
         }
 
         // Mirrors the private-identifier branch of checkPropertyAccessExpressionOrQualifiedName
         // in the pinned typescript-go checker: any-like receivers outside class bodies report
         // TS18016 before ordinary property lookup, while declared class types continue to TS2339.
         var type = TypeRelations.Materialize(expressionType);
+        for (var depth = 0;
+             depth < 16 && type is TypeParameterType { Constraint: { } constraint };
+             depth++)
+        {
+            type = TypeRelations.Materialize(constraint);
+        }
+
         if (_enclosingClassBodies.Count == 0 && IsAnyLikePrivateIdentifierReceiver(type))
         {
             Report(
                 access.Name.Span,
                 18016,
                 DiagnosticMessages.Format(18016));
-            return;
+            return true;
         }
 
         if (type is not ObjectType objectType)
         {
-            return;
+            return false;
         }
 
         var declaredProperty = objectType.Properties.FirstOrDefault(
             property => property.Name == access.Name.Value);
         if (declaredProperty is null)
         {
-            return;
+            return false;
         }
 
         var declaringClassBody = declaredProperty.Declaration is { } declaration
@@ -451,19 +458,20 @@ public sealed partial class Checker
              (access.Span.Start >= declaringClassBody.Span.Start &&
               access.Span.End <= declaringClassBody.Span.End)))
         {
-            return;
+            return false;
         }
 
         var declaringClassName = GetClassBodyName(declaringClassBody) ?? objectType.Name;
         if (declaringClassName is null)
         {
-            return;
+            return false;
         }
 
         Report(
             access.Name.Span,
             18013,
             DiagnosticMessages.Format(18013, access.Name.Value, declaringClassName));
+        return true;
     }
 
     private enum ClassMemberAccessibility

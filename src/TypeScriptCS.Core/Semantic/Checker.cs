@@ -241,6 +241,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<GetAccessorDeclarationSyntax>.Instance);
     private readonly HashSet<SetAccessorDeclarationSyntax> _checkedObjectLiteralSetters =
         new(SyntaxIdentityComparer<SetAccessorDeclarationSyntax>.Instance);
+    private readonly Dictionary<SetAccessorDeclarationSyntax, TsType> _checkedObjectLiteralSetterParameterTypes =
+        new(SyntaxIdentityComparer<SetAccessorDeclarationSyntax>.Instance);
     private ValueSymbol? _globalThisFlowSymbol;
     private readonly Dictionary<ComputedPropertyNameSyntax, TsType> _bindingComputedPropertyKeyTypes =
         new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
@@ -11220,24 +11222,40 @@ public sealed partial class Checker
 
     private TsType CheckDelete(ExpressionSyntax operand)
     {
-        if (operand is IdentifierExpressionSyntax)
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkDeleteExpression and checkDeleteExpressionMustBeOptional.
+        var target = UnwrapParentheses(operand);
+        if (target is IdentifierExpressionSyntax identifier)
         {
-            Report(operand.Span, 1102, DiagnosticMessages.Format(1102));
-            Report(operand.Span, 2703, DiagnosticMessages.Format(2703));
+            Report(identifier.Span, 1102, DiagnosticMessages.Format(1102));
+            Report(identifier.Span, 2703, DiagnosticMessages.Format(2703));
             return PrimitiveType.Boolean;
         }
 
-        if (operand is PropertyAccessExpressionSyntax access)
+        if (target is PropertyAccessExpressionSyntax access)
         {
+            var isPrivateIdentifier = access.Name.Value.StartsWith('#');
             var baseType = TypeRelations.Materialize(CheckExpression(access.Expression));
             if (baseType is PrimitiveType { DisplayName: "unknown" })
             {
-                _ = CheckUnknownTypeWithReporter(access.Expression, baseType);
+                var reportedBaseType = CheckUnknownTypeWithReporter(access.Expression, baseType);
+                _ = CheckPrivateIdentifierAccess(access, reportedBaseType);
+                if (isPrivateIdentifier)
+                {
+                    Report(access.Span, 18011, DiagnosticMessages.Format(18011));
+                }
+
                 return PrimitiveType.Boolean;
             }
 
+            var hasPrivateAccessError = CheckPrivateIdentifierAccess(access, baseType);
             if (baseType is ErrorType || baseType.IsAny)
             {
+                if (isPrivateIdentifier)
+                {
+                    Report(access.Span, 18011, DiagnosticMessages.Format(18011));
+                }
+
                 return PrimitiveType.Boolean;
             }
 
@@ -11248,22 +11266,67 @@ public sealed partial class Checker
 
             RecordPrivatePropertyRead(baseType, access.Name.Value, access, access.Expression);
 
-            if (baseType is ObjectType obj)
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkPropertyAccessExpressionOrQualifiedName skips index-signature lookup for
+            // private identifiers and still reports a missing property (TS2339).
+            var hasProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out var property);
+            if (!hasPrivateAccessError && hasProperty)
             {
-                var property = obj.Properties.FirstOrDefault(item => item.Name == access.Name.Value);
-                if (property is not null)
-                {
-                    if (StrictNullChecks && !IsDeleteOptional(property))
-                    {
-                        Report(operand.Span, 2790, DiagnosticMessages.Format(2790));
-                    }
-                }
-                else if (obj.IndexSignatures.Count == 0 &&
-                         obj.GetIndexValueType(PrimitiveType.String) is null &&
-                         obj.GetIndexValueType(PrimitiveType.Number) is null)
-                {
-                    ReportMissingProperty(access.Name.Span, access.Name.Value, obj);
-                }
+                ReportDeletePropertyDiagnostics(access.Span, property);
+            }
+            else if (!hasPrivateAccessError &&
+                     !isPrivateIdentifier &&
+                     TryGetReadonlyIndexSignatureForPropertyWrite(
+                         baseType,
+                         access.Name.Value,
+                         out var readonlyPropertyIndexOwner))
+            {
+                Report(access.Span, 2542, DiagnosticMessages.Format(2542, readonlyPropertyIndexOwner));
+            }
+            else if (!hasPrivateAccessError &&
+                     baseType is ObjectType obj &&
+                     (isPrivateIdentifier ||
+                      (obj.IndexSignatures.Count == 0 &&
+                       obj.GetIndexValueType(PrimitiveType.String) is null &&
+                       obj.GetIndexValueType(PrimitiveType.Number) is null)))
+            {
+                ReportMissingProperty(access.Name.Span, access.Name.Value, obj);
+            }
+
+            // The private-identifier check is independent of optionality and strictNullChecks.
+            // Report it after the readonly/optional diagnostic to preserve the oracle's same-span
+            // diagnostic order (TS2704/TS2790 followed by TS18011).
+            if (isPrivateIdentifier)
+            {
+                Report(access.Span, 18011, DiagnosticMessages.Format(18011));
+            }
+
+            InvalidateDeletedFlowPath(operand);
+            return PrimitiveType.Boolean;
+        }
+
+        if (target is ElementAccessExpressionSyntax elementAccess)
+        {
+            _ = CheckElementAccess(elementAccess, out var rawBaseType, out var rawIndexType);
+            var baseType = TypeRelations.Materialize(rawBaseType);
+            if (baseType is UnionType union &&
+                union.Types.Any(static member => member is PrimitiveType { DisplayName: "null" or "undefined" }))
+            {
+                baseType = RemoveNullish(baseType);
+            }
+
+            var indexType = TypeRelations.Materialize(rawIndexType);
+            if (TypeOperations.TryGetLiteralKey(indexType, out var propertyName) &&
+                TryGetPropertyMetadataForWrite(baseType, propertyName, out var property))
+            {
+                ReportDeletePropertyDiagnostics(elementAccess.Span, property);
+            }
+            else if (TryGetReadonlyIndexSignatureForElementAccess(
+                         baseType,
+                         indexType,
+                         out var readonlyElementIndexOwner))
+            {
+                Report(elementAccess.Span, 2542, DiagnosticMessages.Format(2542, readonlyElementIndexOwner));
             }
 
             InvalidateDeletedFlowPath(operand);
@@ -11273,6 +11336,18 @@ public sealed partial class Checker
         CheckExpression(operand);
         InvalidateDeletedFlowPath(operand);
         return PrimitiveType.Boolean;
+    }
+
+    private void ReportDeletePropertyDiagnostics(TextSpan span, TsProperty property)
+    {
+        if (property.IsReadonly)
+        {
+            Report(span, 2704, DiagnosticMessages.Format(2704));
+        }
+        else if (StrictNullChecks && !IsDeleteOptional(property))
+        {
+            Report(span, 2790, DiagnosticMessages.Format(2790));
+        }
     }
 
     private void InvalidateDeletedFlowPath(ExpressionSyntax operand)
@@ -27468,9 +27543,16 @@ public sealed partial class Checker
         namespaceType.Target.Module.ImpliedNodeFormat == ModuleFormat.EsModule &&
         namespaceType.Target.Module.Syntax.IsExternalModule;
 
-    private TsType CheckElementAccess(ElementAccessExpressionSyntax access)
+    private TsType CheckElementAccess(ElementAccessExpressionSyntax access) =>
+        CheckElementAccess(access, out _, out _);
+
+    private TsType CheckElementAccess(
+        ElementAccessExpressionSyntax access,
+        out TsType baseType,
+        out TsType indexType)
     {
         var expressionType = CheckExpression(access.Expression);
+        baseType = expressionType;
         var isOptionalUnknownBase = false;
         if (TypeRelations.Materialize(expressionType) is PrimitiveType { DisplayName: "unknown" })
         {
@@ -27481,13 +27563,13 @@ public sealed partial class Checker
             }
             else
             {
-                _ = CheckExpression(access.ArgumentExpression);
+                indexType = CheckExpression(access.ArgumentExpression);
                 return CheckUnknownTypeWithReporter(access.Expression, expressionType);
             }
         }
 
         var optionalElementFlowBase = IsOptionalChainParticipant(access) ? _flow.Clone() : null;
-        var indexType = CheckExpression(access.ArgumentExpression);
+        indexType = CheckExpression(access.ArgumentExpression);
         if (optionalElementFlowBase is not null)
         {
             // Provenance: pinned typescript-go internal/binder/binder.go

@@ -15922,7 +15922,25 @@ public sealed class TypeResolver
             return;
         }
 
-        var existingOverloads = GetMethodOverloads(properties[existingIndex].Type);
+        var existingProperty = properties[existingIndex];
+        if (IsAccessorMember(existingProperty) && IsAccessorMember(property))
+        {
+            // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx and
+            // internal/checker/checker.go isReadonlySymbol/getTypeOfAccessors. Getter and setter
+            // declarations merge into one accessor symbol whose readonly flag is present only
+            // when there is no setter, independent of declaration order; the read type comes
+            // from the getter when one exists.
+            var keepExisting = IsSetterAccessor(property) && IsGetterAccessor(existingProperty);
+            var selected = keepExisting ? existingProperty : property;
+            properties[existingIndex] = selected with
+            {
+                IsReadonly = existingProperty.IsReadonly && property.IsReadonly,
+                IsSymbolKey = existingProperty.IsSymbolKey || property.IsSymbolKey,
+            };
+            return;
+        }
+
+        var existingOverloads = GetMethodOverloads(existingProperty.Type);
         var incomingOverloads = GetMethodOverloads(property.Type);
         if (existingOverloads is not null && incomingOverloads is not null &&
             (existingOverloads.Any(HasTypePredicateSignature) ||
@@ -15944,6 +15962,17 @@ public sealed class TypeResolver
             properties[existingIndex] = property;
         }
     }
+
+    private static bool IsAccessorMember(TsProperty property) =>
+        IsGetterAccessor(property) || IsSetterAccessor(property);
+
+    private static bool IsGetterAccessor(TsProperty property) =>
+        property.Declaration is MethodSignatureSyntax { AccessorKind: AccessorKind.Get } or
+            GetAccessorDeclarationSyntax;
+
+    private static bool IsSetterAccessor(TsProperty property) =>
+        property.Declaration is MethodSignatureSyntax { AccessorKind: AccessorKind.Set } or
+            SetAccessorDeclarationSyntax;
 
     internal static bool ShouldPreserveOverloadSet(
         IReadOnlyList<FunctionType> existing,
