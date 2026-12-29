@@ -3445,6 +3445,12 @@ public sealed partial class Checker
                 return NeedsContextualPropertyThisBinding(array.ElementType, depth + 1);
             case TupleType tuple:
                 return tuple.ElementTypes.Any(element => NeedsContextualPropertyThisBinding(element, depth + 1));
+            case MappedType mapped:
+                return (mapped.ValueType is not null &&
+                        NeedsContextualPropertyThisBinding(mapped.ValueType, depth + 1)) ||
+                    (mapped.NameType is not null &&
+                        NeedsContextualPropertyThisBinding(mapped.NameType, depth + 1)) ||
+                    NeedsContextualPropertyThisBinding(mapped.Constraint, depth + 1);
             case NoInferType noInfer:
                 return NeedsContextualPropertyThisBinding(noInfer.Inner, depth + 1);
             case NamedObjectReference namedReference:
@@ -3480,6 +3486,12 @@ public sealed partial class Checker
                 if (obj.TypeArguments is { Count: > 0 } typeArguments &&
                     typeArguments.Values.Any(argument =>
                         NeedsContextualPropertyThisBinding(argument, depth + 1)))
+                {
+                    return true;
+                }
+
+                if (obj.SourceMappedType is { } sourceMapped &&
+                    NeedsContextualPropertyThisBinding(sourceMapped, depth + 1))
                 {
                     return true;
                 }
@@ -3537,7 +3549,11 @@ public sealed partial class Checker
                 PushReverse(stack, setter.Parameters);
                 break;
             case null:
-                return true;
+                // Synthetic mapped/index properties have no declaration syntax proving
+                // that the polymorphic this belongs to the contextual object itself.
+                // Their own-this template is bound at the enclosing declared property
+                // (see MappedType handling in NeedsContextualPropertyThisBinding).
+                return false;
             default:
                 return true;
         }
@@ -3554,6 +3570,30 @@ public sealed partial class Checker
         }
 
         return false;
+    }
+
+    // A generic contextual object such as Index<this> carries an enclosing
+    // class's polymorphic this in its type arguments. Rewriting that this to the
+    // whole contextual object would discard its receiver constraint.
+    private static bool HasContextualTypeArgumentThis(ObjectType context)
+    {
+        if (context.InstantiationIdentity is { } instantiationIdentity &&
+            instantiationIdentity.Arguments.Any(argument =>
+                NeedsContextualPropertyThisBinding(argument)))
+        {
+            return true;
+        }
+
+        if (context.GenericArguments is { Count: > 0 } genericArguments &&
+            genericArguments.Any(argument =>
+                NeedsContextualPropertyThisBinding(argument)))
+        {
+            return true;
+        }
+
+        return context.TypeArguments is { Count: > 0 } typeArguments &&
+            typeArguments.Values.Any(argument =>
+                NeedsContextualPropertyThisBinding(argument));
     }
 
     private static bool IsAritySmaller(FunctionType signature, MethodDeclarationSyntax method)
@@ -6753,7 +6793,9 @@ public sealed partial class Checker
                 ? GetAssignablePropertyType(targetProperty)
                 : targetType;
             if (context is not null &&
-                (targetProperty is null || ContextualPropertyDeclarationUsesOwnThis(targetProperty)))
+                (targetProperty is null
+                    ? !HasContextualTypeArgumentThis(context)
+                    : ContextualPropertyDeclarationUsesOwnThis(targetProperty)))
             {
                 // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
                 // getTypeOfPropertyOfConcretePropertyType / getTypeWithThisArgument. A
