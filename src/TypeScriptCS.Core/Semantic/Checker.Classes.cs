@@ -279,10 +279,14 @@ public sealed partial class Checker
                 // Each block uses the class static `this` type but has its own control-flow state.
                 _flow = _flow.Clone();
                 var previousThis = _currentThisType;
+                var previousParameterInitializerThisType = _parameterInitializerThisType;
+                var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
                 var previousStaticBlockClass = _currentStaticBlockClass;
                 var previousStaticBlockControlContext = _inStaticBlockControlContext;
                 var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
                 _currentThisType = staticType;
+                _parameterInitializerThisType = staticType;
+                _parameterInitializerThisPolicyDepth++;
                 _currentStaticBlockClass = classDeclaration;
                 _inStaticBlockControlContext = true;
                 _inEnumMemberInitializerContext = false;
@@ -296,6 +300,8 @@ public sealed partial class Checker
                 {
                     _jumpContexts.Pop();
                     _currentThisType = previousThis;
+                    _parameterInitializerThisType = previousParameterInitializerThisType;
+                    _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
                     _currentStaticBlockClass = previousStaticBlockClass;
                     _inStaticBlockControlContext = previousStaticBlockControlContext;
                     _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
@@ -2921,12 +2927,17 @@ public sealed partial class Checker
             : _resolver.ResolveType(property.Type, declarationEnvironment);
         var previousFlow = _flow;
         var previousThis = _currentThisType;
+        var previousParameterInitializerThisType = _parameterInitializerThisType;
+        var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
         _typeEnvironments.Push(declarationEnvironment);
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         _flow = new FlowState();
-        _currentThisType = isStaticProperty
+        var receiverThisType = isStaticProperty
             ? thisType
             : TypeResolver.CreatePolymorphicThisType(thisType);
+        _currentThisType = receiverThisType;
+        _parameterInitializerThisType = receiverThisType;
+        _parameterInitializerThisPolicyDepth++;
         try
         {
             ContextCheckResult result;
@@ -2970,6 +2981,8 @@ public sealed partial class Checker
         finally
         {
             _currentThisType = previousThis;
+            _parameterInitializerThisType = previousParameterInitializerThisType;
+            _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
             _flow = previousFlow;
             _localScopes.Pop();
             _typeEnvironments.Pop();
@@ -4103,10 +4116,14 @@ public sealed partial class Checker
             {
                 _flow = _flow.Clone();
                 var previousThis = _currentThisType;
+                var previousParameterInitializerThisType = _parameterInitializerThisType;
+                var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
                 var previousStaticBlockClass = _currentStaticBlockClass;
                 var previousStaticBlockControlContext = _inStaticBlockControlContext;
                 var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
                 _currentThisType = classValueType;
+                _parameterInitializerThisType = classValueType;
+                _parameterInitializerThisPolicyDepth++;
                 _currentStaticBlockClass = null;
                 _inStaticBlockControlContext = true;
                 _inEnumMemberInitializerContext = false;
@@ -4120,6 +4137,8 @@ public sealed partial class Checker
                 {
                     _jumpContexts.Pop();
                     _currentThisType = previousThis;
+                    _parameterInitializerThisType = previousParameterInitializerThisType;
+                    _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
                     _currentStaticBlockClass = previousStaticBlockClass;
                     _inStaticBlockControlContext = previousStaticBlockControlContext;
                     _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;

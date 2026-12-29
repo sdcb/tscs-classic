@@ -3939,6 +3939,12 @@ internal static class TypeOperations
             }
         }
 
+        if (function.ContextualThisType is not null &&
+            ContainsUnresolved(function.ContextualThisType, active, baseIndex, innerBound, depth + 1))
+        {
+            return true;
+        }
+
         return function.TypePredicate is { } predicate &&
             ContainsUnresolved(predicate.AssertedType, active, baseIndex, innerBound, depth + 1);
     }

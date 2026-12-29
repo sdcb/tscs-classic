@@ -615,6 +615,8 @@ public sealed class ProjectSnapshotLifecycleTests
         Assert.False(cloned.Options.HasExplicitLib);
         Assert.False(cloned.Options.HasExplicitTypes);
         Assert.False(cloned.Options.HasExplicitTypeRoots);
+        Assert.Null(cloned.Options.NoImplicitThis);
+        Assert.True(cloned.Options.EffectiveNoImplicitThis);
     }
 
     [Fact]
@@ -654,6 +656,7 @@ public sealed class ProjectSnapshotLifecycleTests
             "jsx": "react-jsx",
             "strict": false,
             "noImplicitAny": false,
+            "noImplicitThis": true,
             "strictNullChecks": false,
             "strictPropertyInitialization": false,
             "noUncheckedIndexedAccess": true,

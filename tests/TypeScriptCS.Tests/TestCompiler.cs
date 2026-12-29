@@ -26,7 +26,8 @@ internal static class TestCompiler
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
         bool? noUncheckedIndexedAccess = null,
-        bool? strictNullChecks = null)
+        bool? strictNullChecks = null,
+        bool? noImplicitThis = null)
     {
         var result = CompileSingleFile(
             source,
@@ -41,7 +42,8 @@ internal static class TestCompiler
             noImplicitReturns,
             noImplicitAny,
             noUncheckedIndexedAccess,
-            strictNullChecks);
+            strictNullChecks,
+            noImplicitThis);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -67,7 +69,8 @@ internal static class TestCompiler
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
         bool? noUncheckedIndexedAccess = null,
-        bool? strictNullChecks = null)
+        bool? strictNullChecks = null,
+        bool? noImplicitThis = null)
     {
         var result = CompileSingleFile(
             source,
@@ -82,7 +85,8 @@ internal static class TestCompiler
             noImplicitReturns,
             noImplicitAny,
             noUncheckedIndexedAccess,
-            strictNullChecks);
+            strictNullChecks,
+            noImplicitThis);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -133,7 +137,8 @@ internal static class TestCompiler
         bool? noImplicitReturns = null,
         bool? noImplicitAny = null,
         bool? noUncheckedIndexedAccess = null,
-        bool? strictNullChecks = null)
+        bool? strictNullChecks = null,
+        bool? noImplicitThis = null)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -194,6 +199,11 @@ internal static class TestCompiler
         if (strictNullChecks.HasValue)
         {
             compilerOptions["strictNullChecks"] = strictNullChecks.Value;
+        }
+
+        if (noImplicitThis.HasValue)
+        {
+            compilerOptions["noImplicitThis"] = noImplicitThis.Value;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

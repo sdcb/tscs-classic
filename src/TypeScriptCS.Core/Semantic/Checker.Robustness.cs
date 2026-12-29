@@ -319,6 +319,10 @@ public sealed partial class Checker
                     }
 
                     MaterializeOwnStaticDependencies(function.ReturnType, active, depth + 1);
+                    if (function.ContextualThisType is not null)
+                    {
+                        MaterializeOwnStaticDependencies(function.ContextualThisType, active, depth + 1);
+                    }
                     break;
                 case ConstructorType constructor:
                     foreach (var parameter in constructor.Parameters)

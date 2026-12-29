@@ -71,6 +71,11 @@ public abstract class TsType
         TupleType => type,
         ObjectType { GenericSymbol: not null } => type,
         ObjectType { InstantiationIdentity: not null } => type,
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getIntersectionType preserves call signatures that differ by their leading `this`
+        // parameter; signature this types are part of identity outside contextual-union checks.
+        FunctionType { ContextualThisType: not null } function =>
+            (function.DisplayName, function.ContextualThisType!.DisplayName),
         _ => type.DisplayName,
     };
 }
@@ -1036,7 +1041,7 @@ public sealed class IntersectionType : TsType
     private IntersectionType(IReadOnlyList<TsType> types, bool normalized)
     {
         _ = normalized;
-        Types = types.DistinctBy(DistinctKey).ToArray();
+        Types = types.DistinctBy(DistinctIntersectionKey).ToArray();
     }
 
     /// <summary>
@@ -1173,7 +1178,7 @@ public sealed class IntersectionType : TsType
 
     private static TsType NormalizeConstituents(IReadOnlyList<TsType> rawTypes)
     {
-        var types = rawTypes.DistinctBy(DistinctKey).ToList();
+        var types = rawTypes.DistinctBy(DistinctIntersectionKey).ToList();
         if (types.Count == 0)
         {
             return PrimitiveType.Unknown;
@@ -1324,6 +1329,19 @@ public sealed class IntersectionType : TsType
 
     private static bool IsUnknownType(TsType type) =>
         type is PrimitiveType { DisplayName: "unknown" };
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getIntersectionType preserves call signatures whose leading `this` parameters differ.
+    // Callable object types with no distinct properties share a DisplayName, so include the
+    // contextual signature receivers in their intersection identity as well.
+    private static object DistinctIntersectionKey(TsType type) =>
+        type switch
+        {
+            ObjectType obj when obj.CallSignatures.Any(static signature => signature.ContextualThisType is not null) =>
+                (DistinctKey(type), "callable", string.Join("\u001f", obj.CallSignatures.Select(
+                    static signature => signature.ContextualThisType?.DisplayName ?? string.Empty))),
+            _ => DistinctKey(type),
+        };
 
     public IReadOnlyList<TsType> Types { get; }
 
@@ -2246,7 +2264,8 @@ public sealed class FunctionType(
     TypePredicateInfo? typePredicate = null,
     string? aliasDisplayName = null,
     bool bivariantParameters = false,
-    ParameterType? thisParameter = null) : TsType
+    ParameterType? thisParameter = null,
+    TsType? contextualThisType = null) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
 
@@ -2255,6 +2274,15 @@ public sealed class FunctionType(
     /// parameter list (upstream Signature.thisParameter) and does not participate in arity.
     /// </summary>
     public ParameterType? ThisParameter { get; } = thisParameter;
+
+    /// <summary>
+    /// Leading <c>this</c> parameter type declared by a contextual signature. Mirrors the
+    /// receiver returned by pinned typescript-go <c>getContextualThisParameterType</c> before
+    /// its <c>noImplicitThis || inJs</c> receiver fallback gate. Kept separate from
+    /// <see cref="ThisParameter"/> so existing relation checks stay scoped to the already
+    /// supported signature-relation path.
+    /// </summary>
+    public TsType? ContextualThisType { get; } = contextualThisType;
 
     public TsType ReturnType { get; } = returnType;
 
@@ -3083,6 +3111,7 @@ public static class TypeRelations
             private readonly bool _tracksUnionRank;
             private readonly double _unionRank;
             private readonly string? _mutableDisplayName;
+            private readonly string? _contextualThisDisplayName;
 
             internal UnionMemberCacheSnapshot(TsType member)
             {
@@ -3097,12 +3126,16 @@ public static class TypeRelations
                 _mutableDisplayName = HasIndirectlyMutableDisplayName(member)
                     ? member.DisplayName
                     : null;
+                // FunctionType identity includes ContextualThisType.DisplayName when present;
+                // snapshot it so alias mutation invalidates the cached union view as well.
+                _contextualThisDisplayName = GetContextualThisCacheDisplayName(member);
             }
 
             internal bool Matches(TsType member)
             {
                 if (_usesReferenceKey != UsesReferenceDistinctKey(member) ||
-                    !string.Equals(_aliasDisplayName, GetCacheAliasDisplayName(member), StringComparison.Ordinal))
+                    !string.Equals(_aliasDisplayName, GetCacheAliasDisplayName(member), StringComparison.Ordinal) ||
+                    !string.Equals(_contextualThisDisplayName, GetContextualThisCacheDisplayName(member), StringComparison.Ordinal))
                 {
                     return false;
                 }
@@ -3116,6 +3149,11 @@ public static class TypeRelations
                 return _mutableDisplayName is null ||
                     string.Equals(_mutableDisplayName, member.DisplayName, StringComparison.Ordinal);
             }
+
+            private static string? GetContextualThisCacheDisplayName(TsType member) =>
+                member is FunctionType { ContextualThisType: { } contextualThis }
+                    ? contextualThis.DisplayName
+                    : null;
         }
     }
 
@@ -8398,6 +8436,8 @@ public static class TypeRelations
                 FunctionType function =>
                     HasThisOutsideIndexedAccessCore(function.ReturnType, active, depth + 1) ||
                     HasThisOutsideIndexedAccessInParameters(function.Parameters, active, depth) ||
+                    (function.ContextualThisType is not null &&
+                        HasThisOutsideIndexedAccessCore(function.ContextualThisType, active, depth + 1)) ||
                     (function.TypePredicate is { } predicate &&
                         HasThisOutsideIndexedAccessCore(predicate.AssertedType, active, depth + 1)),
                 ConstructorType constructor =>
@@ -8514,7 +8554,9 @@ public static class TypeRelations
         {
             var signature = signatures[i];
             if (HasThisOutsideIndexedAccessCore(signature.ReturnType, active, depth + 1) ||
-                HasThisOutsideIndexedAccessInParameters(signature.Parameters, active, depth))
+                HasThisOutsideIndexedAccessInParameters(signature.Parameters, active, depth) ||
+                (signature.ContextualThisType is not null &&
+                 HasThisOutsideIndexedAccessCore(signature.ContextualThisType, active, depth + 1)))
             {
                 return true;
             }
@@ -9927,6 +9969,9 @@ public static class TypeRelations
         }
 
         var returnType = substituter.Apply(signature.ReturnType);
+        var contextualThisType = signature.ContextualThisType is null
+            ? null
+            : substituter.Apply(signature.ContextualThisType);
         var typePredicate = signature.TypePredicate is { } predicate
             ? predicate with { AssertedType = substituter.Apply(predicate.AssertedType) }
             : null;
@@ -9936,7 +9981,9 @@ public static class TypeRelations
             name: signature.Name,
             typeParameters: [],
             typePredicate: typePredicate,
-            aliasDisplayName: signature.AliasDisplayName);
+            aliasDisplayName: signature.AliasDisplayName,
+            bivariantParameters: signature.BivariantParameters,
+            contextualThisType: contextualThisType);
     }
 
     private static IReadOnlyList<ConstructorType> EraseConstructSignatureGenerics(IReadOnlyList<ConstructorType> signatures)
@@ -12207,6 +12254,8 @@ public static class TypeRelations
                     MayContainVarianceArgument(function.ReturnType, rawArgument, active, depth + 1) ||
                     function.Parameters.Any(parameter =>
                         MayContainVarianceArgument(parameter.Type, rawArgument, active, depth + 1)) ||
+                    (function.ContextualThisType is not null &&
+                        MayContainVarianceArgument(function.ContextualThisType, rawArgument, active, depth + 1)) ||
                     function.TypeParameters.Any(parameter =>
                         parameter.ActualConstraint is { } typeParameterConstraint &&
                         MayContainVarianceArgument(typeParameterConstraint, rawArgument, active, depth + 1)),
@@ -12248,7 +12297,9 @@ public static class TypeRelations
                     obj.IndexSignatures.Any(signature =>
                         MayContainVarianceArgument(signature.ValueType, rawArgument, active, depth + 1)) ||
                     obj.CallSignatures.Any(signature =>
-                        MayContainVarianceArgument(signature.ReturnType, rawArgument, active, depth + 1)) ||
+                        MayContainVarianceArgument(signature.ReturnType, rawArgument, active, depth + 1) ||
+                        (signature.ContextualThisType is not null &&
+                         MayContainVarianceArgument(signature.ContextualThisType, rawArgument, active, depth + 1))) ||
                     obj.ConstructSignatures.Any(signature =>
                         MayContainVarianceArgument(signature.InstanceType, rawArgument, active, depth + 1)),
                 DeferredType when TryGetIndexedAccessParts(type, out var deferredObject, out var deferredType) =>
@@ -13737,6 +13788,10 @@ public static class TypeRelations
                         pending.Push(function.Parameters[i].Type);
                     }
                     pending.Push(function.ReturnType);
+                    if (function.ContextualThisType is not null)
+                    {
+                        pending.Push(function.ContextualThisType);
+                    }
                     break;
                 case ConstructorType constructor:
                     for (var i = constructor.Parameters.Count - 1; i >= 0; i--)
@@ -13787,6 +13842,19 @@ public static class TypeRelations
         // applyToParameterTypes, so a rest tuple contributes its element types positionally
         // rather than one aggregate tuple type. For example, assigning `<T>(x: T) => T`
         // to `(...args: [1]) => unknown` must infer `T = 1`, not `T = [1]`.
+        if (source.ContextualThisType is not null && target.ContextualThisType is not null)
+        {
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // applyToParameterTypes compares leading this types before runtime parameters.
+            InferFromType(
+                target.ContextualThisType,
+                source.ContextualThisType,
+                mapping,
+                targetIdentities,
+                continuation,
+                0);
+        }
+
         var count = Math.Max(
             GetSignatureParameterCount(source),
             GetSignatureParameterCount(target));
@@ -14115,6 +14183,12 @@ public static class TypeRelations
                         return true;
                     }
 
+                    if (function.ContextualThisType is not null &&
+                        MayContainUnmappedTypeParameter(function.ContextualThisType, targetIdentities, mapping, active, depth + 1))
+                    {
+                        return true;
+                    }
+
                     foreach (var functionParameter in function.Parameters)
                     {
                         if (MayContainUnmappedTypeParameter(functionParameter.Type, targetIdentities, mapping, active, depth + 1))
@@ -14241,6 +14315,8 @@ public static class TypeRelations
                     foreach (var callSignature in obj.CallSignatures)
                     {
                         if (MayContainUnmappedTypeParameter(callSignature.ReturnType, targetIdentities, mapping, active, depth + 1) ||
+                            (callSignature.ContextualThisType is not null &&
+                             MayContainUnmappedTypeParameter(callSignature.ContextualThisType, targetIdentities, mapping, active, depth + 1)) ||
                             callSignature.Parameters.Any(parameter =>
                                 MayContainUnmappedTypeParameter(parameter.Type, targetIdentities, mapping, active, depth + 1)))
                         {
@@ -14592,6 +14668,24 @@ public static class TypeRelations
 
         if (sourceType is FunctionType sourceFunction && contextualType is FunctionType contextualFunction)
         {
+            if (sourceFunction.ContextualThisType is not null &&
+                contextualFunction.ContextualThisType is not null)
+            {
+                // Provenance: pinned typescript-go internal/checker/inference.go
+                // applyToParameterTypes compares leading this parameters before runtime ones.
+                InferFromType(
+                    contextualFunction.ContextualThisType,
+                    sourceFunction.ContextualThisType,
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth + 1);
+                if (AllTargetsMapped(targetIdentities, mapping))
+                {
+                    return;
+                }
+            }
+
             var count = Math.Min(sourceFunction.Parameters.Count, contextualFunction.Parameters.Count);
             for (var i = 0; i < count; i++)
             {
@@ -15003,7 +15097,10 @@ public static class TypeRelations
             typePredicate: function.TypePredicate is null
                 ? null
                 : function.TypePredicate with { AssertedType = substituter.Apply(function.TypePredicate.AssertedType) },
-            aliasDisplayName: function.AliasDisplayName);
+            aliasDisplayName: function.AliasDisplayName,
+            contextualThisType: function.ContextualThisType is null
+                ? null
+                : substituter.Apply(function.ContextualThisType));
     }
 
     internal static FunctionType InstantiateFunctionSignatureInContext(FunctionType source, FunctionType target)
@@ -15879,6 +15976,10 @@ public static class TypeRelations
 
             var returnType = Apply(function.ReturnType);
             changed |= !ReferenceEquals(returnType, function.ReturnType);
+            var contextualThisType = function.ContextualThisType is null
+                ? null
+                : Apply(function.ContextualThisType);
+            changed |= !ReferenceEquals(contextualThisType, function.ContextualThisType);
             TypePredicateInfo? typePredicate = function.TypePredicate;
             if (typePredicate is not null)
             {
@@ -15899,7 +16000,8 @@ public static class TypeRelations
                     typeParameters: effectiveTypeParameters,
                     typePredicate: typePredicate,
                     aliasDisplayName: function.AliasDisplayName,
-                    bivariantParameters: function.BivariantParameters)
+                    bivariantParameters: function.BivariantParameters,
+                    contextualThisType: contextualThisType)
                 : function;
             _functions[function] = result;
             return result;
@@ -16131,7 +16233,9 @@ public static class TypeRelations
             {
                 ObjectType obj => ContainsConditionalTypeInObject(obj, active, depth),
                 FunctionType function => ContainsConditionalTypeCore(function.ReturnType, active, depth + 1) ||
-                    ContainsConditionalTypeInParameters(function.Parameters, active, depth),
+                    ContainsConditionalTypeInParameters(function.Parameters, active, depth) ||
+                    (function.ContextualThisType is not null &&
+                        ContainsConditionalTypeCore(function.ContextualThisType, active, depth + 1)),
                 ConstructorType constructor => ContainsConditionalTypeCore(constructor.InstanceType, active, depth + 1) ||
                     ContainsConditionalTypeInParameters(constructor.Parameters, active, depth),
                 ArrayType array => ContainsConditionalTypeCore(array.ElementType, active, depth + 1),

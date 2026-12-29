@@ -296,6 +296,30 @@ public sealed class OptionalPropertyUndefinedCacheRegressionTests
     }
 
     [Fact]
+    public void ContextualThisAliasMutationInvalidatesCachedUnnamedUnionView()
+    {
+        var context = new SemanticProgramContext();
+        var firstThis = new ObjectType(null, () => [new TsProperty("first", PrimitiveType.String, false, false)]);
+        var secondThis = new ObjectType(null, () => [new TsProperty("second", PrimitiveType.String, false, false)]);
+        var first = new FunctionType([], PrimitiveType.Any, contextualThisType: firstThis);
+        var second = new FunctionType([], PrimitiveType.Any, contextualThisType: secondThis);
+        var union = UnionType.CreateFromResolvedTypes([first, second, PrimitiveType.Undefined]);
+        InStrictContext(context, () =>
+        {
+            var before = TypeRelations.AddOptionalPropertyUndefinedForRelation(union, isOptional: true);
+            Assert.Equal(3, Assert.IsType<UnionType>(before).Types.Count);
+
+            secondThis.AliasDisplayName = firstThis.DisplayName;
+            var after = TypeRelations.AddOptionalPropertyUndefinedForRelation(union, isOptional: true);
+            Assert.NotSame(before, after);
+            Assert.Equal(2, Assert.IsType<UnionType>(after).Types.Count);
+            Assert.Same(after, TypeRelations.AddOptionalPropertyUndefinedForRelation(union, isOptional: true));
+            AssertMatchesOriginal(union, after);
+            return 0;
+        });
+    }
+
+    [Fact]
     public void NestedAliasMutationInvalidatesCachedUnnamedUnionView()
     {
         var context = new SemanticProgramContext();

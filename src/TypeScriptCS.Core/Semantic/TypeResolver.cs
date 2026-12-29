@@ -659,6 +659,12 @@ internal static class TypeSubstitutionHelpers
                     }
                 }
 
+                if (function.ContextualThisType is not null &&
+                    ReferencesNamedTypeCore(function.ContextualThisType, name, prefix, active, depth + 1))
+                {
+                    return true;
+                }
+
                 return false;
             }
             finally
@@ -949,6 +955,16 @@ internal static class TypeSubstitutionHelpers
             return true;
         }
 
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // assignContextualParameterTypes / tryGetThisTypeAtEx. A contextual signature's
+        // leading this parameter participates in polymorphic-this substitution just like
+        // ordinary runtime parameters and the return type.
+        if (function.ContextualThisType is not null &&
+            ContainsIdentity(function.ContextualThisType, mapping, active, depth + 1))
+        {
+            return true;
+        }
+
         for (var i = 0; i < typeParameters.Count; i++)
         {
             var parameter = typeParameters[i];
@@ -1109,19 +1125,9 @@ internal static class TypeSubstitutionHelpers
         var callSignatures = obj.CallSignatures;
         for (var i = 0; i < callSignatures.Count; i++)
         {
-            var signature = callSignatures[i];
-            if (ContainsIdentity(signature.ReturnType, mapping, active, depth + 1))
+            if (ContainsIdentityInFunction(callSignatures[i], mapping, active, depth))
             {
                 return true;
-            }
-
-            var parameters = signature.Parameters;
-            for (var j = 0; j < parameters.Count; j++)
-            {
-                if (ContainsIdentity(parameters[j].Type, mapping, active, depth + 1))
-                {
-                    return true;
-                }
             }
         }
 
@@ -1732,7 +1738,9 @@ internal sealed class InferenceConditionalType(
         HashSet<TsType> active,
         int depth) =>
         HasUnresolved(function.ReturnType, allowInfer, active, depth + 1) ||
-        function.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1));
+        function.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1)) ||
+        function.ContextualThisType is not null &&
+        HasUnresolved(function.ContextualThisType, allowInfer, active, depth + 1);
 
     private static bool HasUnresolvedErasedConstructSignature(
         ConstructorType constructor,
@@ -1867,7 +1875,10 @@ internal sealed class InferenceConditionalType(
                         TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)),
                 },
             aliasDisplayName: function.AliasDisplayName,
-            bivariantParameters: function.BivariantParameters);
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: function.ContextualThisType is null
+                ? null
+                : TypeRelations.Materialize(TypeRelations.Substitute(function.ContextualThisType, mapping)));
     }
 
     private static ConstructorType EraseSourceSignatureTypeParameters(ConstructorType constructor)
@@ -1918,7 +1929,10 @@ internal sealed class InferenceConditionalType(
                         TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)),
                 },
             aliasDisplayName: function.AliasDisplayName,
-            bivariantParameters: function.BivariantParameters);
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: function.ContextualThisType is null
+                ? null
+                : TypeRelations.Materialize(TypeRelations.Substitute(function.ContextualThisType, mapping)));
     }
 
     private static ConstructorType EraseTargetSignatureTypeParameters(ConstructorType constructor)
@@ -2277,6 +2291,24 @@ internal sealed class InferenceConditionalType(
             foreach (var sourceSignature in sourceSignatures)
             {
                 var sourceFunction = EraseSourceSignatureTypeParameters(sourceSignature);
+                if (sourceFunction.ContextualThisType is not null &&
+                    targetFunction.ContextualThisType is not null)
+                {
+                    // Provenance: pinned typescript-go internal/checker/inference.go
+                    // applyToParameterTypes compares leading this parameters before runtime ones.
+                    BindInferTypes(
+                        sourceFunction.ContextualThisType,
+                        targetFunction.ContextualThisType,
+                        bindings,
+                        visited,
+                        requiredIdentities,
+                        depth + 1);
+                    if (requiredIdentities.All(bindings.ContainsKey))
+                    {
+                        return;
+                    }
+                }
+
                 BindInferFromSignature(
                     sourceFunction.Parameters,
                     sourceFunction.ReturnType,
@@ -2879,6 +2911,7 @@ internal sealed class InferenceConditionalType(
                 IntersectionType intersection => intersection.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 FunctionType function => ContainsInferPlaceholder(function.ReturnType, active, depth + 1) ||
                     function.Parameters.Any(parameter => ContainsInferPlaceholder(parameter.Type, active, depth + 1)) ||
+                    (function.ContextualThisType is not null && ContainsInferPlaceholder(function.ContextualThisType, active, depth + 1)) ||
                     function.TypeParameters.Any(parameter => parameter.Constraint is not null && ContainsInferPlaceholder(parameter.Constraint, active, depth + 1)),
                 ConstructorType constructor => ContainsInferPlaceholder(constructor.InstanceType, active, depth + 1) ||
                     constructor.Parameters.Any(parameter => ContainsInferPlaceholder(parameter.Type, active, depth + 1)) ||
@@ -10969,6 +11002,10 @@ public sealed class TypeResolver
             functionEnvironment,
             reportUnusedRenames: true,
             out var valueBindings);
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getContextualThisParameterType reads the contextual signature's leading this
+        // parameter before its noImplicitThis || inJs receiver fallback gate.
+        var contextualThisType = ResolveContextualThisType(function.Parameters, functionEnvironment);
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
         if (function.ReturnType is TypePredicateSyntax predicate)
@@ -11003,7 +11040,8 @@ public sealed class TypeResolver
             parameters,
             returnType,
             typeParameters: typeParameters,
-            typePredicate: typePredicate);
+            typePredicate: typePredicate,
+            contextualThisType: contextualThisType);
     }
 
     private static ParameterType[] NormalizeUnexposedMappedIntersectionParameters(
@@ -12245,7 +12283,8 @@ public sealed class TypeResolver
             UnionType union => union.Types.Any(member => IsUndecidedDeferredType(member, depth + 1)),
             IntersectionType intersection => intersection.Types.Any(member => IsUndecidedDeferredType(member, depth + 1)),
             FunctionType function => IsUndecidedDeferredType(function.ReturnType, depth + 1) ||
-                function.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
+                function.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)) ||
+                (function.ContextualThisType is not null && IsUndecidedDeferredType(function.ContextualThisType, depth + 1)),
             ConstructorType constructor => IsUndecidedDeferredType(constructor.InstanceType, depth + 1) ||
                 constructor.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
             ObjectType obj => obj.TypeArguments is { Count: > 0 } arguments &&
@@ -14350,6 +14389,12 @@ public sealed class TypeResolver
                         }
                     }
 
+                    if (function.ContextualThisType is not null &&
+                        !Check(function.ContextualThisType, functionBound, functionVisited, depth + 1))
+                    {
+                        return false;
+                    }
+
                     return function.TypePredicate is not { } predicate ||
                         Check(predicate.AssertedType, functionBound, functionVisited, depth + 1);
                 case ConstructorType constructor:
@@ -16252,6 +16297,7 @@ public sealed class TypeResolver
                     ParameterType[] parameters;
                     TypePredicateInfo? methodPredicate = null;
                     TsType methodReturnType;
+                    TsType? methodContextualThisType;
                     using (new DeferredAliasBoundary())
                     {
                         methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
@@ -16275,6 +16321,7 @@ public sealed class TypeResolver
                                 ? PrimitiveType.Any
                                 : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                         }
+                        methodContextualThisType = ResolveContextualThisType(method.Parameters, methodEnvironment);
                     }
 
                     properties ??= new List<TsProperty>(members.Count);
@@ -16286,7 +16333,8 @@ public sealed class TypeResolver
                             methodReturnType,
                             typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters),
                             typePredicate: methodPredicate,
-                            bivariantParameters: true),
+                            bivariantParameters: true,
+                            contextualThisType: methodContextualThisType),
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
                         Declaration: method,
@@ -16307,6 +16355,7 @@ public sealed class TypeResolver
                     ParameterType[] callParameters;
                     TypePredicateInfo? callPredicate = null;
                     TsType callReturnType;
+                    TsType? callContextualThisType;
                     using (new DeferredAliasBoundary())
                     {
                         callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
@@ -16330,13 +16379,15 @@ public sealed class TypeResolver
                                 ? PrimitiveType.Any
                                 : ResolveTypeWithTypeQueryBindings(callSignature.ReturnType, callEnvironment, callValueBindings);
                         }
+                        callContextualThisType = ResolveContextualThisType(callSignature.Parameters, callEnvironment);
                     }
 
                     (callSignatures ??= new List<FunctionType>()).Add(new FunctionType(
                         callParameters,
                         callReturnType,
                         typeParameters: GetTypeParameters(callEnvironment, callSignature.TypeParameters),
-                        typePredicate: callPredicate));
+                        typePredicate: callPredicate,
+                        contextualThisType: callContextualThisType));
                     break;
                 case ConstructSignatureSyntax constructSignature:
                     IReadOnlyDictionary<string, TsType> constructEnvironment;
@@ -16582,6 +16633,34 @@ public sealed class TypeResolver
 
     private IReadOnlyList<TsProperty> ResolveProperties(IReadOnlyList<TypeElementSyntax> members, IReadOnlyDictionary<string, TsType> environment) =>
         ResolveMembers(members, environment).Properties;
+
+    private TsType? ResolveContextualThisType(
+        IReadOnlyList<ParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (parameters.Count == 0 ||
+            parameters[0].Name is not IdentifierNameSyntax { Value: "this" })
+        {
+            return null;
+        }
+
+        if (parameters[0].Type is not { } thisTypeSyntax)
+        {
+            return PrimitiveType.Any;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getThisType reports TS2526 and returns errorType when `this` is outside a
+        // non-static class or interface member. Preserve that recovery value here so an
+        // invalid contextual receiver does not cascade into TS2339 diagnostics.
+        if (thisTypeSyntax is ThisTypeSyntax && !environment.ContainsKey("this"))
+        {
+            _ = ResolveType(thisTypeSyntax, environment);
+            return ErrorType.Instance;
+        }
+
+        return ResolveType(thisTypeSyntax, environment);
+    }
 
     private ParameterType[] ResolveRuntimeParameters(
         IReadOnlyList<ParameterSyntax> parameters,

@@ -28,6 +28,7 @@ public sealed class CliAud0065RegressionTests
         new("--noResolve", false, static (options, value) => options.NoResolve = value, static options => options.NoResolve),
         new("--noEmitHelpers", false, static (options, value) => options.NoEmitHelpers = value, static options => options.NoEmitHelpers),
         new("--strict", true, static (options, value) => options.Strict = value, static options => options.Strict),
+        new("--noImplicitThis", true, static (options, value) => options.NoImplicitThis = value, static options => options.NoImplicitThis),
         new("--strictNullChecks", true, static (options, value) => options.StrictNullChecks = value, static options => options.StrictNullChecks),
         new("--strictPropertyInitialization", true, static (options, value) => options.StrictPropertyInitialization = value, static options => options.StrictPropertyInitialization),
         new("--noUncheckedIndexedAccess", true, static (options, value) => options.NoUncheckedIndexedAccess = value, static options => options.NoUncheckedIndexedAccess),
@@ -86,7 +87,7 @@ public sealed class CliAud0065RegressionTests
     [Fact]
     public void ApplyToMapsEverySupportedBooleanOptionForOmittedTrueFalseAndNull()
     {
-        Assert.Equal(31, BooleanOptionCases.Length);
+        Assert.Equal(32, BooleanOptionCases.Length);
         foreach (var option in BooleanOptionCases)
         {
             var omittedTrue = new CompilerOptions();
@@ -267,6 +268,69 @@ public sealed class CliAud0065RegressionTests
             "false");
         Assert.Equal(0, explicitFalse.ExitCode);
         Assert.Equal(string.Empty, explicitFalse.Stdout);
+    }
+
+    [Trait("Category", "Integration")]
+    [Fact]
+    public async Task NoImplicitThisCommandLineOverridesStrictFallback()
+    {
+        const string expectedPlainThis = "index.ts(2,10): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.\n";
+        using (var strictTrue = Workspace.Create())
+        {
+            strictTrue.Write(
+                "tsconfig.json",
+                "{\"compilerOptions\":{\"strict\":true,\"noImplicitThis\":false,\"noEmit\":true,\"skipDefaultLibCheck\":true},\"files\":[\"index.ts\"]}\n");
+            strictTrue.Write("index.ts", "function f() {\n  return this.x;\n}\n");
+
+            var inheritedFalse = await RunCliAsync(strictTrue.Root, "-p", "tsconfig.json", "--pretty", "false");
+            Assert.Equal(0, inheritedFalse.ExitCode);
+            Assert.Equal(string.Empty, inheritedFalse.Stdout);
+
+            var explicitTrue = await RunCliAsync(
+                strictTrue.Root,
+                "-p",
+                "tsconfig.json",
+                "--noImplicitThis",
+                "true",
+                "--pretty",
+                "false");
+            Assert.Equal(2, explicitTrue.ExitCode);
+            Assert.Equal(expectedPlainThis, explicitTrue.Stdout);
+
+            var cleared = await RunCliAsync(
+                strictTrue.Root,
+                "-p",
+                "tsconfig.json",
+                "--noImplicitThis",
+                "null",
+                "--pretty",
+                "false");
+            Assert.Equal(2, cleared.ExitCode);
+            Assert.Equal(expectedPlainThis, cleared.Stdout);
+        }
+
+        using (var strictFalse = Workspace.Create())
+        {
+            strictFalse.Write(
+                "tsconfig.json",
+                "{\"compilerOptions\":{\"strict\":false,\"noEmit\":true,\"skipDefaultLibCheck\":true},\"files\":[\"index.ts\"]}\n");
+            strictFalse.Write("index.ts", "function f() {\n  return this.x;\n}\n");
+
+            var omitted = await RunCliAsync(strictFalse.Root, "-p", "tsconfig.json", "--pretty", "false");
+            Assert.Equal(0, omitted.ExitCode);
+            Assert.Equal(string.Empty, omitted.Stdout);
+
+            var explicitTrue = await RunCliAsync(
+                strictFalse.Root,
+                "-p",
+                "tsconfig.json",
+                "--noImplicitThis",
+                "true",
+                "--pretty",
+                "false");
+            Assert.Equal(2, explicitTrue.ExitCode);
+            Assert.Equal(expectedPlainThis, explicitTrue.Stdout);
+        }
     }
 
     [Trait("Category", "Integration")]

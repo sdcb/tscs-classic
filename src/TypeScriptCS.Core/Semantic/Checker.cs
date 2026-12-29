@@ -185,6 +185,12 @@ public sealed partial class Checker
     private HashSet<ValueSymbol>? _forInRightHandSideSymbols;
     private FlowState _flow = new();
     private TsType? _currentThisType;
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // tryGetThisTypeAtEx / isInParameterInitializerBeforeContainingFunction. Nested arrows
+    // resolve parameter-initializer `this` from the enclosing non-arrow receiver (explicit
+    // this parameter or class `this`), not from a contextual or assignment fallback receiver.
+    private TsType? _parameterInitializerThisType;
+    private int _parameterInitializerThisPolicyDepth;
     // Readonly instance properties declared directly on the class whose constructor body is
     // being checked; assigning to them through `this` is allowed only there.
     private HashSet<string>? _constructorWritablePropertyNames;
@@ -413,6 +419,14 @@ public sealed partial class Checker
     private bool Strict => Options?.EffectiveStrict ?? false;
 
     private bool NoImplicitAny => Options?.EffectiveNoImplicitAny ?? false;
+
+    // Provenance: pinned typescript-go internal/checker/checker.go sets noImplicitThis
+    // with GetStrictOptionValue(NoImplicitThis). checkThisExpression uses it for TS2683 and
+    // TS7041, while getContextualThisParameterType supplies an implicit receiver when
+    // `noImplicitThis || inJs`.
+    private bool NoImplicitThis => Options?.EffectiveNoImplicitThis ?? false;
+
+    private bool HasImplicitThisContext => NoImplicitThis || IsJavaScriptSourceFile(_sourceFile);
 
     private bool StrictNullChecks => Options?.EffectiveStrictNullChecks ?? false;
 
@@ -3034,7 +3048,8 @@ public sealed partial class Checker
     private FunctionType CheckFunctionExpression(
         FunctionExpressionSyntax expression,
         FunctionType? contextualType = null,
-        IReadOnlyList<ParameterType>? contextualParameters = null)
+        IReadOnlyList<ParameterType>? contextualParameters = null,
+        TsType? contextualObjectThisType = null)
     {
         var outerEnvironment = CurrentTypeEnvironment;
         var inferredFunctionType = CheckFunctionDeclaration(
@@ -3042,7 +3057,8 @@ public sealed partial class Checker
             outerEnvironment,
             contextualType,
             isFunctionExpression: true,
-            contextualParameters: contextualParameters);
+            contextualParameters: contextualParameters,
+            contextualObjectThisType: contextualObjectThisType);
         return inferredFunctionType ?? ResolveFunctionSignature(
             expression.Declaration,
             out _,
@@ -3713,7 +3729,9 @@ public sealed partial class Checker
         TsType? newTargetType = null,
         bool allowThisType = false,
         bool allowThisTypeInBody = false,
-        bool isSetter = false)
+        bool isSetter = false,
+        TsType? contextualObjectThisType = null,
+        bool allowThisTypeInParameterInitializer = true)
     {
         if (declaration.Body is null)
         {
@@ -3876,12 +3894,35 @@ public sealed partial class Checker
                 ? _resolver.ResolveType(thisParameter.Type, environment)
                 : PrimitiveType.Any;
         }
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getContextualThisParameterType / tryGetThisTypeAtEx. A context-sensitive function
+        // expression uses its contextual signature's leading this parameter before the
+        // noImplicitThis || inJs containing-object fallback gate. Nested regular functions do
+        // not inherit it because they do not receive that contextual signature.
+        // ast.HasContextSensitiveParameters explicitly rejects functions with type parameters;
+        // those functions skip the contextual-signature receiver and use the gated containing
+        // object fallback instead.
+        var contextualFunctionThisType = isFunctionExpression && declaration.TypeParameters.Count == 0
+            ? contextualType?.ContextualThisType
+            : null;
+        if (contextualFunctionThisType is not null &&
+            ContainsUnresolvedInferenceTypeParameter(contextualFunctionThisType) &&
+            contextualType?.TypeParameters.Count is not > 0)
+        {
+            contextualFunctionThisType = PrimitiveType.Any;
+        }
 
         var thisTypeBeforeParameterBinding = _currentThisType;
         var effectiveBodyThisType = (allowThisType || allowThisTypeInBody) && thisType is not null
             ? TypeResolver.CreatePolymorphicThisType(thisType)
             : thisType;
-        _currentThisType = explicitThisType ?? effectiveBodyThisType;
+        var parameterInitializerThisType = explicitThisType ??
+            (allowThisTypeInParameterInitializer ? effectiveBodyThisType : null);
+        var previousParameterInitializerThisType = _parameterInitializerThisType;
+        var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
+        _parameterInitializerThisType = parameterInitializerThisType;
+        _parameterInitializerThisPolicyDepth++;
+        _currentThisType = parameterInitializerThisType;
         _typeEnvironments.Push(environment);
         try
         {
@@ -3933,6 +3974,8 @@ public sealed partial class Checker
         {
             _typeEnvironments.Pop();
             _currentThisType = thisTypeBeforeParameterBinding;
+            _parameterInitializerThisType = previousParameterInitializerThisType;
+            _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
         }
 
         PushBlockScopes(declaration.Body, isFunctionBody: true, lexicalTypeEnvironment: environment);
@@ -3969,6 +4012,8 @@ public sealed partial class Checker
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
+        var previousBodyParameterInitializerThisType = _parameterInitializerThisType;
+        var previousBodyParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
         var previousConstructorWritablePropertyNames = _constructorWritablePropertyNames;
         var previousStaticBlockClass = _currentStaticBlockClass;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
@@ -4011,7 +4056,9 @@ public sealed partial class Checker
                     typeParameters: parameters.TypeParameters,
                     typePredicate: parameters.TypePredicate,
                     aliasDisplayName: parameters.AliasDisplayName);
-        _currentThisType = explicitThisType ?? effectiveBodyThisType;
+        _currentThisType = explicitThisType ?? effectiveBodyThisType ?? contextualFunctionThisType ?? contextualObjectThisType;
+        _parameterInitializerThisType = parameterInitializerThisType;
+        _parameterInitializerThisPolicyDepth++;
         _constructorWritablePropertyNames = isConstructor
             ? CollectConstructorWritablePropertyNames(thisType)
             : null;
@@ -4201,6 +4248,8 @@ public sealed partial class Checker
             }
             _hasReturnValue = previousHasReturn;
             _currentThisType = previousThis;
+            _parameterInitializerThisType = previousBodyParameterInitializerThisType;
+            _parameterInitializerThisPolicyDepth = previousBodyParameterInitializerThisPolicyDepth;
             _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
             _currentStaticBlockClass = previousStaticBlockClass;
             _inStaticBlockControlContext = previousStaticBlockControlContext;
@@ -7389,7 +7438,11 @@ public sealed partial class Checker
             NewExpressionSyntax newExpression => CheckNew(newExpression, contextualType),
             AssignmentExpressionSyntax assignment => CheckAssignment(assignment, contextualType),
             ArrowFunctionSyntax arrow => contextualType is not null &&
-                FindContextualFunctionType(contextualType, arrow.Parameters, arrow.TypeParameters.Count) is { } contextualFunction
+                FindContextualFunctionType(
+                    contextualType,
+                    arrow.Parameters,
+                    arrow.TypeParameters.Count,
+                    requiresContextualSignature: FunctionLikeIsContextSensitive(arrow)) is { } contextualFunction
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(
                     arrow,
@@ -7405,13 +7458,18 @@ public sealed partial class Checker
                 FindContextualFunctionType(
                     contextualType,
                     functionExpression.Declaration.Parameters,
-                    functionExpression.Declaration.TypeParameters.Count) is { } functionContext
-                ? CheckFunctionExpression(functionExpression, functionContext)
+                    functionExpression.Declaration.TypeParameters.Count,
+                    requiresContextualSignature: FunctionLikeIsContextSensitive(functionExpression)) is { } functionContext
+                ? CheckFunctionExpression(
+                    functionExpression,
+                    functionContext,
+                    contextualObjectThisType: GetRegisteredContextualThisType(functionExpression))
                 : CheckFunctionExpression(
                     functionExpression,
                     contextualParameters: contextualType is null
                         ? TryGetIifeContextualParameters(functionExpression, functionExpression.Declaration.Parameters)
-                        : null),
+                        : null,
+                    contextualObjectThisType: GetRegisteredContextualThisType(functionExpression)),
             TypeAssertionExpressionSyntax typeAssertion => CheckTypeAssertion(typeAssertion),
             ClassExpressionSyntax classExpression => CheckClassExpression(classExpression),
             YieldExpressionSyntax yieldExpression => CheckYieldExpression(yieldExpression, contextualType),
@@ -9511,7 +9569,7 @@ public sealed partial class Checker
             return thisType;
         }
 
-        if (Strict &&
+        if (NoImplicitThis &&
             _nonArrowFunctionDepth == 0 &&
             _arrowFunctionDepth > 0 &&
             _namespaceBlockDepth == 0 &&
@@ -9522,7 +9580,7 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
-        if (Strict &&
+        if (NoImplicitThis &&
             !(_inClassFieldInitializerContext && !inFunction) &&
             (inFunction ||
              _namespaceBlockDepth > 0 ||
@@ -9983,6 +10041,9 @@ public sealed partial class Checker
                 TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))),
         }).ToArray();
         var returnType = TypeRelations.Materialize(TypeRelations.Substitute(function.ReturnType, mapping));
+        var contextualThisType = function.ContextualThisType is null
+            ? null
+            : TypeRelations.Materialize(TypeRelations.Substitute(function.ContextualThisType, mapping));
         var typePredicate = function.TypePredicate is { } predicate
             ? predicate with
             {
@@ -9996,7 +10057,8 @@ public sealed partial class Checker
             typeParameters: [],
             typePredicate: typePredicate,
             aliasDisplayName: function.AliasDisplayName,
-            bivariantParameters: function.BivariantParameters);
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: contextualThisType);
     }
 
     private static TsType ResolveLiteral(LiteralExpressionSyntax literal, bool inConstContext = false) => literal.Kind switch
@@ -10611,7 +10673,7 @@ public sealed partial class Checker
                 if (property is not null)
                 {
                     var boundType = WithResolvedDeclaredDefaults(
-                        TypeRelations.SubstituteThis(property.Type, type),
+                        BindContextualPropertyThis(property.Type, type),
                         type);
                     propertyType = TypeRelations.AddOptionalPropertyUndefined(boundType, property.IsOptional);
                     return true;
@@ -12037,7 +12099,7 @@ public sealed partial class Checker
                 }
 
                 var candidate = WithResolvedDeclaredDefaults(
-                    TypeRelations.SubstituteThis(property.Type, objectType),
+                    BindContextualPropertyThis(property.Type, objectType),
                     objectType);
                 if (GetCallableSignatures(candidate).Count == 0)
                 {
@@ -14173,13 +14235,18 @@ public sealed partial class Checker
         }
 
         var signature = FindContextualSignature(callee, isNew);
+        IReadOnlyDictionary<object, TsType>? selectedTypeArguments = null;
         if (signature is null && callee is ObjectType overloadedCallee)
         {
-            signature = SelectOverloadCandidateForContext(
+            var selectedSignature = SelectOverloadCandidateForContext(
                 overloadedCallee,
                 arguments,
                 explicitTypeArguments,
                 isNew);
+            signature = selectedSignature is { } selected
+                ? (selected.Parameters, selected.TypeParameters, selected.ReturnType, selected.ContextualThisType)
+                : null;
+            selectedTypeArguments = selectedSignature?.TypeArguments;
         }
 
         if (signature is null)
@@ -14187,9 +14254,16 @@ public sealed partial class Checker
             return (arguments.Select(CheckExpression).ToArray(), new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance));
         }
 
-        var (parameters, typeParameters, returnType) = signature.Value;
+        var (parameters, typeParameters, returnType, _) = signature.Value;
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var contextualReturnMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        if (selectedTypeArguments is { Count: > 0 })
+        {
+            foreach (var pair in selectedTypeArguments)
+            {
+                mapping[pair.Key] = pair.Value;
+            }
+        }
         if (typeParameters.Count > 0)
         {
             for (var i = 0; i < typeParameters.Count && i < explicitTypeArguments.Count; i++)
@@ -14521,11 +14595,18 @@ public sealed partial class Checker
                     FunctionExpressionSyntax function => function.Declaration.TypeParameters.Count,
                     _ => 0,
                 };
+                var callbackRequiresContextualSignature = callbackExpression switch
+                {
+                    ArrowFunctionSyntax arrow => FunctionLikeIsContextSensitive(arrow),
+                    FunctionExpressionSyntax function => FunctionLikeIsContextSensitive(function),
+                    _ => false,
+                };
                 if (callbackExpression is ArrowFunctionSyntax or FunctionExpressionSyntax &&
                     FindContextualFunctionType(
                         parameterType,
                         callbackParameters,
-                        callbackTypeParameterCount) is { } functionContext)
+                        callbackTypeParameterCount,
+                        requiresContextualSignature: callbackRequiresContextualSignature) is { } functionContext)
                 {
                     // Generic callbacks such as Array<T>.map<U>((value: T) => U) can leave the
                     // return type parameter unspecified at this point; the parameter types
@@ -14536,14 +14617,24 @@ public sealed partial class Checker
                     // getInferredType). Otherwise a raw inference variable can leak into the
                     // contextually produced callback type and be compared after it has been
                     // fixed to a different type (for example NoInfer<T> in mutate).
+                    var contextualFallbackMapping = CreateContextualFallbackMapping(mapping, typeParameters);
                     var contextualParameters = functionContext.Parameters
                         .Select(parameter => parameter with
                         {
                             Type = TypeRelations.Materialize(TypeRelations.Substitute(
                                 parameter.Type,
-                                CreateContextualFallbackMapping(mapping, typeParameters))),
+                                contextualFallbackMapping)),
                         })
                         .ToArray();
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // getContextualThisParameterType / instantiateContextualType. Preserve and
+                    // instantiate the contextual signature's leading this parameter alongside
+                    // its runtime parameters when outer inference variables remain open.
+                    var contextualThisType = functionContext.ContextualThisType is null
+                        ? null
+                        : TypeRelations.Materialize(TypeRelations.Substitute(
+                            functionContext.ContextualThisType,
+                            contextualFallbackMapping));
                     // Return-context inference is provisional while arguments are checked. Use
                     // those provisional bindings as the callback return context so fresh string
                     // and object literals retain literal types; unmapped return variables fall
@@ -14562,7 +14653,16 @@ public sealed partial class Checker
 
                     var contextualReturn = TypeRelations.Materialize(
                         TypeRelations.Substitute(functionContext.ReturnType, returnContextMapping));
-                    parameterType = new FunctionType(contextualParameters, contextualReturn);
+                    parameterType = new FunctionType(
+                        contextualParameters,
+                        contextualReturn,
+                        functionContext.Name,
+                        typeParameterNames: functionContext.TypeParameterNames,
+                        typeParameters: functionContext.TypeParameters,
+                        typePredicate: functionContext.TypePredicate,
+                        aliasDisplayName: functionContext.AliasDisplayName,
+                        bivariantParameters: functionContext.BivariantParameters,
+                        contextualThisType: contextualThisType);
                 }
                 else if (UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                 {
@@ -15881,25 +15981,26 @@ public sealed partial class Checker
         };
     }
 
-    private (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? SelectOverloadCandidateForContext(
+    private (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType, IReadOnlyDictionary<object, TsType>? TypeArguments)? SelectOverloadCandidateForContext(
         ObjectType overloadedCallee,
         IReadOnlyList<ExpressionSyntax> arguments,
         IReadOnlyList<TsType> explicitTypeArguments,
         bool isNew)
     {
-        var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)>();
+        var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)>();
         if (!isNew && overloadedCallee.CallSignatures.Count > 1)
         {
             foreach (var candidate in overloadedCallee.CallSignatures)
             {
-                candidates.Add((candidate.Parameters, candidate.TypeParameters, candidate.ReturnType));
+                var boundCandidate = BindContextualSignatureThis(candidate, overloadedCallee);
+                candidates.Add((boundCandidate.Parameters, boundCandidate.TypeParameters, boundCandidate.ReturnType, boundCandidate.ContextualThisType));
             }
         }
         else if (isNew && overloadedCallee.ConstructSignatures.Count > 1)
         {
             foreach (var candidate in overloadedCallee.ConstructSignatures)
             {
-                candidates.Add((candidate.Parameters, candidate.TypeParameters, candidate.InstanceType));
+                candidates.Add((candidate.Parameters, candidate.TypeParameters, candidate.InstanceType, (TsType?)null));
             }
         }
 
@@ -15914,7 +16015,7 @@ public sealed partial class Checker
         // compatible candidate from a context-free argument pre-check (for example a
         // call expression containing a context-sensitive callback) would otherwise fall
         // back to a non-generic overload and corrupt contextual return typing.
-        var uniqueCandidate = default((IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType));
+        var uniqueCandidate = default((IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType));
         var uniqueCandidateCount = 0;
         foreach (var candidate in candidates)
         {
@@ -15930,7 +16031,7 @@ public sealed partial class Checker
 
         if (explicitTypeArguments.Count > 0 && uniqueCandidateCount == 1)
         {
-            return uniqueCandidate;
+            return (uniqueCandidate.Parameters!, uniqueCandidate.TypeParameters!, uniqueCandidate.ReturnType!, uniqueCandidate.ContextualThisType, null);
         }
 
         // Check arguments that do not depend on contextual typing before choosing which
@@ -15983,8 +16084,11 @@ public sealed partial class Checker
             return parameters.LastOrDefault()?.IsRest == true ? parameters[^1] : null;
         }
 
-        bool IsApplicable((IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType) candidate)
+        bool IsApplicable(
+            (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType) candidate,
+            out Dictionary<object, TsType>? candidateMapping)
         {
+            candidateMapping = null;
             if (explicitTypeArguments.Count > candidate.TypeParameters.Count)
             {
                 return false;
@@ -16003,6 +16107,7 @@ public sealed partial class Checker
                 return false;
             }
 
+            Dictionary<object, TsType>? inferredMapping = null;
             if (candidate.TypeParameters.Count > 0)
             {
                 var inferenceState = new InferenceState(
@@ -16036,6 +16141,20 @@ public sealed partial class Checker
 
                 inferenceState.FinalizeCollectedCandidates(candidate.ReturnType, mapping);
                 EnforceInferredTypeParameterConstraints(mapping, candidate.TypeParameters);
+                // Keep only bindings supported by explicit or known arguments. Completing
+                // defaults here would freeze return-only parameters (for example querySelector<E>)
+                // before contextual return inference has a chance to infer them.
+                inferredMapping = new Dictionary<object, TsType>(mapping, ReferenceEqualityComparer.Instance);
+                if (!OverloadUsesContextualThisTypeParameters(
+                        candidate.Parameters,
+                        candidate.ContextualThisType,
+                        candidate.TypeParameters))
+                {
+                    // Seeding an arbitrary overload mapping changes contextual return inference
+                    // for existing library overloads. Only seed when selected-argument inference
+                    // is needed to resolve a contextual leading-this receiver.
+                    inferredMapping = null;
+                }
                 CompleteGenericMapping(mapping, candidate.TypeParameters);
             }
 
@@ -16092,16 +16211,19 @@ public sealed partial class Checker
                 }
             }
 
+            candidateMapping = inferredMapping;
             return true;
         }
 
         var hasApplicableCandidate = false;
         var applicableScore = int.MinValue;
         var fallbackScore = int.MinValue;
-        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? bestApplicable = null;
-        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? bestFallback = null;
-        foreach (var candidate in candidates)
+        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)? bestApplicable = null;
+        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)? bestFallback = null;
+        IReadOnlyDictionary<object, TsType>? bestApplicableMapping = null;
+        for (var candidateIndex = 0; candidateIndex < candidates.Count; candidateIndex++)
         {
+            var candidate = candidates[candidateIndex];
             if (!HasValidArity(candidate.Parameters))
             {
                 continue;
@@ -16114,16 +16236,100 @@ public sealed partial class Checker
                 fallbackScore = score;
             }
 
-            if (IsApplicable(candidate) &&
+            if (IsApplicable(candidate, out var candidateMapping) &&
                 (!hasApplicableCandidate || score > applicableScore))
             {
                 bestApplicable = candidate;
+                bestApplicableMapping = candidateMapping;
                 applicableScore = score;
                 hasApplicableCandidate = true;
             }
         }
 
-        return hasApplicableCandidate ? bestApplicable : bestFallback;
+        var selected = hasApplicableCandidate ? bestApplicable : bestFallback;
+        return selected is { } selectedCandidate
+            ? (selectedCandidate.Parameters, selectedCandidate.TypeParameters, selectedCandidate.ReturnType, selectedCandidate.ContextualThisType, hasApplicableCandidate ? bestApplicableMapping : null)
+            : null;
+    }
+
+    private static bool OverloadUsesContextualThisTypeParameters(
+        IReadOnlyList<ParameterType> parameters,
+        TsType? contextualThisType,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return false;
+        }
+
+        var identities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in typeParameters)
+        {
+            identities.Add(parameter.Identity);
+        }
+
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return (contextualThisType is not null &&
+                ContextualThisContainsTypeParameter(contextualThisType, identities)) ||
+            parameters.Any(parameter =>
+                ParameterTypeMentionsContextualThis(parameter.Type, identities, active, 0));
+    }
+
+    private static bool ContextualThisContainsTypeParameter(TsType type, HashSet<object> identities) =>
+        ContainsAnyTypeParameterIdentityCore(
+            type,
+            identities.Contains,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+
+    private static bool ParameterTypeMentionsContextualThis(
+        TsType rawType,
+        HashSet<object> identities,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 8 || rawType is DeferredType || !active.Add(rawType))
+        {
+            return false;
+        }
+
+        try
+        {
+            switch (rawType)
+            {
+                case FunctionType function:
+                    return (function.ContextualThisType is not null &&
+                            ContextualThisContainsTypeParameter(function.ContextualThisType, identities)) ||
+                        function.Parameters.Any(parameter =>
+                            ParameterTypeMentionsContextualThis(parameter.Type, identities, active, depth + 1));
+                case UnionType union:
+                    return union.Types.Any(member =>
+                        ParameterTypeMentionsContextualThis(member, identities, active, depth + 1));
+                case IntersectionType intersection:
+                    return intersection.Types.Any(member =>
+                        ParameterTypeMentionsContextualThis(member, identities, active, depth + 1));
+                case ArrayType array:
+                    return ParameterTypeMentionsContextualThis(array.ElementType, identities, active, depth + 1);
+                case TupleType tuple:
+                    return tuple.ElementTypes.Any(element =>
+                        ParameterTypeMentionsContextualThis(element, identities, active, depth + 1));
+                case NoInferType noInfer:
+                    return ParameterTypeMentionsContextualThis(noInfer.Inner, identities, active, depth + 1);
+                case ObjectType { Name: null, GenericSymbol: null, InstantiationIdentity: null }:
+                case ObjectType { IsSyntheticOverloadHolder: true }:
+                    var obj = (ObjectType)rawType;
+                    return obj.Properties.Any(property =>
+                            ParameterTypeMentionsContextualThis(property.Type, identities, active, depth + 1)) ||
+                        obj.CallSignatures.Any(signature =>
+                            ParameterTypeMentionsContextualThis(signature, identities, active, depth + 1));
+                default:
+                    return false;
+            }
+        }
+        finally
+        {
+            active.Remove(rawType);
+        }
     }
 
     private static int ScoreOverloadCandidate(
@@ -16403,8 +16609,7 @@ public sealed partial class Checker
                     obj.Name is null && depth < 6 &&
                     (obj.Properties.Any(property => ContainsAnyTypeParameterIdentityCore(property.Type, matchesIdentity, active, depth + 1)) ||
                      obj.IndexSignatures.Any(signature => ContainsAnyTypeParameterIdentityCore(signature.ValueType, matchesIdentity, active, depth + 1)) ||
-                     obj.CallSignatures.Any(signature => ContainsAnyTypeParameterIdentityCore(signature.ReturnType, matchesIdentity, active, depth + 1) ||
-                         signature.Parameters.Any(item => ContainsAnyTypeParameterIdentityCore(item.Type, matchesIdentity, active, depth + 1))) ||
+                     obj.CallSignatures.Any(signature => ContainsAnyTypeParameterIdentityInFunctionSignature(signature, matchesIdentity, active, depth)) ||
                      obj.ConstructSignatures.Any(signature => ContainsAnyTypeParameterIdentityCore(signature.InstanceType, matchesIdentity, active, depth + 1) ||
                          signature.Parameters.Any(item => ContainsAnyTypeParameterIdentityCore(item.Type, matchesIdentity, active, depth + 1)))),
                 _ => false,
@@ -16427,6 +16632,7 @@ public sealed partial class Checker
             function.Parameters,
             function.ReturnType,
             function.TypePredicate?.AssertedType,
+            function.ContextualThisType,
             matchesIdentity,
             active,
             depth);
@@ -16443,6 +16649,7 @@ public sealed partial class Checker
             constructor.Parameters,
             constructor.InstanceType,
             assertedType: null,
+            contextualThisType: null,
             matchesIdentity,
             active,
             depth);
@@ -16488,6 +16695,7 @@ public sealed partial class Checker
         IReadOnlyList<ParameterType> parameters,
         TsType resultType,
         TsType? assertedType,
+        TsType? contextualThisType,
         Func<object, bool> matchesIdentity,
         HashSet<TsType> active,
         int depth)
@@ -16503,26 +16711,28 @@ public sealed partial class Checker
                 ContainsAnyTypeParameterIdentityCore(parameter.Constraint, matchesLocal, active, depth + 1)) ||
             ContainsAnyTypeParameterIdentityCore(resultType, matchesLocal, active, depth + 1) ||
             parameters.Any(parameter => ContainsAnyTypeParameterIdentityCore(parameter.Type, matchesLocal, active, depth + 1)) ||
-            assertedType is not null && ContainsAnyTypeParameterIdentityCore(assertedType, matchesLocal, active, depth + 1);
+            assertedType is not null && ContainsAnyTypeParameterIdentityCore(assertedType, matchesLocal, active, depth + 1) ||
+            contextualThisType is not null && ContainsAnyTypeParameterIdentityCore(contextualThisType, matchesLocal, active, depth + 1);
     }
 
-    private static (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? FindContextualSignature(TsType rawCallee, bool isNew)
+    private static (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)? FindContextualSignature(TsType rawCallee, bool isNew)
     {
         var callee = TypeRelations.Materialize(rawCallee);
         switch (callee)
         {
             case FunctionType function when !isNew:
-                return (function.Parameters, function.TypeParameters, function.ReturnType);
+                return (function.Parameters, function.TypeParameters, function.ReturnType, function.ContextualThisType);
             case ConstructorType constructor when isNew:
-                return (constructor.Parameters, constructor.TypeParameters, constructor.InstanceType);
+                return (constructor.Parameters, constructor.TypeParameters, constructor.InstanceType, null);
             case ObjectType callableObject when !isNew && callableObject.CallSignatures.Count == 1:
                 var call = callableObject.CallSignatures[0];
-                return (GetContextualObjectParameters(callableObject, call.Parameters), call.TypeParameters, call.ReturnType);
+                var boundCall = BindContextualSignatureThis(call, callableObject);
+                return (GetContextualObjectParameters(callableObject, boundCall.Parameters), boundCall.TypeParameters, boundCall.ReturnType, boundCall.ContextualThisType);
             case ObjectType constructableObject when isNew && constructableObject.ConstructSignatures.Count == 1:
                 var construct = constructableObject.ConstructSignatures[0];
-                return (construct.Parameters, construct.TypeParameters, construct.InstanceType);
+                return (construct.Parameters, construct.TypeParameters, construct.InstanceType, null);
             case UnionType union:
-                var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)>();
+                var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)>();
                 foreach (var member in union.Types)
                 {
                     var candidate = FindContextualSignature(member, isNew);
@@ -16573,8 +16783,8 @@ public sealed partial class Checker
     }
 
     private static bool TryMergeUnionContextualSignatures(
-        IReadOnlyList<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)> candidates,
-        out (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType) merged)
+        IReadOnlyList<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType)> candidates,
+        out (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType, TsType? ContextualThisType) merged)
     {
         merged = default;
         if (candidates.Count < 2)
@@ -16608,7 +16818,7 @@ public sealed partial class Checker
             parameters.Add(parameter with { Type = mergedType });
         }
 
-        merged = (parameters, first.TypeParameters, first.ReturnType);
+        merged = (parameters, first.TypeParameters, first.ReturnType, first.ContextualThisType);
         return true;
     }
 
@@ -16750,7 +16960,15 @@ public sealed partial class Checker
                 leftFunction.ReturnType,
                 leftFunction.Name,
                 typeParameters: leftFunction.TypeParameters,
-                typePredicate: leftFunction.TypePredicate);
+                typePredicate: leftFunction.TypePredicate,
+                aliasDisplayName: leftFunction.AliasDisplayName,
+                bivariantParameters: leftFunction.BivariantParameters,
+                contextualThisType: leftFunction.ContextualThisType is null
+                    ? rightFunction.ContextualThisType
+                    : rightFunction.ContextualThisType is null ||
+                      AreKnownIdentical(leftFunction.ContextualThisType, rightFunction.ContextualThisType)
+                        ? leftFunction.ContextualThisType
+                        : new UnionType([leftFunction.ContextualThisType, rightFunction.ContextualThisType]));
             return true;
         }
 
@@ -18635,7 +18853,10 @@ public sealed partial class Checker
             function.ReturnType,
             function.Name,
             typeParameters: function.TypeParameters,
-            typePredicate: function.TypePredicate);
+            typePredicate: function.TypePredicate,
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: function.ContextualThisType);
     }
 
     private bool ArgumentsAssignable(IReadOnlyList<ParameterType> parameters, IReadOnlyList<TsType> argumentTypes)
@@ -19171,7 +19392,8 @@ public sealed partial class Checker
             typeParameterNames: contextualFunction.TypeParameterNames,
             typeParameters: contextualFunction.TypeParameters,
             typePredicate: contextualFunction.TypePredicate,
-            aliasDisplayName: contextualFunction.AliasDisplayName);
+            aliasDisplayName: contextualFunction.AliasDisplayName,
+            contextualThisType: contextualFunction.ContextualThisType);
         return true;
     }
 
@@ -19573,7 +19795,9 @@ public sealed partial class Checker
             typeParameterNames: function.TypeParameterNames,
             typeParameters: resolvedParameters,
             typePredicate: function.TypePredicate,
-            aliasDisplayName: function.AliasDisplayName);
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: function.ContextualThisType);
         if (receiverType is null)
         {
             _resolvedGenericDefaultFunctions[function] = resolvedFunction;
@@ -22212,7 +22436,9 @@ public sealed partial class Checker
             TupleType tuple => tuple.ElementTypes.Any(element => ContainsContextSensitivePlaceholder(element, depth + 1)),
             ArrayType array => ContainsContextSensitivePlaceholder(array.ElementType, depth + 1),
             FunctionType function => function.Parameters.Any(parameter => ContainsContextSensitivePlaceholder(parameter.Type, depth + 1)) ||
-                ContainsContextSensitivePlaceholder(function.ReturnType, depth + 1),
+                ContainsContextSensitivePlaceholder(function.ReturnType, depth + 1) ||
+                (function.ContextualThisType is not null &&
+                 ContainsContextSensitivePlaceholder(function.ContextualThisType, depth + 1)),
             UnionType union => union.Types.Any(member => ContainsContextSensitivePlaceholder(member, depth + 1)),
             IntersectionType intersection => intersection.Types.Any(member => ContainsContextSensitivePlaceholder(member, depth + 1)),
             _ => false,
@@ -22284,7 +22510,11 @@ public sealed partial class Checker
                             {
                                 AssertedType = RewriteReverseMappedTemplate(function.TypePredicate.AssertedType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
                             },
-                        aliasDisplayName: function.AliasDisplayName);
+                        aliasDisplayName: function.AliasDisplayName,
+                        bivariantParameters: function.BivariantParameters,
+                        contextualThisType: function.ContextualThisType is null
+                            ? null
+                            : RewriteReverseMappedTemplate(function.ContextualThisType, constraintTarget, mappedParameter, placeholder, active, depth + 1));
                 case ConstructorType constructor:
                     return new ConstructorType(
                         constructor.Parameters.Select(parameter => parameter with
@@ -22913,9 +23143,17 @@ public sealed partial class Checker
             }
         }
 
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getIntersectionType / resolveIntersectionTypeMembers retains call and construct
+        // signatures of callable constituents while contextualizing an object intersection.
+        var callSignatures = objects.SelectMany(static obj => obj.CallSignatures).ToArray();
+        var constructSignatures = objects.SelectMany(static obj => obj.ConstructSignatures).ToArray();
+
         return new ObjectType(
             null,
             () => properties,
+            constructSignatures: constructSignatures.Length == 0 ? null : constructSignatures,
+            callSignatures: callSignatures.Length == 0 ? null : callSignatures,
             indexValueType: indexTypes.Count == 0
                 ? null
                 : NormalizeContextualIntersectionMembers(indexTypes, depth + 1));
@@ -23021,13 +23259,25 @@ public sealed partial class Checker
         }
 
         var returnTypes = functions.Select(static function => function.ReturnType).ToArray();
+        var contextualThisTypes = functions
+            .Select(static function => function.ContextualThisType)
+            .Where(static type => type is not null)
+            .Cast<TsType>()
+            .ToArray();
+        var contextualThisType = contextualThisTypes.Length switch
+        {
+            0 => null,
+            1 => contextualThisTypes[0],
+            _ => new UnionType(contextualThisTypes),
+        };
         return new FunctionType(
             parameters,
             NormalizeContextualIntersectionMembers(returnTypes, depth + 1),
             functions[0].Name,
             typeParameters: functions[0].TypeParameters,
             typePredicate: functions[0].TypePredicate,
-            aliasDisplayName: functions[0].AliasDisplayName);
+            aliasDisplayName: functions[0].AliasDisplayName,
+            contextualThisType: contextualThisType);
     }
 
     private static bool TryGetInferentialFunctionType(TsType type, out FunctionType function)
@@ -23083,6 +23333,9 @@ public sealed partial class Checker
                     })
                     .ToArray();
                 var contextualReturn = TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.ReturnType, state.Mapping);
+                var contextualThisType = parameterFunction.ContextualThisType is null
+                    ? null
+                    : TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.ContextualThisType, state.Mapping);
                 var contextualPredicate = parameterFunction.TypePredicate is null
                     ? null
                     : parameterFunction.TypePredicate with
@@ -23092,7 +23345,13 @@ public sealed partial class Checker
                 contextualFunction = new FunctionType(
                     contextualParameters,
                     contextualReturn,
-                    typePredicate: contextualPredicate);
+                    parameterFunction.Name,
+                    typeParameterNames: parameterFunction.TypeParameterNames,
+                    typeParameters: parameterFunction.TypeParameters,
+                    typePredicate: contextualPredicate,
+                    aliasDisplayName: parameterFunction.AliasDisplayName,
+                    bivariantParameters: parameterFunction.BivariantParameters,
+                    contextualThisType: contextualThisType);
             }
 
             instantiatedArgument = InstantiateFunctionArgumentInContext(
@@ -23190,6 +23449,19 @@ public sealed partial class Checker
         // applies parameter inference before return-type inference. Keeping that order prevents
         // large recursive return types (for example ReactNode) from consuming the inference
         // step budget before the callable's own parameter type parameters are inferred.
+        if (parameterFunction.ContextualThisType is not null &&
+            instantiatedArgument.ContextualThisType is not null &&
+            !state.IsComplete)
+        {
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // applyToParameterTypes compares the leading this types before runtime parameters.
+            InferTypeArgumentsCore(
+                parameterFunction.ContextualThisType,
+                instantiatedArgument.ContextualThisType,
+                state,
+                depth + 1);
+        }
+
         InferParameterTypes();
 
         if (!usedUnconstrainedFallbackTypeParameter)
@@ -23278,7 +23550,11 @@ public sealed partial class Checker
             typeParameterNames: [],
             typeParameters: [],
             typePredicate: typePredicate,
-            aliasDisplayName: function.AliasDisplayName);
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: function.ContextualThisType is null
+                ? null
+                : MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.ContextualThisType, mapping)));
     }
 
     private static FunctionType InstantiateFunctionArgumentInContext(
@@ -23298,6 +23574,15 @@ public sealed partial class Checker
             {
                 InferTypeArgumentsCore(argumentFunction.ReturnType, contextualFunction.ReturnType, argumentState, 1);
             }
+        }
+
+        if (argumentFunction.ContextualThisType is { } argumentThisType &&
+            contextualFunction.ContextualThisType is { } contextualThisType &&
+            !ContainsUnmappedInferenceTypeParameter(contextualThisType, calleeState))
+        {
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // applyToParameterTypes compares the leading this parameters before runtime ones.
+            InferTypeArgumentsCore(argumentThisType, contextualThisType, argumentState, 1);
         }
 
         var parameterCount = Math.Min(argumentFunction.Parameters.Count, contextualFunction.Parameters.Count);
@@ -23423,6 +23708,9 @@ public sealed partial class Checker
             .Select(parameter => parameter with { Type = TypeRelations.Substitute(parameter.Type, mapping) })
             .ToArray();
         var returnType = TypeRelations.Substitute(function.ReturnType, returnMapping);
+        var contextualThisType = function.ContextualThisType is null
+            ? null
+            : TypeRelations.Substitute(function.ContextualThisType, mapping);
         CopyFunctionMetadata(function.ReturnType, returnType);
         return new FunctionType(
             parameters,
@@ -23434,7 +23722,10 @@ public sealed partial class Checker
                 : function.TypePredicate with
                 {
                     AssertedType = TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping),
-                });
+                },
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters,
+            contextualThisType: contextualThisType);
     }
 
     private static TsType SubstituteFunctionResultType(
@@ -23560,6 +23851,10 @@ public sealed partial class Checker
 
                     var returnType = MaterializeNestedDeferredTypes(function.ReturnType, active, depth + 1);
                     changed |= !ReferenceEquals(returnType, function.ReturnType);
+                    var contextualThisType = function.ContextualThisType is null
+                        ? null
+                        : MaterializeNestedDeferredTypes(function.ContextualThisType, active, depth + 1);
+                    changed |= !ReferenceEquals(contextualThisType, function.ContextualThisType);
                     TypePredicateInfo? predicate = null;
                     if (function.TypePredicate is { } typePredicate)
                     {
@@ -23578,7 +23873,9 @@ public sealed partial class Checker
                             typeParameterNames: function.TypeParameterNames,
                             typeParameters: function.TypeParameters,
                             typePredicate: predicate,
-                            aliasDisplayName: function.AliasDisplayName)
+                            aliasDisplayName: function.AliasDisplayName,
+                            bivariantParameters: function.BivariantParameters,
+                            contextualThisType: contextualThisType)
                         : function;
                 }
                 case ConstructorType constructor:
@@ -26162,7 +26459,7 @@ public sealed partial class Checker
 
         if (TryGetPropertyType(type, propertyName, out var propertyType, out var fromIndexSignature))
         {
-            propertyType = WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(propertyType, type), type);
+            propertyType = WithResolvedDeclaredDefaults(BindContextualPropertyThis(propertyType, type), type);
             return fromIndexSignature && includeIndexSignatureUndefined
                 ? IncludeIndexSignatureUndefined(propertyType)
                 : propertyType;
@@ -26247,7 +26544,7 @@ public sealed partial class Checker
             }
 
             anyIndexFallback |= memberFromIndexSignature;
-            propertyTypes.Add(WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(memberPropertyType, member), member));
+            propertyTypes.Add(WithResolvedDeclaredDefaults(BindContextualPropertyThis(memberPropertyType, member), member));
         }
 
         if (missingMembers.Count > 0)
@@ -26373,12 +26670,12 @@ public sealed partial class Checker
             if (property is not null)
             {
                 var boundType = WithResolvedDeclaredDefaults(
-                    TypeRelations.SubstituteThis(property.Type, type),
+                    BindContextualPropertyThis(property.Type, type),
                     type);
                 var boundWriteType = property.WriteType is null
                     ? null
                     : WithResolvedDeclaredDefaults(
-                        TypeRelations.SubstituteThis(property.WriteType, type),
+                        BindContextualPropertyThis(property.WriteType, type),
                         type);
                 return ReferenceEquals(boundType, property.Type) &&
                     ReferenceEquals(boundWriteType, property.WriteType)
@@ -27540,7 +27837,7 @@ public sealed partial class Checker
         string propertyName,
         out TsType propertyType)
     {
-        TsType BindReceiverThis(TsType type) => TypeRelations.SubstituteThis(type, receiverType);
+        TsType BindReceiverThis(TsType type) => BindContextualPropertyThis(type, receiverType);
 
         if (_module?.Syntax.IsExternalModule != true && !isReadonly &&
             _types.TryGetValue("Array", out var localArray) &&
@@ -28731,13 +29028,15 @@ public sealed partial class Checker
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
             if (property is not null)
             {
-                return TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
+                return TypeRelations.AddOptionalPropertyUndefined(
+                    BindContextualPropertyThis(property.Type, objectType),
+                    property.IsOptional);
             }
 
             if (TryGetExactIndexSignatureValueType(objectType, indexType, out var exactLiteralIndexType))
             {
                 usedIndexSignatureFallback = true;
-                return exactLiteralIndexType;
+                return BindContextualPropertyThis(exactLiteralIndexType, objectType);
             }
 
             if (indexType is LiteralType { BaseType.DisplayName: "string" } &&
@@ -28745,13 +29044,13 @@ public sealed partial class Checker
                 TryGetExactIndexSignatureValueType(objectType, PrimitiveType.Number, out var numericLiteralIndexType))
             {
                 usedIndexSignatureFallback = true;
-                return numericLiteralIndexType;
+                return BindContextualPropertyThis(numericLiteralIndexType, objectType);
             }
 
             if (indexType is LiteralType literal && objectType.GetIndexValueType(literal.BaseType) is { } literalIndexType)
             {
                 usedIndexSignatureFallback = true;
-                return literalIndexType;
+                return BindContextualPropertyThis(literalIndexType, objectType);
             }
         }
 
@@ -28759,20 +29058,20 @@ public sealed partial class Checker
             TryGetExactIndexSignatureValueType(objectType, primitiveIndex, out var exactPrimitiveIndexType))
         {
             usedIndexSignatureFallback = true;
-            return exactPrimitiveIndexType;
+            return BindContextualPropertyThis(exactPrimitiveIndexType, objectType);
         }
 
         if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitiveFallback &&
             objectType.GetIndexValueType(primitiveFallback) is { } primitiveIndexType)
         {
             usedIndexSignatureFallback = true;
-            return primitiveIndexType;
+            return BindContextualPropertyThis(primitiveIndexType, objectType);
         }
 
         if (objectType.IndexValueType is { } indexValueType)
         {
             usedIndexSignatureFallback = true;
-            return indexValueType;
+            return BindContextualPropertyThis(indexValueType, objectType);
         }
 
         return PrimitiveType.Any;
@@ -29661,16 +29960,38 @@ public sealed partial class Checker
                 : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
         }
 
+        var previousThisType = _currentThisType;
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getContextualThisParameterType. For `obj.m = function (...) { ... }` and the
+        // element-access form, when no contextual signature supplies a leading this
+        // parameter, the receiver is the widened type of `obj` under noImplicitThis || inJs.
+        // Register it on the innermost function expression so CheckFunctionDeclaration keeps
+        // the same precedence as Go: explicit this parameter, contextual signature this,
+        // containing-object receiver, then this assignment receiver.
+        var assignedFunction = UnwrapParentheses(assignment.Right) as FunctionExpressionSyntax;
         TsType? assignmentThisType = null;
-        if (assignment.Right is FunctionExpressionSyntax && leftExpression is PropertyAccessExpressionSyntax leftAccess)
+        if (assignedFunction is not null && HasImplicitThisContext)
         {
-            assignmentThisType = CheckExpression(leftAccess.Expression);
+            var receiverExpression = leftExpression switch
+            {
+                PropertyAccessExpressionSyntax leftAccess => leftAccess.Expression,
+                ElementAccessExpressionSyntax leftElement => leftElement.Expression,
+                _ => null,
+            };
+            if (receiverExpression is not null)
+            {
+                assignmentThisType = WidenType(CheckExpression(receiverExpression));
+            }
         }
 
-        var previousThisType = _currentThisType;
-        if (assignmentThisType is not null)
+        var hadRegisteredAssignmentThis = false;
+        TsType? previousAssignmentThis = null;
+        if (assignedFunction is not null && assignmentThisType is not null)
         {
-            _currentThisType = assignmentThisType;
+            hadRegisteredAssignmentThis = _contextualObjectThisTypes.TryGetValue(
+                assignedFunction,
+                out previousAssignmentThis);
+            _contextualObjectThisTypes[assignedFunction] = assignmentThisType;
         }
 
         TsType rightType;
@@ -29702,6 +30023,18 @@ public sealed partial class Checker
         }
         finally
         {
+            if (assignedFunction is not null && assignmentThisType is not null)
+            {
+                if (hadRegisteredAssignmentThis)
+                {
+                    _contextualObjectThisTypes[assignedFunction] = previousAssignmentThis!;
+                }
+                else
+                {
+                    _contextualObjectThisTypes.Remove(assignedFunction);
+                }
+            }
+
             _currentThisType = previousThisType;
         }
 
@@ -30019,7 +30352,7 @@ public sealed partial class Checker
         if (receiverType is ObjectType objectType)
         {
             declaredType = WithResolvedDeclaredDefaults(
-                TypeRelations.SubstituteThis(declaredType, objectType),
+                BindContextualPropertyThis(declaredType, objectType),
                 objectType);
         }
 
@@ -30311,6 +30644,9 @@ public sealed partial class Checker
                 .Select(parameter => parameter with { Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, contextualMapping)) })
                 .ToArray();
             var mappedReturnType = TypeRelations.Materialize(TypeRelations.Substitute(contextualType.ReturnType, contextualMapping));
+            var mappedContextualThisType = contextualType.ContextualThisType is null
+                ? null
+                : TypeRelations.Materialize(TypeRelations.Substitute(contextualType.ContextualThisType, contextualMapping));
             var mappedPredicate = contextualType.TypePredicate is null
                 ? null
                 : contextualType.TypePredicate with
@@ -30326,7 +30662,10 @@ public sealed partial class Checker
                         ? mappedParameter
                         : parameter)
                     .ToArray(),
-                typePredicate: mappedPredicate);
+                typePredicate: mappedPredicate,
+                aliasDisplayName: contextualType.AliasDisplayName,
+                bivariantParameters: contextualType.BivariantParameters,
+                contextualThisType: mappedContextualThisType);
         }
 
         ReportImplicitAnyParameters(
@@ -30398,6 +30737,15 @@ public sealed partial class Checker
         _functionBodyValueScopes.Add(arrowScope);
         var arrowFlow = new FlowState();
         CopyCapturedArrowFlow(arrow.Span, arrowFlow);
+        var previousParameterThisType = _currentThisType;
+        if (_parameterInitializerThisPolicyDepth > 0)
+        {
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // tryGetThisTypeAtEx: parameter initializers before an arrow's body use the
+            // enclosing non-arrow receiver policy instead of the arrow's lexical body this.
+            _currentThisType = _parameterInitializerThisType;
+        }
+
         _typeEnvironments.Push(environment);
         try
         {
@@ -30445,6 +30793,7 @@ public sealed partial class Checker
         finally
         {
             _typeEnvironments.Pop();
+            _currentThisType = previousParameterThisType;
         }
 
         var previousReturn = _currentReturnType;
@@ -31280,7 +31629,7 @@ public sealed partial class Checker
             if (isThisParameter && parameter.Name is IdentifierNameSyntax thisName)
             {
                 var hasContextualThis = !isArrow &&
-                    (contextualType is not null || isObjectLiteralMethod && Strict);
+                    (contextualType is not null || isObjectLiteralMethod && HasImplicitThisContext);
                 if (!hasContextualThis)
                 {
                     Report(

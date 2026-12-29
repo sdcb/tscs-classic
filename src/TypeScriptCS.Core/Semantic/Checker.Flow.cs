@@ -9757,7 +9757,7 @@ public sealed partial class Checker
             }
 
             propertyTypes.Add(WithResolvedDeclaredDefaults(
-                TypeRelations.SubstituteThis(propertyType, lookupMember),
+                BindContextualPropertyThis(propertyType, lookupMember),
                 lookupMember));
         }
 

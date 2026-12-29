@@ -1663,7 +1663,10 @@ public sealed partial class Checker
                 function.TypeParameterNames,
                 function.TypeParameters,
                 function.TypePredicate,
-                function.AliasDisplayName),
+                function.AliasDisplayName,
+                function.BivariantParameters,
+                function.ThisParameter,
+                function.ContextualThisType),
         };
     }
 
@@ -2803,7 +2806,9 @@ public sealed partial class Checker
                         functionType.TypeParameters,
                         functionType.TypePredicate,
                         functionType.AliasDisplayName,
-                        functionType.BivariantParameters);
+                        functionType.BivariantParameters,
+                        functionType.ThisParameter,
+                        functionType.ContextualThisType);
                 }
             }
 

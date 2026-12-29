@@ -23,6 +23,7 @@ internal static class SnapshotProjectCloner
         {
             Strict = source.Strict,
             NoImplicitAny = source.NoImplicitAny,
+            NoImplicitThis = source.NoImplicitThis,
             StrictNullChecks = source.StrictNullChecks,
             StrictPropertyInitialization = source.StrictPropertyInitialization,
             NoUncheckedIndexedAccess = source.NoUncheckedIndexedAccess,

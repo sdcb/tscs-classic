@@ -469,6 +469,7 @@ internal sealed class CommandLineOptions
     public BooleanOption AllowImportingTsExtensions { get; private set; }
     public BooleanOption RewriteRelativeImportExtensions { get; private set; }
     public BooleanOption Strict { get; private set; }
+    public BooleanOption NoImplicitThis { get; private set; }
     public string? ModuleResolution { get; private set; }
     public BooleanOption Composite { get; private set; }
     public BooleanOption IgnoreConfig { get; private set; }
@@ -584,6 +585,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--strict":
                     options.Strict = ReadBooleanValue(args, ref i);
+                    break;
+                case "--noImplicitThis":
+                    options.NoImplicitThis = ReadBooleanValue(args, ref i);
                     break;
                 case "--strictNullChecks":
                     options.StrictNullChecks = ReadBooleanValue(args, ref i);
@@ -906,6 +910,11 @@ internal sealed class CommandLineOptions
         if (Strict.IsSpecified)
         {
             compilerOptions.Strict = Strict.Value;
+        }
+
+        if (NoImplicitThis.IsSpecified)
+        {
+            compilerOptions.NoImplicitThis = NoImplicitThis.Value;
         }
 
         if (StrictNullChecks.IsSpecified)

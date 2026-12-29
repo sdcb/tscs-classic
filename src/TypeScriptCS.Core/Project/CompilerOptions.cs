@@ -57,6 +57,9 @@ public sealed class CompilerOptions
 
     public bool? NoImplicitAny { get; set; }
 
+    // Mirrors core.CompilerOptions.NoImplicitThis: omitted falls back to strict.
+    public bool? NoImplicitThis { get; set; }
+
     public bool? StrictNullChecks { get; set; }
 
     public bool? StrictPropertyInitialization { get; set; }
@@ -248,6 +251,8 @@ public sealed class CompilerOptions
     public bool EffectiveStrict => Strict != false;
 
     public bool EffectiveNoImplicitAny => NoImplicitAny ?? EffectiveStrict;
+
+    public bool EffectiveNoImplicitThis => NoImplicitThis ?? EffectiveStrict;
 
     public bool EffectiveStrictNullChecks => StrictNullChecks ?? EffectiveStrict;
 
