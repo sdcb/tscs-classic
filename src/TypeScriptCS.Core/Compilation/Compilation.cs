@@ -709,23 +709,27 @@ public sealed partial class Compiler
             entry.Diagnostics.SortAndDeduplicate();
         }
 
-        var checkedPaths = new HashSet<string>(selectivePathComparer);
+        IReadOnlySet<string>? checkedModulePaths = null;
         var unselectedModuleDiagnosticsChanged = false;
-        foreach (var module in graph.Modules)
+        if (selectiveSet is not null)
         {
-            if (module.Checker?.CheckEntered == true)
+            var checkedPaths = new HashSet<string>(selectivePathComparer);
+            foreach (var module in graph.Modules)
             {
-                checkedPaths.Add(module.FilePath);
+                if (module.Checker?.CheckEntered == true)
+                {
+                    checkedPaths.Add(module.FilePath);
+                }
+
+                if (unselectedDiagnosticsBefore!.TryGetValue(module, out var before) &&
+                    !DiagnosticSequenceEqual(before, module.Diagnostics.Diagnostics))
+                {
+                    unselectedModuleDiagnosticsChanged = true;
+                }
             }
 
-            if (selectiveSet is not null &&
-                unselectedDiagnosticsBefore!.TryGetValue(module, out var before) &&
-                !DiagnosticSequenceEqual(before, module.Diagnostics.Diagnostics))
-            {
-                unselectedModuleDiagnosticsChanged = true;
-            }
+            checkedModulePaths = checkedPaths;
         }
-        IReadOnlySet<string> checkedModulePaths = checkedPaths;
 
         if (!hasBlockingProgramErrors &&
             checksMissingCoreGlobals &&

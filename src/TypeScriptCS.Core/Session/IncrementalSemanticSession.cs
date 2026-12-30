@@ -129,20 +129,6 @@ internal static class SemanticIncrementalCheckpointGuard
         projectCheckEntryCount == activePathCount &&
         bundledLibraryCheckEntryCount >= 0 &&
         totalCheckEntryCount == projectCheckEntryCount + bundledLibraryCheckEntryCount;
-
-    internal static bool IsAccountedShape(
-        bool exactActiveFileSet,
-        int checkedPathCount,
-        int activePathCount,
-        int projectCheckEntryCount,
-        int bundledLibraryCheckEntryCount,
-        int totalCheckEntryCount) =>
-        exactActiveFileSet &&
-        activePathCount >= 0 &&
-        checkedPathCount >= activePathCount &&
-        projectCheckEntryCount >= checkedPathCount &&
-        bundledLibraryCheckEntryCount >= 0 &&
-        totalCheckEntryCount == projectCheckEntryCount + bundledLibraryCheckEntryCount;
 }
 
 internal sealed class SemanticIncrementalStats
@@ -166,9 +152,7 @@ internal sealed class SemanticIncrementalStats
         IEnumerable<IncrementalFallbackReasonCount> planFallbackReasons,
         IEnumerable<SemanticIncrementalFallbackReasonCount> fallbackReasons,
         string? fallbackDetail,
-        SemanticIncrementalFailureDetail? fallbackCause = null,
-        int checkedModulePathCount = -1,
-        int unexpectedCheckedModulePathCount = -1)
+        SemanticIncrementalFailureDetail? fallbackCause = null)
     {
         Decision = decision;
         FromGeneration = fromGeneration;
@@ -189,8 +173,6 @@ internal sealed class SemanticIncrementalStats
         FallbackReasons = Array.AsReadOnly(fallbackReasons.ToArray());
         FallbackDetail = fallbackDetail;
         FallbackCause = fallbackCause;
-        CheckedModulePathCount = checkedModulePathCount;
-        UnexpectedCheckedModulePathCount = unexpectedCheckedModulePathCount;
     }
 
     internal SemanticIncrementalDecision Decision { get; }
@@ -230,10 +212,6 @@ internal sealed class SemanticIncrementalStats
     internal string? FallbackDetail { get; }
 
     internal SemanticIncrementalFailureDetail? FallbackCause { get; }
-
-    internal int CheckedModulePathCount { get; }
-
-    internal int UnexpectedCheckedModulePathCount { get; }
 
     internal int GetFallbackCount(SemanticIncrementalFallbackReason reason)
     {
@@ -682,18 +660,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     refreshFromDisk: refreshFromDisk);
             }
 
-            var pinnedGlobalTypesNext = _allowPinnedGlobalTypes &&
-                IncrementalSemanticEligibility.IsPinnedGlobalTypesPolicyEligible(nextSnapshot.Project);
-            var admittedAmbientModuleSpecifiers = pinnedGlobalTypesNext
-                ? IncrementalPinnedGlobalClosure.CollectAmbientModuleSpecifiers(
-                    graphCapture.ParsedModules,
-                    PathComparer)
-                : null;
-            var plan = IncrementalReusePlanner.Plan(
-                previous.Snapshot,
-                nextSnapshot,
-                cancellationToken,
-                admittedAmbientModuleSpecifiers);
+            var plan = IncrementalReusePlanner.Plan(previous.Snapshot, nextSnapshot, cancellationToken);
             var planFallbackReasons = plan.Diagnostics.FallbackReasons.ToArray();
             var cycleOnlyFallback = plan.Decision == IncrementalReuseDecision.FullRebuild &&
                 planFallbackReasons.Length != 0 &&
@@ -830,7 +797,6 @@ internal sealed class SemanticIncrementalSession : IDisposable
             LoadedLibraryAttribution? loadedLibraryAttribution = previous.LoadedLibraryAttribution;
             var checkEntries = new SemanticCheckEntryCounter();
             CompilationResult? activeCompilation = null;
-            IReadOnlySet<string>? checkedModulePaths = null;
             if (activePaths.Count != 0)
             {
                 var activeProject = SnapshotProjectCloner.CloneSubset(
@@ -989,15 +955,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     loadedLibraryAttribution = updatedAttribution;
                 }
 
-                checkedModulePaths = activeCompilation.CheckedModulePaths;
-                var allowedCheckedPaths = checkedModulePaths is not null &&
-                    activePaths.All(checkedModulePaths.Contains) &&
-                    checkedModulePaths.All(path =>
-                        activePaths.Contains(path) ||
-                        (pinnedClosureMode && pinnedDeclarationPaths.Contains(path)));
-
                 var selectiveShapeMismatch = localReuse is not null &&
-                    (activeCompilation.UnselectedModuleDiagnosticsChanged || !allowedCheckedPaths);
+                    (activeCompilation.UnselectedModuleDiagnosticsChanged ||
+                     !SetEquals(activeCompilation.CheckedModulePaths, activePaths));
                 if (selectiveShapeMismatch)
                 {
                     nextSnapshot.Dispose();
@@ -1016,9 +976,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
 
                 var expectedCompilationFiles = localReuse is null ? compilationPaths : activePaths;
                 var exactActiveFileSet = HasExactFileSet(activeCompilation.Files, expectedCompilationFiles);
-                if (!SemanticIncrementalCheckpointGuard.IsAccountedShape(
+                if (!SemanticIncrementalCheckpointGuard.IsExactShape(
                         exactActiveFileSet,
-                        allowedCheckedPaths ? checkedModulePaths!.Count : -1,
                         activePaths.Count,
                         checkEntries.Project,
                         checkEntries.BundledLibrary,
@@ -1032,7 +991,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: $"active compilation file/checkpoint shape differed: files={activeCompilation.Files.Count}/{expectedCompilationFiles.Count}, checkedFiles={activePaths.Count}, observedCheckedPaths={checkedModulePaths?.Count ?? -1}, projectCheckpoints={checkEntries.Project}/{checkedModulePaths?.Count ?? -1}, bundledLibraryCheckpoints={checkEntries.BundledLibrary}, totalCheckpoints={checkEntries.Total}, loadedLibraries={activeCompilation.LoadedLibraryFiles.Count}",
+                        detail: $"active compilation file/checkpoint shape differed: files={activeCompilation.Files.Count}/{expectedCompilationFiles.Count}, checkedFiles={activePaths.Count}, projectCheckpoints={checkEntries.Project}/{activePaths.Count}, bundledLibraryCheckpoints={checkEntries.BundledLibrary}, totalCheckpoints={checkEntries.Total}, loadedLibraries={activeCompilation.LoadedLibraryFiles.Count}",
                         refreshFromDisk: refreshFromDisk);
                 }
             }
@@ -1204,13 +1163,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 localReuseApplied: localReuse is not null,
                 planFallbackReasons,
                 fallbackReasons: [],
-                fallbackDetail: null,
-                checkedModulePathCount: checkedModulePaths?.Count ?? (activePaths.Count == 0 ? 0 : -1),
-                unexpectedCheckedModulePathCount: checkedModulePaths is null
-                    ? (activePaths.Count == 0 ? 0 : -1)
-                    : checkedModulePaths.Count(path =>
-                        !activePaths.Contains(path) &&
-                        !(pinnedClosureMode && pinnedDeclarationPaths.Contains(path))));
+                fallbackDetail: null);
             var projectDiagnostics = activeCompilation?.ProjectDiagnostics ?? previous.Result.ProjectDiagnostics;
             var loadedLibraries = loadedLibrariesOverride ??
                 activeCompilation?.LoadedLibraryFiles ??
@@ -1893,9 +1846,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
 
 /// <summary>
 /// Narrow eligibility contract for the explicit semantic incremental session. It intentionally
-/// rejects non-stationary global surfaces, reference directives, unresolvable edges not covered
-/// by stationary pinned ambient declarations, dynamic imports, JSON, JS/JSX, automatic type
-/// directives, emit-coupled options, and parse errors.
+/// rejects global surfaces, declarations, reference directives, unresolved/dynamic edges, JSON,
+/// JS/JSX, automatic type directives, emit-coupled options, and parse errors.
 /// </summary>
 internal static class IncrementalSemanticEligibility
 {
@@ -1996,9 +1948,6 @@ internal static class IncrementalSemanticEligibility
 
         var pinnedGlobalTypes = allowPinnedGlobalTypes &&
             IsPinnedGlobalTypesPolicyEligible(snapshot.Project);
-        var admittedAmbientModuleSpecifiers = pinnedGlobalTypes
-            ? IncrementalPinnedGlobalClosure.CollectAmbientModuleSpecifiers(parsedModules, PathComparer)
-            : null;
         if (snapshot.Observation.Config.ConfigDiagnostics.Count != 0)
         {
             reason = "config-diagnostics";
@@ -2164,15 +2113,11 @@ internal static class IncrementalSemanticEligibility
                     !string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) &&
                     string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
                     ((!module.IsDeclarationFile &&
-                      (IsPinnedNodeAmbientImport(edge.Specifier, snapshot.Project.Options) ||
-                       (admittedAmbientModuleSpecifiers?.Contains(edge.Specifier) ?? false))) ||
+                      IsPinnedNodeAmbientImport(edge.Specifier, snapshot.Project.Options)) ||
                      (module.IsDeclarationFile && IsBareStaticAmbientSpecifier(edge.Specifier, edge.Kind)));
                 if (unresolvedOrDynamic && !pinnedAmbientImport)
                 {
-                    reason = "unresolved-or-dynamic-edge:" + module.Path +
-                        ":" + edge.Kind +
-                        ":" + edge.Specifier +
-                        "->" + (string.IsNullOrWhiteSpace(edge.ResolvedPath) ? "<unresolved>" : edge.ResolvedPath);
+                    reason = "unresolved-or-dynamic-edge:" + module.Path;
                     return false;
                 }
 
@@ -2186,15 +2131,12 @@ internal static class IncrementalSemanticEligibility
                 var pinnedAmbientImportType = pinnedGlobalTypes &&
                     string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
                     ((!module.IsDeclarationFile &&
-                      (IsPinnedNodeAmbientImport(reference.Specifier, snapshot.Project.Options) ||
-                       (admittedAmbientModuleSpecifiers?.Contains(reference.Specifier) ?? false))) ||
+                      IsPinnedNodeAmbientImport(reference.Specifier, snapshot.Project.Options)) ||
                      (module.IsDeclarationFile &&
                       IsBareStaticAmbientSpecifier(reference.Specifier, "import-type")));
                 if (unresolvedImportType && !pinnedAmbientImportType)
                 {
-                    reason = "unresolved-import-type:" + module.Path +
-                        ":" + reference.Specifier +
-                        "->" + (string.IsNullOrWhiteSpace(reference.ResolvedPath) ? "<unresolved>" : reference.ResolvedPath);
+                    reason = "unresolved-import-type:" + module.Path;
                     return false;
                 }
 

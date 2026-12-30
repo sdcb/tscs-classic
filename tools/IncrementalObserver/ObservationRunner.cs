@@ -842,39 +842,10 @@ internal static class ObservationRunner
             violations.Add("checker-entry-count-not-observed-from-checkpoint");
         }
 
-        var pathAccountingCheckedModulePaths = ParseOptionalInt(
-            semantic.Details,
-            "checkedModulePaths");
-        var pathAccountingUnexpected = ParseOptionalInt(
-            semantic.Details,
-            "unexpectedCheckedModulePaths");
-
         if (fallbackCount == 0 &&
             !string.Equals(decision, "Baseline", StringComparison.Ordinal))
         {
-            var projectEntries = semantic.ProjectSemanticCheckEntryCount;
-            if (projectEntries is null || projectEntries.Value < checkedFlags)
-            {
-                violations.Add(
-                    $"candidateProjectCheckerEntries={projectEntries?.ToString(CultureInfo.InvariantCulture) ?? "missing"} expected>={checkedFlags}");
-            }
-
-            if (pathAccountingCheckedModulePaths is null || pathAccountingCheckedModulePaths.Value < checkedFlags)
-            {
-                violations.Add(
-                    $"checkedModulePaths={pathAccountingCheckedModulePaths?.ToString(CultureInfo.InvariantCulture) ?? "missing"} expected>={checkedFlags}");
-            }
-            else if (projectEntries is { } entries && entries < pathAccountingCheckedModulePaths.Value)
-            {
-                violations.Add(
-                    $"candidateProjectCheckerEntries={entries} expected>={pathAccountingCheckedModulePaths.Value}");
-            }
-
-            if (pathAccountingUnexpected is null || pathAccountingUnexpected.Value != 0)
-            {
-                violations.Add(
-                    $"unexpectedCheckedModulePaths={pathAccountingUnexpected?.ToString(CultureInfo.InvariantCulture) ?? "missing"} expected=0");
-            }
+            CompareInt("candidateProjectCheckerEntries", semantic.ProjectSemanticCheckEntryCount, checkedFlags);
         }
 
         if ((string.Equals(decision, "Baseline", StringComparison.Ordinal) || fallbackCount > 0) &&
@@ -910,8 +881,6 @@ internal static class ObservationRunner
             "decision",
             "parsedFiles",
             "checkedFiles",
-            "checkedModulePaths",
-            "unexpectedCheckedModulePaths",
             "skippedFiles",
             "semanticCheckEntries",
             "projectSemanticCheckEntries",
@@ -944,18 +913,12 @@ internal static class ObservationRunner
             else if (localReuseApplied == "true" &&
                      (semantic.SemanticCheckEntriesObserved != true ||
                       semantic.FallbackCount != 0 ||
-                      semantic.CheckedFileCount is not int localCheckedFiles ||
-                      localCheckedFiles < 0 ||
-                      semantic.ProjectSemanticCheckEntryCount is not int localProjectEntries ||
-                      semantic.BundledLibrarySemanticCheckEntryCount is not int localBundledEntries ||
-                      semantic.SemanticCheckEntryCount != localProjectEntries + localBundledEntries ||
-                      pathAccountingCheckedModulePaths is not int localCheckedModulePaths ||
-                      localCheckedModulePaths < localCheckedFiles ||
-                      localProjectEntries < localCheckedModulePaths ||
-                      pathAccountingUnexpected != 0))
+                      semantic.ProjectSemanticCheckEntryCount != semantic.CheckedFileCount ||
+                      semantic.SemanticCheckEntryCount !=
+                          semantic.ProjectSemanticCheckEntryCount + semantic.BundledLibrarySemanticCheckEntryCount))
             {
                 violations.Add(
-                    $"local-reuse-applied-stats-mismatch entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} checked={semantic.CheckedFileCount} checkedModulePaths={pathAccountingCheckedModulePaths?.ToString(CultureInfo.InvariantCulture) ?? "missing"} unexpectedCheckedModulePaths={pathAccountingUnexpected?.ToString(CultureInfo.InvariantCulture) ?? "missing"} observed={semantic.SemanticCheckEntriesObserved} fallbacks={semantic.FallbackCount}");
+                    $"local-reuse-applied-stats-mismatch entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} checked={semantic.CheckedFileCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={semantic.FallbackCount}");
             }
         }
 
@@ -993,13 +956,6 @@ internal static class ObservationRunner
                 violations.Add($"{name}={actual.Value} expected={expected}");
             }
         }
-
-        static int? ParseOptionalInt(IReadOnlyDictionary<string, string>? details, string key) =>
-            details is not null &&
-            details.TryGetValue(key, out var text) &&
-            int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
-                ? value
-                : null;
     }
 
     private static string FormatReasons(IReadOnlyList<ReasonCountObservation>? reasons) =>

@@ -253,8 +253,6 @@ internal sealed class SemanticIncrementalWarmDriver : IIncrementalWarmDriver
             ["eligibilityDetail"] = generation.EligibilityDetail,
             ["parsedFiles"] = stats.ParsedFileCount.ToString(CultureInfo.InvariantCulture),
             ["checkedFiles"] = stats.CheckedFileCount.ToString(CultureInfo.InvariantCulture),
-            ["checkedModulePaths"] = stats.CheckedModulePathCount.ToString(CultureInfo.InvariantCulture),
-            ["unexpectedCheckedModulePaths"] = stats.UnexpectedCheckedModulePathCount.ToString(CultureInfo.InvariantCulture),
             ["skippedFiles"] = stats.SkippedFileCount.ToString(CultureInfo.InvariantCulture),
             ["semanticCheckEntries"] = stats.SemanticCheckEntryCount.ToString(CultureInfo.InvariantCulture),
             ["projectSemanticCheckEntries"] = stats.ProjectSemanticCheckEntryCount.ToString(CultureInfo.InvariantCulture),
