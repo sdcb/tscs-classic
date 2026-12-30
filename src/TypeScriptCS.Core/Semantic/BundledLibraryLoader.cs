@@ -17,10 +17,12 @@ namespace TypeScriptCS.Semantic;
 internal sealed class BundledLibraryLoader(
     CompilerOptions options,
     IReadOnlyList<string>? additionalLibs = null,
-    SemanticProgramContext? programContext = null)
+    SemanticProgramContext? programContext = null,
+    BundledLibraryCatalog? catalog = null)
 {
     private readonly IReadOnlyList<string> _additionalLibs = additionalLibs ?? [];
     private SemanticProgramContext _programContext = programContext ?? new SemanticProgramContext();
+    private readonly BundledLibraryCatalog _catalog = catalog ?? BundledLibraryCatalog.Shared;
 
     internal SemanticProgramContext ProgramContext => _programContext;
 
@@ -67,16 +69,15 @@ internal sealed class BundledLibraryLoader(
         }
     }
 
-    private static readonly Regex ReferenceLibPattern = new(
+    internal static readonly Regex ReferenceLibPattern = new(
         "///\\s*<reference\\s+lib\\s*=\\s*\"(?<name>[^\"]+)\"\\s*/>",
         RegexOptions.CultureInvariant);
 
-    private static readonly Regex DeclarationPattern = new(
+    internal static readonly Regex DeclarationPattern = new(
         "(?m)^\\s*(?:declare\\s+)?(?:interface|type|function|var|let|const|class|enum|namespace|module)\\s+(?<name>[A-Za-z_$][A-Za-z0-9_$]*)\\b",
         RegexOptions.CultureInvariant);
 
     private readonly Dictionary<string, ParsedLibrary> _loaded = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _texts = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _searchedNames = new(StringComparer.Ordinal);
     private readonly List<string> _loadedFileNames = [];
     private readonly Dictionary<string, TypeSymbol> _mergedTypes = new(StringComparer.Ordinal);
@@ -90,7 +91,7 @@ internal sealed class BundledLibraryLoader(
     private readonly Dictionary<string, ProgramNamespaceValueGroup> _programNamespaceValueGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<ValueSymbol, ModuleBinder> _programNamespaceValueOwners =
         new(ReferenceEqualityComparer.Instance);
-    private Dictionary<string, List<string>>? _declarationIndex;
+    private BundledLibraryCatalog.LibraryPlan? _plan;
 
     internal sealed class ProgramNamespaceMergeState
     {
@@ -156,8 +157,8 @@ internal sealed class BundledLibraryLoader(
     internal IReadOnlyCollection<string> EnumerateGlobalExportNames()
     {
         ThrowIfInParallelReadOnlyCheck();
-        _declarationIndex ??= BuildDeclarationIndex();
-        var names = new HashSet<string>(_declarationIndex.Keys, StringComparer.Ordinal);
+        var plan = GetPlan();
+        var names = new HashSet<string>(plan.DeclarationIndex.Keys, StringComparer.Ordinal);
         names.UnionWith(_programTypes.Keys);
         names.UnionWith(_programValues.Keys);
         names.UnionWith(_mergedNamespaceValues.Keys);
@@ -1405,8 +1406,8 @@ internal sealed class BundledLibraryLoader(
             return;
         }
 
-        _declarationIndex ??= BuildDeclarationIndex();
-        if (!_declarationIndex.TryGetValue(name, out var candidates))
+        var plan = GetPlan();
+        if (!plan.DeclarationIndex.TryGetValue(name, out var candidates))
         {
             _searchedNames.Add(name);
             return;
@@ -1470,36 +1471,20 @@ internal sealed class BundledLibraryLoader(
         }
     }
 
-    private Dictionary<string, List<string>> BuildDeclarationIndex()
+    private BundledLibraryCatalog.LibraryPlan GetPlan()
     {
-        var index = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var fileName in GetEnabledLibraryFiles())
+        if (_plan is not null)
         {
-            var text = GetText(fileName);
-            foreach (Match match in DeclarationPattern.Matches(text))
-            {
-                var name = match.Groups["name"].Value;
-                if (!index.TryGetValue(name, out var files))
-                {
-                    files = [];
-                    index[name] = files;
-                }
-
-                if (!files.Contains(fileName, StringComparer.OrdinalIgnoreCase))
-                {
-                    files.Add(fileName);
-                }
-            }
+            return _plan;
         }
 
-        return index;
-    }
-
-    private List<string> GetEnabledLibraryFiles()
-    {
         if (options.NoLib)
         {
-            return [];
+            var empty = Interlocked.CompareExchange(
+                ref _plan,
+                BundledLibraryCatalog.LibraryPlan.Empty,
+                comparand: null);
+            return empty ?? BundledLibraryCatalog.LibraryPlan.Empty;
         }
 
         var directiveRoots = _additionalLibs
@@ -1508,41 +1493,20 @@ internal sealed class BundledLibraryLoader(
         var roots = options.HasExplicitLib
             ? options.Lib.Select(NormalizeLibraryName).Concat(directiveRoots).ToArray()
             : new[] { GetDefaultLibraryName(options.Target) }.Concat(directiveRoots).ToArray();
-
-        var files = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var queue = new Queue<string>(roots);
-        while (queue.Count > 0)
-        {
-            var fileName = queue.Dequeue();
-            if (!BundledLibs.Contains(fileName) || !seen.Add(fileName))
-            {
-                continue;
-            }
-
-            files.Add(fileName);
-            var text = GetText(fileName);
-            foreach (Match match in ReferenceLibPattern.Matches(text))
-            {
-                if (TryResolveReferenceLibrary(match.Groups["name"].Value, out var referencedLibrary))
-                {
-                    queue.Enqueue(referencedLibrary);
-                }
-            }
-        }
-
-        return files;
+        var plan = _catalog.GetPlan(roots);
+        var existing = Interlocked.CompareExchange(ref _plan, plan, comparand: null);
+        return existing ?? plan;
     }
 
     private string GetText(string fileName)
     {
-        if (!_texts.TryGetValue(fileName, out var text))
+        var plan = GetPlan();
+        if (plan.Texts.TryGetValue(fileName, out var text))
         {
-            text = Encoding.UTF8.GetString(BundledLibs.GetBytes(fileName));
-            _texts[fileName] = text;
+            return text;
         }
 
-        return text;
+        return _catalog.GetFile(fileName).Text;
     }
 
     private static string NormalizeLibraryName(string name)
