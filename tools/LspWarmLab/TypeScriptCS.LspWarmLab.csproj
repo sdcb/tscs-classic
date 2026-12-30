@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>tscs-lsp-warmlab</AssemblyName>
+    <RootNamespace>TypeScriptCS.LspWarmLab</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\LspScenarios\Models.cs" Link="Shared\Models.cs" />
+    <Compile Include="..\LspScenarios\PathTools.cs" Link="Shared\PathTools.cs" />
+    <Compile Include="..\LspScenarios\ProcessResources.cs" Link="Shared\ProcessResources.cs" />
+    <Compile Include="..\LspScenarios\JsonRpcClient.cs" Link="Shared\JsonRpcClient.cs" />
+  </ItemGroup>
+</Project>
