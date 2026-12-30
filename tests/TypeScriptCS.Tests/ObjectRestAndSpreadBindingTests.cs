@@ -124,6 +124,43 @@ public sealed class ObjectRestAndSpreadBindingTests
         Assert.Empty(CompileCheck(source, target: "es2022", strict: true));
     }
 
+    [Fact]
+    public void UnannotatedObjectRestParametersRetainTheImpliedStringIndexSignature()
+    {
+        const string source = """
+            var arrow = ({ aNumber = 12, ...rest }) => aNumber + rest.anythingGoes;
+            function read({ a = 1, ...tail }) { return tail.anythingGoes; }
+            var nested = ({ outer: { inner = 1, ...innerRest } }) => innerRest.anythingGoes;
+            void arrow;
+            void read;
+            void nested;
+            """;
+
+        Assert.Empty(CompileCheck(source, target: "es2015", strict: false));
+    }
+
+    [Fact]
+    public void AnnotatedRestAndPatternsWithoutRestKeepExplicitPropertyDiagnostics()
+    {
+        const string source = """
+            var annotated = ({ a = 1, ...rest }: { a?: number; b: string }) => rest.missing;
+            var noRest = ({ a = 1 }) => {
+                const text: string = a;
+                return text;
+            };
+            void annotated;
+            void noRest;
+            """;
+
+        Assert.Equal(
+            new[]
+            {
+                (1, 73, 2339, "Property 'missing' does not exist on type '{ b: string; }'."),
+                (3, 11, 2322, "Type 'number' is not assignable to type 'string'."),
+            },
+            CompileCheck(source, target: "es2015", strict: false));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         string target,

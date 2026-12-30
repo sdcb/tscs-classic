@@ -4399,10 +4399,15 @@ public sealed class TypeResolver
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
             var properties = new List<TsProperty>();
+            var hasStringIndex = false;
             foreach (var element in objectPattern.Elements)
             {
                 if (element.IsRest)
                 {
+                    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+                    // getTypeFromObjectBindingPattern adds a non-readonly string index info
+                    // with any value type for each rest element in the implied pattern type.
+                    hasStringIndex = true;
                     continue;
                 }
 
@@ -4476,7 +4481,12 @@ public sealed class TypeResolver
                 }
             }
 
-            return new ObjectType(null, () => properties);
+            return new ObjectType(
+                null,
+                () => properties,
+                indexSignatures: hasStringIndex
+                    ? [new IndexSignatureType(PrimitiveType.String, PrimitiveType.Any, false)]
+                    : null);
         }
 
         if (name is ArrayBindingPatternSyntax arrayPattern)
