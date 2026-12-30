@@ -79,6 +79,7 @@ internal sealed class ProjectSession
     private readonly Action<ProjectSession, CompileRequest, Exception> _onFailed;
     private readonly Action<string> _log;
     private readonly Action<CompilationCheckpoint>? _incrementalCheckpointObserver;
+    private readonly bool _enableExperimentalLocalReuse;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
@@ -131,7 +132,8 @@ internal sealed class ProjectSession
         Action<ProjectSession, CompileRequest, Exception> onFailed,
         Action<string> log,
         bool incrementalDiagnostics,
-        Action<CompilationCheckpoint>? incrementalCheckpointObserver = null)
+        Action<CompilationCheckpoint>? incrementalCheckpointObserver = null,
+        bool enableExperimentalLocalReuse = false)
     {
         ProjectPath = Path.GetFullPath(projectPath);
         _compileGate = compileGate ?? throw new ArgumentNullException(nameof(compileGate));
@@ -139,8 +141,12 @@ internal sealed class ProjectSession
         _onFailed = onFailed ?? throw new ArgumentNullException(nameof(onFailed));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _incrementalCheckpointObserver = incrementalCheckpointObserver;
-        _syntaxReuse = incrementalDiagnostics ? null : new SyntaxReuseSession();
-        _incrementalSession = incrementalDiagnostics ? new SemanticIncrementalSession() : null;
+        _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
+        var useSemanticIncremental = incrementalDiagnostics || enableExperimentalLocalReuse;
+        _syntaxReuse = useSemanticIncremental ? null : new SyntaxReuseSession();
+        _incrementalSession = useSemanticIncremental
+            ? new SemanticIncrementalSession(enableExperimentalLocalReuse: enableExperimentalLocalReuse)
+            : null;
         try
         {
             _worker = Task.Run(ProcessLoopAsync);
@@ -589,7 +595,8 @@ internal sealed class ProjectSession
                     {
                         _log(IncrementalDiagnosticsTelemetry.Format(
                             incrementalGeneration,
-                            outcome.RecoveredFromIncrementalFailure));
+                            outcome.RecoveredFromIncrementalFailure,
+                            _enableExperimentalLocalReuse));
                     }
 
                     var retainedSnapshot = outcome.RetainedSnapshot;

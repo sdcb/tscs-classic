@@ -24,6 +24,7 @@ internal static class Program
         var idleExitMs = 0;
         var emitEnabled = false;
         var incrementalEnabled = false;
+        var incrementalLocalEnabled = false;
         for (var i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -33,6 +34,9 @@ internal static class Program
                     break;
                 case "--incremental":
                     incrementalEnabled = true;
+                    break;
+                case "--incremental-local":
+                    incrementalLocalEnabled = true;
                     break;
                 case "--events" when i + 1 < args.Length && int.TryParse(args[++i], out var eventCount) && eventCount >= 0:
                     maxEvents = eventCount;
@@ -69,11 +73,20 @@ internal static class Program
             }
         }
 
-        if (emitEnabled && incrementalEnabled)
+        if (incrementalEnabled && incrementalLocalEnabled)
         {
-            TryWriteStderr("tscs-watch: --incremental is diagnostics-only and cannot be combined with --emit.");
+            TryWriteStderr("tscs-watch: --incremental and --incremental-local are mutually exclusive.");
             return 2;
         }
+
+        if (emitEnabled && (incrementalEnabled || incrementalLocalEnabled))
+        {
+            var flag = incrementalLocalEnabled ? "--incremental-local" : "--incremental";
+            TryWriteStderr($"tscs-watch: {flag} is diagnostics-only and cannot be combined with --emit.");
+            return 2;
+        }
+
+        incrementalEnabled |= incrementalLocalEnabled;
 
         projectArgument ??= ".";
         using var cancellation = new CancellationTokenSource();
@@ -134,7 +147,8 @@ internal static class Program
             }
             else if (incrementalEnabled)
             {
-                incrementalSession = new SemanticIncrementalSession();
+                incrementalSession = new SemanticIncrementalSession(
+                    enableExperimentalLocalReuse: incrementalLocalEnabled);
                 var initialUpdate = await WatchIncrementalRunner.CreateAsync(
                     incrementalSession,
                     projectArgument,
@@ -150,7 +164,8 @@ internal static class Program
                         initialUpdate.Generation.Result,
                         generation: 1,
                         reason: "initial",
-                        initialUpdate.Generation.Eligible);
+                        initialUpdate.Generation.Eligible,
+                        incrementalLocalEnabled);
                 }
                 else
                 {
@@ -161,7 +176,8 @@ internal static class Program
                         reason: "initial",
                         decision: initialUpdate.RecoveryReason + "Fallback",
                         fallbackReason: initialUpdate.RecoveryReason!,
-                        detail: initialUpdate.RecoveryDetail);
+                        detail: initialUpdate.RecoveryDetail,
+                        localReuseEnabled: incrementalLocalEnabled);
                     incrementalSession.Dispose();
                     incrementalSession = null;
                 }
@@ -254,7 +270,8 @@ internal static class Program
                             }
                             else if (incrementalSession is null || incrementalGeneration is null)
                             {
-                                incrementalSession = new SemanticIncrementalSession();
+                                incrementalSession = new SemanticIncrementalSession(
+                                    enableExperimentalLocalReuse: incrementalLocalEnabled);
                                 nextIncrementalUpdate = await WatchIncrementalRunner.CreateAsync(
                                     incrementalSession,
                                     projectArgument,
@@ -329,7 +346,8 @@ internal static class Program
                                     nextIncrementalGeneration.Result,
                                     publishedSnapshots + 1,
                                     "change",
-                                    nextIncrementalGeneration.Eligible);
+                                    nextIncrementalGeneration.Eligible,
+                                    incrementalLocalEnabled);
                             }
                             else if (nextIncrementalUpdate is not null)
                             {
@@ -340,7 +358,8 @@ internal static class Program
                                     "change",
                                     decision: nextIncrementalUpdate.RecoveryReason + "Fallback",
                                     fallbackReason: nextIncrementalUpdate.RecoveryReason!,
-                                    detail: nextIncrementalUpdate.RecoveryDetail);
+                                    detail: nextIncrementalUpdate.RecoveryDetail,
+                                    localReuseEnabled: incrementalLocalEnabled);
                                 resetIncrementalAfterCommit = true;
                             }
                             else
@@ -352,7 +371,8 @@ internal static class Program
                                     "change",
                                     decision: "FullRebuild",
                                     fallbackReason: "WatcherFullRebuild",
-                                    detail: "watcher overflow or error required a full rebuild");
+                                    detail: "watcher overflow or error required a full rebuild",
+                                    localReuseEnabled: incrementalLocalEnabled);
                                 resetIncrementalAfterCommit = true;
                             }
                         }
@@ -551,13 +571,14 @@ internal static class Program
         SemanticIncrementalCompilationResult result,
         long generation,
         string reason,
-        bool eligible)
+        bool eligible,
+        bool localReuseEnabled)
     {
         var sources = result.Files.ToDictionary(
             static file => file.FilePath,
             static file => file.Source,
             PathComparer);
-        var header = $"=== snapshot {generation} reason={reason} exit={result.ExitCode} diagnostics={result.FullDiagnostics.Count} {FormatIncrementalStats(result.Stats, eligible)} ===";
+        var header = $"=== snapshot {generation} reason={reason} exit={result.ExitCode} diagnostics={result.FullDiagnostics.Count} {FormatIncrementalStats(result.Stats, eligible, localReuseEnabled)} ===";
         return PrintDiagnosticBlock(
             snapshot,
             result.FullDiagnostics,
@@ -573,15 +594,19 @@ internal static class Program
         string reason,
         string decision,
         string fallbackReason,
-        string? detail)
+        string? detail,
+        bool localReuseEnabled = false)
     {
         var diagnostics = result.Diagnostics.ToArray();
         var exitCode = CompilerExitCodes.FromResult(result, snapshot.Project.Options, emitRequested: false);
         var sources = result.Files.ToDictionary(static file => file.Source.FilePath, static file => file.Source, PathComparer);
         var fileCount = result.Files.Count;
+        var localReuse = localReuseEnabled
+            ? ",localReuse=experimental-enabled,localReuseApplied=false"
+            : string.Empty;
         var telemetry =
             $"incremental:decision={decision},eligible=false,modules={fileCount},parsed={fileCount}," +
-            $"checked={fileCount},skipped=0,entries={fileCount},observed=false," +
+            $"checked={fileCount},skipped=0,entries={fileCount},observed=false{localReuse}," +
             $"activeComponents=0,skippedComponents=0,cyclic=0," +
             $"fallbacks={fallbackReason}:1,planFallbacks=none,detail={FormatIncrementalDetail(detail)}";
         var header = $"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnostics.Length} {telemetry} ===";
@@ -609,7 +634,10 @@ internal static class Program
         return exitCode;
     }
 
-    private static string FormatIncrementalStats(SemanticIncrementalStats stats, bool eligible)
+    private static string FormatIncrementalStats(
+        SemanticIncrementalStats stats,
+        bool eligible,
+        bool localReuseEnabled)
     {
         var fallbackReasons = stats.FallbackReasons.Count == 0
             ? "none"
@@ -617,11 +645,14 @@ internal static class Program
         var planFallbackReasons = stats.PlanFallbackReasons.Count == 0
             ? "none"
             : string.Join("+", stats.PlanFallbackReasons.Select(static item => $"{item.Reason}:{item.Count}"));
+        var localReuse = localReuseEnabled
+            ? $",localReuse=experimental-enabled,localReuseApplied={stats.LocalReuseApplied.ToString().ToLowerInvariant()}"
+            : string.Empty;
         return
             $"incremental:decision={stats.Decision},eligible={eligible.ToString().ToLowerInvariant()}," +
             $"modules={stats.ModuleCount},parsed={stats.ParsedFileCount},checked={stats.CheckedFileCount}," +
             $"skipped={stats.SkippedFileCount},entries={stats.SemanticCheckEntryCount}," +
-            $"observed={stats.SemanticCheckEntriesObserved.ToString().ToLowerInvariant()}," +
+            $"observed={stats.SemanticCheckEntriesObserved.ToString().ToLowerInvariant()}{localReuse}," +
             $"activeComponents={stats.ActiveComponentCount},skippedComponents={stats.SkippedComponentCount}," +
             $"cyclic={stats.CyclicActiveComponentCount},fallbacks={fallbackReasons}," +
             $"planFallbacks={planFallbackReasons},detail={FormatIncrementalDetail(stats.FallbackDetail)}";
@@ -756,11 +787,13 @@ internal static class Program
         WriteStdout(string.Join(Environment.NewLine,
         [
             "TypeScriptCS watch: full ProjectSnapshot diagnostics by default, with opt-in incremental diagnostics and emit.",
-            "Usage: tscs-watch <project-or-tsconfig> [--emit | --incremental] [--events N] [--debounce-ms N]",
+            "Usage: tscs-watch <project-or-tsconfig> [--emit | --incremental | --incremental-local] [--events N] [--debounce-ms N]",
             "  --emit         opt in to safe incremental emit (default is diagnostics-only)",
             "                 unchanged outputs are not rewritten; stale/removed outputs are retained",
             "  --incremental  opt in to SemanticIncrementalSession diagnostics; unchanged independent",
             "                 modules are skipped; cannot be combined with --emit (diagnostics-only)",
+            "  --incremental-local  opt in to experimental local semantic reuse; still checks",
+            "                 changed modules and stable exports; diagnostics-only",
             "  --events 0     compile once and exit",
             "  --events N     exit after N change-triggered rebuilds (default: run until Ctrl+C)",
             "  --idle-exit-ms N  exit after N ms without further file events (0 disables)",

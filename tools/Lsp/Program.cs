@@ -5,6 +5,7 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         var incrementalDiagnostics = false;
+        var incrementalLocalReuse = false;
         foreach (var argument in args)
         {
             if (string.Equals(argument, "--incremental", StringComparison.Ordinal))
@@ -13,13 +14,29 @@ internal static class Program
                 continue;
             }
 
+            if (string.Equals(argument, "--incremental-local", StringComparison.Ordinal))
+            {
+                incrementalLocalReuse = true;
+                continue;
+            }
+
             Console.Error.WriteLine($"[tscs-lsp] unknown argument: {argument}");
-            Console.Error.WriteLine("Usage: tscs-lsp [--incremental]");
+            Console.Error.WriteLine("Usage: tscs-lsp [--incremental | --incremental-local]");
+            return 2;
+        }
+
+        if (incrementalDiagnostics && incrementalLocalReuse)
+        {
+            Console.Error.WriteLine("[tscs-lsp] --incremental and --incremental-local are mutually exclusive.");
+            Console.Error.WriteLine("Usage: tscs-lsp [--incremental | --incremental-local]");
             return 2;
         }
 
         var transport = new JsonRpcTransport(Console.OpenStandardInput(), Console.OpenStandardOutput());
-        var server = new LspServer(transport, incrementalDiagnostics);
+        var server = new LspServer(
+            transport,
+            incrementalDiagnostics || incrementalLocalReuse,
+            enableExperimentalLocalReuse: incrementalLocalReuse);
         try
         {
             return await server.RunAsync().ConfigureAwait(false);

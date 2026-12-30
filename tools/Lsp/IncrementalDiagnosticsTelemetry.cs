@@ -6,9 +6,13 @@ internal static class IncrementalDiagnosticsTelemetry
 {
     internal static string Format(
         SemanticIncrementalGeneration generation,
-        bool recoveredFromIncrementalFailure)
+        bool recoveredFromIncrementalFailure,
+        bool localReuseEnabled = false)
     {
         var stats = generation.Result.Stats;
+        var localReuse = localReuseEnabled
+            ? $",localReuse=experimental-enabled,localReuseApplied={FormatFlag(stats.LocalReuseApplied)}"
+            : string.Empty;
         return
             $"incremental:decision={stats.Decision}," +
             $"eligible={FormatFlag(generation.Eligible)}," +
@@ -17,7 +21,7 @@ internal static class IncrementalDiagnosticsTelemetry
             $"checked={stats.CheckedFileCount}," +
             $"skipped={stats.SkippedFileCount}," +
             $"entries={stats.SemanticCheckEntryCount}," +
-            $"observed={FormatFlag(stats.SemanticCheckEntriesObserved)}," +
+            $"observed={FormatFlag(stats.SemanticCheckEntriesObserved)}{localReuse}," +
             $"activeComponents={stats.ActiveComponentCount}," +
             $"skippedComponents={stats.SkippedComponentCount}," +
             $"cyclic={stats.CyclicActiveComponentCount}," +

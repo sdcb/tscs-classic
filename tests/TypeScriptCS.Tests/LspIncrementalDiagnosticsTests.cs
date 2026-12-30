@@ -239,6 +239,256 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         Assert.DoesNotContain(server.StderrLines, static line => line.Contains("incremental:", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalLocalModeSkipsConnectedDependentsPreservesQueriesAndColdDiagnostics()
+    {
+        const string modelV1 = """
+            export const value: number = 1;
+            export function format(input: number): number { return input + 1; }
+            """;
+        const string modelV2 = """
+            export const value: number = 2;
+            export function format(input: number): number { return input + 2; }
+            """;
+        const string modelV3 = """
+            export const value: string = "bad";
+            export function format(input: number): number { return input + 2; }
+            """;
+        const string modelV4 = """
+            export const value: number = 3;
+            export function format(input: number): number { return input + 1; }
+            """;
+        const string consumerV1 = """
+            import { value, format } from "./value";
+            export const result: number = format(value);
+            export const currentTag: number = 7;
+            """;
+        const string consumerV2 = """
+            import { value } from "./value";
+            export const resultText: string = value;
+            export const currentTag: number = 8;
+            """;
+        const string consumerV3 = """
+            import { value, format } from "./value";
+            export const result: number = format(value);
+            export const currentTag: number = 9;
+            """;
+
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-local");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/feature/value.ts", modelV1);
+        workspace.Write("src/feature/consumer.ts", consumerV1);
+        workspace.Write("src/standalone/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/standalone/b.ts", "export const b: number = 2;\n");
+        workspace.Write("src/standalone/c.ts", "export const c: number = 3;\n");
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental-local");
+        var valuePath = workspace.PathOf("src/feature/value.ts");
+        var consumerPath = workspace.PathOf("src/feature/consumer.ts");
+        var valueUri = ToFileUri(valuePath);
+        var consumerUri = ToFileUri(consumerPath);
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(valueUri, 1, modelV1));
+        server.Notify("textDocument/didOpen", OpenParameters(consumerUri, 1, consumerV1));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 1, expectedCodes: []);
+        var baselineLine = await server.WaitForTelemetryAsync(
+            0,
+            "decision=Baseline",
+            "checked=5",
+            "skipped=0",
+            "observed=false",
+            "localReuse=experimental-enabled",
+            "localReuseApplied=false");
+        Assert.Equal("false", TelemetryField(baselineLine, "localReuseApplied"));
+        output.WriteLine(baselineLine);
+
+        async Task AssertHoverAsync(int id, string uri, string source, string token, string expected)
+        {
+            var position = FindTokenPosition(source, token);
+            var response = await server.RequestAsync(
+                id,
+                "textDocument/hover",
+                PositionParameters(uri, position.Line, position.Character + 1));
+            Assert.Equal(expected, response["result"]?["contents"]?["value"]?.GetValue<string>());
+        }
+
+        var localEditStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(valueUri, 2, modelV2));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 2, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 1, expectedCodes: []);
+        var localEditLine = await server.WaitForTelemetryAsync(
+            localEditStart,
+            "decision=Incremental",
+            "checked=1",
+            "skipped=4",
+            "entries=1",
+            "observed=true",
+            "localReuseApplied=true");
+        Assert.Equal("true", TelemetryField(localEditLine, "localReuseApplied"));
+        output.WriteLine(localEditLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/value.ts"] = modelV2,
+                ["src/feature/consumer.ts"] = consumerV1,
+            },
+            ("src/feature/value.ts", 2),
+            ("src/feature/consumer.ts", 1));
+        await AssertHoverAsync(10, valueUri, modelV2, "value", "value: number");
+        await AssertHoverAsync(11, consumerUri, consumerV1, "currentTag", "currentTag: number");
+
+        var exportChangeStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(valueUri, 3, modelV3));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 3, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 1, expectedCodes: [2345]);
+        var exportChangeLine = await server.WaitForTelemetryAsync(
+            exportChangeStart,
+            "decision=Incremental",
+            "checked=2",
+            "skipped=3",
+            "entries=2",
+            "observed=true",
+            "localReuseApplied=false");
+        output.WriteLine(exportChangeLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/value.ts"] = modelV3,
+                ["src/feature/consumer.ts"] = consumerV1,
+            },
+            ("src/feature/value.ts", 3),
+            ("src/feature/consumer.ts", 1));
+        await AssertHoverAsync(12, valueUri, modelV3, "value", "value: string");
+
+        var consumerEditStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(consumerUri, 2, consumerV2));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 3, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 2, expectedCodes: []);
+        var consumerEditLine = await server.WaitForTelemetryAsync(
+            consumerEditStart,
+            "decision=Incremental",
+            "checked=1",
+            "skipped=4",
+            "entries=1",
+            "observed=true",
+            "localReuseApplied=true");
+        Assert.Equal("true", TelemetryField(consumerEditLine, "localReuseApplied"));
+        output.WriteLine(consumerEditLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/value.ts"] = modelV3,
+                ["src/feature/consumer.ts"] = consumerV2,
+            },
+            ("src/feature/value.ts", 3),
+            ("src/feature/consumer.ts", 2));
+        await AssertHoverAsync(13, consumerUri, consumerV2, "resultText", "resultText: string");
+        await AssertHoverAsync(14, consumerUri, consumerV2, "currentTag", "currentTag: number");
+
+        var exportRevertStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(valueUri, 4, modelV4));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 4, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 2, expectedCodes: [2322]);
+        var exportRevertLine = await server.WaitForTelemetryAsync(
+            exportRevertStart,
+            "decision=Incremental",
+            "checked=2",
+            "skipped=3",
+            "entries=2",
+            "observed=true",
+            "localReuseApplied=false");
+        output.WriteLine(exportRevertLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/value.ts"] = modelV4,
+                ["src/feature/consumer.ts"] = consumerV2,
+            },
+            ("src/feature/value.ts", 4),
+            ("src/feature/consumer.ts", 2));
+        await AssertHoverAsync(15, valueUri, modelV4, "value", "value: number");
+
+        var recoveryStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(consumerUri, 3, consumerV3));
+        await server.WaitForDiagnosticsAsync(valueUri, expectedVersion: 4, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 3, expectedCodes: []);
+        var recoveryLine = await server.WaitForTelemetryAsync(
+            recoveryStart,
+            "decision=Incremental",
+            "checked=1",
+            "skipped=4",
+            "entries=1",
+            "observed=true",
+            "localReuseApplied=true");
+        Assert.Equal("true", TelemetryField(recoveryLine, "localReuseApplied"));
+        output.WriteLine(recoveryLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/value.ts"] = modelV4,
+                ["src/feature/consumer.ts"] = consumerV3,
+            },
+            ("src/feature/value.ts", 4),
+            ("src/feature/consumer.ts", 3));
+        await AssertHoverAsync(16, consumerUri, consumerV3, "result", "result: number");
+        var renamePosition = FindTokenPosition(consumerV3, "format(value)");
+        var rename = await server.RequestAsync(
+            17,
+            "textDocument/rename",
+            RenameParameters(consumerUri, renamePosition.Line, renamePosition.Character + 2, "formatNumber"));
+        var renameChanges = rename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(renameChanges);
+        Assert.True(renameChanges!.ContainsKey(valueUri));
+        Assert.True(renameChanges.ContainsKey(consumerUri));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalLocalArgumentConflictsWithIncremental()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-local-conflict");
+        await using var server = RealLspServer.Start(
+            FindLspDll(),
+            workspace.Root,
+            "--incremental",
+            "--incremental-local");
+        Assert.Equal(2, await server.WaitForExitAsync());
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline &&
+               !server.StderrLines.Any(static line => line.Contains("mutually exclusive", StringComparison.Ordinal)))
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Contains("--incremental and --incremental-local are mutually exclusive", string.Join("\n", server.StderrLines));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

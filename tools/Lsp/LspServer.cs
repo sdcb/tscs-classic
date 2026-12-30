@@ -19,6 +19,7 @@ internal sealed class LspServer
     private readonly TimeProvider? _cleanupTimeProvider;
     private readonly Action<Exception>? _taskFaultObserver;
     private readonly bool _incrementalDiagnostics;
+    private readonly bool _enableExperimentalLocalReuse;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
     private readonly object _queryGate = new();
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
@@ -30,10 +31,14 @@ internal sealed class LspServer
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
     private bool _closing;
 
-    public LspServer(JsonRpcTransport transport, bool incrementalDiagnostics = false)
+    public LspServer(
+        JsonRpcTransport transport,
+        bool incrementalDiagnostics = false,
+        bool enableExperimentalLocalReuse = false)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _incrementalDiagnostics = incrementalDiagnostics;
+        _incrementalDiagnostics = incrementalDiagnostics || enableExperimentalLocalReuse;
+        _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
     }
 
     internal LspServer(
@@ -45,6 +50,7 @@ internal sealed class LspServer
         _cleanupTimeProvider = cleanupTimeProvider;
         _taskFaultObserver = taskFaultObserver;
         _incrementalDiagnostics = false;
+        _enableExperimentalLocalReuse = false;
     }
 
     public async Task<int> RunAsync()
@@ -439,7 +445,8 @@ internal sealed class LspServer
                     OnIncrementalCompiled,
                     OnFailed,
                     Log,
-                    incrementalDiagnostics: true)
+                    incrementalDiagnostics: true,
+                    enableExperimentalLocalReuse: _enableExperimentalLocalReuse)
                 : new ProjectSession(
                     projectPath,
                     _compileGate,

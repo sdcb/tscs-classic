@@ -124,6 +124,91 @@ public sealed class WatchIncrementalModeTests
     }
 
     [Fact]
+    public async Task LocalReuseProcess_StableExportPartialCheckExportChangeErrorRecoveryAndColdParity()
+    {
+        using var workspace = TestWorkspace.Create("local-reuse");
+        workspace.Write("tsconfig.json", IncrementalConfig);
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 1;\n" +
+            "export function stableAdd(input: number): number { return input + 1; }\n");
+        workspace.Write(
+            "src/stable/consumer.ts",
+            "import { stableValue, stableAdd } from \"./value\";\n" +
+            "export const stableResult: number = stableAdd(stableValue);\n");
+        workspace.Write("src/standalone/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/standalone/b.ts", "export const b: number = 2;\n");
+        workspace.Write("src/standalone/c.ts", "export const c: number = 3;\n");
+
+        await using var watch = WatchProcess.Start(
+            workspace.Root,
+            "--incremental-local",
+            "--debounce-ms",
+            "70",
+            "--events",
+            "4");
+        await WaitForSnapshotAsync(watch, 1);
+        var baselineHeader = SnapshotHeader(watch.Stdout, 1);
+        Assert.Contains("exit=0 diagnostics=0", baselineHeader);
+        Assert.Contains("decision=Baseline", baselineHeader);
+        Assert.Contains("checked=5,skipped=0", baselineHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=false", baselineHeader);
+        await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 1);
+
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 2;\n" +
+            "export function stableAdd(input: number): number { return input + 2; }\n");
+        await WaitForSnapshotAsync(watch, 2);
+        var localHeader = SnapshotHeader(watch.Stdout, 2);
+        Assert.Contains("exit=0 diagnostics=0", localHeader);
+        Assert.Contains("decision=Incremental", localHeader);
+        Assert.Contains("checked=1,skipped=4,entries=1,observed=true", localHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=true", localHeader);
+        Assert.Contains("fallbacks=none,planFallbacks=none", localHeader);
+        await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 2);
+
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: string = \"bad\";\n" +
+            "export function stableAdd(input: number): number { return input + 2; }\n");
+        await WaitForSnapshotAsync(watch, 3);
+        var changedCleanSurfaceHeader = SnapshotHeader(watch.Stdout, 3);
+        Assert.Contains("exit=2 diagnostics=1", changedCleanSurfaceHeader);
+        Assert.Contains("decision=Incremental", changedCleanSurfaceHeader);
+        Assert.Contains("checked=2,skipped=3,entries=2,observed=true", changedCleanSurfaceHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=false", changedCleanSurfaceHeader);
+        Assert.Contains("TS2345", SnapshotBlock(watch.Stdout, 3));
+        await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 3);
+
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 3;\n" +
+            "export function stableAdd(input: number): number { return input + 1; }\n");
+        await WaitForSnapshotAsync(watch, 4);
+        var recoveryHeader = SnapshotHeader(watch.Stdout, 4);
+        Assert.Contains("exit=0 diagnostics=0", recoveryHeader);
+        Assert.Contains("checked=2,skipped=3,entries=2,observed=true", recoveryHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=false", recoveryHeader);
+        await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 4);
+
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 4;\n" +
+            "export function stableAdd(input: number): number { return input + 2; }\n");
+        await WaitForSnapshotAsync(watch, 5);
+        var stdout = await watch.WaitForExitAsync();
+        Assert.Equal(0, watch.ExitCode);
+        var resumedHeader = SnapshotHeader(stdout, 5);
+        Assert.Contains("exit=0 diagnostics=0", resumedHeader);
+        Assert.Contains("checked=1,skipped=4,entries=1,observed=true", resumedHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=true", resumedHeader);
+        Assert.Contains("=== watch stopped snapshots=5 ===", stdout);
+        await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 5);
+        Assert.Equal(string.Empty, watch.Stderr.Trim());
+    }
+
+    [Fact]
     public async Task IncrementalProcess_ReconcilesExternalWatcherAndReadsChangedDiskInputs()
     {
         using var workspace = TestWorkspace.Create("external-watch");
@@ -268,10 +353,40 @@ public sealed class WatchIncrementalModeTests
         Assert.Equal("// retained\n", File.ReadAllText(workspace.PathOf("out", "existing.js")));
         Assert.False(File.Exists(workspace.PathOf("out", "main.js")));
 
+        await using (var localEmit = WatchProcess.Start(
+            workspace.Root,
+            "--emit",
+            "--incremental-local",
+            "--events",
+            "0"))
+        {
+            var stdout = await localEmit.WaitForExitAsync();
+            Assert.Equal(2, localEmit.ExitCode);
+            Assert.Equal(string.Empty, stdout);
+            Assert.Contains("--incremental-local is diagnostics-only and cannot be combined with --emit", localEmit.Stderr);
+        }
+
+        await using (var conflicting = WatchProcess.Start(
+            workspace.Root,
+            "--incremental",
+            "--incremental-local",
+            "--events",
+            "0"))
+        {
+            var stdout = await conflicting.WaitForExitAsync();
+            Assert.Equal(2, conflicting.ExitCode);
+            Assert.Equal(string.Empty, stdout);
+            Assert.Contains("--incremental and --incremental-local are mutually exclusive", conflicting.Stderr);
+        }
+
+        Assert.Equal("// retained\n", File.ReadAllText(workspace.PathOf("out", "existing.js")));
+        Assert.False(File.Exists(workspace.PathOf("out", "main.js")));
+
         await using var help = WatchProcess.Start(workspace.Root, "--help");
         var helpText = await help.WaitForExitAsync();
         Assert.Equal(0, help.ExitCode);
         Assert.Contains("--incremental", helpText);
+        Assert.Contains("--incremental-local", helpText);
         Assert.Contains("--emit", helpText);
         Assert.Contains("cannot be combined with --emit", helpText);
     }
