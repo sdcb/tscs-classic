@@ -77,6 +77,7 @@ internal sealed class ProjectSession
     private readonly SemaphoreSlim _compileGate;
     private readonly Action<ProjectSession, CompileRequest, ProjectCompilationOutcome> _onCompiled;
     private readonly Action<ProjectSession, CompileRequest, Exception> _onFailed;
+    private readonly Action<ProjectSession> _onExited;
     private readonly Action<string> _log;
     private readonly Action<CompilationCheckpoint>? _incrementalCheckpointObserver;
     private readonly bool _enableExperimentalLocalReuse;
@@ -114,14 +115,16 @@ internal sealed class ProjectSession
         SemaphoreSlim compileGate,
         Action<ProjectSession, CompileRequest, CompilationResult, ProjectSnapshot> onCompiled,
         Action<ProjectSession, CompileRequest, Exception> onFailed,
-        Action<string> log)
+        Action<string> log,
+        Action<ProjectSession>? onExited = null)
         : this(
             projectPath,
             compileGate,
             WrapFullCallback(onCompiled),
             onFailed,
             log,
-            incrementalDiagnostics: false)
+            incrementalDiagnostics: false,
+            onExited: onExited)
     {
     }
 
@@ -133,12 +136,14 @@ internal sealed class ProjectSession
         Action<string> log,
         bool incrementalDiagnostics,
         Action<CompilationCheckpoint>? incrementalCheckpointObserver = null,
-        bool enableExperimentalLocalReuse = false)
+        bool enableExperimentalLocalReuse = false,
+        Action<ProjectSession>? onExited = null)
     {
         ProjectPath = Path.GetFullPath(projectPath);
         _compileGate = compileGate ?? throw new ArgumentNullException(nameof(compileGate));
         _onCompiled = onCompiled ?? throw new ArgumentNullException(nameof(onCompiled));
         _onFailed = onFailed ?? throw new ArgumentNullException(nameof(onFailed));
+        _onExited = onExited ?? IgnoreSessionExit;
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _incrementalCheckpointObserver = incrementalCheckpointObserver;
         _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
@@ -163,6 +168,9 @@ internal sealed class ProjectSession
 
     // Accessed only by the stdio message loop while the session is active.
     public HashSet<string> OpenPaths { get; } = new(PathComparer);
+
+    // Client URIs for paths opened in this session remain available while the session lives.
+    internal HashSet<string> KnownPaths { get; } = new(PathComparer);
 
     // Accessed only by this session's compilation worker.
     public HashSet<string> PublishedDiagnosticPaths { get; set; } = new(PathComparer);
@@ -194,7 +202,7 @@ internal sealed class ProjectSession
         }
     }
 
-    internal bool IsKnownInputPath(string filePath)
+    internal bool IsKnownInputPath(string filePath, bool allowBeforeFirstSnapshot = false)
     {
         var fullPath = Path.GetFullPath(filePath);
         lock (_gate)
@@ -202,7 +210,7 @@ internal sealed class ProjectSession
             var snapshot = _snapshot;
             if (snapshot is null)
             {
-                return false;
+                return allowBeforeFirstSnapshot;
             }
 
             if (PathComparer.Equals(snapshot.ProjectPath, fullPath) ||
@@ -230,6 +238,17 @@ internal sealed class ProjectSession
             lock (_gate)
             {
                 return _latestSequence;
+            }
+        }
+    }
+
+    public bool IsStopping
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopping;
             }
         }
     }
@@ -382,11 +401,33 @@ internal sealed class ProjectSession
         bool retireAfterCompile,
         bool refreshFromDisk = false)
     {
+        if (!TryRequestCompile(
+                overlay,
+                forceCreate,
+                openDocuments,
+                knownUris,
+                affectedPaths,
+                retireAfterCompile,
+                refreshFromDisk))
+        {
+            throw new InvalidOperationException($"Project session '{ProjectPath}' is stopping.");
+        }
+    }
+
+    internal bool TryRequestCompile(
+        FileOverlay overlay,
+        bool forceCreate,
+        IReadOnlyDictionary<string, OpenDocumentSnapshot> openDocuments,
+        IReadOnlyDictionary<string, string> knownUris,
+        IReadOnlyCollection<string> affectedPaths,
+        bool retireAfterCompile,
+        bool refreshFromDisk = false)
+    {
         lock (_gate)
         {
             if (_stopping)
             {
-                throw new InvalidOperationException($"Project session '{ProjectPath}' is stopping.");
+                return false;
             }
 
             var sequence = ++_latestSequence;
@@ -408,6 +449,7 @@ internal sealed class ProjectSession
                 refreshFromDisk);
             CancelCurrentNoThrow();
             _wake.Release();
+            return true;
         }
     }
 
@@ -498,31 +540,45 @@ internal sealed class ProjectSession
         }
         finally
         {
-            lock (_gate)
+            try
             {
-                var snapshot = _snapshot;
-                var querySnapshot = _querySnapshot;
-                var analysis = _analysis;
-                _snapshot = null;
-                _querySnapshot = null;
-                _incrementalGeneration = null;
-                _analysis = null;
-                _stopping = true;
-                _analysisSequence = -1;
-                SignalPublicationLocked();
-                try
+                lock (_gate)
                 {
-                    analysis?.Dispose();
-                    snapshot?.Dispose();
-                    if (querySnapshot is not null && !ReferenceEquals(querySnapshot, snapshot))
+                    var snapshot = _snapshot;
+                    var querySnapshot = _querySnapshot;
+                    var analysis = _analysis;
+                    _snapshot = null;
+                    _querySnapshot = null;
+                    _incrementalGeneration = null;
+                    _analysis = null;
+                    _stopping = true;
+                    _analysisSequence = -1;
+                    SignalPublicationLocked();
+                    try
                     {
-                        querySnapshot.Dispose();
+                        analysis?.Dispose();
+                        snapshot?.Dispose();
+                        if (querySnapshot is not null && !ReferenceEquals(querySnapshot, snapshot))
+                        {
+                            querySnapshot.Dispose();
+                        }
+                    }
+                    finally
+                    {
+                        _incrementalSession?.Dispose();
+                        _syntaxReuse?.Dispose();
                     }
                 }
-                finally
+            }
+            finally
+            {
+                try
                 {
-                    _incrementalSession?.Dispose();
-                    _syntaxReuse?.Dispose();
+                    _onExited(this);
+                }
+                catch (Exception exception)
+                {
+                    _log($"Session exit callback failed: {exception.Message}");
                 }
             }
         }
@@ -629,6 +685,11 @@ internal sealed class ProjectSession
                         _unpublishedAffectedPaths.Remove(affectedPath);
                     }
 
+                    if (request.RetireAfterCompile)
+                    {
+                        _stopping = true;
+                    }
+
                     SignalPublicationLocked();
                     retained = true;
                     previousAnalysis?.Dispose();
@@ -668,6 +729,11 @@ internal sealed class ProjectSession
                         }
 
                         _failedSequence = request.Sequence;
+                        if (request.RetireAfterCompile)
+                        {
+                            _stopping = true;
+                        }
+
                         SignalPublicationLocked();
                     }
                 }
@@ -834,4 +900,8 @@ internal sealed class ProjectSession
 
     private static TaskCompletionSource<bool> CreatePublicationSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static void IgnoreSessionExit(ProjectSession session)
+    {
+    }
 }

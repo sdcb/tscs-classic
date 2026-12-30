@@ -53,7 +53,9 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
                 ["rootUri"] = ToFileUri(workspace.Root),
                 ["capabilities"] = new JsonObject(),
             });
-        Assert.NotNull(initialize["result"]?["capabilities"]);
+        var capabilities = initialize["result"]?["capabilities"];
+        Assert.NotNull(capabilities);
+        Assert.Equal(2, capabilities?["textDocumentSync"]?.GetValue<int>() ?? 0);
         server.Notify("initialized", new JsonObject());
 
         server.Notify("textDocument/didOpen", OpenParameters(entryUri, 1, EntryV1));
@@ -220,7 +222,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
         var mainPath = workspace.PathOf("src/main.ts");
         var mainUri = ToFileUri(mainPath);
-        await server.RequestAsync(
+        var initialize = await server.RequestAsync(
             1,
             "initialize",
             new JsonObject
@@ -228,6 +230,9 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
                 ["rootUri"] = ToFileUri(workspace.Root),
                 ["capabilities"] = new JsonObject(),
             });
+        Assert.Equal(
+            1,
+            initialize["result"]?["capabilities"]?["textDocumentSync"]?.GetValue<int>() ?? 0);
         server.Notify("initialized", new JsonObject());
         server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, "export const value: number = 1;\n"));
         await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
@@ -838,8 +843,13 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         // A document change supersedes an in-flight rename and returns null; the following
         // generation must remain queryable and recover incrementally.
         var renameCancelTelemetryStart = server.TelemetryCount;
-        var mainSlowV6 = mainSlowV5 + "// stale rename generation\n";
-        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 6, mainSlowV6));
+        const string staleRenameSuffix = "// stale rename generation\n";
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                mainUri,
+                6,
+                Changes(Partial(RangeAt(mainSlowV5, mainSlowV5.Length, mainSlowV5.Length), staleRenameSuffix))));
         const int staleRenameId = 401;
         server.SendRequest(
             staleRenameId,
@@ -908,6 +918,275 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalRangeEditCancelsInFlightRename()
+    {
+        const string config = """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}
+            """;
+        const string model = """
+            export function combine(left: number, right: number): number {
+                return left + right;
+            }
+            """;
+        const string mainV1 = """
+            import { combine } from "./model";
+            export const basic = combine(1, 2);
+            """;
+
+        using var workspace = new ProtocolWorkspace("real-protocol-range-cancel-rename");
+        workspace.Write("tsconfig.json", config);
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", mainV1);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainUri = ToFileUri(mainPath);
+        var modelUri = ToFileUri(modelPath);
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.Equal(
+            2,
+            initialize["result"]?["capabilities"]?["textDocumentSync"]?.GetValue<int>() ?? 0);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainV1));
+        server.Notify("textDocument/didOpen", OpenParameters(modelUri, 1, model));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(modelUri, expectedVersion: 1, expectedCodes: []);
+
+        // Make the rename query expensive enough to remain in flight while the range edit
+        // reaches the stdio loop.
+        var filler = string.Join(
+            "\n",
+            Enumerable.Range(0, 3000).Select(static index => "const renameFiller" + index + " = " + index + ";"));
+        var mainV2 = mainV1 + "\n" + filler + "\n";
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 2, mainV2));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 2, expectedCodes: []);
+
+        var renamePosition = FindTokenPosition(mainV2, "combine(1, 2)");
+        const int inFlightRenameId = 501;
+        server.SendRequest(
+            inFlightRenameId,
+            "textDocument/rename",
+            RenameParameters(mainUri, renamePosition.Line, renamePosition.Character + 2, "staleName"));
+
+        // This localized range replacement is the edit that supersedes the in-flight rename.
+        const string replacement = "combine(7, 8)";
+        var mainV3 = mainV2.Replace("combine(1, 2)", replacement, StringComparison.Ordinal);
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                mainUri,
+                3,
+                Changes(Partial(RangeForToken(mainV2, "combine(1, 2)"), replacement))));
+
+        var cancelledRename = await server.WaitForResponseAsync(inFlightRenameId, "rename");
+        Assert.True(cancelledRename.AsObject().ContainsKey("result"));
+        Assert.Null(cancelledRename["result"]);
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 3, expectedCodes: []);
+
+        var recoveredPosition = FindTokenPosition(mainV3, replacement);
+        var recoveredRename = await server.RequestAsync(
+            502,
+            "textDocument/rename",
+            RenameParameters(mainUri, recoveredPosition.Line, recoveredPosition.Character + 2, "joinNumbers"));
+        var changes = recoveredRename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(changes);
+        Assert.True(changes!.ContainsKey(mainUri));
+        Assert.True(changes.ContainsKey(modelUri));
+        Assert.All(
+            changes[mainUri]!.AsArray(),
+            static edit => Assert.Equal("joinNumbers", edit?["newText"]?.GetValue<string>()));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalRangeSyncCoversUtf16CrlfFullContentAtomicVersionAndMultiDocumentState()
+    {
+        const string firstV1 =
+            "export const greeting = \"😀 old\";\r\nexport const count: number = 1;\r\n";
+        const string insertedLine = "export const added = \"😀\";\r\n";
+        var afterInsertion = insertedLine + firstV1;
+        var firstV2 = afterInsertion
+            .Replace("old", "new", StringComparison.Ordinal)
+            .Replace("= 1;", "= \"bad\";", StringComparison.Ordinal);
+        var firstV3 = firstV2.Replace("\"bad\"", "1", StringComparison.Ordinal);
+        var firstV4 = firstV3.Replace("new", "latest", StringComparison.Ordinal);
+        const string secondV1 = "export const other: string = \"two\";\n";
+        const string secondV2 = "export const other: string = 2;\n";
+
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-range-sync");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/first.ts", firstV1);
+        workspace.Write("src/second.ts", secondV1);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental");
+        var firstUri = ToFileUri(workspace.PathOf("src/first.ts"));
+        var secondUri = ToFileUri(workspace.PathOf("src/second.ts"));
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        var capabilities = initialize["result"]?["capabilities"];
+        Assert.Equal(2, capabilities?["textDocumentSync"]?.GetValue<int>() ?? 0);
+        Assert.Equal("utf-16", capabilities?["positionEncoding"]?.GetValue<string>());
+        server.Notify("initialized", new JsonObject());
+
+        server.Notify("textDocument/didOpen", OpenParameters(firstUri, 1, firstV1));
+        server.Notify("textDocument/didOpen", OpenParameters(secondUri, 1, secondV1));
+        await server.WaitForDiagnosticsAsync(firstUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(secondUri, expectedVersion: 1, expectedCodes: []);
+
+        // One notification applies all ranges sequentially to the evolving document. The second
+        // and third ranges use coordinates in the text produced by the preceding change, and
+        // the greeting token follows a supplementary UTF-16 character on a CRLF line.
+        var countSearchStart = afterInsertion.IndexOf("count:", StringComparison.Ordinal);
+        Assert.True(countSearchStart >= 0);
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                2,
+                Changes(
+                    Partial(RangeAt(firstV1, 0, 0), insertedLine),
+                    Partial(RangeForToken(afterInsertion, "1", countSearchStart), "\"bad\""),
+                    Partial(RangeForToken(afterInsertion, "old"), "new"))));
+        var firstDiagnosticsV2 = await server.WaitForDiagnosticsAsync(firstUri, expectedVersion: 2, expectedCodes: [2322]);
+        var firstItemsV2 = firstDiagnosticsV2["params"]?["diagnostics"]?.AsArray();
+        Assert.NotNull(firstItemsV2);
+        var firstDiagnosticV2 = Assert.Single(firstItemsV2!);
+        Assert.Equal(2, firstDiagnosticV2?["range"]?["start"]?["line"]?.GetValue<int>() ?? -1);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/first.ts"] = firstV2,
+                ["src/second.ts"] = secondV1,
+            },
+            ("src/first.ts", 2),
+            ("src/second.ts", 1));
+
+        // Whole-document changes remain valid in incremental sync mode.
+        server.Notify("textDocument/didChange", ChangeParameters(secondUri, 2, secondV2));
+        var secondDiagnosticsV2 = await server.WaitForDiagnosticsAsync(secondUri, expectedVersion: 2, expectedCodes: [2322]);
+        var secondItemsV2 = secondDiagnosticsV2["params"]?["diagnostics"]?.AsArray();
+        Assert.NotNull(secondItemsV2);
+        Assert.Equal(
+            0,
+            Assert.Single(secondItemsV2!)?["range"]?["start"]?["line"]?.GetValue<int>() ?? -1);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/first.ts"] = firstV2,
+                ["src/second.ts"] = secondV2,
+            },
+            ("src/first.ts", 2),
+            ("src/second.ts", 2));
+
+        // Two invalid version-3 notifications each start with a would-be edit. Neither text nor
+        // version may advance, so a subsequent valid version-3 edit must still be accepted.
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                3,
+                Changes(
+                    Partial(RangeForToken(firstV2, "added"), "ghost"),
+                    Partial(ExplicitRange(2, -1, 2, -1), "x"))));
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                3,
+                Changes(
+                    Partial(RangeForToken(firstV2, "added"), "ghost"),
+                    Partial(ExplicitRange(2, 5, 2, 2), "x"))));
+
+        var countStartV2 = firstV2.IndexOf("count:", StringComparison.Ordinal);
+        Assert.True(countStartV2 >= 0);
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                3,
+                Changes(Partial(RangeForToken(firstV2, "\"bad\"", countStartV2), "1"))));
+        await server.WaitForDiagnosticsAsync(firstUri, expectedVersion: 3, expectedCodes: []);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/first.ts"] = firstV3,
+                ["src/second.ts"] = secondV2,
+            },
+            ("src/first.ts", 3),
+            ("src/second.ts", 2));
+
+        var addedToken = FindTokenPosition(firstV3, "added");
+        var addedHover = await server.RequestAsync(
+            50,
+            "textDocument/hover",
+            PositionParameters(firstUri, addedToken.Line, addedToken.Character + 1));
+        var hoverValue = addedHover["result"]?["contents"]?["value"]?.GetValue<string>();
+        Assert.NotNull(hoverValue);
+        Assert.StartsWith("added:", hoverValue, StringComparison.Ordinal);
+
+        // A duplicate/stale version 3 must be ignored. The following version-4 edit remains
+        // clean only when the stale assignment did not reach the overlay.
+        var countStartV3 = firstV3.IndexOf("count:", StringComparison.Ordinal);
+        Assert.True(countStartV3 >= 0);
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                3,
+                Changes(Partial(RangeForToken(firstV3, "1", countStartV3), "\"stale\""))));
+        server.Notify(
+            "textDocument/didChange",
+            ChangeParameters(
+                firstUri,
+                4,
+                Changes(Partial(RangeForToken(firstV3, "new"), "latest"))));
+        await server.WaitForDiagnosticsAsync(firstUri, expectedVersion: 4, expectedCodes: []);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/first.ts"] = firstV4,
+                ["src/second.ts"] = secondV2,
+            },
+            ("src/first.ts", 4),
+            ("src/second.ts", 2));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
     private static async Task AssertColdDiagnosticsMatchAsync(
         RealLspServer server,
         string projectRoot,
@@ -960,18 +1239,101 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         },
     };
 
-    private static JsonObject ChangeParameters(string uri, int version, string text) => new()
+    private static JsonObject ChangeParameters(string uri, int version, string text) =>
+        ChangeParameters(uri, version, Changes(new JsonObject { ["text"] = text }));
+
+    private static JsonObject ChangeParameters(string uri, int version, JsonArray contentChanges) => new()
     {
         ["textDocument"] = new JsonObject
         {
             ["uri"] = uri,
             ["version"] = version,
         },
-        ["contentChanges"] = new JsonArray
-        {
-            new JsonObject { ["text"] = text },
-        },
+        ["contentChanges"] = contentChanges,
     };
+
+    private static JsonArray Changes(params JsonObject[] changes)
+    {
+        var array = new JsonArray();
+        foreach (var change in changes)
+        {
+            array.Add(change);
+        }
+
+        return array;
+    }
+
+    private static JsonObject Partial(JsonObject range, string text) => new()
+    {
+        ["range"] = range,
+        ["text"] = text,
+    };
+
+    private static JsonObject ExplicitRange(
+        int startLine,
+        int startCharacter,
+        int endLine,
+        int endCharacter) => new()
+    {
+        ["start"] = LspPositionObject(startLine, startCharacter),
+        ["end"] = LspPositionObject(endLine, endCharacter),
+    };
+
+    private static JsonObject LspPositionObject(int line, int character) => new()
+    {
+        ["line"] = line,
+        ["character"] = character,
+    };
+
+    private static JsonObject RangeForToken(string text, string token, int searchStart = 0)
+    {
+        var start = text.IndexOf(token, searchStart, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"Token '{token}' was not found.");
+        return RangeAt(text, start, start + token.Length);
+    }
+
+    private static JsonObject RangeAt(string text, int startOffset, int endOffset)
+    {
+        var start = OffsetToLspPosition(text, startOffset);
+        var end = OffsetToLspPosition(text, endOffset);
+        return ExplicitRange(start.Line, start.Character, end.Line, end.Character);
+    }
+
+    private static (int Line, int Character) OffsetToLspPosition(string text, int offset)
+    {
+        Assert.InRange(offset, 0, text.Length);
+        var line = 0;
+        var lineStart = 0;
+        var index = 0;
+        while (index < offset)
+        {
+            if (text[index] == '\r' && index + 1 < text.Length && text[index + 1] == '\n')
+            {
+                if (index + 2 <= offset)
+                {
+                    index += 2;
+                    line++;
+                    lineStart = index;
+                    continue;
+                }
+
+                index++;
+                continue;
+            }
+
+            if (text[index] is '\r' or '\n')
+            {
+                index++;
+                line++;
+                lineStart = index;
+                continue;
+            }
+
+            index++;
+        }
+
+        return (line, offset - lineStart);
+    }
 
     private static JsonObject PositionParameters(string uri, int line, int character) => new()
     {

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -453,7 +454,887 @@ public sealed class LspSnapshotConsistencyRegressionTests
         }
     }
 
+    [Fact]
+    public async Task LastCloseRefreshesDiskConfigPublishesLatestDiagnosticsAndReopenStartsFresh()
+    {
+        const string relaxedConfig = """
+            {
+              "compilerOptions": {
+                "strict": false,
+                "noEmit": true,
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "lib": ["es2022"],
+                "types": []
+              },
+              "include": ["src/**/*.ts"]
+            }
+            """;
+        const string untypedSource = "export function identity(value) { return value; }\n";
+        const string typedSource = "export function identity(value: number) { return value; }\n";
+
+        using var workspace = new TemporaryWorkspace("retire-config-refresh");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", untypedSource);
+        var sourcePath = workspace.PathOf("src/a.ts");
+        var sourceUri = ToUri(sourcePath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync();
+        lsp.DidOpen(sourceUri, version: 1, typedSource);
+        Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(sourceUri, 1, 0)));
+
+        // The overlay is strict-clean, while the disk copy is untyped. Changing tsconfig on
+        // disk before the last close must refresh configuration for the retiring compile.
+        workspace.Write("tsconfig.json", relaxedConfig);
+        var firstCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(sourceUri);
+        var firstClosed = await lsp.WaitDiagnosticAfterAsync(
+            firstCloseStart,
+            sourceUri,
+            version: null,
+            diagnosticCount: null);
+        Assert.Null(GetDiagnosticVersion(firstClosed));
+        Assert.Equal(0, GetDiagnosticCount(firstClosed));
+
+        var retired = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.True(
+            retired.Active == 0 && retired.All == 0,
+            $"Last close did not retire the session: active={retired.Active}, all={retired.All}.");
+
+        // Reopening must use a fresh project session and observe the config rewritten on disk.
+        workspace.Write("tsconfig.json", Config);
+        var reopenStart = lsp.Output.MessageCount;
+        lsp.DidOpen(sourceUri, version: 2, untypedSource);
+        var reopened = await lsp.WaitDiagnosticAfterAsync(
+            reopenStart,
+            sourceUri,
+            version: 2,
+            diagnosticCount: null);
+        Assert.Equal(2, GetDiagnosticVersion(reopened));
+        Assert.Equal(1, GetDiagnosticCount(reopened));
+        var reopenedCounts = GetSessionCounts(lsp.Server);
+        Assert.Equal(1, reopenedCounts.Active);
+        Assert.Equal(1, reopenedCounts.All);
+
+        // A retiring close still publishes the latest disk diagnostic before dropping the
+        // session, including when that final diagnostic is non-empty.
+        var secondCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(sourceUri);
+        var secondClosed = await lsp.WaitDiagnosticAfterAsync(
+            secondCloseStart,
+            sourceUri,
+            version: null,
+            diagnosticCount: null);
+        Assert.Null(GetDiagnosticVersion(secondClosed));
+        Assert.Equal(1, GetDiagnosticCount(secondClosed));
+        var retiredAgain = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.True(
+            retiredAgain.Active == 0 && retiredAgain.All == 0,
+            $"Second last close did not retire the session: active={retiredAgain.Active}, all={retiredAgain.All}.");
+    }
+
+    [Fact]
+    public async Task ClosingOneOfMultipleDocumentsKeepsSharedSessionUntilLastClose()
+    {
+        const string source = "export const value: number = 1;\n";
+        using var workspace = new TemporaryWorkspace("retire-shared-session");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", source);
+        workspace.Write("src/b.ts", source);
+        var aPath = workspace.PathOf("src/a.ts");
+        var bPath = workspace.PathOf("src/b.ts");
+        var aUri = ToUri(aPath);
+        var bUri = ToUri(bPath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync();
+        lsp.DidOpen(aUri, version: 1, source);
+        lsp.DidOpen(bUri, version: 1, source);
+        Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(aUri, 1, 0)));
+        Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(bUri, 1, 0)));
+
+        var sharedSession = GetDocumentSession(lsp.Server, aPath);
+        Assert.Same(sharedSession, GetDocumentSession(lsp.Server, bPath));
+
+        var firstCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(aUri);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                firstCloseStart,
+                aUri,
+                version: null,
+                diagnosticCount: 0)));
+        var stillOpen = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 1,
+            expectedAll: 1,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(1, stillOpen.Active);
+        Assert.Equal(1, stillOpen.All);
+        Assert.Same(sharedSession, GetDocumentSession(lsp.Server, bPath));
+
+        lsp.Request(
+            id: 45,
+            method: "textDocument/hover",
+            parameters: new
+            {
+                textDocument = new { uri = bUri },
+                position = new { line = 0, character = 15 },
+            });
+        var hover = await lsp.WaitResponseAsync(45);
+        Assert.False(hover.AsObject().ContainsKey("error"));
+        Assert.NotNull(hover["result"]);
+
+        var lastCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(bUri);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                lastCloseStart,
+                bUri,
+                version: null,
+                diagnosticCount: 0)));
+        var retired = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(0, retired.Active);
+        Assert.Equal(0, retired.All);
+    }
+
+    [Fact]
+    public async Task ClosingLastDocumentRetiresManyProjectSessionsAndWeakReferencesCollect()
+    {
+        const int ProjectCount = 12;
+        using var workspace = new TemporaryWorkspace("retire-many-projects");
+        var projects = new List<(string Path, string Uri)>(ProjectCount);
+        for (var index = 0; index < ProjectCount; index++)
+        {
+            workspace.Write($"project-{index}/tsconfig.json", Config);
+            workspace.Write(
+                $"project-{index}/src/main.ts",
+                $"export const value{index}: number = {index};\n");
+            var path = workspace.PathOf($"project-{index}/src/main.ts");
+            projects.Add((path, ToUri(path)));
+        }
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync();
+        var references = await OpenAndCloseProjectsAsync(lsp, projects);
+        var counts = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        var collected = CollectAll(references);
+        Assert.True(
+            counts.Active == 0 && counts.All == 0 && collected,
+            $"After closing {ProjectCount} projects: active={counts.Active}, all={counts.All}, " +
+            $"weak={FailureMessage(references)}.");
+        Assert.Equal(0, GetDocumentUriCount(lsp.Server));
+
+        // Keep the server alive across collection and verify it can still serve a new project.
+        GC.KeepAlive(lsp.Server);
+        var probe = projects[^1];
+        const string probeSource = "export const probe: number = 1;\n";
+        var probeStart = lsp.Output.MessageCount;
+        lsp.DidOpen(probe.Uri, version: 2, probeSource);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                probeStart,
+                probe.Uri,
+                version: 2,
+                diagnosticCount: 0)));
+        var reopened = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 1,
+            expectedAll: 1,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(1, reopened.Active);
+        Assert.Equal(1, reopened.All);
+        Assert.Equal(1, GetDocumentUriCount(lsp.Server));
+
+        var probeCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(probe.Uri);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                probeCloseStart,
+                probe.Uri,
+                version: null,
+                diagnosticCount: 0)));
+        var finalCounts = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(0, finalCounts.Active);
+        Assert.Equal(0, finalCounts.All);
+        Assert.Equal(0, GetDocumentUriCount(lsp.Server));
+    }
+
+    [Fact]
+    public async Task DidCloseSupersededByDidOpenKeepsSessionAndRepeatedRacesPublishLatest()
+    {
+        const string cleanSource = "export const value: number = 1;\n";
+        const string errorSource = "export const value: number = \"bad\";\n";
+        using var workspace = new TemporaryWorkspace("retire-close-open-race");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", cleanSource);
+        var sourcePath = workspace.PathOf("src/a.ts");
+        var sourceUri = ToUri(sourcePath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync();
+        lsp.DidOpen(sourceUri, version: 1, cleanSource);
+        Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(sourceUri, 1, 0)));
+        var originalSession = GetDocumentSession(lsp.Server, sourcePath);
+        var compileGate = Assert.IsType<SemaphoreSlim>(
+            GetFieldValue(typeof(LspServer), lsp.Server, "_compileGate"));
+        Assert.True(await compileGate.WaitAsync(TimeSpan.FromSeconds(5)));
+        var gateHeld = true;
+        try
+        {
+            var raceStart = lsp.Output.MessageCount;
+            lsp.DidClose(sourceUri);
+            lsp.DidOpen(sourceUri, version: 2, errorSource);
+            lsp.Request(600, "workspace/retireRaceBarrier", parameters: new { });
+            var barrier = await lsp.WaitResponseAsync(600);
+            Assert.True(barrier.AsObject().ContainsKey("error"));
+
+            compileGate.Release();
+            gateHeld = false;
+            var latest = await lsp.WaitDiagnosticAfterAsync(
+                raceStart,
+                sourceUri,
+                version: 2,
+                diagnosticCount: 1);
+            Assert.Equal(2, GetDiagnosticVersion(latest));
+            Assert.Same(originalSession, GetDocumentSession(lsp.Server, sourcePath));
+            var reused = await WaitForSessionCountsAsync(
+                lsp.Server,
+                expectedActive: 1,
+                expectedAll: 1,
+                TimeSpan.FromSeconds(5));
+            Assert.Equal(1, reused.Active);
+            Assert.Equal(1, reused.All);
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                compileGate.Release();
+            }
+        }
+
+        lsp.Request(
+            id: 601,
+            method: "textDocument/hover",
+            parameters: new
+            {
+                textDocument = new { uri = sourceUri },
+                position = new { line = 0, character = 15 },
+            });
+        var hover = await lsp.WaitResponseAsync(601);
+        Assert.False(hover.AsObject().ContainsKey("error"));
+        Assert.NotNull(hover["result"]);
+
+        // Repeated back-to-back close/open pairs exercise both legal winners: close may be
+        // superseded by reopen, or close may commit retirement before reopen creates a new
+        // session. In both cases the open document's diagnostic must be the last one published.
+        for (var version = 3; version <= 14; version++)
+        {
+            var expectError = (version & 1) != 0;
+            var expectedCount = expectError ? 1 : 0;
+            var overlay = expectError
+                ? $"export const value: number = \"bad-{version}\";\n"
+                : $"export const value: number = {version};\n";
+            var start = lsp.Output.MessageCount;
+            lsp.DidClose(sourceUri);
+            lsp.DidOpen(sourceUri, version, overlay);
+            var diagnostic = await lsp.WaitDiagnosticAfterAsync(
+                start,
+                sourceUri,
+                version: version,
+                diagnosticCount: expectedCount);
+            Assert.Equal(version, GetDiagnosticVersion(diagnostic));
+            var counts = await WaitForSessionCountsAsync(
+                lsp.Server,
+                expectedActive: 1,
+                expectedAll: 1,
+                TimeSpan.FromSeconds(5));
+            Assert.True(
+                counts.Active == 1 && counts.All == 1,
+                $"Race version {version} left sessions active={counts.Active}, all={counts.All}.");
+            var last = lsp.Output.FindLastMessageAfter(
+                start,
+                message => message["method"]?.GetValue<string>() == "textDocument/publishDiagnostics" &&
+                           message["params"]?["uri"]?.GetValue<string>() == sourceUri);
+            Assert.NotNull(last);
+            Assert.Equal(version, GetDiagnosticVersion(last!));
+            Assert.Equal(expectedCount, GetDiagnosticCount(last!));
+        }
+
+        lsp.Request(
+            id: 602,
+            method: "textDocument/hover",
+            parameters: new
+            {
+                textDocument = new { uri = sourceUri },
+                position = new { line = 0, character = 15 },
+            });
+        var postRaceHover = await lsp.WaitResponseAsync(602);
+        Assert.False(postRaceHover.AsObject().ContainsKey("error"));
+        Assert.NotNull(postRaceHover["result"]);
+
+        var finalCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(sourceUri);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                finalCloseStart,
+                sourceUri,
+                version: null,
+                diagnosticCount: 0)));
+        var retired = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(0, retired.Active);
+        Assert.Equal(0, retired.All);
+
+        var reopenStart = lsp.Output.MessageCount;
+        lsp.DidOpen(sourceUri, version: 15, errorSource);
+        Assert.Equal(
+            1,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                reopenStart,
+                sourceUri,
+                version: 15,
+                diagnosticCount: 1)));
+        Assert.NotSame(originalSession, GetDocumentSession(lsp.Server, sourcePath));
+        var reopenedCloseStart = lsp.Output.MessageCount;
+        lsp.DidClose(sourceUri);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                reopenedCloseStart,
+                sourceUri,
+                version: null,
+                diagnosticCount: 0)));
+        var finalRetired = await WaitForSessionCountsAsync(
+            lsp.Server,
+            expectedActive: 0,
+            expectedAll: 0,
+            TimeSpan.FromSeconds(5));
+        Assert.Equal(0, finalRetired.Active);
+        Assert.Equal(0, finalRetired.All);
+    }
+
+    [Fact]
+    public async Task LastCloseCancelsInFlightQueryLeaseAndWeakReferencesCollect()
+    {
+        const string source = "export const value = 1;\nvalue;\n";
+        using var workspace = new TemporaryWorkspace("retire-query-lease");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", source);
+        var sourcePath = workspace.PathOf("src/a.ts");
+        var sourceUri = ToUri(sourcePath);
+
+        var lsp = new LspHarness(workspace.Root);
+        try
+        {
+            await lsp.InitializeAsync();
+            var observation = RunLastCloseQueryLeaseScenario(lsp, sourcePath, sourceUri, source);
+            Assert.True(observation.ReturnedNullResult, "Closing the last document must cancel an in-flight query to a null result.");
+            Assert.Equal(0, observation.ActiveLeases);
+            Assert.Equal(0, observation.ActiveQueries);
+            Assert.Equal(0, observation.SessionCounts.Active);
+            Assert.Equal(0, observation.SessionCounts.All);
+            Assert.True(
+                CollectAll(observation.References),
+                $"Retired query-lease references survived GC: {FailureMessage(observation.References)}.");
+            GC.KeepAlive(lsp.Server);
+        }
+        finally
+        {
+            await lsp.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ExternalWatchedInputDuringRetiredSessionReopenCancelsStaleFirstCompile()
+    {
+        const string config = """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
+            """;
+        const string main = """
+            import { dep } from "../../shared/dep";
+            export const value: number = dep;
+            """;
+        const string depV1 = "export const dep: number = 1;\n";
+        const string depV2 = "export const dep: string = \"bad\";\n";
+
+        using var workspace = new TemporaryWorkspace("retire-external-watch-reopen");
+        workspace.Write("project/tsconfig.json", config);
+        workspace.Write("project/src/main.ts", main);
+        workspace.Write("shared/dep.ts", depV1);
+        var projectRoot = workspace.PathOf("project");
+        var mainPath = workspace.PathOf("project/src/main.ts");
+        var dependencyPath = workspace.PathOf("shared/dep.ts");
+        var mainUri = ToUri(mainPath);
+        var dependencyUri = ToUri(dependencyPath);
+
+        var compileEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCompile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseCompile = 0;
+        void Observe(CompilationCheckpoint checkpoint)
+        {
+            if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                Volatile.Read(ref pauseCompile) != 0)
+            {
+                compileEntered.TrySetResult();
+                releaseCompile.Task.GetAwaiter().GetResult();
+            }
+        }
+
+        using (CompilationFileSystem.Use(PhysicalFileSystem.Instance, CancellationToken.None, Observe))
+        {
+            await using var lsp = new LspHarness(projectRoot, incrementalDiagnostics: true);
+            try
+            {
+                await lsp.InitializeAsync();
+                lsp.DidOpen(mainUri, version: 1, main);
+                Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(mainUri, 1, 0)));
+
+                var closeStart = lsp.Output.MessageCount;
+                lsp.DidClose(mainUri);
+                Assert.Equal(
+                    0,
+                    GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                        closeStart,
+                        mainUri,
+                        version: null,
+                        diagnosticCount: 0)));
+                var retired = await WaitForSessionCountsAsync(
+                    lsp.Server,
+                    expectedActive: 0,
+                    expectedAll: 0,
+                    TimeSpan.FromSeconds(5));
+                Assert.True(
+                    retired.Active == 0 && retired.All == 0,
+                    $"Expected last-document close to retire the session, got active={retired.Active}, all={retired.All}.");
+
+                Volatile.Write(ref pauseCompile, 1);
+                var reopenStart = lsp.Output.MessageCount;
+                lsp.DidOpen(mainUri, version: 2, main);
+                await compileEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var reopenedSession = GetDocumentSession(lsp.Server, mainPath);
+                var snapshotField = typeof(ProjectSession).GetField(
+                    "_snapshot",
+                    BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingFieldException(typeof(ProjectSession).FullName, "_snapshot");
+                Assert.Null(snapshotField.GetValue(reopenedSession));
+
+                workspace.Write("shared/dep.ts", depV2);
+                lsp.Notification(
+                    "workspace/didChangeWatchedFiles",
+                    new
+                    {
+                        changes = new[]
+                        {
+                            new { uri = dependencyUri, type = 2 },
+                        },
+                    });
+                lsp.Request(700, "workspace/retireWatchBarrier", parameters: new { });
+                var barrier = await lsp.WaitResponseAsync(700);
+                Assert.True(barrier.AsObject().ContainsKey("error"));
+
+                releaseCompile.TrySetResult();
+                var latest = await lsp.WaitDiagnosticAfterAsync(
+                    reopenStart,
+                    mainUri,
+                    version: 2,
+                    diagnosticCount: null);
+                Assert.Equal(2, GetDiagnosticVersion(latest));
+                Assert.Equal(1, GetDiagnosticCount(latest));
+                Assert.Contains(2322, GetDiagnosticCodes(latest));
+
+                var last = lsp.Output.FindLastMessageAfter(
+                    reopenStart,
+                    message => message["method"]?.GetValue<string>() == "textDocument/publishDiagnostics" &&
+                               message["params"]?["uri"]?.GetValue<string>() == mainUri);
+                Assert.NotNull(last);
+                Assert.Equal(2, GetDiagnosticVersion(last!));
+                Assert.Contains(2322, GetDiagnosticCodes(last!));
+            }
+            finally
+            {
+                releaseCompile.TrySetResult();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task IrrelevantExternalWatchedFileBeforeFirstSnapshotDoesNotScheduleRefresh()
+    {
+        const string config = """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
+            """;
+        const string main = """
+            import { dep } from "../../shared/dep";
+            export const value: number = dep;
+            """;
+        const string dep = "export const dep: number = 1;\n";
+
+        using var workspace = new TemporaryWorkspace("retire-external-watch-irrelevant");
+        workspace.Write("project/tsconfig.json", config);
+        workspace.Write("project/src/main.ts", main);
+        workspace.Write("shared/dep.ts", dep);
+        var projectRoot = workspace.PathOf("project");
+        var mainPath = workspace.PathOf("project/src/main.ts");
+        var irrelevantPath = workspace.PathOf("shared/readme.txt");
+        var mainUri = ToUri(mainPath);
+        var irrelevantUri = ToUri(irrelevantPath);
+
+        var compileEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCompile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseCompile = 0;
+        void Observe(CompilationCheckpoint checkpoint)
+        {
+            if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                Volatile.Read(ref pauseCompile) != 0)
+            {
+                compileEntered.TrySetResult();
+                releaseCompile.Task.GetAwaiter().GetResult();
+            }
+        }
+
+        using (CompilationFileSystem.Use(PhysicalFileSystem.Instance, CancellationToken.None, Observe))
+        {
+            await using var lsp = new LspHarness(projectRoot, incrementalDiagnostics: true);
+            try
+            {
+                await lsp.InitializeAsync();
+                lsp.DidOpen(mainUri, version: 1, main);
+                Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(mainUri, 1, 0)));
+
+                var closeStart = lsp.Output.MessageCount;
+                lsp.DidClose(mainUri);
+                Assert.Equal(
+                    0,
+                    GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                        closeStart,
+                        mainUri,
+                        version: null,
+                        diagnosticCount: 0)));
+                var retired = await WaitForSessionCountsAsync(
+                    lsp.Server,
+                    expectedActive: 0,
+                    expectedAll: 0,
+                    TimeSpan.FromSeconds(5));
+                Assert.True(retired.Active == 0 && retired.All == 0);
+
+                Volatile.Write(ref pauseCompile, 1);
+                var reopenStart = lsp.Output.MessageCount;
+                lsp.DidOpen(mainUri, version: 2, main);
+                await compileEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                var reopenedSession = GetDocumentSession(lsp.Server, mainPath);
+                var sequenceBeforeWatch = reopenedSession.LatestSequence;
+
+                workspace.Write("shared/readme.txt", "not a TypeScript input\n");
+                lsp.Notification(
+                    "workspace/didChangeWatchedFiles",
+                    new
+                    {
+                        changes = new[]
+                        {
+                            new { uri = irrelevantUri, type = 2 },
+                        },
+                    });
+                lsp.Request(710, "workspace/retireWatchIrrelevantBarrier", parameters: new { });
+                var barrier = await lsp.WaitResponseAsync(710);
+                Assert.True(barrier.AsObject().ContainsKey("error"));
+                Assert.Equal(sequenceBeforeWatch, reopenedSession.LatestSequence);
+
+                releaseCompile.TrySetResult();
+                var latest = await lsp.WaitDiagnosticAfterAsync(
+                    reopenStart,
+                    mainUri,
+                    version: 2,
+                    diagnosticCount: 0);
+                Assert.Equal(2, GetDiagnosticVersion(latest));
+                Assert.Equal(0, GetDiagnosticCount(latest));
+                Assert.Equal(sequenceBeforeWatch, reopenedSession.LatestSequence);
+            }
+            finally
+            {
+                releaseCompile.TrySetResult();
+            }
+        }
+    }
+
     private static string ToUri(string path) => new Uri(path).AbsoluteUri;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference[]> OpenAndCloseProjectsAsync(
+        LspHarness lsp,
+        IReadOnlyList<(string Path, string Uri)> projects)
+    {
+        var references = new List<WeakReference>(projects.Count * 4);
+        for (var index = 0; index < projects.Count; index++)
+        {
+            var project = projects[index];
+            var text = $"export const value{index}: number = {index}; // {Guid.NewGuid():N}\n";
+            lsp.DidOpen(project.Uri, version: 1, text);
+            Assert.Equal(0, GetDiagnosticCount(await lsp.WaitDiagnosticAsync(project.Uri, 1, 0)));
+            references.AddRange(CaptureDocumentWeakReferences(lsp.Server, project.Path));
+            var closeStart = lsp.Output.MessageCount;
+            lsp.DidClose(project.Uri);
+            Assert.Equal(
+                0,
+                GetDiagnosticCount(await lsp.WaitDiagnosticAfterAsync(
+                    closeStart,
+                    project.Uri,
+                    version: null,
+                    diagnosticCount: 0)));
+        }
+
+        return references.ToArray();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] CaptureDocumentWeakReferences(LspServer server, string filePath)
+    {
+        var documents = Assert.IsAssignableFrom<IDictionary>(
+            GetFieldValue(typeof(LspServer), server, "_documents"));
+        var document = documents[filePath]
+            ?? throw new InvalidOperationException($"Expected open document '{filePath}'.");
+        var documentType = document.GetType();
+        var session = Assert.IsType<ProjectSession>(
+            GetProperty(documentType, "Session").GetValue(document));
+        var text = (string)(GetProperty(documentType, "Text").GetValue(document) ?? string.Empty);
+        return
+        [
+            new WeakReference(session),
+            new WeakReference(session.Completion),
+            new WeakReference(document),
+            new WeakReference(text),
+        ];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static QueryLeaseObservation RunLastCloseQueryLeaseScenario(
+        LspHarness lsp,
+        string sourcePath,
+        string sourceUri,
+        string source)
+    {
+        lsp.DidOpen(sourceUri, version: 1, source);
+        Assert.Equal(
+            0,
+            GetDiagnosticCount(lsp.WaitDiagnosticAsync(sourceUri, 1, 0).GetAwaiter().GetResult()));
+        lsp.Request(
+            id: 20,
+            method: "textDocument/hover",
+            parameters: new
+            {
+                textDocument = new { uri = sourceUri },
+                position = new { line = 1, character = 2 },
+            });
+        var warmup = lsp.WaitResponseAsync(20).GetAwaiter().GetResult();
+        Assert.False(warmup.AsObject().ContainsKey("error"));
+
+        var session = GetDocumentSession(lsp.Server, sourcePath);
+        var analysis = Assert.IsType<ProjectAnalysis>(
+            GetFieldValue(typeof(ProjectSession), session, "_analysis"));
+        WaitUntilAsync(
+            () => analysis.GetDiagnostics().ActiveLeaseCount == 0 &&
+                  analysis.GetDiagnostics().ActiveQueryCount == 0,
+            lsp.RunTask,
+            TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        var queryGate = Assert.IsType<SemaphoreSlim>(
+            GetFieldValue(typeof(ProjectAnalysis), analysis, "_queryGate"));
+        Assert.True(queryGate.Wait(TimeSpan.FromSeconds(5)));
+        var gateHeld = true;
+        try
+        {
+            lsp.Request(
+                id: 21,
+                method: "textDocument/hover",
+                parameters: new
+                {
+                    textDocument = new { uri = sourceUri },
+                    position = new { line = 1, character = 2 },
+                });
+            WaitUntilAsync(
+                () => analysis.GetDiagnostics().ActiveLeaseCount == 1,
+                lsp.RunTask,
+                TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            var queryRequests = Assert.IsAssignableFrom<IDictionary>(
+                GetFieldValue(typeof(LspServer), lsp.Server, "_queryRequests"));
+            var queryState = queryRequests["21"]
+                ?? throw new InvalidOperationException("Expected in-flight query state 21.");
+            var queryStateType = queryState.GetType();
+            var queryTask = Assert.IsAssignableFrom<Task>(
+                GetProperty(queryStateType, "Task").GetValue(queryState));
+            var cancellation = Assert.IsType<CancellationTokenSource>(
+                GetProperty(queryStateType, "Cancellation").GetValue(queryState));
+            var references = new List<WeakReference>(CaptureDocumentWeakReferences(lsp.Server, sourcePath))
+            {
+                new(queryState),
+                new(queryTask),
+                new(cancellation),
+            };
+
+            var closeStart = lsp.Output.MessageCount;
+            lsp.DidClose(sourceUri);
+            var response = lsp.WaitResponseAsync(21).GetAwaiter().GetResult();
+            var returnedNull = response.AsObject().ContainsKey("result") && response["result"] is null;
+            queryGate.Release();
+            gateHeld = false;
+            var closed = lsp.WaitDiagnosticAfterAsync(
+                closeStart,
+                sourceUri,
+                version: null,
+                diagnosticCount: 0).GetAwaiter().GetResult();
+            Assert.Equal(0, GetDiagnosticCount(closed));
+            WaitUntilAsync(
+                () => analysis.GetDiagnostics().ActiveLeaseCount == 0 &&
+                      analysis.GetDiagnostics().ActiveQueryCount == 0,
+                lsp.RunTask,
+                TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            Assert.True(queryTask.Wait(TimeSpan.FromSeconds(5)), "Query task did not finish after close.");
+            var counts = WaitForSessionCountsAsync(
+                lsp.Server,
+                expectedActive: 0,
+                expectedAll: 0,
+                TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            return new QueryLeaseObservation(
+                returnedNull,
+                analysis.GetDiagnostics().ActiveLeaseCount,
+                analysis.GetDiagnostics().ActiveQueryCount,
+                counts,
+                references.ToArray());
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                queryGate.Release();
+            }
+        }
+    }
+
+    private static (int Active, int All) GetSessionCounts(LspServer server)
+    {
+        var gateField = typeof(LspServer).GetField(
+            "_sessionGate",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        if (gateField?.GetValue(server) is { } gate)
+        {
+            lock (gate)
+            {
+                return ReadSessionCounts(server);
+            }
+        }
+
+        return ReadSessionCounts(server);
+    }
+
+    private static (int Active, int All) ReadSessionCounts(LspServer server)
+    {
+        var active = Assert.IsAssignableFrom<IDictionary>(
+            GetFieldValue(typeof(LspServer), server, "_activeSessions"));
+        var all = Assert.IsAssignableFrom<ICollection>(
+            GetFieldValue(typeof(LspServer), server, "_allSessions"));
+        return (active.Count, all.Count);
+    }
+
+    private static int GetDocumentUriCount(LspServer server)
+    {
+        var gateField = typeof(LspServer).GetField(
+            "_sessionGate",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        if (gateField?.GetValue(server) is { } gate)
+        {
+            lock (gate)
+            {
+                var documentUris = Assert.IsAssignableFrom<IDictionary>(
+                    GetFieldValue(typeof(LspServer), server, "_documentUris"));
+                return documentUris.Count;
+            }
+        }
+
+        var fallback = Assert.IsAssignableFrom<IDictionary>(
+            GetFieldValue(typeof(LspServer), server, "_documentUris"));
+        return fallback.Count;
+    }
+
+    private static async Task<(int Active, int All)> WaitForSessionCountsAsync(
+        LspServer server,
+        int expectedActive,
+        int expectedAll,
+        TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            var counts = GetSessionCounts(server);
+            if (counts.Active == expectedActive && counts.All == expectedAll)
+            {
+                return counts;
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                return counts;
+            }
+
+            await Task.Delay(20);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool CollectAll(WeakReference[] references)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (references.All(static reference => !reference.IsAlive))
+            {
+                return true;
+            }
+        }
+
+        return references.All(static reference => !reference.IsAlive);
+    }
+
+    private static string FailureMessage(WeakReference[] references) =>
+        string.Join(",", references.Select(static (reference, index) => $"{index}:{reference.IsAlive}"));
+
+    private sealed record QueryLeaseObservation(
+        bool ReturnedNullResult,
+        int ActiveLeases,
+        int ActiveQueries,
+        (int Active, int All) SessionCounts,
+        WeakReference[] References);
 
     private static ProjectSession GetDocumentSession(LspServer server, string filePath)
     {
@@ -474,6 +1355,10 @@ public sealed class LspSnapshotConsistencyRegressionTests
             ?? throw new MissingFieldException(type.FullName, name);
         return field.GetValue(instance) ?? throw new InvalidOperationException($"Field '{name}' was null.");
     }
+
+    private static PropertyInfo GetProperty(Type type, string name) =>
+        type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+        ?? throw new MissingMemberException(type.FullName, name);
 
     private static async Task WaitUntilAsync(Func<bool> condition, Task runTask, TimeSpan timeout)
     {
@@ -505,6 +1390,30 @@ public sealed class LspSnapshotConsistencyRegressionTests
             ? diagnostics.Count
             : -1;
 
+    private static int[] GetDiagnosticCodes(JsonNode message) =>
+        message["params"]?["diagnostics"] is JsonArray diagnostics
+            ? diagnostics
+                .Select(static diagnostic =>
+                {
+                    var codeNode = diagnostic?["code"];
+                    if (codeNode is JsonValue codeValue)
+                    {
+                        if (codeValue.TryGetValue<int>(out var numericCode))
+                        {
+                            return numericCode;
+                        }
+
+                        if (int.TryParse(codeValue.ToString(), out numericCode))
+                        {
+                            return numericCode;
+                        }
+                    }
+
+                    return -1;
+                })
+                .ToArray()
+            : [];
+
     private static (int StartLine, int StartCharacter, int EndLine, int EndCharacter) GetRange(JsonNode edit)
     {
         var range = edit["range"]?.AsObject()
@@ -525,11 +1434,11 @@ public sealed class LspSnapshotConsistencyRegressionTests
         private readonly BlockingInputStream _input = new();
         private bool _shutdownRequested;
 
-        public LspHarness(string projectRoot)
+        public LspHarness(string projectRoot, bool incrementalDiagnostics = false)
         {
             ProjectRoot = projectRoot;
             Output = new RecordingOutput();
-            Server = new LspServer(new JsonRpcTransport(_input, Output));
+            Server = new LspServer(new JsonRpcTransport(_input, Output), incrementalDiagnostics);
             RunTask = Server.RunAsync();
         }
 
@@ -864,6 +1773,22 @@ public sealed class LspSnapshotConsistencyRegressionTests
             lock (_gate)
             {
                 for (var index = startIndex; index < _messages.Count; index++)
+                {
+                    if (predicate(_messages[index]))
+                    {
+                        return _messages[index];
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        public JsonNode? FindLastMessageAfter(int startIndex, Func<JsonNode, bool> predicate)
+        {
+            lock (_gate)
+            {
+                for (var index = _messages.Count - 1; index >= startIndex; index--)
                 {
                     if (predicate(_messages[index]))
                     {

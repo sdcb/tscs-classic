@@ -14,6 +14,12 @@ internal sealed class LspServer
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
         : StringComparison.Ordinal;
+    // Same relevant watched-file extensions as pinned typescript-go
+    // internal/project/snapshotfs.go isRelevantExtension.
+    private static readonly HashSet<string> RelevantWatchedFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".json",
+    };
 
     private readonly JsonRpcTransport _transport;
     private readonly TimeProvider? _cleanupTimeProvider;
@@ -21,6 +27,7 @@ internal sealed class LspServer
     private readonly bool _incrementalDiagnostics;
     private readonly bool _enableExperimentalLocalReuse;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
+    private readonly object _sessionGate = new();
     private readonly object _queryGate = new();
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
@@ -90,9 +97,7 @@ internal sealed class LspServer
                 }
 
                 CancelAllSessions();
-                var workers = _allSessions.Select(static session => session.Completion)
-                    .Concat(queryTasks)
-                    .ToArray();
+                var workers = GetCleanupWorkers(queryTasks);
                 if (workers.Length > 0)
                 {
                     var allWorkers = Task.WhenAll(workers);
@@ -367,7 +372,9 @@ internal sealed class LspServer
         {
             ["capabilities"] = new JsonObject
             {
-                ["textDocumentSync"] = 1,
+                // Pinned Go server.go advertises incremental sync (2); tscs keeps Full (1)
+                // as the default and enables range sync only for the opt-in host mode.
+                ["textDocumentSync"] = _incrementalDiagnostics ? 2 : 1,
                 ["positionEncoding"] = "utf-16",
                 ["hoverProvider"] = true,
                 ["definitionProvider"] = true,
@@ -436,49 +443,62 @@ internal sealed class LspServer
         }
 
         var projectPath = FindProjectPath(filePath);
-        if (!_activeSessions.TryGetValue(projectPath, out var session))
+        lock (_sessionGate)
         {
-            session = _incrementalDiagnostics
-                ? new ProjectSession(
-                    projectPath,
-                    _compileGate,
-                    OnIncrementalCompiled,
-                    OnFailed,
-                    Log,
-                    incrementalDiagnostics: true,
-                    enableExperimentalLocalReuse: _enableExperimentalLocalReuse)
-                : new ProjectSession(
-                    projectPath,
-                    _compileGate,
-                    OnCompiled,
-                    OnFailed,
-                    Log);
-            _activeSessions.Add(projectPath, session);
-            _allSessions.Add(session);
-        }
+            while (true)
+            {
+                if (!_activeSessions.TryGetValue(projectPath, out var session) || session.IsStopping)
+                {
+                    session = CreateSession(projectPath);
+                    _activeSessions[projectPath] = session;
+                    _allSessions.Add(session);
+                }
 
-        CancelInFlightQueriesForDocumentChange(session);
-        var document = new OpenDocument
-        {
-            FilePath = filePath,
-            Uri = uri,
-            Version = version,
-            Text = text,
-            Session = session,
-        };
-        session.OpenPaths.Add(filePath);
-        _documents.Add(filePath, document);
-        // Publish a fresh map so a query task retiring after RunAsync cleanup can
-        // finish its lookup against an immutable dictionary instance.
-        _documentUris = new Dictionary<string, string>(_documentUris, PathComparer)
-        {
-            [filePath] = uri,
-        };
-        ScheduleCompilation(session, forceCreate: true);
+                var document = new OpenDocument
+                {
+                    FilePath = filePath,
+                    Uri = uri,
+                    Version = version,
+                    Text = text,
+                    Session = session,
+                };
+                session.OpenPaths.Add(filePath);
+                _documents.Add(filePath, document);
+                // Publish a fresh map so a query task retiring after RunAsync cleanup can
+                // finish its lookup against an immutable dictionary instance.
+                _documentUris = new Dictionary<string, string>(_documentUris, PathComparer)
+                {
+                    [filePath] = uri,
+                };
+                CancelInFlightQueriesForDocumentChange(session);
+                if (ScheduleCompilation(session, forceCreate: true, quietIfStopping: true))
+                {
+                    session.KnownPaths.Add(filePath);
+                    break;
+                }
+
+                // A close compile committed retirement between the stop check and enqueue.
+                // Detach this document and retry on a fresh session; the old worker's exit
+                // callback removes only that old session instance.
+                session.OpenPaths.Remove(filePath);
+                _documents.Remove(filePath);
+                if (_activeSessions.TryGetValue(projectPath, out var active) &&
+                    ReferenceEquals(active, session))
+                {
+                    _activeSessions.Remove(projectPath);
+                }
+            }
+        }
     }
 
     private void HandleDidChange(JsonNode? parametersNode)
     {
+        if (_incrementalDiagnostics)
+        {
+            HandleIncrementalDidChange(parametersNode);
+            return;
+        }
+
         if (parametersNode is not JsonObject parameters ||
             parameters["textDocument"] is not JsonObject textDocument ||
             !TryGetString(textDocument["uri"], out var uri) ||
@@ -515,6 +535,44 @@ internal sealed class LspServer
         if (version <= document.Version)
         {
             Log($"Ignoring out-of-order didChange for '{uri}': version {version} <= current version {document.Version}.");
+            return;
+        }
+
+        document.Version = version;
+        document.Text = text;
+        CancelInFlightQueriesForDocumentChange(document.Session);
+        ScheduleCompilation(document.Session, forceCreate: false);
+    }
+
+    private void HandleIncrementalDidChange(JsonNode? parametersNode)
+    {
+        if (parametersNode is not JsonObject parameters ||
+            parameters["textDocument"] is not JsonObject textDocument ||
+            !TryGetString(textDocument["uri"], out var uri) ||
+            !TryGetInt(textDocument["version"], out var version) ||
+            parameters["contentChanges"] is not JsonArray contentChanges ||
+            contentChanges.Count == 0)
+        {
+            Log("Ignoring malformed textDocument/didChange notification.");
+            return;
+        }
+
+        if (!FileUri.TryGetFilePath(uri, out var filePath) ||
+            !_documents.TryGetValue(filePath, out var document))
+        {
+            Log($"Ignoring didChange for unopened document '{uri}'.");
+            return;
+        }
+
+        if (version <= document.Version)
+        {
+            Log($"Ignoring out-of-order didChange for '{uri}': version {version} <= current version {document.Version}.");
+            return;
+        }
+
+        if (!TextDocumentChangeApplier.TryApply(document.Text, contentChanges, out var text, out var error))
+        {
+            Log($"Ignoring invalid incremental didChange for '{uri}': {error}.");
             return;
         }
 
@@ -614,7 +672,7 @@ internal sealed class LspServer
                 continue;
             }
 
-            foreach (var session in _activeSessions.Values)
+            foreach (var session in GetActiveSessionsSnapshot())
             {
                 if (session.OpenPaths.Count != 0 &&
                     IsRelevantWatchedFile(session, filePath))
@@ -638,7 +696,9 @@ internal sealed class LspServer
             return true;
         }
 
-        if (session.IsKnownInputPath(filePath))
+        if (session.IsKnownInputPath(
+                filePath,
+                allowBeforeFirstSnapshot: IsRelevantWatchedFileExtension(filePath)))
         {
             return true;
         }
@@ -646,12 +706,16 @@ internal sealed class LspServer
         return FindContainingWorkspaceRoot(filePath) is not null;
     }
 
-    private void ScheduleCompilation(
+    private static bool IsRelevantWatchedFileExtension(string filePath) =>
+        RelevantWatchedFileExtensions.Contains(Path.GetExtension(filePath));
+
+    private bool ScheduleCompilation(
         ProjectSession session,
         bool forceCreate,
         string? affectedPath = null,
         bool retireAfterCompile = false,
-        bool refreshFromDisk = false)
+        bool refreshFromDisk = false,
+        bool quietIfStopping = false)
     {
         var overlay = FileOverlay.Create();
         var openDocuments = new Dictionary<string, OpenDocumentSnapshot>(PathComparer);
@@ -675,18 +739,29 @@ internal sealed class LspServer
 
         try
         {
-            session.RequestCompile(
-                overlay,
-                forceCreate,
-                openDocuments,
-                knownUris,
-                affectedPaths,
-                retireAfterCompile,
-                refreshFromDisk);
+            if (session.TryRequestCompile(
+                    overlay,
+                    forceCreate,
+                    openDocuments,
+                    knownUris,
+                    affectedPaths,
+                    retireAfterCompile,
+                    refreshFromDisk))
+            {
+                return true;
+            }
+
+            if (!quietIfStopping)
+            {
+                Log($"Project session '{session.ProjectPath}' is stopping.");
+            }
+
+            return false;
         }
         catch (InvalidOperationException exception)
         {
             Log(exception.Message);
+            return false;
         }
     }
 
@@ -1608,17 +1683,99 @@ internal sealed class LspServer
     private string[] StopSession(ProjectSession session)
     {
         var publishedPaths = session.StopAndGetPublishedPaths();
-        if (_activeSessions.TryGetValue(session.ProjectPath, out var active) && ReferenceEquals(active, session))
+        lock (_sessionGate)
         {
-            _activeSessions.Remove(session.ProjectPath);
+            if (_activeSessions.TryGetValue(session.ProjectPath, out var active) && ReferenceEquals(active, session))
+            {
+                _activeSessions.Remove(session.ProjectPath);
+            }
         }
 
         return publishedPaths;
     }
 
+    private ProjectSession CreateSession(string projectPath) =>
+        _incrementalDiagnostics
+            ? new ProjectSession(
+                projectPath,
+                _compileGate,
+                OnIncrementalCompiled,
+                OnFailed,
+                Log,
+                incrementalDiagnostics: true,
+                enableExperimentalLocalReuse: _enableExperimentalLocalReuse,
+                onExited: RemoveSession)
+            : new ProjectSession(
+                projectPath,
+                _compileGate,
+                OnCompiled,
+                OnFailed,
+                Log,
+                onExited: RemoveSession);
+
+    private void RemoveSession(ProjectSession session)
+    {
+        lock (_sessionGate)
+        {
+            if (_activeSessions.TryGetValue(session.ProjectPath, out var active) &&
+                ReferenceEquals(active, session))
+            {
+                _activeSessions.Remove(session.ProjectPath);
+            }
+
+            _allSessions.Remove(session);
+
+            var retainedPaths = new HashSet<string>(PathComparer);
+            foreach (var other in _activeSessions.Values)
+            {
+                retainedPaths.UnionWith(other.KnownPaths);
+            }
+
+            if (session.KnownPaths.Any(path => !retainedPaths.Contains(path)))
+            {
+                var retainedUris = new Dictionary<string, string>(_documentUris, PathComparer);
+                foreach (var path in session.KnownPaths)
+                {
+                    if (!retainedPaths.Contains(path))
+                    {
+                        retainedUris.Remove(path);
+                    }
+                }
+
+                _documentUris = retainedUris;
+            }
+
+            session.KnownPaths.Clear();
+        }
+    }
+
+    private ProjectSession[] GetActiveSessionsSnapshot()
+    {
+        lock (_sessionGate)
+        {
+            return _activeSessions.Values.ToArray();
+        }
+    }
+
+    private Task[] GetCleanupWorkers(Task[] queryTasks)
+    {
+        lock (_sessionGate)
+        {
+            return _allSessions.Select(static session => session.Completion)
+                .Concat(queryTasks)
+                .ToArray();
+        }
+    }
+
     private void CancelAllSessions()
     {
-        foreach (var session in _allSessions)
+        ProjectSession[] sessions;
+        lock (_sessionGate)
+        {
+            sessions = _allSessions.ToArray();
+        }
+
+        foreach (var session in sessions)
         {
             session.Stop();
         }
@@ -1631,11 +1788,15 @@ internal sealed class LspServer
             // Query tasks may still be unwinding after the bounded wait. Keep _closing
             // and lifecycle state set so any late response remains suppressed.
             _queryRequests.Clear();
-            _documentUris = new Dictionary<string, string>(PathComparer);
         }
 
-        _allSessions.Clear();
-        _activeSessions.Clear();
+        lock (_sessionGate)
+        {
+            _documentUris = new Dictionary<string, string>(PathComparer);
+            _allSessions.Clear();
+            _activeSessions.Clear();
+        }
+
         _documents.Clear();
         _workspaceRoots.Clear();
     }
