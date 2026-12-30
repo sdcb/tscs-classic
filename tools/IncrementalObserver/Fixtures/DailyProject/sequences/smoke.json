@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "name": "checked-in-fixture-smoke",
+  "description": "Small external-fixture sequence for the observe command.",
+  "coverage": ["real-fixture", "local", "api", "recovery"],
+  "steps": [
+    {
+      "label": "local literal edit",
+      "coverage": ["local"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/main.ts",
+          "content": "import { describe } from \"./api\";\nimport { chainText } from \"./chain/level1\";\nimport { makeCycle } from \"./cycle/consumer\";\n\nconst widget = { id: 1, label: \"main-v2\" };\nconst cycle = makeCycle(\"root\");\n\nexport const summary: string = describe(widget) + chainText() + cycle.a.name;\n"
+        }
+      ]
+    },
+    {
+      "label": "api type break",
+      "coverage": ["api"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/core.ts",
+          "content": "export interface Widget {\n  id: number;\n  label: number;\n}\n\nexport const baseLabel: string = \"core-v1\";\n\nexport function readLabel(widget: Widget): string {\n  return widget.label + \":\" + baseLabel;\n}\n"
+        }
+      ]
+    },
+    {
+      "label": "api type recovery",
+      "coverage": ["api", "recovery"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/core.ts",
+          "content": "export interface Widget {\n  id: number;\n  label: string;\n}\n\nexport const baseLabel: string = \"core-v2\";\n\nexport function readLabel(widget: Widget): string {\n  return widget.label + \":\" + baseLabel;\n}\n"
+        }
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="TypeScriptCS.Tests" />
     <InternalsVisibleTo Include="tscs-watch" />
+    <InternalsVisibleTo Include="tscs-incremental-observer" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../../assets/icon.png" Pack="true" PackagePath="/" Link="icon.png" />
