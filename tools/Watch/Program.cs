@@ -159,6 +159,7 @@ internal static class Program
                     initialCompilation.Result,
                     watchers.RegisterIgnoredOutputs,
                     cancellation.Token).ConfigureAwait(false);
+                watchers.RecheckSnapshot(currentSnapshot);
                 var initialResult = PrintCompilationResult(
                     currentSnapshot,
                     initialEmitOutcome.Result,
@@ -182,6 +183,7 @@ internal static class Program
                 currentSnapshot = initialUpdate.Snapshot;
                 cancellation.Token.ThrowIfCancellationRequested();
                 watchers.Reconcile(currentSnapshot);
+                watchers.RecheckSnapshot(currentSnapshot);
                 if (initialUpdate.Generation is not null)
                 {
                     incrementalGeneration = initialUpdate.Generation;
@@ -217,6 +219,7 @@ internal static class Program
                 currentSnapshot = initialCompilation.Snapshot;
                 cancellation.Token.ThrowIfCancellationRequested();
                 watchers.Reconcile(currentSnapshot);
+                watchers.RecheckSnapshot(currentSnapshot);
                 var initialResult = PrintCompilationResult(
                     currentSnapshot,
                     initialCompilation.Result,
@@ -250,7 +253,13 @@ internal static class Program
                 {
                     if (!await changeEvents.WaitForChangeAsync(handledVersion, idleExitMs, cancellation.Token).ConfigureAwait(false))
                     {
-                        break;
+                        // A native watcher callback can be delayed past the idle timer. Recheck the
+                        // queue and the captured snapshot before treating the timeout as quiescence.
+                        if (changeEvents.Version == handledVersion &&
+                            watchers.SnapshotMatchesDisk(currentSnapshot))
+                        {
+                            break;
+                        }
                     }
 
                     if (debounceMs > 0)
@@ -556,6 +565,7 @@ internal static class Program
                     initialCompilation.Result,
                     watchers.RegisterIgnoredOutputs,
                     cancellation.Token).ConfigureAwait(false);
+                watchers.RecheckSnapshot(currentSnapshot);
                 var initialResult = PrintCompilationResult(
                     currentSnapshot,
                     initialEmitOutcome.Result,
@@ -577,6 +587,7 @@ internal static class Program
                 currentSnapshot = initialCompilation.Snapshot;
                 cancellation.Token.ThrowIfCancellationRequested();
                 watchers.Reconcile(currentSnapshot);
+                watchers.RecheckSnapshot(currentSnapshot);
                 var initialResult = PrintCompilationResult(
                     currentSnapshot,
                     initialCompilation.Result,
@@ -609,7 +620,13 @@ internal static class Program
                 {
                     if (!await changeEvents.WaitForChangeAsync(handledVersion, idleExitMs, cancellation.Token).ConfigureAwait(false))
                     {
-                        break;
+                        // A native watcher callback can be delayed past the idle timer. Recheck the
+                        // queue and the captured snapshot before treating the timeout as quiescence.
+                        if (changeEvents.Version == handledVersion &&
+                            watchers.SnapshotMatchesDisk(currentSnapshot))
+                        {
+                            break;
+                        }
                     }
 
                     if (debounceMs > 0)
@@ -1171,12 +1188,19 @@ internal static class Program
             }
             catch (TimeoutException)
             {
+                // Check the version and release the waiter under the same lock so a concurrent
+                // Enqueue either wakes this wait or remains visible to the caller.
                 lock (_gate)
                 {
+                    if (ReferenceEquals(_waiter, waiter))
+                    {
+                        _waiter = null;
+                    }
+
                     return _version != handledVersion;
                 }
             }
-            finally
+            catch
             {
                 lock (_gate)
                 {
@@ -1185,6 +1209,8 @@ internal static class Program
                         _waiter = null;
                     }
                 }
+
+                throw;
             }
         }
 
@@ -1238,24 +1264,25 @@ internal static class Program
             IReadOnlyList<string> directoryPaths) =>
             _ignoredOutputPaths.Add(filePaths, directoryPaths);
 
-        public void SetRoot(string directory)
+        public bool SetRoot(string directory)
         {
             if (_disposed)
             {
-                return;
+                return false;
             }
 
             var normalized = NormalizeDirectory(directory);
             if (_rootWatcher is not null && !_rootWatcher.IsInvalidated &&
                 PathComparer.Equals(_rootDirectory, normalized))
             {
-                return;
+                return false;
             }
 
             var watcher = CreateRootWatcher(normalized);
             DisposeRootWatcher();
             _rootWatcher = watcher;
             _rootDirectory = normalized;
+            return true;
         }
 
         public void Reconcile(ProjectSnapshot snapshot)
@@ -1272,7 +1299,7 @@ internal static class Program
             // write, so self-trigger suppression remains intact.
             _ignoredOutputPaths.Reset();
             var root = NormalizeDirectory(snapshot.ProjectDirectory);
-            SetRoot(root);
+            var rootCoverageChanged = SetRoot(root);
             var groups = new Dictionary<string, WatchGroup>(PathComparer);
 
             // Every generation projects watch subscriptions from the current snapshot.
@@ -1316,7 +1343,36 @@ internal static class Program
                 }
             }
 
-            RebuildExternalWatchers(groups, snapshot, root);
+            RebuildExternalWatchers(groups, snapshot, root, rootCoverageChanged);
+        }
+
+        public void RecheckSnapshot(ProjectSnapshot snapshot)
+        {
+            // Close the snapshot-publication -> watcher-readiness window, including a root
+            // watcher rebuild after invalidation, before the host begins waiting for events.
+            if (!_disposed && !SnapshotMatchesDisk(snapshot))
+            {
+                _events.Enqueue();
+            }
+        }
+
+        public bool SnapshotMatchesDisk(ProjectSnapshot snapshot)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var root = NormalizeDirectory(snapshot.ProjectDirectory);
+            // Own emitted artifacts are not input changes. Filter them only when owned output
+            // directories contain no other entries, so overlap sources remain visible while
+            // this generation's output files/directories cannot manufacture a false refresh.
+            return ObservationStillMatches(
+                snapshot,
+                root,
+                includeRoot: true,
+                _ignoredOutputPaths.Ignores);
         }
 
         public void Dispose()
@@ -1342,7 +1398,8 @@ internal static class Program
         private void RebuildExternalWatchers(
             Dictionary<string, WatchGroup> groups,
             ProjectSnapshot snapshot,
-            string root)
+            string root,
+            bool rootCoverageChanged)
         {
             var desired = groups.Values
                 .OrderBy(static group => group.Directory, StringComparer.Ordinal)
@@ -1350,7 +1407,7 @@ internal static class Program
             var desiredDirectories = new HashSet<string>(
                 desired.Select(static group => group.Directory),
                 PathComparer);
-            var coverageChanged = false;
+            var coverageChanged = rootCoverageChanged;
             // Install/update all new coverage before releasing old watchers, minimizing gaps.
             foreach (var group in desired)
             {
@@ -1407,11 +1464,15 @@ internal static class Program
                 }
             }
 
-            // Close the capture -> watcher-installation race. Re-resolve every negative probe
-            // (an intermediate missing directory may have appeared) and re-check the snapshot's
-            // external query/file answers whenever watcher coverage changed in this generation.
+            // Close capture -> watcher-installation races. Re-resolve every negative probe (an
+            // intermediate missing directory may have appeared) and re-check the affected
+            // observation surface whenever root or external watcher coverage changed.
             var needsRaceRefresh = MissingProbesMoved(desired) ||
-                                   (coverageChanged && !ExternalObservationStillMatches(snapshot, root));
+                                   (coverageChanged && !ObservationStillMatches(
+                                       snapshot,
+                                       root,
+                                       includeRoot: rootCoverageChanged,
+                                       _ignoredOutputPaths.Ignores));
             if (needsRaceRefresh)
             {
                 _events.Enqueue();
@@ -1502,17 +1563,32 @@ internal static class Program
             return false;
         }
 
-        private static bool ExternalObservationStillMatches(ProjectSnapshot snapshot, string root)
+        private static bool ObservationStillMatches(
+            ProjectSnapshot snapshot,
+            string root,
+            bool includeRoot,
+            Func<string, bool> ignoresPath)
         {
+            var outputDirectoryState = new Dictionary<string, bool>(PathComparer);
             foreach (var query in snapshot.Observation.Queries)
             {
                 if (!TryNormalizePath(query.Path, out var normalized) ||
-                    IsSameOrDescendant(normalized, root))
+                    (!includeRoot && IsSameOrDescendant(normalized, root)))
                 {
                     continue;
                 }
 
-                if (!ExternalQueryNowMatches(query))
+                if (ignoresPath(normalized))
+                {
+                    if (!IsQuiescentOwnedOutput(normalized, ignoresPath, outputDirectoryState))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (!QueryNowMatches(query, ignoresPath, outputDirectoryState))
                 {
                     return false;
                 }
@@ -1522,12 +1598,12 @@ internal static class Program
             {
                 if (file.IsOverlay ||
                     !TryNormalizePath(file.Path, out var normalized) ||
-                    IsSameOrDescendant(normalized, root))
+                    (!includeRoot && IsSameOrDescendant(normalized, root)))
                 {
                     continue;
                 }
 
-                if (!ExternalFileNowMatches(file))
+                if (!FileNowMatches(file))
                 {
                     return false;
                 }
@@ -1536,7 +1612,10 @@ internal static class Program
             return true;
         }
 
-        private static bool ExternalQueryNowMatches(SnapshotQueryObservation query)
+        private static bool QueryNowMatches(
+            SnapshotQueryObservation query,
+            Func<string, bool> ignoresPath,
+            Dictionary<string, bool> outputDirectoryState)
         {
             try
             {
@@ -1563,22 +1642,40 @@ internal static class Program
                             return !IsMissingError(query.ErrorType) || !Directory.Exists(query.Path);
                         }
 
-                        return Directory.Exists(query.Path) &&
-                               Directory.EnumerateFiles(query.Path)
-                                   .Select(static path => Path.GetFullPath(path))
-                                   .OrderBy(static path => path, StringComparer.Ordinal)
-                                   .SequenceEqual(query.Entries, StringComparer.Ordinal);
+                        if (!Directory.Exists(query.Path))
+                        {
+                            return false;
+                        }
+
+                        var files = CollectUnignoredEntries(
+                            query.Path,
+                            enumerateDirectories: false,
+                            ignoresPath,
+                            outputDirectoryState);
+                        return files is not null &&
+                               files.SequenceEqual(
+                                   query.Entries.Where(path => !ignoresPath(path)),
+                                   StringComparer.Ordinal);
                     case SnapshotQueryKind.EnumerateDirectories:
                         if (!query.Succeeded)
                         {
                             return !IsMissingError(query.ErrorType) || !Directory.Exists(query.Path);
                         }
 
-                        return Directory.Exists(query.Path) &&
-                               Directory.EnumerateDirectories(query.Path)
-                                   .Select(static path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
-                                   .OrderBy(static path => path, StringComparer.Ordinal)
-                                   .SequenceEqual(query.Entries, StringComparer.Ordinal);
+                        if (!Directory.Exists(query.Path))
+                        {
+                            return false;
+                        }
+
+                        var directories = CollectUnignoredEntries(
+                            query.Path,
+                            enumerateDirectories: true,
+                            ignoresPath,
+                            outputDirectoryState);
+                        return directories is not null &&
+                               directories.SequenceEqual(
+                                   query.Entries.Where(path => !ignoresPath(path)),
+                                   StringComparer.Ordinal);
                     default:
                         return true;
                 }
@@ -1589,7 +1686,117 @@ internal static class Program
             }
         }
 
-        private static bool ExternalFileNowMatches(ProjectSnapshotFile file)
+        private static List<string>? CollectUnignoredEntries(
+            string directory,
+            bool enumerateDirectories,
+            Func<string, bool> ignoresPath,
+            Dictionary<string, bool> outputDirectoryState)
+        {
+            IEnumerable<string> live = enumerateDirectories
+                ? Directory.EnumerateDirectories(directory)
+                : Directory.EnumerateFiles(directory);
+            var entries = new List<string>();
+            foreach (var candidate in live)
+            {
+                if (!TryNormalizePath(candidate, out var normalized))
+                {
+                    return null;
+                }
+
+                if (ignoresPath(normalized))
+                {
+                    // An owned output directory is ignored only while it contains nothing
+                    // except this generation's emitted artifacts. Any other descendant is a
+                    // real filesystem change and must not be hidden by output suppression.
+                    if (!IsQuiescentOwnedOutput(normalized, ignoresPath, outputDirectoryState))
+                    {
+                        return null;
+                    }
+
+                    continue;
+                }
+
+                entries.Add(normalized);
+            }
+
+            entries.Sort(StringComparer.Ordinal);
+            return entries;
+        }
+
+        private static bool IsQuiescentOwnedOutput(
+            string path,
+            Func<string, bool> ignoresPath,
+            Dictionary<string, bool> outputDirectoryState)
+        {
+            if (!TryNormalizePath(path, out var normalized))
+            {
+                return false;
+            }
+
+            if (outputDirectoryState.TryGetValue(normalized, out var cached))
+            {
+                return cached;
+            }
+
+            if (!ignoresPath(normalized))
+            {
+                outputDirectoryState[normalized] = false;
+                return false;
+            }
+
+            if (!Directory.Exists(normalized))
+            {
+                outputDirectoryState[normalized] = true;
+                return true;
+            }
+
+            var pending = new Stack<string>();
+            var visitedDirectories = new HashSet<string>(PathComparer) { normalized };
+            pending.Push(normalized);
+            try
+            {
+                var quiescent = true;
+                while (pending.Count > 0)
+                {
+                    var directory = pending.Pop();
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                    {
+                        if (!TryNormalizePath(entry, out var entryPath) || !ignoresPath(entryPath))
+                        {
+                            quiescent = false;
+                            break;
+                        }
+
+                        if (Directory.Exists(entryPath))
+                        {
+                            if ((File.GetAttributes(entryPath) & FileAttributes.ReparsePoint) != 0 ||
+                                !visitedDirectories.Add(entryPath))
+                            {
+                                quiescent = false;
+                                break;
+                            }
+
+                            pending.Push(entryPath);
+                        }
+                    }
+
+                    if (!quiescent)
+                    {
+                        break;
+                    }
+                }
+
+                outputDirectoryState[normalized] = quiescent;
+                return quiescent;
+            }
+            catch (Exception)
+            {
+                outputDirectoryState[normalized] = false;
+                return false;
+            }
+        }
+
+        private static bool FileNowMatches(ProjectSnapshotFile file)
         {
             try
             {

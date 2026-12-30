@@ -81,6 +81,33 @@ public sealed class WatchFollowupRegressionTests
     }
 
     [Fact]
+    public async Task WatchEventQueue_WaitForChangeAsync_TimeoutAndCancellationLeaveNoStaleWaiter()
+    {
+        var queue = CreateQueue();
+        try
+        {
+            Assert.False(await WaitForChangeAsync(queue, handledVersion: 0, timeoutMs: 10, CancellationToken.None));
+            Enqueue(queue, requiresFullRebuild: false);
+            Assert.Equal(1, GetQueueVersion(queue));
+            var handled = MarkHandled(queue);
+            Assert.Equal(1, GetBatchVersion(handled));
+
+            using var cancellation = new CancellationTokenSource();
+            var pending = WaitForChangeAsync(queue, GetQueueVersion(queue), timeoutMs: 0, cancellation.Token);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+
+            Enqueue(queue, requiresFullRebuild: false);
+            Assert.Equal(2, GetQueueVersion(queue));
+            Assert.True(await WaitForChangeAsync(queue, handledVersion: 1, timeoutMs: 0, CancellationToken.None));
+        }
+        finally
+        {
+            ((IDisposable)queue).Dispose();
+        }
+    }
+
+    [Fact]
     public void ProjectWatchers_SetRoot_RebuildsInvalidatedRootAndReusesHealthyRoot()
     {
         using var temp = new TempDirectory();
@@ -242,6 +269,129 @@ public sealed class WatchFollowupRegressionTests
     }
 
     [Fact]
+    public void ProjectWatchers_Reconcile_ReenqueuesWhenRootInputChangesAfterCapture()
+    {
+        using var temp = new TempDirectory();
+        var project = Path.Combine(temp.Root, "project");
+        Directory.CreateDirectory(project);
+        File.WriteAllText(
+            Path.Combine(project, "tsconfig.json"),
+            "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+        var main = Path.Combine(project, "main.ts");
+        File.WriteAllText(main, "export const value: number = 1;\n");
+
+        using var snapshot = ProjectSnapshot.CreateForDiagnostics(project).Snapshot;
+        File.WriteAllText(main, "export const value: number = 2;\n");
+        var queue = CreateQueue();
+        var watchers = CreateWatchers(queue);
+        try
+        {
+            // Root watchers can be installed or rebuilt after capture (for example after startup
+            // or invalidation). The snapshot-to-watch boundary must detect a change that arrived
+            // while no watcher was observing the root.
+            Reconcile(watchers, snapshot);
+            Assert.True(GetQueueVersion(queue) > 0);
+        }
+        finally
+        {
+            ((IDisposable)watchers).Dispose();
+            ((IDisposable)queue).Dispose();
+        }
+    }
+
+    [Fact]
+    public void ProjectWatchers_SnapshotMatchesDisk_DetectsRootInputChanges()
+    {
+        using var temp = new TempDirectory();
+        var project = Path.Combine(temp.Root, "project");
+        Directory.CreateDirectory(project);
+        File.WriteAllText(
+            Path.Combine(project, "tsconfig.json"),
+            "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"strict\":true,\"noEmit\":true},\"files\":[\"main.ts\"]}");
+        var main = Path.Combine(project, "main.ts");
+        File.WriteAllText(main, "export const value: number = 1;\n");
+
+        using var snapshot = ProjectSnapshot.CreateForDiagnostics(project).Snapshot;
+        var queue = CreateQueue();
+        var watchers = CreateWatchers(queue);
+        try
+        {
+            Reconcile(watchers, snapshot);
+            Assert.True(SnapshotMatchesDisk(watchers, snapshot));
+
+            File.WriteAllText(main, "export const value: number = 2;\n");
+            Assert.False(SnapshotMatchesDisk(watchers, snapshot));
+        }
+        finally
+        {
+            ((IDisposable)watchers).Dispose();
+            ((IDisposable)queue).Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ProjectWatchers_SnapshotMatchesDisk_OwnedOutputDirectoryDoesNotHideNewInput()
+    {
+        using var temp = new TempDirectory();
+        var project = Path.Combine(temp.Root, "project");
+        var src = Path.Combine(project, "src");
+        Directory.CreateDirectory(src);
+        File.WriteAllText(
+            Path.Combine(project, "tsconfig.json"),
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "strict": true,
+                "rootDir": "src",
+                "outDir": "src/gen"
+              },
+              "include": ["src/**/*.ts"],
+              "exclude": []
+            }
+            """);
+        File.WriteAllText(Path.Combine(src, "a.ts"), "export const alpha: number = 1;\n");
+
+        using var snapshot = await ProjectSnapshot.CreateAsync(project);
+        var compilation = await snapshot.CompileAsync(emit: false);
+        var queue = CreateQueue();
+        var watchers = CreateWatchers(queue);
+        try
+        {
+            Reconcile(watchers, snapshot);
+            var register = (Action<IReadOnlyList<string>, IReadOnlyList<string>>)Delegate.CreateDelegate(
+                typeof(Action<IReadOnlyList<string>, IReadOnlyList<string>>),
+                watchers,
+                WatchersType.GetMethod("RegisterIgnoredOutputs", AnyInstance)!);
+            var emitMethod = WatchAssembly.GetType("TypeScriptCS.Watch.WatchEmitter", throwOnError: true)!
+                .GetMethod("EmitAsync", AnyStatic)!;
+            await (Task)emitMethod.Invoke(
+                null,
+                new object[] { snapshot, compilation, register, CancellationToken.None })!;
+
+            var outputDirectory = Path.Combine(src, "gen");
+            Assert.True(Directory.Exists(outputDirectory));
+            Assert.True(File.Exists(Path.Combine(outputDirectory, "a.js")));
+            Assert.True(SnapshotMatchesDisk(watchers, snapshot));
+
+            // Rewriting an exact owned output stays suppressed; a new non-owned source under
+            // the owned output directory must still invalidate the captured observation.
+            File.WriteAllText(Path.Combine(outputDirectory, "a.js"), "// touched output\n");
+            Assert.True(SnapshotMatchesDisk(watchers, snapshot));
+            File.WriteAllText(
+                Path.Combine(outputDirectory, "b.ts"),
+                "export const beta: number = 2;\n");
+            Assert.False(SnapshotMatchesDisk(watchers, snapshot));
+        }
+        finally
+        {
+            ((IDisposable)watchers).Dispose();
+            ((IDisposable)queue).Dispose();
+        }
+    }
+
+    [Fact]
     public void ProjectWatchers_WatcherFailure_ReportsBoundedRetriesAndTracksAttempts()
     {
         using var temp = new TempDirectory();
@@ -351,6 +501,10 @@ public sealed class WatchFollowupRegressionTests
 
     private static void Reconcile(object watchers, ProjectSnapshot snapshot) =>
         WatchersType.GetMethod("Reconcile", AnyInstance)!.Invoke(watchers, new object[] { snapshot });
+
+    private static bool SnapshotMatchesDisk(object watchers, ProjectSnapshot snapshot) =>
+        (bool)WatchersType.GetMethod("SnapshotMatchesDisk", AnyInstance)!
+            .Invoke(watchers, new object[] { snapshot })!;
 
     private static void RecordWatcherFailure(object watchers, string directory, Exception exception) =>
         WatchersType.GetMethod("RecordWatcherFailure", AnyInstance)!

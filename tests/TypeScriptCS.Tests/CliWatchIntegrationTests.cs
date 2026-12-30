@@ -186,6 +186,54 @@ public sealed class CliWatchIntegrationTests
     }
 
     [Fact]
+    public async Task WatchOutputParentIsInputFile_KeepsSourceEventsAndRecoversAfterConfigFix()
+    {
+        using var workspace = CreateWorkspace("watch-input-file-output-parent");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {
+              "compilerOptions": {
+                "outDir": "main.ts/generated",
+                "strict": true
+              },
+              "files": ["main.ts"]
+            }
+            """);
+        workspace.Write("main.ts", "export const value: number = 1;\n");
+
+        await using var watch = WatchProcess.Start(workspace.Root, "--watch", "-p", "tsconfig.json");
+        var initialText = await watch.WaitForTextAsync(
+            @"=== snapshot 1 reason=initial exit=2 diagnostics=1 emit=planned:1,written:0,unchanged:0 ===");
+        Assert.Contains("error TS5033:", initialText);
+
+        workspace.Write("main.ts", "export const value: number = 2;\n");
+        var failureText = await watch.WaitForTextAsync(
+            @"=== snapshot 2 reason=change exit=2 diagnostics=1 emit=planned:1,written:0,unchanged:0 ===");
+        Assert.Contains("error TS5033:", failureText);
+
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {
+              "compilerOptions": {
+                "outDir": "out",
+                "strict": true
+              },
+              "files": ["main.ts"]
+            }
+            """);
+        await watch.WaitForTextAsync(
+            @"=== snapshot 3 reason=change exit=0 diagnostics=0 emit=planned:1,written:1,unchanged:0 ===");
+
+        var output = workspace.PathOf("out", "main.js");
+        Assert.True(File.Exists(output));
+        Assert.Contains("value = 2", File.ReadAllText(output));
+        Assert.Equal(3, CountSnapshots(watch.Stdout));
+        Assert.Equal(string.Empty, watch.Stderr.Trim());
+    }
+
+    [Fact]
     public async Task WatchNoEmit_RemainsDiagnosticsOnlyAcrossEdits()
     {
         using var workspace = CreateWorkspace("watch-no-emit");
@@ -375,6 +423,9 @@ public sealed class CliWatchIntegrationTests
         Assert.Equal(expected, options.Watch.Value);
         Assert.Equal(specified && expected == true, options.Watch.IsTrue);
     }
+
+    private static int CountSnapshots(string output) =>
+        Regex.Matches(output, @"=== snapshot \d+ reason=").Count;
 
     private static Workspace CreateWorkspace(string label) => Workspace.Create(label);
 
