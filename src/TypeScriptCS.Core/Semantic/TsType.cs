@@ -1601,9 +1601,41 @@ public sealed record TsProperty(
     // source declaration for spread ordering when accessors merge.
     SyntaxNode? FirstDeclaration = null)
 {
-    internal TsPropertyKey Key { get; init; } = IsSymbolKey
-        ? TsPropertyKey.Symbol(Name)
-        : TsPropertyKey.Named(Name);
+    private sealed record KeyStorage(TsPropertyKey Key, TsType? SymbolKeyType);
+
+    // Most properties use their string Name as the key. Keep that hot case compact and store
+    // symbol/unique-symbol identity only when it actually differs from the display name.
+    private object? _keyStorage;
+
+    internal TsPropertyKey Key
+    {
+        get => _keyStorage switch
+        {
+            string explicitName => TsPropertyKey.Named(explicitName),
+            KeyStorage storage => storage.Key,
+            _ => IsSymbolKey ? TsPropertyKey.Symbol(Name) : TsPropertyKey.Named(Name),
+        };
+        init
+        {
+            if (value.Kind == TsPropertyKeyKind.String)
+            {
+                _keyStorage = !IsSymbolKey && string.Equals(value.Value, Name, StringComparison.Ordinal)
+                    ? null
+                    : value.Value;
+                return;
+            }
+
+            if (IsSymbolKey &&
+                value.Kind == TsPropertyKeyKind.Symbol &&
+                string.Equals(value.Value, Name, StringComparison.Ordinal))
+            {
+                _keyStorage = null;
+                return;
+            }
+
+            _keyStorage = new KeyStorage(value, null);
+        }
+    }
 
     // Provenance: pinned typescript-go internal/checker/checker.go
     // getPropertyOfTypeEx / getPropertyOfObjectType index resolved.members by symbol
@@ -1618,7 +1650,32 @@ public sealed record TsProperty(
     /// <c>keyof</c> and mapped types project the original unique-symbol literal instead of a
     /// coarse <c>symbol</c> or a colliding string-literal name.
     /// </summary>
-    internal TsType? SymbolKeyType { get; init; }
+    internal TsType? SymbolKeyType
+    {
+        get => (_keyStorage as KeyStorage)?.SymbolKeyType;
+        init
+        {
+            var key = Key;
+            if (value is null && key.Kind == TsPropertyKeyKind.String)
+            {
+                _keyStorage = !IsSymbolKey && string.Equals(key.Value, Name, StringComparison.Ordinal)
+                    ? null
+                    : key.Value;
+                return;
+            }
+
+            if (value is null &&
+                IsSymbolKey &&
+                key.Kind == TsPropertyKeyKind.Symbol &&
+                string.Equals(key.Value, Name, StringComparison.Ordinal))
+            {
+                _keyStorage = null;
+                return;
+            }
+
+            _keyStorage = new KeyStorage(key, value);
+        }
+    }
 }
 
 public sealed record IndexSignatureType(
@@ -1773,6 +1830,17 @@ public sealed class ObjectType : TsType
         _hasDeclaredMembersResolver = hasDeclaredMembersResolver;
         _classBaseConstructableResolver = classBaseConstructableResolver;
         _containsPolymorphicThisResolver = containsPolymorphicThisResolver;
+    }
+
+    internal static ObjectType CreateWithResolvedProperties(IReadOnlyList<TsProperty> properties)
+    {
+        var result = new ObjectType(
+            null,
+            constructSignatures: [],
+            callSignatures: [],
+            indexSignatures: []);
+        result._properties = properties;
+        return result;
     }
 
     public string? Name { get; }

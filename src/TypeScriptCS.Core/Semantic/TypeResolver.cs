@@ -16359,12 +16359,7 @@ public sealed class TypeResolver
                 Declaration: property);
         }
 
-        return new ObjectType(
-            null,
-            () => properties,
-            constructSignatures: [],
-            callSignatures: [],
-            indexSignatures: []);
+        return ObjectType.CreateWithResolvedProperties(properties);
     }
 
     // Provenance: pinned typescript-go resolves object/function type members and mapped

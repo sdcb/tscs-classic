@@ -132,7 +132,9 @@ public sealed partial class JavaScriptEmitter
             EnterNode(identifier);
         }
 
-        if (!TryWriteClassAliasReference(identifier.Span.Start))
+        if (_suppressClassAliasSubstitution ||
+            (_currentClassPlan is null && _activeClassReferencePlans.Count == 0) ||
+            !TryWriteClassAliasReference(identifier.Span.Start))
         {
             _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
         }
