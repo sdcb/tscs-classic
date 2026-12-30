@@ -99,6 +99,135 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Update_AllActiveComponent_ReusesCapturedGraphAndKeepsBindCheckCancellationAndOldSnapshotSafe()
+    {
+        using var workspace = new TempWorkspace("all-active-prepared-graph");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/model.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/main.ts",
+            "import { value } from \"./model\";\nexport const result: number = value;\n");
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        try
+        {
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/model.ts",
+                    "export const value: string = \"changed\";\n");
+
+            var coldCounts = new ConcurrentDictionary<CompilationCheckpoint, int>();
+            void CountCold(CompilationCheckpoint checkpoint) =>
+                coldCounts.AddOrUpdate(checkpoint, 1, static (_, value) => value + 1);
+            using (CompilationFileSystem.Use(CompilationFileSystem.Current, CancellationToken.None, CountCold))
+            {
+                var cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                cold.Snapshot.Dispose();
+            }
+
+            var warmCounts = new ConcurrentDictionary<CompilationCheckpoint, int>();
+            void CountWarm(CompilationCheckpoint checkpoint) =>
+                warmCounts.AddOrUpdate(checkpoint, 1, static (_, value) => value + 1);
+            SemanticIncrementalGeneration updated;
+            using (CompilationFileSystem.Use(CompilationFileSystem.Current, CancellationToken.None, CountWarm))
+            {
+                updated = await session.UpdateForDiagnosticsAsync(
+                        baseline,
+                        overlay,
+                        checkpointObserver: CountWarm)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            try
+            {
+                Assert.True(updated.Eligible);
+                Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+                Assert.Equal(2, updated.Result.Stats.CheckedFileCount);
+                Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+                Assert.Equal(1, updated.Result.Stats.ActiveComponentCount);
+                Assert.Equal(0, updated.Result.Stats.SkippedComponentCount);
+                Assert.Equal(2, updated.Result.Stats.SemanticCheckEntryCount);
+                Assert.Empty(updated.Result.Stats.FallbackReasons);
+                Assert.True(coldCounts.GetValueOrDefault(CompilationCheckpoint.ModuleGraph) > 0);
+                Assert.Equal(
+                    coldCounts.GetValueOrDefault(CompilationCheckpoint.ModuleGraph),
+                    warmCounts.GetValueOrDefault(CompilationCheckpoint.ModuleGraph));
+                Assert.Equal(
+                    coldCounts.GetValueOrDefault(CompilationCheckpoint.ModuleBind),
+                    warmCounts.GetValueOrDefault(CompilationCheckpoint.ModuleBind));
+                Assert.Equal(
+                    coldCounts.GetValueOrDefault(CompilationCheckpoint.SemanticCheckEntry),
+                    warmCounts.GetValueOrDefault(CompilationCheckpoint.SemanticCheckEntry));
+                Assert.Equal(
+                    coldCounts.GetValueOrDefault(CompilationCheckpoint.BundledLibraryLoad),
+                    warmCounts.GetValueOrDefault(CompilationCheckpoint.BundledLibraryLoad));
+                Assert.True(warmCounts.GetValueOrDefault(CompilationCheckpoint.ModuleBind) > 0);
+                await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+
+                var oldCompilation = await baseline.Snapshot.CompileAsync(emit: false)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                var oldReport = IncrementalReuseAcceptance.Compare(
+                    baseline.Result.CreateDiagnosticSnapshot(),
+                    IncrementalDiagnosticSnapshot.FromCompilation(oldCompilation));
+                Assert.True(oldReport.Accepted);
+            }
+            finally
+            {
+                updated.Snapshot.Dispose();
+            }
+
+            using var cancellation = new CancellationTokenSource();
+            Assert.ThrowsAny<OperationCanceledException>(() => session.UpdateForDiagnostics(
+                baseline,
+                overlay,
+                cancellation.Token,
+                checkpoint =>
+                {
+                    if (checkpoint == CompilationCheckpoint.ModuleBind)
+                    {
+                        cancellation.Cancel();
+                    }
+                }));
+            Assert.Throws<InvalidOperationException>(() => session.UpdateForDiagnostics(
+                baseline,
+                overlay,
+                checkpointObserver: checkpoint =>
+                {
+                    if (checkpoint == CompilationCheckpoint.ModuleBind)
+                    {
+                        throw new InvalidOperationException("synthetic prepared-graph observer failure");
+                    }
+                }));
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+
+            var recovered = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            try
+            {
+                Assert.Equal(SemanticIncrementalDecision.FullRebuild, recovered.Result.Stats.Decision);
+                await AssertColdParityAsync(workspace.Root, overlay, recovered.Result);
+            }
+            finally
+            {
+                recovered.Snapshot.Dispose();
+            }
+
+            session.Dispose();
+            var oldAfterDispose = await baseline.Snapshot.CompileAsync(emit: false)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(
+                baseline.Result.FullDiagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray(),
+                oldAfterDispose.Diagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray());
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+        }
+        finally
+        {
+            baseline.Snapshot.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task Update_NoChanges_SkipsEveryCheckAndPreservesDiagnostics()
     {
         using var workspace = new TempWorkspace("no-changes");

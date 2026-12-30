@@ -853,20 +853,46 @@ internal sealed class SemanticIncrementalSession : IDisposable
             CompilationResult? activeCompilation = null;
             if (activePaths.Count != 0)
             {
-                var activeProject = SnapshotProjectCloner.CloneSubset(
-                    nextSnapshot.Project,
-                    compilationPaths,
-                    PathComparer);
                 Action<CompilationCheckpoint> observer = checkpoint =>
                 {
                     checkEntries.Observe(checkpoint);
                     checkpointObserver?.Invoke(checkpoint);
                 };
+                // A weakly connected source component can cover the whole program, in which
+                // case the planner still chooses incremental bookkeeping but has no component
+                // to skip. Reuse the same-generation unbound graph already captured above when
+                // every project module remains active and no selective local reuse applies.
+                // This removes only the duplicate ModuleGraph.Build; binding, checking,
+                // diagnostics, checkpoint accounting and snapshot ownership remain fresh.
+                // Provenance: compJoin prepared-graph reuse (Experiment 0118) extended from
+                // parse-error fallback to the equivalent all-active incremental plan.
+                var snapshotProject = nextSnapshot.Project;
+                var canReuseCapturedGraph = localReuse is null &&
+                    graphCapture.CapturedGraph is not null &&
+                    compilationPaths.Count == nextSnapshot.ModulePaths.Count &&
+                    nextSnapshot.ModulePaths.All(compilationPaths.Contains) &&
+                    snapshotProject.SourceFiles.All(compilationPaths.Contains);
                 using (CompilationFileSystem.Use(nextSnapshot.FileSystem, cancellationToken, observer))
                 {
-                    activeCompilation = localReuse is null
-                        ? Compiler.CompileProject(activeProject, emit: false, writeEmit: false)
-                        : Compiler.CompileProjectSelective(activeProject, activePaths);
+                    if (canReuseCapturedGraph)
+                    {
+                        activeCompilation = Compiler.CompileProjectFromPreparedGraph(
+                            snapshotProject,
+                            graphCapture.CapturedGraph!,
+                            emit: false,
+                            writeEmit: false,
+                            out _);
+                    }
+                    else
+                    {
+                        var activeProject = SnapshotProjectCloner.CloneSubset(
+                            snapshotProject,
+                            compilationPaths,
+                            PathComparer);
+                        activeCompilation = localReuse is null
+                            ? Compiler.CompileProject(activeProject, emit: false, writeEmit: false)
+                            : Compiler.CompileProjectSelective(activeProject, activePaths);
+                    }
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
