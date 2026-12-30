@@ -9709,7 +9709,7 @@ public sealed partial class Checker
             if (indexValueType is not null)
             {
                 matched = true;
-                return indexValueType;
+                return BindContextualPropertyThis(indexValueType, objectType);
             }
 
             if (reportErrors && keyType.IsAny)

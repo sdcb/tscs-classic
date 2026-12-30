@@ -1662,9 +1662,11 @@ public sealed class ObjectType : TsType
     private readonly Func<IReadOnlyList<TsType>>? _baseTypeResolver;
     private readonly Func<bool?>? _hasDeclaredMembersResolver;
     private readonly Func<bool?>? _classBaseConstructableResolver;
+    private readonly Func<bool?>? _containsPolymorphicThisResolver;
     private IReadOnlyList<TsType>? _baseTypes;
     private bool? _hasDeclaredMembers;
     private bool? _classBaseConstructable;
+    private bool? _containsPolymorphicThis;
 
     internal sbyte RelationThisBindState { get; set; }
 
@@ -1741,7 +1743,8 @@ public sealed class ObjectType : TsType
         Func<string, TsProperty?>? propertyLookup = null,
         Func<IReadOnlyList<TsType>>? baseTypeResolver = null,
         Func<bool?>? hasDeclaredMembersResolver = null,
-        Func<bool?>? classBaseConstructableResolver = null)
+        Func<bool?>? classBaseConstructableResolver = null,
+        Func<bool?>? containsPolymorphicThisResolver = null)
     {
         Name = name;
         _propertyResolver = propertyResolver;
@@ -1761,6 +1764,7 @@ public sealed class ObjectType : TsType
         _baseTypeResolver = baseTypeResolver;
         _hasDeclaredMembersResolver = hasDeclaredMembersResolver;
         _classBaseConstructableResolver = classBaseConstructableResolver;
+        _containsPolymorphicThisResolver = containsPolymorphicThisResolver;
     }
 
     public string? Name { get; }
@@ -1846,6 +1850,27 @@ public sealed class ObjectType : TsType
         if (resolved is not null)
         {
             _classBaseConstructable = resolved;
+        }
+
+        return resolved;
+    }
+
+    internal bool? ContainsPolymorphicThisForMembers()
+    {
+        if (_containsPolymorphicThis is { } known)
+        {
+            return known;
+        }
+
+        if (_containsPolymorphicThisResolver is null)
+        {
+            return _containsPolymorphicThis = false;
+        }
+
+        var resolved = _containsPolymorphicThisResolver();
+        if (resolved is not null)
+        {
+            _containsPolymorphicThis = resolved;
         }
 
         return resolved;
@@ -2059,9 +2084,22 @@ public sealed class ObjectType : TsType
     internal TsProperty? GetProperty(TsPropertyKey key)
     {
         var property = FindProperty(key);
-        if (property is not null || key.Kind == TsPropertyKeyKind.UniqueSymbol)
+        if (property is not null)
         {
             return property;
+        }
+
+        var isProvisional = ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance);
+        if (isProvisional &&
+            GenericSymbol is InterfaceSymbol interfaceSymbol &&
+            interfaceSymbol.TryGetProvisionalProperty(key, TypeArguments) is { } provisionalProperty)
+        {
+            return provisionalProperty;
+        }
+
+        if (key.Kind == TsPropertyKeyKind.UniqueSymbol)
+        {
+            return null;
         }
 
         if (_propertyLookup is null)
@@ -2072,7 +2110,7 @@ public sealed class ObjectType : TsType
         var found = _propertyLookup(key.Value);
         if (found is not null && found.Key == key)
         {
-            if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+            if (!isProvisional)
             {
                 AddDynamicProperty(found);
             }
@@ -2086,8 +2124,9 @@ public sealed class ObjectType : TsType
     internal TsProperty? GetProperty(string name)
     {
         var properties = Properties;
+        var isProvisional = ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance);
         TsProperty? wellKnownSymbol = null;
-        if (!ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        if (!isProvisional)
         {
             for (var i = 0; i < properties.Count; i++)
             {
@@ -2113,6 +2152,17 @@ public sealed class ObjectType : TsType
                 return wellKnownSymbol;
             }
         }
+        else if (GenericSymbol is InterfaceSymbol interfaceSymbol &&
+                 interfaceSymbol.TryGetProvisionalProperty(name, TypeArguments) is { } provisionalProperty)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // resolveObjectTypeMembers resolves member types lazily from the already-bound symbol
+            // table.  A cyclic type query can inspect an interface while its members are still
+            // resolving, so its declared and inherited member names remain visible without
+            // caching placeholder types.  Genuine absent-property checks still fall through to
+            // propertyLookup.
+            return provisionalProperty;
+        }
 
         if (_propertyLookup is null)
         {
@@ -2125,7 +2175,7 @@ public sealed class ObjectType : TsType
              property.Key.Kind == TsPropertyKeyKind.Symbol) &&
             property.Name == name)
         {
-            if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+            if (!isProvisional)
             {
                 AddDynamicProperty(property);
             }

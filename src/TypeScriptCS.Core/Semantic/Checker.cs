@@ -27903,6 +27903,21 @@ public sealed partial class Checker
                 fromIndexSignature = anyFromIndexSignature;
                 propertyType = types.Count == 1 ? types[0] : new UnionType(types);
                 return types.Count > 0;
+            case MappedType resolvedMappedType when
+                TypeOperations.TryResolveMappedProperty(
+                    resolvedMappedType,
+                    propertyName,
+                    out var resolvedMappedProperty):
+                propertyType = TypeRelations.AddOptionalPropertyUndefined(
+                    resolvedMappedProperty.Type,
+                    resolvedMappedProperty.IsOptional);
+                return true;
+            case MappedType missingMappedType when
+                missingMappedType.NameType is null &&
+                missingMappedType.Constraint is KeyOfType { Target: var mappedKeyTarget } &&
+                TypeRelations.Materialize(mappedKeyTarget) is ObjectType:
+                propertyType = PrimitiveType.Any;
+                return false;
             case MappedType mappedType when
                 mappedType.ValueType is not null &&
                 mappedType.Constraint is KeyOfType mappedKeyOf &&
@@ -33635,13 +33650,14 @@ public sealed partial class Checker
             var property = objectType.GetProperty(propertyKey);
             if (property is not null)
             {
-                var propertyType = TypeRelations.Materialize(property.Type);
+                var propertyType = TypeRelations.Materialize(
+                    BindContextualPropertyThis(property.Type, objectType));
                 return TypeRelations.AddOptionalPropertyUndefined(propertyType, property.IsOptional);
             }
 
             if (GetApplicableObjectBindingIndexType(objectType, propertyKey) is { } indexValueType)
             {
-                return indexValueType;
+                return BindContextualPropertyThis(indexValueType, objectType);
             }
         }
 
@@ -33676,7 +33692,8 @@ public sealed partial class Checker
                 var property = objectType.GetProperty(propertyKey);
                 if (property is not null)
                 {
-                    var explicitPropertyType = TypeRelations.Materialize(property.Type);
+                    var explicitPropertyType = TypeRelations.Materialize(
+                        BindContextualPropertyThis(property.Type, objectType));
                     propertyType = TypeRelations.AddOptionalPropertyUndefined(explicitPropertyType, property.IsOptional);
                     return true;
                 }

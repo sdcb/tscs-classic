@@ -267,6 +267,8 @@ public sealed class InterfaceSymbol : TypeSymbol
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
     private IReadOnlyList<TypeParameterSyntax>? _effectiveTypeParameters;
+    private bool? _containsThisTypeSyntax;
+    private Dictionary<string, TypeResolver.InterfaceThisBinding>? _activeThisBindings;
 
     public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
         : base(declaration.Name.Value, declaration.Name.Span)
@@ -278,6 +280,197 @@ public sealed class InterfaceSymbol : TypeSymbol
     public InterfaceDeclarationSyntax Declaration => _declaration;
 
     internal TypeResolver Resolver => _resolver;
+
+    internal void RegisterActiveThisBinding(
+        IReadOnlyDictionary<string, TsType> environment,
+        TypeResolver.InterfaceThisBinding binding)
+    {
+        var key = TypeResolver.GetInterfaceMemberResolutionKey(EffectiveTypeParameters, environment);
+        (_activeThisBindings ??= new Dictionary<string, TypeResolver.InterfaceThisBinding>(StringComparer.Ordinal))[key] = binding;
+    }
+
+    private void UnregisterActiveThisBinding(
+        IReadOnlyDictionary<string, TsType> environment,
+        TypeResolver.InterfaceThisBinding binding)
+    {
+        var key = TypeResolver.GetInterfaceMemberResolutionKey(EffectiveTypeParameters, environment);
+        if (_activeThisBindings is not null &&
+            _activeThisBindings.TryGetValue(key, out var current) &&
+            ReferenceEquals(current, binding))
+        {
+            _activeThisBindings.Remove(key);
+            if (_activeThisBindings.Count == 0)
+            {
+                _activeThisBindings = null;
+            }
+        }
+    }
+
+    private TypeResolver.InterfaceThisBinding? TryGetActiveThisBinding(IReadOnlyDictionary<string, TsType>? environment)
+    {
+        if (environment is null || _activeThisBindings is null)
+        {
+            return null;
+        }
+
+        var key = TypeResolver.GetInterfaceMemberResolutionKey(EffectiveTypeParameters, environment);
+        return _activeThisBindings.TryGetValue(key, out var binding)
+            ? binding
+            : null;
+    }
+
+    internal TsProperty? TryGetProvisionalProperty(
+        string name,
+        IReadOnlyDictionary<string, TsType>? environment,
+        TypeResolver.InterfaceThisBinding? sharedThisBinding = null)
+    {
+        sharedThisBinding ??= TryGetActiveThisBinding(environment);
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveDeclaredMembers reads the merged interface symbol's member table, whose
+        // same-named method declarations yield one overload set across all declarations.
+        // Collect every declaration's provisional member before falling back to inheritance.
+        var property = _resolver.TryGetProvisionalInterfaceProperty(
+            _declaration,
+            name,
+            environment,
+            includeInherited: false,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        var declaredProperty = property;
+
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                property = merged.Resolver.TryGetProvisionalInterfaceProperty(
+                    merged.Declaration,
+                    name,
+                    environment,
+                    includeInherited: false,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (property is not null)
+                {
+                    declaredProperty = declaredProperty is null
+                        ? property
+                        : MergeProvisionalDeclaredProperties(declaredProperty, property);
+                }
+            }
+        }
+
+        if (declaredProperty is not null)
+        {
+            return declaredProperty;
+        }
+
+        property = _resolver.TryGetProvisionalInheritedInterfaceProperty(
+            _declaration,
+            name,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        if (property is not null)
+        {
+            return property;
+        }
+
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                property = merged.Resolver.TryGetProvisionalInheritedInterfaceProperty(
+                    merged.Declaration,
+                    name,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (property is not null)
+                {
+                    return property;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    internal TsProperty? TryGetProvisionalProperty(
+        TsPropertyKey key,
+        IReadOnlyDictionary<string, TsType>? environment,
+        TypeResolver.InterfaceThisBinding? sharedThisBinding = null)
+    {
+        sharedThisBinding ??= TryGetActiveThisBinding(environment);
+        var property = _resolver.TryGetProvisionalInterfacePropertyByKey(
+            _declaration,
+            key,
+            environment,
+            includeInherited: false,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        var declaredProperty = property;
+
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                property = merged.Resolver.TryGetProvisionalInterfacePropertyByKey(
+                    merged.Declaration,
+                    key,
+                    environment,
+                    includeInherited: false,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (property is not null)
+                {
+                    declaredProperty = declaredProperty is null
+                        ? property
+                        : MergeProvisionalDeclaredProperties(declaredProperty, property);
+                }
+            }
+        }
+
+        if (declaredProperty is not null)
+        {
+            return declaredProperty;
+        }
+
+        property = _resolver.TryGetProvisionalInheritedInterfacePropertyByKey(
+            _declaration,
+            key,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        if (property is not null)
+        {
+            return property;
+        }
+
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                property = merged.Resolver.TryGetProvisionalInheritedInterfacePropertyByKey(
+                    merged.Declaration,
+                    key,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (property is not null)
+                {
+                    return property;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static TsProperty MergeProvisionalDeclaredProperties(TsProperty primary, TsProperty additional)
+    {
+        var primaryMembers = new ResolvedObjectMembers([primary], [], [], []);
+        var additionalMembers = new ResolvedObjectMembers([additional], [], [], []);
+        return MergeObjectMembers(primaryMembers, additionalMembers, preferLibraryTypes: false).Properties[0];
+    }
 
     // Cross-file global namespace merges combine type parameter declarations in the
     // same way the pinned Go binder merges the interface symbol's member table. Keep
@@ -331,6 +524,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         (_mergedDeclarations ??= []).Add((declaration, resolver));
         _type = null;
         _instances?.Clear();
+        _containsThisTypeSyntax = null;
     }
 
     public override TsType Type
@@ -540,9 +734,39 @@ public sealed class InterfaceSymbol : TypeSymbol
         };
     }
 
+    internal bool ContainsThisTypeSyntax
+    {
+        get
+        {
+            if (_containsThisTypeSyntax is { } cached)
+            {
+                return cached;
+            }
+
+            var contains = Checker.ContainsThisTypeSyntax(_declaration);
+            if (!contains && _mergedDeclarations is not null)
+            {
+                foreach (var merged in _mergedDeclarations)
+                {
+                    if (Checker.ContainsThisTypeSyntax(merged.Declaration))
+                    {
+                        contains = true;
+                        break;
+                    }
+                }
+            }
+
+            _containsThisTypeSyntax = contains;
+            return contains;
+        }
+    }
+
+    private bool NeedsPolymorphicThisBinding() => ContainsThisTypeSyntax;
+
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
     {
         ResolvedObjectMembers? resolved = null;
+        TypeResolver.InterfaceThisBinding? thisBinding = null;
         ResolvedObjectMembers GetMembers()
         {
             if (resolved is not null)
@@ -550,27 +774,68 @@ public sealed class InterfaceSymbol : TypeSymbol
                 return resolved;
             }
 
-            var members = _resolver.ResolveInterfaceMembers(_declaration, environment);
-            if (members.IsProvisional)
+            if (thisBinding is null && NeedsPolymorphicThisBinding())
             {
-                return members;
+                thisBinding = _resolver.CreateInterfaceThisBinding(_declaration, environment, displayName);
+                RegisterActiveThisBinding(environment, thisBinding);
             }
 
-            if (_mergedDeclarations is not null)
+            try
             {
-                foreach (var merged in _mergedDeclarations)
+                var members = _resolver.ResolveInterfaceMembers(
+                    _declaration,
+                    environment,
+                    displayName,
+                    owner: this,
+                    sharedThisBinding: thisBinding);
+                if (members.IsProvisional)
                 {
-                    var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
-                    if (additional.IsProvisional)
-                    {
-                        return additional;
-                    }
+                    return members;
+                }
+                if (thisBinding is null && members.ThisBinding is not null)
+                {
+                    thisBinding = members.ThisBinding;
+                    RegisterActiveThisBinding(environment, thisBinding);
+                }
 
-                    members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                if (_mergedDeclarations is not null)
+                {
+                    foreach (var merged in _mergedDeclarations)
+                    {
+                        var additional = merged.Resolver.ResolveInterfaceMembers(
+                            merged.Declaration,
+                            environment,
+                            displayName,
+                            owner: this,
+                            sharedThisBinding: thisBinding);
+                        if (additional.IsProvisional)
+                        {
+                            return additional;
+                        }
+                        if (thisBinding is null && additional.ThisBinding is not null)
+                        {
+                            thisBinding = additional.ThisBinding;
+                            RegisterActiveThisBinding(environment, thisBinding);
+                        }
+
+                        members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                    }
+                }
+
+                if (thisBinding is not null)
+                {
+                    thisBinding.Members.Properties = members.Properties;
+                }
+
+                return resolved = members;
+            }
+            finally
+            {
+                if (thisBinding is not null)
+                {
+                    UnregisterActiveThisBinding(environment, thisBinding);
                 }
             }
-
-            return resolved = members;
         }
         var arrayElementType = _resolver.ResolveInterfaceArrayElementType(_declaration, environment);
         return new ObjectType(
@@ -593,6 +858,11 @@ public sealed class InterfaceSymbol : TypeSymbol
             {
                 var members = GetMembers();
                 return members.IsProvisional ? null : members.HasDeclaredMembers;
+            },
+            containsPolymorphicThisResolver: () =>
+            {
+                var members = GetMembers();
+                return members.IsProvisional ? null : members.ContainsPolymorphicThis;
             });
     }
 
@@ -778,7 +1048,8 @@ public sealed class InterfaceSymbol : TypeSymbol
                 ? additional.ResolvedBaseTypes
                 : additional.ResolvedBaseTypes is null
                     ? primary.ResolvedBaseTypes
-                    : [.. primary.ResolvedBaseTypes, .. additional.ResolvedBaseTypes]);
+                    : [.. primary.ResolvedBaseTypes, .. additional.ResolvedBaseTypes],
+            ContainsPolymorphicThis: primary.ContainsPolymorphicThis || additional.ContainsPolymorphicThis);
     }
 }
 
@@ -1326,6 +1597,7 @@ public sealed class ClassSymbol : TypeSymbol
     private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver, bool PrecedesClass)>? _mergedInterfaces;
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
+    private bool? _containsThisTypeSyntax;
 
     public ClassSymbol(
         string name,
@@ -1344,6 +1616,33 @@ public sealed class ClassSymbol : TypeSymbol
     internal IReadOnlyList<string> NamespacePath { get; }
 
     internal TypeResolver Resolver => _resolver;
+
+    internal bool ContainsThisTypeSyntax
+    {
+        get
+        {
+            if (_containsThisTypeSyntax is { } cached)
+            {
+                return cached;
+            }
+
+            var contains = Checker.ContainsThisTypeSyntax(_declaration);
+            if (!contains && _mergedInterfaces is not null)
+            {
+                foreach (var merged in _mergedInterfaces)
+                {
+                    if (Checker.ContainsThisTypeSyntax(merged.Declaration))
+                    {
+                        contains = true;
+                        break;
+                    }
+                }
+            }
+
+            _containsThisTypeSyntax = contains;
+            return contains;
+        }
+    }
 
     internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
         _mergedInterfaces is null
@@ -1396,6 +1695,7 @@ public sealed class ClassSymbol : TypeSymbol
         (_mergedInterfaces ??= []).Add((declaration, resolver, precedesClass));
         _type = null;
         _instances?.Clear();
+        _containsThisTypeSyntax = null;
     }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));

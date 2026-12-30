@@ -1617,6 +1617,11 @@ internal static class TypeOperations
                 return null;
             }
 
+            if (HasProvisionalHomomorphicObjectSource(source))
+            {
+                return null;
+            }
+
             return ResolveHomomorphic(mapped, source);
         }
 
@@ -1750,6 +1755,24 @@ internal static class TypeOperations
             // element equal to the mapped source variable re-enters tuple mapping and reaches
             // the instantiation depth limit rather than falling back to a mapped relation.
             TupleType => false,
+            _ => false,
+        };
+    }
+
+    private static bool HasProvisionalHomomorphicObjectSource(TsType rawSource, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        return source switch
+        {
+            ObjectType obj => ReferenceEquals(obj.Properties, ProvisionalTypeList<TsProperty>.Instance),
+            UnionType union => union.Types.Any(member => HasProvisionalHomomorphicObjectSource(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasProvisionalHomomorphicObjectSource(member, depth + 1)),
             _ => false,
         };
     }
@@ -2965,16 +2988,29 @@ internal static class TypeOperations
                 return false;
             }
 
-            foreach (var sourceCandidate in sourceObject.Properties)
+            var sourceProperties = sourceObject.Properties;
+            if (ReferenceEquals(sourceProperties, ProvisionalTypeList<TsProperty>.Instance))
             {
-                var keyType = StringLiteral(sourceCandidate.Name);
-                if (!MappedKeyProducesName(mapped, keyType, propertyName))
+                if (mapped.NameType is null &&
+                    sourceObject.GetProperty(propertyName) is { } provisionalSourceProperty)
                 {
-                    continue;
+                    matchingKeys.Add(StringLiteral(propertyName));
+                    sourceProperty = provisionalSourceProperty;
                 }
+            }
+            else
+            {
+                foreach (var sourceCandidate in sourceProperties)
+                {
+                    var keyType = StringLiteral(sourceCandidate.Name);
+                    if (!MappedKeyProducesName(mapped, keyType, propertyName))
+                    {
+                        continue;
+                    }
 
-                matchingKeys.Add(keyType);
-                sourceProperty ??= sourceCandidate;
+                    matchingKeys.Add(keyType);
+                    sourceProperty ??= sourceCandidate;
+                }
             }
 
             if (matchingKeys.Count == 0 &&

@@ -300,6 +300,24 @@ public sealed partial class Checker
         return false;
     }
 
+    internal static bool ContainsThisTypeSyntax(SyntaxNode container)
+    {
+        var stack = new Stack<SyntaxNode>();
+        PushBinderChildren(stack, container);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node is ThisTypeSyntax)
+            {
+                return true;
+            }
+
+            PushBinderChildren(stack, node);
+        }
+
+        return false;
+    }
+
     private static bool IsBinderThisBoundary(SyntaxNode node) =>
         node switch
         {
