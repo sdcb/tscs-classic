@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -354,6 +355,12 @@ internal sealed class SemanticDiagnosticCacheEntry
     internal IReadOnlyList<Diagnostic> Diagnostics { get; }
 }
 
+internal sealed record LoadedLibraryAttribution(
+    IReadOnlyList<string> InitialLoadedLibraryFiles,
+    IReadOnlyDictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>> ModuleLibraryQueries,
+    IReadOnlyDictionary<string, IReadOnlyList<string>> QueryLoadedLibraryFiles,
+    IReadOnlyDictionary<string, IReadOnlyList<string>> LibraryFileDependencies);
+
 internal sealed class SemanticIncrementalGeneration
 {
     internal SemanticIncrementalGeneration(
@@ -362,7 +369,9 @@ internal sealed class SemanticIncrementalGeneration
         SemanticIncrementalCompilationResult result,
         IReadOnlyDictionary<string, SemanticDiagnosticCacheEntry> diagnosticCache,
         bool eligible,
-        string eligibilityDetail = "")
+        string eligibilityDetail = "",
+        LoadedLibraryAttribution? loadedLibraryAttribution = null,
+        string? loadedLibraryAttributionFailure = null)
     {
         OwnerSessionId = ownerSessionId;
         Snapshot = snapshot;
@@ -371,6 +380,8 @@ internal sealed class SemanticIncrementalGeneration
             new Dictionary<string, SemanticDiagnosticCacheEntry>(diagnosticCache, PathComparer));
         Eligible = eligible;
         EligibilityDetail = eligibilityDetail;
+        LoadedLibraryAttribution = loadedLibraryAttribution;
+        LoadedLibraryAttributionFailure = loadedLibraryAttributionFailure;
     }
 
     internal static StringComparer PathComparer => OperatingSystem.IsWindows()
@@ -386,6 +397,10 @@ internal sealed class SemanticIncrementalGeneration
     internal bool Eligible { get; }
 
     internal string EligibilityDetail { get; }
+
+    internal LoadedLibraryAttribution? LoadedLibraryAttribution { get; }
+
+    internal string? LoadedLibraryAttributionFailure { get; }
 
     internal IReadOnlyDictionary<string, SemanticDiagnosticCacheEntry> DiagnosticCache { get; }
 }
@@ -407,6 +422,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
     private readonly SyntaxReuseSession _syntaxSession = new();
     private readonly int _sessionId = Interlocked.Increment(ref s_nextSessionId);
     private readonly bool _enableExperimentalLocalReuse;
+    private bool _allowPinnedGlobalTypes;
     private int _activeOperations;
     private bool _disposeRequested;
     private int _disposed;
@@ -534,10 +550,12 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 file.IsDeclarationFile,
                 file.IsJsonFile))
             .ToArray();
+        _allowPinnedGlobalTypes = IncrementalSemanticEligibility.IsPinnedGlobalTypesPolicyEligible(captured.Snapshot.Project);
         var eligible = IncrementalSemanticEligibility.TryCheckSnapshot(
             captured.Snapshot,
             parsedModules,
             captured.Result,
+            _allowPinnedGlobalTypes,
             out var eligibilityDetail);
         var stats = new SemanticIncrementalStats(
             SemanticIncrementalDecision.Baseline,
@@ -562,13 +580,18 @@ internal sealed class SemanticIncrementalSession : IDisposable
             captured.Result,
             previousDiagnostics: [],
             stats);
+        var loadedLibraryAttribution = TryCreateCompilationLibraryAttribution(
+            captured.Result,
+            out var loadedLibraryAttributionFailure);
         return new SemanticIncrementalGeneration(
             _sessionId,
             captured.Snapshot,
             result,
             BuildDiagnosticCache(captured.Snapshot, result),
             eligible,
-            eligibilityDetail);
+            eligibilityDetail,
+            loadedLibraryAttribution,
+            loadedLibraryAttributionFailure);
     }
 
     private SemanticIncrementalGeneration UpdateCore(
@@ -619,6 +642,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 nextSnapshot,
                 graphCapture.ParsedModules,
                 compilation: null,
+                _allowPinnedGlobalTypes,
                 out eligibilityDetail);
             if (!eligibleNext)
             {
@@ -651,19 +675,40 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     SemanticIncrementalFallbackReason.PlannerFullRebuild,
                     planFallbackReasons,
                     graphCapture: null,
-                    detail: "planner conservatively requested a full rebuild",
+                    detail: plan.Diagnostics.FallbackDetail ?? "planner conservatively requested a full rebuild",
                     refreshFromDisk: refreshFromDisk);
             }
 
             var components = BuildComponents(plan.Graph);
             var seeds = new HashSet<string>(plan.DirectlyChangedModulePaths, PathComparer);
+            var pinnedClosureMode = nextSnapshot.Observation.Config.TypeDirectiveFiles.Count != 0;
+            var pinnedDeclarationPaths = pinnedClosureMode
+                ? IncrementalPinnedGlobalClosure.CollectDeclarationPaths(nextSnapshot.Observation, PathComparer)
+                : new HashSet<string>(PathComparer);
+            var pinnedSourcePaths = pinnedClosureMode
+                ? IncrementalPinnedGlobalClosure.CollectPinnedSourcePaths(nextSnapshot.Observation, PathComparer)
+                : new HashSet<string>(PathComparer);
+            var pinnedProjectDependencyPaths = pinnedClosureMode
+                ? IncrementalPinnedGlobalClosure.CollectProjectDependencyClosure(
+                    nextSnapshot.Observation,
+                    plan.Graph,
+                    PathComparer)
+                : new HashSet<string>(PathComparer);
             var activeComponents = new List<IncrementalModuleComponent>();
             var skippedComponents = new List<IncrementalModuleComponent>();
             foreach (var component in components)
             {
                 var hasChanged = component.Modules.Any(seeds.Contains);
+                // A source module that augments an ambient/global surface keeps its whole
+                // weak component active, so its real dependencies are never skipped.
+                var hasPinnedSource = pinnedClosureMode && component.Modules.Any(pinnedSourcePaths.Contains);
+                // Pinned declarations and guarded ambient augmenters can reach project source
+                // modules. Keep each corresponding weak component active so an ambient module
+                // never links against a target omitted from the active compilation subset.
+                var hasPinnedProjectDependency = pinnedClosureMode &&
+                    component.Modules.Any(pinnedProjectDependencyPaths.Contains);
                 var active = cycleOnlyFallback || plan.Decision == IncrementalReuseDecision.Incremental
-                    ? hasChanged || component.IsCyclic
+                    ? hasChanged || component.IsCyclic || hasPinnedSource || hasPinnedProjectDependency
                     : component.IsCyclic;
                 if (active)
                 {
@@ -683,31 +728,52 @@ internal sealed class SemanticIncrementalSession : IDisposable
             var activePaths = new HashSet<string>(
                 activeComponents.SelectMany(static component => component.Modules),
                 PathComparer);
-            var skippedPaths = new HashSet<string>(
-                skippedComponents.SelectMany(static component => component.Modules),
-                PathComparer);
+            var pinnedProjectDependencyComponents = pinnedClosureMode
+                ? components
+                    .Where(component => component.Modules.Any(pinnedProjectDependencyPaths.Contains))
+                    .SelectMany(static component => component.Modules)
+                    .ToHashSet(PathComparer)
+                : new HashSet<string>(PathComparer);
             IncrementalLocalReuseCandidate? localReuse = null;
             if (_enableExperimentalLocalReuse &&
-                !cycleOnlyFallback &&
-                plan.Decision == IncrementalReuseDecision.Incremental)
+                (plan.Decision == IncrementalReuseDecision.Incremental || cycleOnlyFallback))
             {
-                localReuse = IncrementalLocalReusePlanner.TryCreate(
-                    previous.Result,
-                    graphCapture.ParsedModules,
-                    nextSnapshot,
-                    plan);
+                localReuse = cycleOnlyFallback
+                    ? IncrementalLocalReusePlanner.TryCreateResidualCycle(
+                        previous.Result,
+                        graphCapture.ParsedModules,
+                        nextSnapshot,
+                        plan)
+                    : IncrementalLocalReusePlanner.TryCreate(
+                        previous.Result,
+                        graphCapture.ParsedModules,
+                        nextSnapshot,
+                        plan);
                 if (localReuse is not null)
                 {
                     activePaths = new HashSet<string>(localReuse.CheckedPaths, PathComparer);
-                    skippedPaths = new HashSet<string>(
-                        nextSnapshot.ModulePaths.Where(path => !activePaths.Contains(path)),
-                        PathComparer);
+                    activePaths.UnionWith(pinnedProjectDependencyComponents);
                 }
             }
 
+            var skippedPaths = new HashSet<string>(
+                nextSnapshot.ModulePaths.Where(path => !activePaths.Contains(path)),
+                PathComparer);
             var compilationPaths = localReuse is null
-                ? activePaths
+                ? new HashSet<string>(activePaths, PathComparer)
                 : new HashSet<string>(localReuse.CompilationPaths, PathComparer);
+            if (pinnedClosureMode)
+            {
+                compilationPaths.UnionWith(pinnedDeclarationPaths);
+                if (localReuse is not null)
+                {
+                    // Source-level ambient/global modules remain bound in the selective
+                    // compilation subset as support even when their stationary detached
+                    // diagnostics are reused. Any on-demand checker entry still fails closed.
+                    compilationPaths.UnionWith(pinnedSourcePaths);
+                    compilationPaths.UnionWith(pinnedProjectDependencyComponents);
+                }
+            }
             var cacheMismatch = ValidateSkippedComponents(
                 previous,
                 nextSnapshot,
@@ -727,6 +793,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     refreshFromDisk: refreshFromDisk);
             }
 
+            IReadOnlyList<string>? loadedLibrariesOverride = null;
+            LoadedLibraryAttribution? loadedLibraryAttribution = previous.LoadedLibraryAttribution;
             var checkEntries = new SemanticCheckEntryCounter();
             CompilationResult? activeCompilation = null;
             if (activePaths.Count != 0)
@@ -776,7 +844,62 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         refreshFromDisk: refreshFromDisk);
                 }
 
-                if (!StringSequenceEqual(activeCompilation.LoadedLibraryFiles, previous.Result.LoadedLibraryFiles))
+                var activeAttribution = TryCreateCompilationLibraryAttribution(
+                    activeCompilation,
+                    out var attributionFailure);
+                if (localReuse is null)
+                {
+                    if (!StringSequenceEqual(activeCompilation.LoadedLibraryFiles, previous.Result.LoadedLibraryFiles))
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "active subset loaded-library closure changed",
+                            refreshFromDisk: refreshFromDisk);
+                    }
+
+                    loadedLibraryAttribution =
+                        TryUpdateLoadedLibraryAttribution(
+                            previous.LoadedLibraryAttribution,
+                            nextSnapshot.ModulePaths,
+                            activeAttribution,
+                            out var updatedAttribution,
+                            out var fullLoadedLibraries,
+                            out _) &&
+                        StringSequenceEqual(fullLoadedLibraries, previous.Result.LoadedLibraryFiles)
+                            ? updatedAttribution
+                            : null;
+                }
+                else if (!pinnedClosureMode)
+                {
+                    if (!StringSequenceEqual(activeCompilation.LoadedLibraryFiles, previous.Result.LoadedLibraryFiles))
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "active subset loaded-library closure changed",
+                            refreshFromDisk: refreshFromDisk);
+                    }
+
+                    loadedLibraryAttribution = null;
+                }
+                else if (!TryUpdateLoadedLibraryAttribution(
+                             previous.LoadedLibraryAttribution,
+                             nextSnapshot.ModulePaths,
+                             activeAttribution,
+                             out var updatedAttribution,
+                             out var fullLoadedLibraries,
+                             out var attributionUpdateFailure))
                 {
                     nextSnapshot.Dispose();
                     return FullFallback(
@@ -786,8 +909,50 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active subset loaded-library closure changed",
+                        detail: "current loaded-library closure could not be verified: " +
+                            (attributionFailure ??
+                             previous.LoadedLibraryAttributionFailure ??
+                             attributionUpdateFailure),
                         refreshFromDisk: refreshFromDisk);
+                }
+                else
+                {
+                    // A skipped module's cached diagnostics can depend on both the set and the
+                    // first-load order of merged bundled-library interfaces. If reconstructing
+                    // the current full program changes that sequence while skipped modules still
+                    // carry bundled-library queries, refresh attribution through a full rebuild.
+                    var librarySequenceChanged = !StringSequenceEqual(
+                        fullLoadedLibraries,
+                        previous.Result.LoadedLibraryFiles);
+                    if (librarySequenceChanged && updatedAttribution is not null)
+                    {
+                        var compiledFilePaths = new HashSet<string>(
+                            activeCompilation.Files.Select(static file => file.Source.FilePath),
+                            PathComparer);
+                        foreach (var path in nextSnapshot.ModulePaths)
+                        {
+                            if (compiledFilePaths.Contains(path) ||
+                                !previous.LoadedLibraryAttribution!.ModuleLibraryQueries.TryGetValue(path, out var skippedQueries) ||
+                                skippedQueries.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            nextSnapshot.Dispose();
+                            return FullFallback(
+                                previous,
+                                overlay,
+                                cancellationToken,
+                                SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                                planFallbackReasons,
+                                graphCapture: null,
+                                detail: "current loaded-library sequence changed while skipped modules still query bundled libraries",
+                                refreshFromDisk: refreshFromDisk);
+                        }
+                    }
+
+                    loadedLibrariesOverride = fullLoadedLibraries;
+                    loadedLibraryAttribution = updatedAttribution;
                 }
 
                 var selectiveShapeMismatch = localReuse is not null &&
@@ -809,7 +974,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         refreshFromDisk: refreshFromDisk);
                 }
 
-                var exactActiveFileSet = HasExactFileSet(activeCompilation.Files, activePaths);
+                var expectedCompilationFiles = localReuse is null ? compilationPaths : activePaths;
+                var exactActiveFileSet = HasExactFileSet(activeCompilation.Files, expectedCompilationFiles);
                 if (!SemanticIncrementalCheckpointGuard.IsExactShape(
                         exactActiveFileSet,
                         activePaths.Count,
@@ -825,7 +991,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: $"active compilation file/checkpoint shape differed: files={activeCompilation.Files.Count}/{activePaths.Count}, projectCheckpoints={checkEntries.Project}/{activePaths.Count}, bundledLibraryCheckpoints={checkEntries.BundledLibrary}, totalCheckpoints={checkEntries.Total}, loadedLibraries={activeCompilation.LoadedLibraryFiles.Count}",
+                        detail: $"active compilation file/checkpoint shape differed: files={activeCompilation.Files.Count}/{expectedCompilationFiles.Count}, checkedFiles={activePaths.Count}, projectCheckpoints={checkEntries.Project}/{activePaths.Count}, bundledLibraryCheckpoints={checkEntries.BundledLibrary}, totalCheckpoints={checkEntries.Total}, loadedLibraries={activeCompilation.LoadedLibraryFiles.Count}",
                         refreshFromDisk: refreshFromDisk);
                 }
             }
@@ -864,6 +1030,86 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         compiled.IsJsonFile,
                         wasChecked: true,
                         wasReused: false);
+                }
+                else if (pinnedClosureMode &&
+                    pinnedDeclarationPaths.Contains(path) &&
+                    activeCompilation is not null)
+                {
+                    // Pinned declarations remain in compilationPaths even though their
+                    // detached diagnostics are reused. With skipLibCheck they produce no
+                    // project checker entries, so the file flags stay conservatively reused
+                    // while the active subset either verifies their compiled diagnostics
+                    // unchanged (component fallback) or keeps them bound as selective support
+                    // after exact stationary-closure and checker-entry guards.
+                    if (!compilationPaths.Contains(path))
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.ActiveProjectShapeMismatch,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "pinned global declaration support was missing from active compilation: " + path,
+                            refreshFromDisk: refreshFromDisk);
+                    }
+
+                    if (!parsedByPath.TryGetValue(path, out var parsed) ||
+                        !previous.DiagnosticCache.TryGetValue(path, out var cached))
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.DiagnosticCacheMismatch,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "pinned global declaration support had no detached diagnostic cache entry: " + path,
+                            refreshFromDisk: refreshFromDisk);
+                    }
+
+                    if (localReuse is null)
+                    {
+                        if (!compiledByPath.TryGetValue(path, out var compiled))
+                        {
+                            nextSnapshot.Dispose();
+                            return FullFallback(
+                                previous,
+                                overlay,
+                                cancellationToken,
+                                SemanticIncrementalFallbackReason.ActiveProjectShapeMismatch,
+                                planFallbackReasons,
+                                graphCapture: null,
+                                detail: "pinned global declaration support was missing from active compilation: " + path,
+                                refreshFromDisk: refreshFromDisk);
+                        }
+
+                        if (!DiagnosticSequenceEqual(compiled.Diagnostics.Diagnostics, cached.Diagnostics))
+                        {
+                            nextSnapshot.Dispose();
+                            return FullFallback(
+                                previous,
+                                overlay,
+                                cancellationToken,
+                                SemanticIncrementalFallbackReason.DiagnosticCacheMismatch,
+                                planFallbackReasons,
+                                graphCapture: null,
+                                detail: "pinned global declaration support diagnostics changed: " + path,
+                                refreshFromDisk: refreshFromDisk);
+                        }
+                    }
+
+                    files[index] = new SemanticIncrementalFileResult(
+                        path,
+                        parsed.Source,
+                        parsed.Syntax,
+                        cached.Diagnostics,
+                        parsed.IsDeclarationFile,
+                        parsed.IsJsonFile,
+                        wasChecked: false,
+                        wasReused: true);
                 }
                 else
                 {
@@ -919,7 +1165,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 fallbackReasons: [],
                 fallbackDetail: null);
             var projectDiagnostics = activeCompilation?.ProjectDiagnostics ?? previous.Result.ProjectDiagnostics;
-            var loadedLibraries = activeCompilation?.LoadedLibraryFiles ?? previous.Result.LoadedLibraryFiles;
+            var loadedLibraries = loadedLibrariesOverride ??
+                activeCompilation?.LoadedLibraryFiles ??
+                previous.Result.LoadedLibraryFiles;
             var result = BuildMergedResult(
                 files,
                 projectDiagnostics,
@@ -931,7 +1179,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 nextSnapshot,
                 result,
                 BuildDiagnosticCache(nextSnapshot, result),
-                eligible: true);
+                eligible: true,
+                loadedLibraryAttribution: loadedLibraryAttribution);
         }
         catch
         {
@@ -974,6 +1223,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 captured.Snapshot,
                 parsedModules,
                 captured.Result,
+                _allowPinnedGlobalTypes,
                 out var eligibilityDetail);
             var stats = new SemanticIncrementalStats(
                 SemanticIncrementalDecision.FullRebuild,
@@ -999,13 +1249,18 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 captured.Result,
                 previous.Result.FullDiagnostics,
                 stats);
+            var loadedLibraryAttribution = TryCreateCompilationLibraryAttribution(
+                captured.Result,
+                out var loadedLibraryAttributionFailure);
             return new SemanticIncrementalGeneration(
                 _sessionId,
                 captured.Snapshot,
                 result,
                 BuildDiagnosticCache(captured.Snapshot, result),
                 eligible,
-                eligibilityDetail);
+                eligibilityDetail,
+                loadedLibraryAttribution,
+                loadedLibraryAttributionFailure);
         }
         catch
         {
@@ -1108,6 +1363,201 @@ internal sealed class SemanticIncrementalSession : IDisposable
         }
 
         return null;
+    }
+
+    private static LoadedLibraryAttribution? TryCreateCompilationLibraryAttribution(
+        CompilationResult compilation,
+        out string? failure)
+    {
+        var moduleOrder = compilation.Files
+            .Select(static file => file.Source.FilePath)
+            .ToArray();
+        var moduleQueries = new Dictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(PathComparer);
+        foreach (var path in moduleOrder)
+        {
+            moduleQueries[path] = compilation.ModuleLibraryQueries.TryGetValue(path, out var queries)
+                ? queries
+                : Array.Empty<BundledLibraryLoader.LibraryQueryObservation>();
+        }
+
+        var reconstructed = ReconstructLoadedLibraries(
+            compilation.InitialLoadedLibraryFiles,
+            moduleQueries,
+            compilation.QueryLoadedLibraryFiles,
+            compilation.LoadedLibraryFileDependencies,
+            moduleOrder);
+        if (!StringSequenceEqual(reconstructed, compilation.LoadedLibraryFiles))
+        {
+            var shared = Math.Min(reconstructed.Count, compilation.LoadedLibraryFiles.Count);
+            var mismatch = 0;
+            while (mismatch < shared &&
+                   string.Equals(reconstructed[mismatch], compilation.LoadedLibraryFiles[mismatch], StringComparison.Ordinal))
+            {
+                mismatch++;
+            }
+
+            var actual = mismatch < compilation.LoadedLibraryFiles.Count
+                ? compilation.LoadedLibraryFiles[mismatch]
+                : "<end>";
+            var observed = mismatch < reconstructed.Count
+                ? reconstructed[mismatch]
+                : "<end>";
+            failure = $"active compilation library attribution did not reproduce its loaded-library sequence: " +
+                $"actual={compilation.LoadedLibraryFiles.Count},reconstructed={reconstructed.Count},mismatch={mismatch},actualFile={actual},reconstructedFile={observed}";
+            return null;
+        }
+
+        failure = null;
+        return new LoadedLibraryAttribution(
+            Array.AsReadOnly(compilation.InitialLoadedLibraryFiles.ToArray()),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(moduleQueries),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<string>>(
+                new Dictionary<string, IReadOnlyList<string>>(
+                    compilation.QueryLoadedLibraryFiles,
+                    StringComparer.Ordinal)),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<string>>(
+                new Dictionary<string, IReadOnlyList<string>>(
+                    compilation.LoadedLibraryFileDependencies,
+                    StringComparer.OrdinalIgnoreCase)));
+    }
+
+    private static bool TryUpdateLoadedLibraryAttribution(
+        LoadedLibraryAttribution? previous,
+        IReadOnlyList<string> moduleOrder,
+        LoadedLibraryAttribution? active,
+        out LoadedLibraryAttribution? updated,
+        out IReadOnlyList<string> fullLoadedLibraries,
+        out string failure)
+    {
+        updated = null;
+        fullLoadedLibraries = Array.Empty<string>();
+        if (previous is null || active is null)
+        {
+            failure = "prior or active loaded-library attribution was unavailable";
+            return false;
+        }
+
+        if (!StringSequenceEqual(active.InitialLoadedLibraryFiles, previous.InitialLoadedLibraryFiles))
+        {
+            failure = "binding-phase loaded-library closure changed";
+            return false;
+        }
+
+        var moduleQueries = new Dictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(PathComparer);
+        foreach (var path in moduleOrder)
+        {
+            if (active.ModuleLibraryQueries.TryGetValue(path, out var activeQueries))
+            {
+                moduleQueries[path] = activeQueries;
+            }
+            else if (previous.ModuleLibraryQueries.TryGetValue(path, out var previousQueries))
+            {
+                moduleQueries[path] = previousQueries;
+            }
+            else
+            {
+                failure = "missing loaded-library attribution for module " + path;
+                return false;
+            }
+        }
+
+        var queryLoadedFiles = new Dictionary<string, IReadOnlyList<string>>(
+            previous.QueryLoadedLibraryFiles,
+            StringComparer.Ordinal);
+        foreach (var pair in active.QueryLoadedLibraryFiles)
+        {
+            queryLoadedFiles[pair.Key] = pair.Value;
+        }
+
+        var libraryDependencies = new Dictionary<string, IReadOnlyList<string>>(
+            previous.LibraryFileDependencies,
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in active.LibraryFileDependencies)
+        {
+            libraryDependencies[pair.Key] = pair.Value;
+        }
+
+        fullLoadedLibraries = ReconstructLoadedLibraries(
+            active.InitialLoadedLibraryFiles,
+            moduleQueries,
+            queryLoadedFiles,
+            libraryDependencies,
+            moduleOrder);
+        updated = new LoadedLibraryAttribution(
+            Array.AsReadOnly(active.InitialLoadedLibraryFiles.ToArray()),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(moduleQueries),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<string>>(queryLoadedFiles),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, IReadOnlyList<string>>(libraryDependencies));
+        failure = string.Empty;
+        return true;
+    }
+
+    private static IReadOnlyList<string> ReconstructLoadedLibraries(
+        IReadOnlyList<string> initialLoadedLibraries,
+        IReadOnlyDictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>> moduleQueries,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> queryLoadedLibraryFiles,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> libraryFileDependencies,
+        IEnumerable<string> moduleOrder)
+    {
+        var result = new List<string>();
+        var emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var expanding = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void EmitLibraryFile(string fileName)
+        {
+            if (emitted.Contains(fileName) || !expanding.Add(fileName))
+            {
+                return;
+            }
+
+            if (libraryFileDependencies.TryGetValue(fileName, out var dependencies))
+            {
+                foreach (var dependency in dependencies)
+                {
+                    EmitLibraryFile(dependency);
+                }
+            }
+
+            expanding.Remove(fileName);
+            if (emitted.Add(fileName))
+            {
+                result.Add(fileName);
+            }
+        }
+
+        foreach (var fileName in initialLoadedLibraries)
+        {
+            if (emitted.Add(fileName))
+            {
+                result.Add(fileName);
+            }
+        }
+
+        foreach (var modulePath in moduleOrder)
+        {
+            if (!moduleQueries.TryGetValue(modulePath, out var queries))
+            {
+                continue;
+            }
+
+            foreach (var query in queries)
+            {
+                foreach (var candidate in query.CandidateFiles)
+                {
+                    EmitLibraryFile(candidate);
+                }
+
+                if (queryLoadedLibraryFiles.TryGetValue(query.Key, out var loadedFiles))
+                {
+                    foreach (var fileName in loadedFiles)
+                    {
+                        EmitLibraryFile(fileName);
+                    }
+                }
+            }
+        }
+
+        return Array.AsReadOnly(result.ToArray());
     }
 
     private static bool HasExactFileSet(IReadOnlyList<FileCompilation> files, IReadOnlySet<string> expected)
@@ -1405,7 +1855,37 @@ internal static class IncrementalSemanticEligibility
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
-    internal static bool TryCheckProject(CompilerProject project, out string reason)
+    internal static bool IsPinnedGlobalTypesPolicyEligible(CompilerProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        var options = project.Options;
+        if (!options.HasExplicitTypes ||
+            options.Types.Count == 0 ||
+            options.HasExplicitTypeRoots ||
+            !options.SkipLibCheck ||
+            project.TypeDirectiveFiles.Count == 0)
+        {
+            return false;
+        }
+
+        var distinctTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var typeName in options.Types)
+        {
+            if (string.IsNullOrWhiteSpace(typeName) ||
+                string.Equals(typeName, "*", StringComparison.Ordinal) ||
+                !distinctTypes.Add(typeName))
+            {
+                return false;
+            }
+        }
+
+        return project.TypeDirectiveFiles.Count == distinctTypes.Count;
+    }
+
+    internal static bool TryCheckProject(
+        CompilerProject project,
+        out string reason,
+        bool allowPinnedGlobalTypes = false)
     {
         ArgumentNullException.ThrowIfNull(project);
         var options = project.Options;
@@ -1415,7 +1895,8 @@ internal static class IncrementalSemanticEligibility
             return false;
         }
 
-        if (project.TypeDirectiveFiles.Count != 0)
+        var pinnedGlobalTypes = allowPinnedGlobalTypes && IsPinnedGlobalTypesPolicyEligible(project);
+        if (!pinnedGlobalTypes && project.TypeDirectiveFiles.Count != 0)
         {
             reason = "type-directives";
             return false;
@@ -1432,7 +1913,7 @@ internal static class IncrementalSemanticEligibility
             options.NoLib ||
             (options.HasExplicitLib && options.Lib.Count == 0) ||
             !options.HasExplicitTypes ||
-            options.Types.Count != 0 ||
+            (!pinnedGlobalTypes && options.Types.Count != 0) ||
             options.AllowJs ||
             options.HasExplicitJsx ||
             IsAutomaticJsxRuntime(options.Jsx))
@@ -1449,6 +1930,7 @@ internal static class IncrementalSemanticEligibility
         ProjectSnapshot snapshot,
         IReadOnlyList<IncrementalParsedModule> parsedModules,
         CompilationResult? compilation,
+        bool allowPinnedGlobalTypes,
         out string reason)
     {
         if (snapshot.Observation.SchemaVersion != SnapshotObservation.CurrentSchemaVersion ||
@@ -1459,24 +1941,26 @@ internal static class IncrementalSemanticEligibility
             return false;
         }
 
-        if (!TryCheckProject(snapshot.Project, out reason))
+        if (!TryCheckProject(snapshot.Project, out reason, allowPinnedGlobalTypes))
         {
             return false;
         }
 
+        var pinnedGlobalTypes = allowPinnedGlobalTypes &&
+            IsPinnedGlobalTypesPolicyEligible(snapshot.Project);
         if (snapshot.Observation.Config.ConfigDiagnostics.Count != 0)
         {
             reason = "config-diagnostics";
             return false;
         }
 
-        if (snapshot.Observation.Config.TypeDirectiveFiles.Count != 0)
+        if (!pinnedGlobalTypes && snapshot.Observation.Config.TypeDirectiveFiles.Count != 0)
         {
             reason = "type-directives";
             return false;
         }
 
-        if (snapshot.Observation.Libraries.ExplicitDeclarationFiles.Count != 0)
+        if (!pinnedGlobalTypes && snapshot.Observation.Libraries.ExplicitDeclarationFiles.Count != 0)
         {
             reason = "explicit-declaration-files";
             return false;
@@ -1515,28 +1999,105 @@ internal static class IncrementalSemanticEligibility
             }
         }
 
-        if (snapshot.Observation.Graph.ReferenceTypeEdges.Count != 0)
+        if (!pinnedGlobalTypes && snapshot.Observation.Graph.ReferenceTypeEdges.Count != 0)
         {
             reason = "reference-type-edges";
             return false;
         }
 
+        var modulesByPath = snapshot.Observation.Graph.Modules.ToDictionary(
+            static module => module.Path,
+            PathComparer);
+        HashSet<string>? pinnedDeclarationPaths = null;
+        if (pinnedGlobalTypes)
+        {
+            pinnedDeclarationPaths = snapshot.Observation.Graph.Modules
+                .Where(static module => module.IsDeclarationFile)
+                .Select(static module => module.Path)
+                .ToHashSet(PathComparer);
+            if (pinnedDeclarationPaths.Count == 0 ||
+                snapshot.Observation.Config.TypeDirectiveFiles.Count != snapshot.Project.TypeDirectiveFiles.Count ||
+                snapshot.Observation.Libraries.ExplicitDeclarationFiles.Count != pinnedDeclarationPaths.Count)
+            {
+                reason = "type-directive-closure-mismatch";
+                return false;
+            }
+
+            foreach (var path in snapshot.Observation.Config.TypeDirectiveFiles)
+            {
+                if (!moduleSet.Contains(path) ||
+                    !modulesByPath.TryGetValue(path, out var directiveModule) ||
+                    !directiveModule.IsDeclarationFile ||
+                    !directiveModule.IsTypeDirectiveFile)
+                {
+                    reason = "type-directive-closure-mismatch:" + path;
+                    return false;
+                }
+            }
+
+            foreach (var declaration in snapshot.Observation.Libraries.ExplicitDeclarationFiles)
+            {
+                if (!pinnedDeclarationPaths.Contains(declaration.Path))
+                {
+                    reason = "explicit-declaration-closure-mismatch:" + declaration.Path;
+                    return false;
+                }
+            }
+
+            foreach (var edge in snapshot.Observation.Graph.ReferenceTypeEdges)
+            {
+                if (string.IsNullOrWhiteSpace(edge.OwnerPath) ||
+                    !pinnedDeclarationPaths.Contains(edge.OwnerPath) ||
+                    string.IsNullOrWhiteSpace(edge.TargetPath) ||
+                    !pinnedDeclarationPaths.Contains(edge.TargetPath) ||
+                    edge.DiagnosticCode != 0)
+                {
+                    reason = "reference-type-edges:" + edge.OwnerPath;
+                    return false;
+                }
+            }
+        }
+
         foreach (var module in snapshot.Observation.Graph.Modules)
         {
-            if (module.AffectsGlobalScope)
+            if (pinnedGlobalTypes && module.IsDeclarationFile)
+            {
+                if (module.IsJsonFile ||
+                    module.IsGeneratedLibrary ||
+                    !HasDeclarationExtension(module.Path) ||
+                    module.IsTypeDirectiveFile != snapshot.Project.TypeDirectiveFiles.Contains(module.Path))
+                {
+                    reason = "unsupported-module-shape:" + module.Path;
+                    return false;
+                }
+            }
+            else if (pinnedGlobalTypes && module.AffectsGlobalScope && !module.IsDeclarationFile)
+            {
+                if (!module.IsExternalModule ||
+                    module.IsJsonFile ||
+                    module.IsTypeDirectiveFile ||
+                    module.IsGeneratedLibrary ||
+                    module.ReferencePaths.Count != 0 ||
+                    module.ReferenceLibraries.Count != 0 ||
+                    !HasSupportedExtension(module.Path))
+                {
+                    reason = "unsupported-module-shape:" + module.Path;
+                    return false;
+                }
+            }
+            else if (module.AffectsGlobalScope)
             {
                 reason = "global-scope-module:" + module.Path;
                 return false;
             }
-
-            if (!module.IsExternalModule ||
-                module.IsDeclarationFile ||
-                module.IsJsonFile ||
-                module.IsTypeDirectiveFile ||
-                module.IsGeneratedLibrary ||
-                module.ReferencePaths.Count != 0 ||
-                module.ReferenceLibraries.Count != 0 ||
-                !HasSupportedExtension(module.Path))
+            else if (!module.IsExternalModule ||
+                     module.IsDeclarationFile ||
+                     module.IsJsonFile ||
+                     module.IsTypeDirectiveFile ||
+                     module.IsGeneratedLibrary ||
+                     module.ReferencePaths.Count != 0 ||
+                     module.ReferenceLibraries.Count != 0 ||
+                     !HasSupportedExtension(module.Path))
             {
                 reason = "unsupported-module-shape:" + module.Path;
                 return false;
@@ -1544,30 +2105,68 @@ internal static class IncrementalSemanticEligibility
 
             foreach (var edge in module.Edges)
             {
-                if (string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) ||
+                var unresolvedOrDynamic =
+                    string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) ||
                     string.IsNullOrWhiteSpace(edge.ResolvedPath) ||
-                    !moduleSet.Contains(edge.ResolvedPath))
+                    !moduleSet.Contains(edge.ResolvedPath);
+                var pinnedAmbientImport = pinnedGlobalTypes &&
+                    !string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) &&
+                    string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
+                    ((!module.IsDeclarationFile &&
+                      IsPinnedNodeAmbientImport(edge.Specifier, snapshot.Project.Options)) ||
+                     (module.IsDeclarationFile && IsBareStaticAmbientSpecifier(edge.Specifier, edge.Kind)));
+                if (unresolvedOrDynamic && !pinnedAmbientImport)
                 {
                     reason = "unresolved-or-dynamic-edge:" + module.Path;
                     return false;
                 }
+
             }
 
             foreach (var reference in module.ImportTypeReferences)
             {
-                if (string.IsNullOrWhiteSpace(reference.ResolvedPath) ||
-                    !moduleSet.Contains(reference.ResolvedPath))
+                var unresolvedImportType =
+                    string.IsNullOrWhiteSpace(reference.ResolvedPath) ||
+                    !moduleSet.Contains(reference.ResolvedPath);
+                var pinnedAmbientImportType = pinnedGlobalTypes &&
+                    string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
+                    ((!module.IsDeclarationFile &&
+                      IsPinnedNodeAmbientImport(reference.Specifier, snapshot.Project.Options)) ||
+                     (module.IsDeclarationFile &&
+                      IsBareStaticAmbientSpecifier(reference.Specifier, "import-type")));
+                if (unresolvedImportType && !pinnedAmbientImportType)
                 {
                     reason = "unresolved-import-type:" + module.Path;
                     return false;
                 }
+
             }
         }
 
         foreach (var parsed in parsedModules)
         {
-            if (!moduleSet.Contains(parsed.Path) ||
-                !IsEligibleSyntax(parsed.Source, parsed.Syntax, parsed.Path, parsed.IsDeclarationFile, parsed.IsJsonFile, out reason))
+            if (!moduleSet.Contains(parsed.Path))
+            {
+                reason = "parsed-module-missing-from-graph:" + parsed.Path;
+                return false;
+            }
+
+            if (pinnedGlobalTypes && parsed.IsDeclarationFile)
+            {
+                continue;
+            }
+
+            var allowPinnedGlobalSyntax = pinnedGlobalTypes &&
+                modulesByPath.TryGetValue(parsed.Path, out var parsedModule) &&
+                parsedModule.AffectsGlobalScope;
+            if (!IsEligibleSyntax(
+                    parsed.Source,
+                    parsed.Syntax,
+                    parsed.Path,
+                    parsed.IsDeclarationFile,
+                    parsed.IsJsonFile,
+                    allowPinnedGlobalSyntax,
+                    out reason))
             {
                 return false;
             }
@@ -1602,6 +2201,7 @@ internal static class IncrementalSemanticEligibility
         string path,
         bool isDeclarationFile,
         bool isJsonFile,
+        bool allowPinnedGlobalSyntax,
         out string reason)
     {
         if (isDeclarationFile || isJsonFile || !HasSupportedExtension(path))
@@ -1618,7 +2218,8 @@ internal static class IncrementalSemanticEligibility
 
         foreach (var statement in syntax.Statements)
         {
-            if (statement is ModuleDeclarationSyntax or NamespaceExportDeclarationSyntax)
+            if (statement is NamespaceExportDeclarationSyntax ||
+                (statement is ModuleDeclarationSyntax && !allowPinnedGlobalSyntax))
             {
                 reason = "global-or-namespace-declaration:" + path;
                 return false;
@@ -1642,6 +2243,29 @@ internal static class IncrementalSemanticEligibility
         return extension.Equals(".ts", StringComparison.OrdinalIgnoreCase) ||
                extension.Equals(".mts", StringComparison.OrdinalIgnoreCase) ||
                extension.Equals(".cts", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasDeclarationExtension(string path) =>
+        path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPinnedNodeAmbientImport(string specifier, CompilerOptions options) =>
+        specifier.StartsWith("node:", StringComparison.Ordinal) &&
+        options.Types.Contains("node", StringComparer.Ordinal);
+
+    private static bool IsBareStaticAmbientSpecifier(string specifier, string kind)
+    {
+        if (string.IsNullOrWhiteSpace(specifier) ||
+            string.Equals(kind, "dynamic-import", StringComparison.Ordinal) ||
+            specifier.StartsWith(".", StringComparison.Ordinal) ||
+            specifier.StartsWith("/", StringComparison.Ordinal) ||
+            specifier.StartsWith("\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return specifier.Length < 2 || specifier[1] != ':';
     }
 
     private static bool IsAutomaticJsxRuntime(string? jsx)

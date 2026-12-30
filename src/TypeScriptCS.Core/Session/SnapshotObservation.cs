@@ -445,7 +445,9 @@ internal sealed record SnapshotModuleObservation
         IEnumerable<SnapshotReferenceDirectiveObservation> referenceLibraries,
         IEnumerable<SnapshotModuleEdgeObservation> edges,
         IEnumerable<SnapshotImportTypeReferenceObservation>? importTypeReferences = null,
-        bool affectsGlobalScope = false)
+        bool affectsGlobalScope = false,
+        bool hasGlobalAugmentation = false,
+        bool hasUnresolvedModuleAugmentation = false)
     {
         Path = path;
         IsDeclarationFile = isDeclarationFile;
@@ -459,6 +461,8 @@ internal sealed record SnapshotModuleObservation
         Edges = SnapshotCollections.Copy(edges);
         ImportTypeReferences = SnapshotCollections.Copy(importTypeReferences ?? []);
         AffectsGlobalScope = affectsGlobalScope;
+        HasGlobalAugmentation = hasGlobalAugmentation;
+        HasUnresolvedModuleAugmentation = hasUnresolvedModuleAugmentation;
     }
 
     public string Path { get; }
@@ -489,6 +493,19 @@ internal sealed record SnapshotModuleObservation
     /// augmentations. Semantic reuse must fail closed while any such surface can change.
     /// </summary>
     public bool AffectsGlobalScope { get; }
+
+    /// <summary>
+    /// True when the module has a top-level <c>declare global</c> augmentation. Changes to a
+    /// project dependency referenced by such a module can affect disconnected global consumers.
+    /// </summary>
+    public bool HasGlobalAugmentation { get; }
+
+    /// <summary>
+    /// True when an external-module string-literal module augmentation declaration could not be
+    /// resolved to a file. Its ambient target surface cannot be proven closed, so its project
+    /// dependencies must remain guarded.
+    /// </summary>
+    public bool HasUnresolvedModuleAugmentation { get; }
 }
 
 internal sealed record SnapshotModuleGraphObservation
@@ -720,6 +737,31 @@ internal static class SnapshotObservationBuilder
                 !module.Syntax.IsExternalModule ||
                 module.Syntax.Statements.Any(static statement =>
                     statement is ModuleDeclarationSyntax or NamespaceExportDeclarationSyntax);
+            var hasGlobalAugmentation = false;
+            var hasUnresolvedModuleAugmentation = false;
+            foreach (var statement in module.Syntax.Statements)
+            {
+                if (statement is not ModuleDeclarationSyntax declaration)
+                {
+                    continue;
+                }
+
+                if (declaration.Keyword == SyntaxKind.GlobalKeyword)
+                {
+                    hasGlobalAugmentation = true;
+                }
+
+                if (module.Syntax.IsExternalModule &&
+                    declaration.Name is LiteralExpressionSyntax &&
+                    declaration.ModuleBlock is not null &&
+                    (module.IsDeclarationFile || (declaration.Modifiers & SyntaxModifiers.Declare) != 0) &&
+                    (!module.Edges.TryGetValue(declaration, out var augmentationEdge) ||
+                     augmentationEdge.Resolution is null))
+                {
+                    hasUnresolvedModuleAugmentation = true;
+                }
+            }
+
             modules.Add(new SnapshotModuleObservation(
                 module.FilePath,
                 module.IsDeclarationFile,
@@ -732,7 +774,9 @@ internal static class SnapshotObservationBuilder
                 referenceLibs,
                 orderedEdges,
                 importTypeReferences,
-                affectsGlobalScope));
+                affectsGlobalScope,
+                hasGlobalAugmentation,
+                hasUnresolvedModuleAugmentation));
         }
 
         var observedReferenceTypeEdges = (referenceTypeEdges ?? [])
@@ -905,6 +949,8 @@ internal static class SnapshotObservationBuilder
                     ? typeOnly ? "json-type-reexport" : "json-reexport"
                     : typeOnly ? "reexport-type-only" : "reexport-value";
             }
+            case ModuleDeclarationSyntax:
+                return "module-augmentation";
             case CallExpressionSyntax:
                 return "dynamic-import";
             default:
@@ -1104,6 +1150,58 @@ internal sealed class ObservationFileSystem : IFileSystem
             }
 
             return Array.AsReadOnly(reasons.OrderBy(static reason => reason, StringComparer.Ordinal).ToArray());
+        }
+    }
+
+    /// <summary>
+    /// Re-evaluates prior-generation open-world queries that the lighter graph-only capture did
+    /// not reach, recording their current answers against the same virtual file system. This
+    /// keeps checker-only ambient import-type probes in the closed-world query differential:
+    /// answer flips still fail closed, while unchanged negative probes do not masquerade as a
+    /// removed query surface.
+    /// </summary>
+    internal void ReplayMissingQueries(IReadOnlyList<SnapshotQueryObservation> previousQueries)
+    {
+        var missing = new List<SnapshotQueryObservation>();
+        lock (_gate)
+        {
+            foreach (var query in previousQueries)
+            {
+                if (!_queries.ContainsKey(new SnapshotQueryKey(query.Kind, query.Path)))
+                {
+                    missing.Add(query);
+                }
+            }
+        }
+
+        foreach (var query in missing)
+        {
+            try
+            {
+                switch (query.Kind)
+                {
+                    case SnapshotQueryKind.FileExists:
+                        _ = FileExists(query.Path);
+                        break;
+                    case SnapshotQueryKind.DirectoryExists:
+                        _ = DirectoryExists(query.Path);
+                        break;
+                    case SnapshotQueryKind.ReadAllBytes:
+                        _ = ReadAllBytes(query.Path);
+                        break;
+                    case SnapshotQueryKind.EnumerateFiles:
+                        _ = EnumerateFiles(query.Path).ToArray();
+                        break;
+                    case SnapshotQueryKind.EnumerateDirectories:
+                        _ = EnumerateDirectories(query.Path).ToArray();
+                        break;
+                }
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or FileNotFoundException or DirectoryNotFoundException)
+            {
+                // The failed observation is recorded by the public probe above.
+            }
         }
     }
 

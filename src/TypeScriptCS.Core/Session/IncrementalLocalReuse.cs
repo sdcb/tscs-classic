@@ -11,7 +11,8 @@ internal sealed record IncrementalLocalReuseCandidate(
     bool StableExportSurface);
 
 /// <summary>
-/// Fail-closed projection for one local edit inside an acyclic external-module component.
+/// Fail-closed projection for one local edit inside an acyclic external-module component, plus
+/// a narrower residual-cycle path for acyclic modules embedded in a cyclic weak component.
 /// The candidate never carries a binder, checker, symbol, or semantic model across generations;
 /// it only narrows which modules the next fresh compilation is allowed to check. A changed leaf
 /// consumer needs no dependent recheck, and a changed producer with a provably stable primitive
@@ -112,6 +113,151 @@ internal static class IncrementalLocalReusePlanner
             [changedPath],
             Array.AsReadOnly(compilationPaths),
             stableExportSurface);
+    }
+
+    /// <summary>
+    /// Residual-cycle prototype for a single changed source module that is not itself on a
+    /// directed cycle, even when its weak component contains a cycle elsewhere. A leaf consumer
+    /// rechecks its complete transitive dependency closure so imported declarations are resolved
+    /// from freshly checked files instead of provisional linker types. A producer with dependents
+    /// is admitted only when its complete syntactic export contract is unchanged and explicit.
+    /// A changed global/ambient module, a cyclic member, any extra planner fallback, or any
+    /// unresolved/unsupported dependency in the closure remains fail-closed.
+    /// </summary>
+    internal static IncrementalLocalReuseCandidate? TryCreateResidualCycle(
+        SemanticIncrementalCompilationResult previousResult,
+        IReadOnlyList<IncrementalParsedModule> nextModules,
+        ProjectSnapshot nextSnapshot,
+        IncrementalReusePlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(previousResult);
+        ArgumentNullException.ThrowIfNull(nextModules);
+        ArgumentNullException.ThrowIfNull(nextSnapshot);
+        ArgumentNullException.ThrowIfNull(plan);
+
+        if (plan.Decision != IncrementalReuseDecision.FullRebuild ||
+            plan.DirectlyChangedModulePaths.Count != 1 ||
+            plan.Diagnostics.CycleResidualNodeCount == 0 ||
+            plan.Diagnostics.FallbackReasons.Count == 0 ||
+            !plan.Diagnostics.FallbackReasons.All(static item =>
+                item.Reason == IncrementalFallbackReason.CycleDetected))
+        {
+            return null;
+        }
+
+        var changedPath = plan.DirectlyChangedModulePaths[0];
+        var nextByPath = nextModules.ToDictionary(static module => module.Path, PathComparer);
+        if (!nextByPath.TryGetValue(changedPath, out var nextModule))
+        {
+            return null;
+        }
+
+        var changedObservation = nextSnapshot.Observation.Graph.Modules.FirstOrDefault(module =>
+            PathComparer.Equals(module.Path, changedPath));
+        if (changedObservation is null ||
+            !changedObservation.IsExternalModule ||
+            changedObservation.IsDeclarationFile ||
+            changedObservation.IsJsonFile ||
+            changedObservation.IsTypeDirectiveFile ||
+            changedObservation.IsGeneratedLibrary ||
+            changedObservation.AffectsGlobalScope ||
+            IsOnDirectedCycle(plan.Graph, changedPath))
+        {
+            return null;
+        }
+
+        var dependents = plan.Graph.GetDependents(changedPath);
+        var stableExportSurface = false;
+        if (dependents.Count != 0)
+        {
+            var previousFile = previousResult.Files.FirstOrDefault(file =>
+                PathComparer.Equals(file.FilePath, changedPath));
+            if (previousFile is null ||
+                !StableExportSurface.TryBuild(previousFile.Source, previousFile.Syntax, out var previousSurface) ||
+                !StableExportSurface.TryBuild(nextModule.Source, nextModule.Syntax, out var nextSurface) ||
+                !StringSequenceEqual(
+                    previousSurface.Select(static item => item.Signature),
+                    nextSurface.Select(static item => item.Signature)))
+            {
+                return null;
+            }
+
+            stableExportSurface = true;
+        }
+
+        var closure = new HashSet<string>(PathComparer) { changedPath };
+        var queue = new Queue<string>();
+        queue.Enqueue(changedPath);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var dependency in plan.Graph.GetDependencies(current))
+            {
+                if (closure.Add(dependency))
+                {
+                    queue.Enqueue(dependency);
+                }
+            }
+        }
+
+        var snapshotPaths = new HashSet<string>(nextSnapshot.ModulePaths, PathComparer);
+        var observationsByPath = nextSnapshot.Observation.Graph.Modules.ToDictionary(
+            static module => module.Path, PathComparer);
+        foreach (var path in closure)
+        {
+            if (!snapshotPaths.Contains(path) ||
+                !nextByPath.ContainsKey(path) ||
+                !observationsByPath.TryGetValue(path, out var observation) ||
+                !observation.IsExternalModule ||
+                observation.IsDeclarationFile ||
+                observation.IsJsonFile ||
+                observation.IsTypeDirectiveFile ||
+                observation.IsGeneratedLibrary)
+            {
+                return null;
+            }
+        }
+
+        var checkedPaths = nextSnapshot.ModulePaths
+            .Where(closure.Contains)
+            .ToArray();
+        return new IncrementalLocalReuseCandidate(
+            changedPath,
+            Array.AsReadOnly(checkedPaths),
+            Array.AsReadOnly(checkedPaths),
+            stableExportSurface);
+    }
+
+    private static bool IsOnDirectedCycle(IncrementalDependencyGraph graph, string path)
+    {
+        var visited = new HashSet<string>(PathComparer);
+        var queue = new Queue<string>();
+        foreach (var dependency in graph.GetDependencies(path))
+        {
+            if (visited.Add(dependency))
+            {
+                queue.Enqueue(dependency);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (PathComparer.Equals(current, path))
+            {
+                return true;
+            }
+
+            foreach (var dependency in graph.GetDependencies(current))
+            {
+                if (visited.Add(dependency))
+                {
+                    queue.Enqueue(dependency);
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool AreImportsSafeForLinkOnlyDependencies(

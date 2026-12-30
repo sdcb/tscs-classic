@@ -248,7 +248,8 @@ internal sealed class IncrementalReuseDiagnostics
         int reusableModuleCount,
         int cycleResidualNodeCount,
         IEnumerable<IncrementalFallbackReasonCount> fallbackReasons,
-        IEnumerable<IncrementalInvalidationReasonCount> invalidationReasons)
+        IEnumerable<IncrementalInvalidationReasonCount> invalidationReasons,
+        string? fallbackDetail = null)
     {
         FromGeneration = fromGeneration;
         ToGeneration = toGeneration;
@@ -265,6 +266,7 @@ internal sealed class IncrementalReuseDiagnostics
         CycleResidualNodeCount = cycleResidualNodeCount;
         FallbackReasons = Array.AsReadOnly(fallbackReasons.ToArray());
         InvalidationReasons = Array.AsReadOnly(invalidationReasons.ToArray());
+        FallbackDetail = fallbackDetail;
     }
 
     internal long FromGeneration { get; }
@@ -296,6 +298,8 @@ internal sealed class IncrementalReuseDiagnostics
     internal IReadOnlyList<IncrementalFallbackReasonCount> FallbackReasons { get; }
 
     internal IReadOnlyList<IncrementalInvalidationReasonCount> InvalidationReasons { get; }
+
+    internal string? FallbackDetail { get; }
 
     internal int GetFallbackCount(IncrementalFallbackReason reason) => FindFallbackCount(reason);
 
@@ -367,6 +371,283 @@ internal sealed class IncrementalReusePlan
 }
 
 /// <summary>
+/// A pinned global closure is admitted only for explicit non-wildcard compiler <c>types</c>
+/// resolution at session baseline. Declaration files and source-level ambient/global modules are
+/// never skipped: they remain in every active compilation subset while their exact paths,
+/// contents and directive graph stay stationary. Any closure change forces a full rebuild.
+/// </summary>
+internal static class IncrementalPinnedGlobalClosure
+{
+    internal static bool IsPinnedModule(SnapshotModuleObservation module) =>
+        module.IsDeclarationFile ||
+        module.IsTypeDirectiveFile ||
+        module.IsGeneratedLibrary ||
+        module.AffectsGlobalScope ||
+        module.ReferencePaths.Count != 0 ||
+        module.ReferenceLibraries.Count != 0;
+
+    internal static bool IsPinnedDeclaration(SnapshotModuleObservation module) =>
+        module.IsDeclarationFile ||
+        module.IsTypeDirectiveFile ||
+        module.IsGeneratedLibrary;
+
+    internal static HashSet<string> CollectModulePaths(
+        SnapshotObservation observation,
+        StringComparer comparer)
+    {
+        var paths = new HashSet<string>(comparer);
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (IsPinnedModule(module))
+            {
+                paths.Add(module.Path);
+            }
+        }
+
+        return paths;
+    }
+
+    internal static HashSet<string> CollectDeclarationPaths(
+        SnapshotObservation observation,
+        StringComparer comparer)
+    {
+        var paths = new HashSet<string>(comparer);
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (IsPinnedDeclaration(module))
+            {
+                paths.Add(module.Path);
+            }
+        }
+
+        return paths;
+    }
+
+    internal static HashSet<string> CollectPinnedSourcePaths(
+        SnapshotObservation observation,
+        StringComparer comparer)
+    {
+        var paths = new HashSet<string>(comparer);
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (IsPinnedModule(module) && !IsPinnedDeclaration(module))
+            {
+                paths.Add(module.Path);
+            }
+        }
+
+        return paths;
+    }
+
+    /// <summary>
+    /// Finds project source modules reachable from pinned declaration dependencies and from
+    /// source-level ambient/global augmenters whose target surface is pinned or cannot be
+    /// proven closed. Those modules are not part of ordinary skip selection, and any change
+    /// to them must invalidate dependent ambient imports.
+    /// </summary>
+    internal static HashSet<string> CollectProjectDependencyClosure(
+        SnapshotObservation observation,
+        IncrementalDependencyGraph projectGraph,
+        StringComparer comparer)
+    {
+        var declarationPaths = CollectDeclarationPaths(observation, comparer);
+        var declarationClosure = new HashSet<string>(comparer);
+        var declarationQueue = new Queue<string>();
+
+        void SeedDeclaration(string? resolvedPath)
+        {
+            if (!string.IsNullOrWhiteSpace(resolvedPath) &&
+                projectGraph.ContainsModule(resolvedPath) &&
+                declarationClosure.Add(resolvedPath))
+            {
+                declarationQueue.Enqueue(resolvedPath);
+            }
+        }
+
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (!module.IsDeclarationFile)
+            {
+                continue;
+            }
+
+            foreach (var edge in module.Edges)
+            {
+                SeedDeclaration(edge.ResolvedPath);
+            }
+
+            foreach (var reference in module.ImportTypeReferences)
+            {
+                SeedDeclaration(reference.ResolvedPath);
+            }
+        }
+
+        while (declarationQueue.Count != 0)
+        {
+            foreach (var dependency in projectGraph.GetDependencies(declarationQueue.Dequeue()))
+            {
+                if (declarationClosure.Add(dependency))
+                {
+                    declarationQueue.Enqueue(dependency);
+                }
+            }
+        }
+
+        var closure = new HashSet<string>(declarationClosure, comparer);
+        var queue = new Queue<string>();
+
+        void SeedSupport(string? resolvedPath)
+        {
+            if (!string.IsNullOrWhiteSpace(resolvedPath) &&
+                projectGraph.ContainsModule(resolvedPath) &&
+                closure.Add(resolvedPath))
+            {
+                queue.Enqueue(resolvedPath);
+            }
+        }
+
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (!IsPinnedModule(module) || module.IsDeclarationFile)
+            {
+                continue;
+            }
+
+            var targetsPinnedSurface = module.Edges.Any(edge =>
+                string.Equals(edge.Kind, "module-augmentation", StringComparison.Ordinal) &&
+                !string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
+                (declarationPaths.Contains(edge.ResolvedPath) ||
+                 declarationClosure.Contains(edge.ResolvedPath)));
+            if (!module.HasGlobalAugmentation &&
+                !module.HasUnresolvedModuleAugmentation &&
+                !targetsPinnedSurface)
+            {
+                continue;
+            }
+
+            foreach (var edge in module.Edges)
+            {
+                SeedSupport(edge.ResolvedPath);
+            }
+
+            foreach (var reference in module.ImportTypeReferences)
+            {
+                SeedSupport(reference.ResolvedPath);
+            }
+
+            if (projectGraph.ContainsModule(module.Path))
+            {
+                foreach (var dependency in projectGraph.GetDependencies(module.Path))
+                {
+                    SeedSupport(dependency);
+                }
+            }
+        }
+
+        while (queue.Count != 0)
+        {
+            foreach (var dependency in projectGraph.GetDependencies(queue.Dequeue()))
+            {
+                if (closure.Add(dependency))
+                {
+                    queue.Enqueue(dependency);
+                }
+            }
+        }
+
+        return closure;
+    }
+
+    internal static bool IsStationary(
+        SnapshotObservation previous,
+        SnapshotObservation next,
+        SnapshotDiffResult diff,
+        StringComparer comparer)
+    {
+        var previousPaths = CollectModulePaths(previous, comparer);
+        var nextPaths = CollectModulePaths(next, comparer);
+        if (previousPaths.Count == 0 && nextPaths.Count == 0)
+        {
+            return true;
+        }
+
+        if (!previousPaths.SetEquals(nextPaths) ||
+            !SequenceEqualOrdinal(previous.Config.TypeDirectiveFiles, next.Config.TypeDirectiveFiles) ||
+            !SequenceEqualOrdinal(previous.Libraries.ReferencedLibraries, next.Libraries.ReferencedLibraries) ||
+            !ExplicitDeclarationsEqual(previous.Libraries.ExplicitDeclarationFiles, next.Libraries.ExplicitDeclarationFiles, comparer))
+        {
+            return false;
+        }
+
+        foreach (var change in diff.FileChanges)
+        {
+            if (previousPaths.Contains(change.Path))
+            {
+                return false;
+            }
+        }
+
+        foreach (var path in diff.AddedModulePaths.Concat(diff.RemovedModulePaths).Concat(diff.ChangedModules))
+        {
+            if (previousPaths.Contains(path) || nextPaths.Contains(path))
+            {
+                return false;
+            }
+        }
+
+        foreach (var edgeChange in diff.EdgeChanges)
+        {
+            if (previousPaths.Contains(edgeChange.OwnerPath) || nextPaths.Contains(edgeChange.OwnerPath))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ExplicitDeclarationsEqual(
+        IReadOnlyList<SnapshotConfigFileObservation> previous,
+        IReadOnlyList<SnapshotConfigFileObservation> next,
+        StringComparer comparer)
+    {
+        if (previous.Count != next.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < previous.Count; index++)
+        {
+            if (!comparer.Equals(previous[index].Path, next[index].Path) ||
+                !string.Equals(previous[index].ContentVersion, next[index].ContentVersion, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SequenceEqualOrdinal(IReadOnlyList<string> previous, IReadOnlyList<string> next)
+    {
+        if (previous.Count != next.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < previous.Count; index++)
+        {
+            if (!string.Equals(previous[index], next[index], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+/// <summary>
 /// Pure, fail-closed planner over two immutable snapshot observations. It projects resolved
 /// module, import-type, and reference-type dependencies into a reverse graph, computes the
 /// transitive importer closure of changed modules, and returns full-rebuild reasons for every
@@ -401,6 +682,28 @@ internal static class IncrementalReusePlanner
         var diff = SnapshotDiff.Compute(previous, next);
         var previousGraph = BuildGraph(previous);
         var nextGraph = BuildGraph(next);
+        var pinnedGlobalClosureMode =
+            previous.Config.TypeDirectiveFiles.Count != 0 ||
+            next.Config.TypeDirectiveFiles.Count != 0;
+        var pinnedGlobalPaths = pinnedGlobalClosureMode
+            ? IncrementalPinnedGlobalClosure.CollectModulePaths(previous, PathComparer)
+            : new HashSet<string>(PathComparer);
+        var pinnedProjectDependencyPaths = new HashSet<string>(PathComparer);
+        if (pinnedGlobalClosureMode)
+        {
+            var nextPinnedPaths = IncrementalPinnedGlobalClosure.CollectModulePaths(next, PathComparer);
+            pinnedGlobalPaths.UnionWith(nextPinnedPaths);
+            pinnedProjectDependencyPaths.UnionWith(
+                IncrementalPinnedGlobalClosure.CollectProjectDependencyClosure(
+                    previous,
+                    previousGraph.Graph,
+                    PathComparer));
+            pinnedProjectDependencyPaths.UnionWith(
+                IncrementalPinnedGlobalClosure.CollectProjectDependencyClosure(
+                    next,
+                    nextGraph.Graph,
+                    PathComparer));
+        }
         var fallbackCounts = new Dictionary<IncrementalFallbackReason, int>();
 
         void AddFallback(IncrementalFallbackReason reason, int count = 1)
@@ -454,8 +757,18 @@ internal static class IncrementalReusePlanner
             AddFallback(IncrementalFallbackReason.CycleDetected);
         }
 
-        var globalModulePaths = CollectGlobalAffectingModules(previous, next);
-        AddFallback(IncrementalFallbackReason.GlobalScope, globalModulePaths.Count);
+        if (pinnedGlobalClosureMode)
+        {
+            if (!IncrementalPinnedGlobalClosure.IsStationary(previous, next, diff, PathComparer))
+            {
+                AddFallback(IncrementalFallbackReason.GlobalScope);
+            }
+        }
+        else
+        {
+            var globalModulePaths = CollectGlobalAffectingModules(previous, next);
+            AddFallback(IncrementalFallbackReason.GlobalScope, globalModulePaths.Count);
+        }
 
         var seeds = new HashSet<string>(PathComparer);
         foreach (var reason in diff.Reasons)
@@ -528,7 +841,13 @@ internal static class IncrementalReusePlanner
                     break;
                 case SnapshotFileChangeKind.Modified:
                     modifiedFileCount++;
-                    if (nextGraph.Graph.ContainsModule(change.Path))
+                    if (pinnedGlobalClosureMode &&
+                        (pinnedGlobalPaths.Contains(change.Path) ||
+                         pinnedProjectDependencyPaths.Contains(change.Path)))
+                    {
+                        AddFallback(IncrementalFallbackReason.GlobalScope);
+                    }
+                    else if (nextGraph.Graph.ContainsModule(change.Path))
                     {
                         seeds.Add(change.Path);
                     }
@@ -609,6 +928,7 @@ internal static class IncrementalReusePlanner
                 propagatedInvalidationCount));
         }
 
+        var fallbackDetail = BuildFallbackDetail(diff, fallbackReasons);
         var diagnostics = new IncrementalReuseDiagnostics(
             previous.Generation,
             next.Generation,
@@ -624,7 +944,8 @@ internal static class IncrementalReusePlanner
             reusablePaths.Length,
             nextGraph.CycleResidualNodeCount,
             fallbackReasons,
-            invalidationReasons);
+            invalidationReasons,
+            fallbackDetail);
         return new IncrementalReusePlan(
             decision,
             nextGraph.Graph,
@@ -632,6 +953,27 @@ internal static class IncrementalReusePlanner
             invalidatedPaths.OrderBy(static path => path, StringComparer.Ordinal),
             reusablePaths.OrderBy(static path => path, StringComparer.Ordinal),
             diagnostics);
+    }
+
+    private static string? BuildFallbackDetail(
+        SnapshotDiffResult diff,
+        IReadOnlyList<IncrementalFallbackReasonCount> fallbackReasons)
+    {
+        if (fallbackReasons.Count == 0)
+        {
+            return null;
+        }
+
+        var detail = "planner fallback: " + string.Join(
+            ",",
+            fallbackReasons.Select(static reason => reason.Reason + ":" + reason.Count));
+        foreach (var query in diff.QueryChanges.Take(12))
+        {
+            detail += ";query=" + query.ChangeKind + ":" + query.QueryKind + ":" +
+                query.Path + ":" + query.Detail;
+        }
+
+        return detail;
     }
 
     private static HashSet<string> CollectGlobalAffectingModules(
@@ -683,17 +1025,31 @@ internal static class IncrementalReusePlanner
 
     private static GraphBuildResult BuildGraph(SnapshotObservation observation)
     {
+        var excludePinnedDeclarations = observation.Config.TypeDirectiveFiles.Count != 0;
         var malformedCount = 0;
         var unresolvedCount = 0;
         var dynamicImportCount = 0;
         var referenceDirectiveCount = 0;
+        var allNodes = new HashSet<string>(PathComparer);
+        foreach (var path in observation.Graph.ModulePaths)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !allNodes.Add(path))
+            {
+                malformedCount++;
+            }
+        }
+
+        var excludedPaths = excludePinnedDeclarations
+            ? IncrementalPinnedGlobalClosure.CollectDeclarationPaths(observation, PathComparer)
+            : new HashSet<string>(PathComparer);
         var nodes = new Dictionary<string, string>(PathComparer);
         var modulePaths = new List<string>();
         foreach (var path in observation.Graph.ModulePaths)
         {
-            if (string.IsNullOrWhiteSpace(path) || !nodes.TryAdd(path, path))
+            if (string.IsNullOrWhiteSpace(path) ||
+                excludedPaths.Contains(path) ||
+                !nodes.TryAdd(path, path))
             {
-                malformedCount++;
                 continue;
             }
 
@@ -704,6 +1060,11 @@ internal static class IncrementalReusePlanner
         var edges = new List<IncrementalDependencyEdge>();
         foreach (var module in observation.Graph.Modules)
         {
+            if (excludedPaths.Contains(module.Path))
+            {
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(module.Path) || !nodes.TryGetValue(module.Path, out var ownerPath))
             {
                 malformedCount++;
@@ -731,8 +1092,32 @@ internal static class IncrementalReusePlanner
                     dynamicImportCount++;
                 }
 
+                if (excludePinnedDeclarations &&
+                    !string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) &&
+                    string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
+                    edge.Specifier.StartsWith("node:", StringComparison.Ordinal) &&
+                    observation.Config.PathMapping.Types.Contains("node", StringComparer.Ordinal))
+                {
+                    // Node built-in specifiers are resolved through the stationary pinned
+                    // declaration closure (for example @types/node ambient module declarations).
+                    continue;
+                }
+
                 if (string.IsNullOrWhiteSpace(edge.ResolvedPath) ||
-                    !nodes.TryGetValue(edge.ResolvedPath, out var dependencyPath))
+                    !allNodes.Contains(edge.ResolvedPath))
+                {
+                    unresolvedCount++;
+                    continue;
+                }
+
+                if (excludedPaths.Contains(edge.ResolvedPath))
+                {
+                    // The pinned declaration closure is always present in the active
+                    // compilation subset and is checked for exact content/closure identity.
+                    continue;
+                }
+
+                if (!nodes.TryGetValue(edge.ResolvedPath, out var dependencyPath))
                 {
                     unresolvedCount++;
                     continue;
@@ -746,8 +1131,27 @@ internal static class IncrementalReusePlanner
 
             foreach (var reference in module.ImportTypeReferences)
             {
+                if (excludePinnedDeclarations &&
+                    string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
+                    reference.Specifier.StartsWith("node:", StringComparison.Ordinal) &&
+                    observation.Config.PathMapping.Types.Contains("node", StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
                 if (string.IsNullOrWhiteSpace(reference.ResolvedPath) ||
-                    !nodes.TryGetValue(reference.ResolvedPath, out var dependencyPath))
+                    !allNodes.Contains(reference.ResolvedPath))
+                {
+                    unresolvedCount++;
+                    continue;
+                }
+
+                if (excludedPaths.Contains(reference.ResolvedPath))
+                {
+                    continue;
+                }
+
+                if (!nodes.TryGetValue(reference.ResolvedPath, out var dependencyPath))
                 {
                     unresolvedCount++;
                     continue;
@@ -770,6 +1174,15 @@ internal static class IncrementalReusePlanner
 
         foreach (var edge in observation.Graph.ReferenceTypeEdges)
         {
+            if (excludePinnedDeclarations &&
+                excludedPaths.Contains(edge.OwnerPath) &&
+                !string.IsNullOrWhiteSpace(edge.TargetPath) &&
+                excludedPaths.Contains(edge.TargetPath) &&
+                edge.DiagnosticCode == 0)
+            {
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(edge.OwnerPath) ||
                 !nodes.TryGetValue(edge.OwnerPath, out var ownerPath) ||
                 string.IsNullOrWhiteSpace(edge.TargetPath) ||

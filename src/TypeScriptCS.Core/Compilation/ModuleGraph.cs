@@ -44,12 +44,13 @@ internal sealed class ModuleGraph
     public IReadOnlyList<SourceModule> Modules => Context.Modules;
 
     public static ModuleGraph Build(CompilerProject project, ModuleResolver resolver) =>
-        Build(project, resolver, queryRecorder: null);
+        Build(project, resolver, queryRecorder: null, captureModuleAugmentationEdges: false);
 
     internal static ModuleGraph Build(
         CompilerProject project,
         ModuleResolver resolver,
-        SemanticQueryRecorder? queryRecorder)
+        SemanticQueryRecorder? queryRecorder,
+        bool captureModuleAugmentationEdges = false)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var expectedModuleCount = Math.Max(16, project.SourceFiles.Count * 2);
@@ -130,7 +131,7 @@ internal sealed class ModuleGraph
             var module = initialModule!;
             modules[module.FilePath] = module;
             orderedModules.Add(module);
-            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, ref referencePathDiagnostics);
+            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, captureModuleAugmentationEdges, ref referencePathDiagnostics);
         }
 
         while (queue.Count > 0)
@@ -145,7 +146,7 @@ internal sealed class ModuleGraph
             var module = ParseModule(filePath, resolver, experimentalDecorators: experimentalDecorators);
             modules[filePath] = module;
             orderedModules.Add(module);
-            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, ref referencePathDiagnostics);
+            ProcessModule(module, queue, queued, resolver, project.Options, noResolve, project.Options.NoCheck, captureModuleAugmentationEdges, ref referencePathDiagnostics);
         }
 
         if (referencePathDiagnostics is not null)
@@ -224,6 +225,7 @@ internal sealed class ModuleGraph
         CompilerOptions options,
         bool noResolve,
         bool globalNoCheck,
+        bool captureModuleAugmentationEdges,
         ref DiagnosticBag? referencePathDiagnostics)
     {
         CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
@@ -332,6 +334,91 @@ internal sealed class ModuleGraph
                     queue,
                     queued,
                     noResolve);
+            }
+        }
+
+        if (captureModuleAugmentationEdges)
+        {
+            // Provenance: pinned typescript-go internal/parser/references.go and
+            // internal/compiler/fileloader.go resolve string-literal module augmentations as
+            // module references. Snapshot dependency planning must keep a resolvable target in
+            // the same active component so the augmentation does not silently become an
+            // ambient module declaration when that target would otherwise be skipped.
+            foreach (var statement in syntax.Statements)
+            {
+                if (statement is not ModuleDeclarationSyntax
+                    {
+                        Name: LiteralExpressionSyntax literal,
+                    } declaration ||
+                    declaration.ModuleBlock is not { } moduleBlock ||
+                    (!module.IsDeclarationFile && (declaration.Modifiers & SyntaxModifiers.Declare) == 0))
+                {
+                    continue;
+                }
+
+                if (!module.Syntax.IsExternalModule)
+                {
+                    // Provenance: pinned typescript-go internal/parser/references.go
+                    // collectModuleReferences. In a script/declaration file, a top-level
+                    // ambient module may re-export or import non-relative modules from its
+                    // block; those references belong to the containing file's file.Imports.
+                    foreach (var ambientStatement in moduleBlock.Statements)
+                    {
+                        var ambientRawSpecifier = ambientStatement switch
+                        {
+                            ImportDeclarationSyntax { HasParseError: false } import => import.ModuleSpecifier,
+                            ImportEqualsDeclarationSyntax { ModuleReference: ExternalModuleReferenceSyntax { Expression: LiteralExpressionSyntax ambientLiteral } } => ambientLiteral.Text,
+                            ExportDeclarationSyntax { ModuleSpecifier: not null, HasParseError: false } export => export.ModuleSpecifier,
+                            _ => null,
+                        };
+                        if (string.IsNullOrEmpty(ambientRawSpecifier))
+                        {
+                            continue;
+                        }
+
+                        var ambientSpecifier = Unquote(ambientRawSpecifier);
+                        if (string.IsNullOrEmpty(ambientSpecifier) ||
+                            IsExternalModuleNameRelative(ambientSpecifier))
+                        {
+                            continue;
+                        }
+
+                        AddEdge(
+                            module,
+                            ambientStatement,
+                            ambientRawSpecifier,
+                            ambientSpecifier,
+                            FindSpecifierSpan(ambientStatement, ambientRawSpecifier),
+                            ambientStatement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax,
+                            resolver,
+                            queue,
+                            queued,
+                            noResolve);
+                    }
+
+                    continue;
+                }
+
+                var specifier = literal.CookedValue;
+                if (string.IsNullOrEmpty(specifier))
+                {
+                    continue;
+                }
+
+                var resolution = noResolve ? null : resolver.Resolve(filePath, specifier);
+                if (resolution is null)
+                {
+                    continue;
+                }
+
+                module.Edges[declaration] = new ModuleEdge(
+                    declaration,
+                    literal.Text,
+                    specifier,
+                    FindSpecifierSpan(declaration, literal.Text),
+                    resolution,
+                    IsImport: false);
+                module.AddDiagnosticDependency(resolution.FilePath);
             }
         }
 
@@ -990,6 +1077,15 @@ internal sealed class ModuleGraph
         var baseName = slash >= 0 ? path[(slash + 1)..] : path;
         return baseName.Contains('.');
     }
+
+    private static bool IsExternalModuleNameRelative(string specifier) =>
+        specifier is "." or ".." ||
+        specifier.StartsWith("./", StringComparison.Ordinal) ||
+        specifier.StartsWith("../", StringComparison.Ordinal) ||
+        specifier.StartsWith(".\\", StringComparison.Ordinal) ||
+        specifier.StartsWith("..\\", StringComparison.Ordinal) ||
+        Path.IsPathRooted(specifier) ||
+        (specifier.Length >= 2 && char.IsLetter(specifier[0]) && specifier[1] == ':');
 
     private static bool IsJavaScriptFileExtension(string path, StringComparison comparison) =>
         path.EndsWith(".js", comparison) ||

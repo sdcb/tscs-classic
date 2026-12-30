@@ -37,6 +37,17 @@ public sealed class CompilationResult
 
     internal bool UnselectedModuleDiagnosticsChanged { get; init; }
 
+    internal IReadOnlyList<string> InitialLoadedLibraryFiles { get; init; } = [];
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>> ModuleLibraryQueries { get; init; } =
+        new Dictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(StringComparer.OrdinalIgnoreCase);
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> LoadedLibraryFileDependencies { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> QueryLoadedLibraryFiles { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+
     public IReadOnlyList<Diagnostic> ProjectDiagnostics { get; init; } = [];
 
     public IEnumerable<Diagnostic> Diagnostics => ProjectDiagnostics.Concat(Files.SelectMany(static file => file.Diagnostics.Diagnostics));
@@ -162,6 +173,41 @@ public sealed partial class Compiler
         return CompileProjectForSnapshot(project, captureEmitInputs, out modulePaths, graphObserver: null);
     }
 
+    /// <summary>
+    /// Captures the same resolved graph and triple-slash type-directive edges as the graph
+    /// observer in <see cref="CompileProjectCore"/> without binding or checking modules.
+    /// Provenance: pinned typescript-go internal/compiler/fileloader.go and program.go; the
+    /// graph-only incremental path must observe the same directives as a full compile.
+    /// </summary>
+    internal static void CaptureProjectGraph(
+        CompilerProject project,
+        out ModuleGraph graph,
+        out IReadOnlyList<string> referencedLibraries,
+        out IReadOnlyList<CompilationObservedReferenceTypeEdge> referenceTypeEdges,
+        out int parseErrorModuleCount)
+    {
+        var options = project.Options;
+        var moduleResolver = new ModuleResolver(options);
+        graph = ModuleGraph.Build(
+            project,
+            moduleResolver,
+            queryRecorder: null,
+            captureModuleAugmentationEdges: true);
+        parseErrorModuleCount = graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+        foreach (var module in graph.Modules)
+        {
+            _ = module.Diagnostics.ExtractParseGrammarDiagnostics();
+            module.Diagnostics.MarkParseDiagnosticBoundary();
+        }
+
+        var edges = new List<CompilationObservedReferenceTypeEdge>();
+        _ = ExpandTripleSlashTypeReferences(graph, moduleResolver, options, edges);
+        referencedLibraries = options.NoLib
+            ? Array.Empty<string>()
+            : ModuleGraph.GetReferencedLibraries(graph.Modules);
+        referenceTypeEdges = edges;
+    }
+
     internal static CompilationResult CompileProjectForSnapshot(
         CompilerProject project,
         out IReadOnlyList<string> modulePaths,
@@ -276,7 +322,11 @@ public sealed partial class Compiler
         // CompilerProject.Options' raw omitted state intact.
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
-        var graph = ModuleGraph.Build(project, moduleResolver, queryRecorder);
+        var graph = ModuleGraph.Build(
+            project,
+            moduleResolver,
+            queryRecorder,
+            captureModuleAugmentationEdges: graphObserver is not null);
         moduleGraph = graph;
         var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
         var parseErrorModuleCount = graphObserver is null
@@ -483,6 +533,7 @@ public sealed partial class Compiler
             deferredParseGrammarDiagnostics.Count > 0,
             allowsParallelChecking: queryRecorder is null && selectiveSet is null);
         var requiresTypedPropertyDescriptor = false;
+        var initialLoadedLibraryFiles = libraries.LoadedFileNames.ToArray();
         foreach (var module in graph.Modules)
         {
             if (selectiveSet is not null && !selectiveSet.Contains(module.FilePath))
@@ -492,6 +543,7 @@ public sealed partial class Compiler
                 continue;
             }
 
+            using var moduleLibraryScope = libraries.BeginModule(module.FilePath);
             deferredParseGrammarDiagnostics.TryGetValue(module, out var deferredGrammarDiagnostics);
             var grammarChecksRunForModule =
                 !(options.NoCheck || module.Syntax.IsNoCheck) &&
@@ -747,6 +799,10 @@ public sealed partial class Compiler
             EmitSkipped = emitSkipped,
             CheckedModulePaths = checkedModulePaths,
             UnselectedModuleDiagnosticsChanged = unselectedModuleDiagnosticsChanged,
+            InitialLoadedLibraryFiles = initialLoadedLibraryFiles,
+            ModuleLibraryQueries = libraries.SnapshotModuleLibraryQueries(),
+            LoadedLibraryFileDependencies = libraries.SnapshotLibraryFileDependencies(),
+            QueryLoadedLibraryFiles = libraries.SnapshotQueryLoadedLibraryFiles(),
         };
         timings = new CompilationPhaseTimings(
             validateOptionsElapsed,

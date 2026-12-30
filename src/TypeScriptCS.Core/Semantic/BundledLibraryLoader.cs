@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Collections.ObjectModel;
 using System.Text;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Bundled;
@@ -93,6 +94,21 @@ internal sealed class BundledLibraryLoader(
     private readonly Dictionary<ValueSymbol, ModuleBinder> _programNamespaceValueOwners =
         new(ReferenceEqualityComparer.Instance);
     private BundledLibraryCatalog.LibraryPlan? _plan;
+    private readonly Dictionary<string, List<LibraryQueryEvent>> _moduleQueryEvents = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly Dictionary<string, List<string>> _libraryFileDependencies = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<string>> _queryLoadedLibraryFiles = new(StringComparer.Ordinal);
+    private string? _currentModulePath;
+    private string? _currentLibraryFile;
+
+    internal sealed record LibraryQueryObservation(string Key, IReadOnlyList<string> CandidateFiles);
+
+    private sealed class LibraryQueryEvent(string key)
+    {
+        public string Key { get; } = key;
+
+        public IReadOnlyList<string> CandidateFiles { get; set; } = [];
+    }
 
     internal sealed class ProgramNamespaceMergeState
     {
@@ -154,6 +170,113 @@ internal sealed class BundledLibraryLoader(
         _programNamespaceMergeStates;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
+
+    internal IDisposable BeginModule(string modulePath)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(modulePath);
+        var previous = _currentModulePath;
+        _currentModulePath = modulePath;
+        return new ModuleScope(this, previous);
+    }
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotLibraryFileDependencies() =>
+        SnapshotStrings(_libraryFileDependencies);
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotQueryLoadedLibraryFiles() =>
+        SnapshotStrings(_queryLoadedLibraryFiles);
+
+    internal IReadOnlyDictionary<string, IReadOnlyList<LibraryQueryObservation>> SnapshotModuleLibraryQueries()
+    {
+        var copy = new Dictionary<string, IReadOnlyList<LibraryQueryObservation>>(_moduleQueryEvents.Comparer);
+        foreach (var pair in _moduleQueryEvents)
+        {
+            copy[pair.Key] = Array.AsReadOnly(pair.Value
+                .Select(static item => new LibraryQueryObservation(item.Key, item.CandidateFiles))
+                .ToArray());
+        }
+
+        return new ReadOnlyDictionary<string, IReadOnlyList<LibraryQueryObservation>>(copy);
+    }
+
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotStrings(
+        Dictionary<string, List<string>> source)
+    {
+        var copy = new Dictionary<string, IReadOnlyList<string>>(source.Comparer);
+        foreach (var pair in source)
+        {
+            copy[pair.Key] = Array.AsReadOnly(pair.Value.ToArray());
+        }
+
+        return new ReadOnlyDictionary<string, IReadOnlyList<string>>(copy);
+    }
+
+    private (string Key, LibraryQueryEvent? Event) BeginLibraryQuery(string kind, string name)
+    {
+        var key = kind + ":" + name;
+        LibraryQueryEvent? queryEvent = null;
+        if (_currentModulePath is not null)
+        {
+            if (!_moduleQueryEvents.TryGetValue(_currentModulePath, out var events))
+            {
+                events = [];
+                _moduleQueryEvents.Add(_currentModulePath, events);
+            }
+
+            queryEvent = new LibraryQueryEvent(key);
+            events.Add(queryEvent);
+        }
+
+        return (key, queryEvent);
+    }
+
+    private void CompleteLibraryQuery(
+        string key,
+        string name,
+        int loadedCountBefore,
+        LibraryQueryEvent? queryEvent)
+    {
+        if (loadedCountBefore < 0)
+        {
+            return;
+        }
+
+        var candidateFiles = new List<string>();
+        if (_plan is not null && _plan.DeclarationIndex.TryGetValue(name, out var candidates))
+        {
+            foreach (var candidate in candidates)
+            {
+                if (_loaded.ContainsKey(candidate))
+                {
+                    candidateFiles.Add(candidate);
+                }
+            }
+        }
+
+        if (queryEvent is not null)
+        {
+            queryEvent.CandidateFiles = Array.AsReadOnly(candidateFiles.ToArray());
+        }
+
+        if (loadedCountBefore >= _loadedFileNames.Count)
+        {
+            return;
+        }
+
+        if (!_queryLoadedLibraryFiles.TryGetValue(key, out var queryLoadedFiles))
+        {
+            queryLoadedFiles = [];
+            _queryLoadedLibraryFiles.Add(key, queryLoadedFiles);
+        }
+
+        for (var index = loadedCountBefore; index < _loadedFileNames.Count; index++)
+        {
+            var fileName = _loadedFileNames[index];
+            if (!queryLoadedFiles.Contains(fileName, StringComparer.OrdinalIgnoreCase))
+            {
+                queryLoadedFiles.Add(fileName);
+            }
+        }
+    }
 
     internal IReadOnlyCollection<string> EnumerateGlobalExportNames()
     {
@@ -1011,124 +1134,152 @@ internal sealed class BundledLibraryLoader(
     internal NamespaceScope? GetNamespaceScope(string name)
     {
         ThrowIfInParallelReadOnlyCheck();
-        EnsureCandidatesLoaded(name);
-        if (_mergedNamespaceScopes.TryGetValue(name, out var cached))
+        var loadedCountBefore = _loadedFileNames.Count;
+        var query = BeginLibraryQuery("namespace", name);
+        try
         {
-            return cached;
-        }
-
-        var merged = new NamespaceScope(name);
-        var found = false;
-        if (_programNamespaceScopes.TryGetValue(name, out var programScope))
-        {
-            MergeNamespaceScope(merged, programScope);
-            found = true;
-        }
-
-        foreach (var library in _loaded.Values.ToArray())
-        {
-            if (library.Checker.Resolver.FindNamespaceScope([name]) is not { } libraryScope)
+            EnsureCandidatesLoaded(name);
+            if (_mergedNamespaceScopes.TryGetValue(name, out var cached))
             {
-                continue;
+                return cached;
             }
 
-            MergeNamespaceScope(merged, libraryScope);
-            found = true;
-        }
+            var merged = new NamespaceScope(name);
+            var found = false;
+            if (_programNamespaceScopes.TryGetValue(name, out var programScope))
+            {
+                MergeNamespaceScope(merged, programScope);
+                found = true;
+            }
 
-        if (!found)
+            foreach (var library in _loaded.Values.ToArray())
+            {
+                if (library.Checker.Resolver.FindNamespaceScope([name]) is not { } libraryScope)
+                {
+                    continue;
+                }
+
+                MergeNamespaceScope(merged, libraryScope);
+                found = true;
+            }
+
+            if (!found)
+            {
+                return null;
+            }
+
+            _mergedNamespaceScopes[name] = merged;
+            return merged;
+        }
+        finally
         {
-            return null;
+            CompleteLibraryQuery(query.Key, name, loadedCountBefore, query.Event);
         }
-
-        _mergedNamespaceScopes[name] = merged;
-        return merged;
     }
 
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
         ThrowIfInParallelReadOnlyCheck();
-        EnsureCandidatesLoaded(name);
-        MergeLoadedInterfaces(name);
-        if (_mergedTypes.TryGetValue(name, out symbol!))
+        var loadedCountBefore = _loadedFileNames.Count;
+        var query = BeginLibraryQuery("type", name);
+        try
         {
-            return true;
-        }
-
-        foreach (var library in _loaded.Values)
-        {
-            if (library.Model.Types.TryGetValue(name, out symbol!))
+            EnsureCandidatesLoaded(name);
+            MergeLoadedInterfaces(name);
+            if (_mergedTypes.TryGetValue(name, out symbol!))
             {
                 return true;
             }
-        }
 
-        if (_programTypes.TryGetValue(name, out var programTypes) && programTypes.Count > 0)
+            foreach (var library in _loaded.Values)
+            {
+                if (library.Model.Types.TryGetValue(name, out symbol!))
+                {
+                    return true;
+                }
+            }
+
+
+            if (_programTypes.TryGetValue(name, out var programTypes) && programTypes.Count > 0)
+            {
+                symbol = programTypes[0];
+                return true;
+            }
+
+            symbol = null!;
+            return false;
+        }
+        finally
         {
-            symbol = programTypes[0];
-            return true;
+            CompleteLibraryQuery(query.Key, name, loadedCountBefore, query.Event);
         }
-
-        symbol = null!;
-        return false;
     }
 
     public bool TryGetValue(string name, out ValueSymbol symbol)
     {
         ThrowIfInParallelReadOnlyCheck();
-        EnsureCandidatesLoaded(name);
-        MergeLoadedInterfaces(name);
-        if (_mergedNamespaceValues.TryGetValue(name, out symbol!))
+        var loadedCountBefore = _loadedFileNames.Count;
+        var query = BeginLibraryQuery("value", name);
+        try
         {
-            return true;
-        }
-
-        ValueSymbol? firstValue = null;
-        List<ValueSymbol>? namespaceValues = null;
-        foreach (var library in _loaded.Values.ToArray())
-        {
-            if (!library.Model.Values.TryGetValue(name, out var candidate))
+            EnsureCandidatesLoaded(name);
+            MergeLoadedInterfaces(name);
+            if (_mergedNamespaceValues.TryGetValue(name, out symbol!))
             {
-                continue;
+                return true;
             }
 
-            ResolveLoadedValue(library.Checker, candidate);
-            if (firstValue is null)
+            ValueSymbol? firstValue = null;
+            List<ValueSymbol>? namespaceValues = null;
+            foreach (var library in _loaded.Values.ToArray())
             {
-                firstValue = candidate;
-                if (!ValueSymbol.IsNamespaceValueSymbol(candidate))
+                if (!library.Model.Values.TryGetValue(name, out var candidate))
                 {
-                    symbol = candidate;
-                    return true;
+                    continue;
+                }
+
+                ResolveLoadedValue(library.Checker, candidate);
+                if (firstValue is null)
+                {
+                    firstValue = candidate;
+                    if (!ValueSymbol.IsNamespaceValueSymbol(candidate))
+                    {
+                        symbol = candidate;
+                        return true;
+                    }
+                }
+
+                if (ValueSymbol.IsNamespaceValueSymbol(candidate))
+                {
+                    (namespaceValues ??= []).Add(candidate);
                 }
             }
 
-            if (ValueSymbol.IsNamespaceValueSymbol(candidate))
+            if (namespaceValues is { Count: > 0 })
             {
-                (namespaceValues ??= []).Add(candidate);
+                symbol = MergeNamespaceValues(name, namespaceValues);
+                _mergedNamespaceValues[name] = symbol;
+                return true;
             }
-        }
 
-        if (namespaceValues is { Count: > 0 })
+            if (firstValue is not null)
+            {
+                symbol = firstValue;
+                return true;
+            }
+
+            if (_programValues.TryGetValue(name, out symbol!))
+            {
+                return true;
+            }
+
+            symbol = null!;
+            return false;
+        }
+        finally
         {
-            symbol = MergeNamespaceValues(name, namespaceValues);
-            _mergedNamespaceValues[name] = symbol;
-            return true;
+            CompleteLibraryQuery(query.Key, name, loadedCountBefore, query.Event);
         }
-
-        if (firstValue is not null)
-        {
-            symbol = firstValue;
-            return true;
-        }
-
-        if (_programValues.TryGetValue(name, out symbol!))
-        {
-            return true;
-        }
-
-        symbol = null!;
-        return false;
     }
 
     private static void ResolveLoadedValue(Checker checker, ValueSymbol symbol)
@@ -1418,21 +1569,34 @@ internal sealed class BundledLibraryLoader(
         foreach (var fileName in candidates)
         {
             CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
-            if (_loaded.ContainsKey(fileName))
-            {
-                continue;
-            }
+            LoadLibraryFile(fileName);
+        }
 
-            var text = GetText(fileName);
-            var source = SourceText.FromString(text, $"<bundled>/{fileName}");
-            var diagnostics = new DiagnosticBag();
-            var syntax = Parser.ParseSourceFile(source, diagnostics);
-            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
-            if (diagnostics.HasErrors)
-            {
-                continue;
-            }
+        _searchedNames.Add(name);
+    }
 
+    private void LoadLibraryFile(string fileName)
+    {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
+        if (_loaded.ContainsKey(fileName))
+        {
+            return;
+        }
+
+        var text = GetText(fileName);
+        var source = SourceText.FromString(text, $"<bundled>/{fileName}");
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
+        if (diagnostics.HasErrors)
+        {
+            return;
+        }
+
+        var previousLibraryFile = _currentLibraryFile;
+        _currentLibraryFile = fileName;
+        try
+        {
             var checker = new Checker(syntax, diagnostics, this);
             SemanticModel model;
             using (CompilationFileSystem.UseBundledLibrarySemanticCheck())
@@ -1442,10 +1606,39 @@ internal sealed class BundledLibraryLoader(
             CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             _loaded[fileName] = new ParsedLibrary(checker, model);
             _loadedFileNames.Add(fileName);
+            if (previousLibraryFile is not null)
+            {
+                if (!_libraryFileDependencies.TryGetValue(previousLibraryFile, out var dependencies))
+                {
+                    dependencies = [];
+                    _libraryFileDependencies.Add(previousLibraryFile, dependencies);
+                }
+
+                if (!dependencies.Contains(fileName, StringComparer.OrdinalIgnoreCase))
+                {
+                    dependencies.Add(fileName);
+                }
+            }
             InvalidateLoadedCaches(model);
         }
+        finally
+        {
+            _currentLibraryFile = previousLibraryFile;
+        }
+    }
 
-        _searchedNames.Add(name);
+    private sealed class ModuleScope(BundledLibraryLoader owner, string? previous) : IDisposable
+    {
+        private BundledLibraryLoader? _owner = owner;
+
+        public void Dispose()
+        {
+            var current = Interlocked.Exchange(ref _owner, null);
+            if (current is not null)
+            {
+                current._currentModulePath = previous;
+            }
+        }
     }
 
     private void InvalidateLoadedCaches(SemanticModel newlyLoadedModel)

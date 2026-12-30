@@ -773,29 +773,42 @@ public sealed class ProjectSnapshot : IDisposable
             observationFileSystem.BeginConfigFileReads();
             var project = ProjectLoader.Load(projectInputPath, applyCommandLine);
             var configFiles = observationFileSystem.EndConfigFileReads();
-            if (!IncrementalSemanticEligibility.TryCheckProject(project, out var projectEligibility))
+            if (!IncrementalSemanticEligibility.TryCheckProject(
+                    project,
+                    out var projectEligibility,
+                    allowPinnedGlobalTypes: true))
             {
                 return IncrementalGraphCapture.Unsupported(projectEligibility);
             }
 
-            var moduleResolver = new ModuleResolver(project.Options);
-            var graph = ModuleGraph.Build(project, moduleResolver, queryRecorder: null);
+            Compiler.CaptureProjectGraph(
+                project,
+                out var graph,
+                out var referencedLibraries,
+                out var referenceTypeEdges,
+                out var parseErrorModuleCount);
             if (graph.Modules.Count == 0)
             {
                 return IncrementalGraphCapture.Unsupported("empty-module-graph");
             }
 
-            var referencedLibraries = ModuleGraph.GetReferencedLibraries(graph.Modules);
-            if (referencedLibraries.Count != 0)
+            var hasSourceReferencedLibrary = graph.Modules.Any(static module =>
+                !module.IsDeclarationFile &&
+                ModuleGraph.GetReferencedLibraryDirectives(module).Count != 0);
+            if (hasSourceReferencedLibrary)
             {
                 return IncrementalGraphCapture.Unsupported("referenced-libraries");
             }
 
-            var parseErrorModuleCount = graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+            if (previousObservation.Config.TypeDirectiveFiles.Count != 0)
+            {
+                observationFileSystem.ReplayMissingQueries(previousObservation.Queries);
+            }
+
             var modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
             var graphObservation = SnapshotObservationBuilder.CaptureGraph(
                 graph,
-                Array.Empty<CompilationObservedReferenceTypeEdge>(),
+                referenceTypeEdges,
                 parseErrorModuleCount);
             var parsedModules = graph.Modules.Select(static module => new IncrementalParsedModule(
                 module.FilePath,

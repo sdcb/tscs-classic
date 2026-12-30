@@ -11,6 +11,10 @@ public sealed class SemanticIncrementalLocalReuseTests
         {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
         """;
 
+    private const string PinnedConfig = """
+        {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["src/**/*.ts"]}
+        """;
+
     [Fact]
     public async Task ExperimentalLocalReuse_LeafConsumerEdit_ChecksOnlyConsumerAndSkipsDependency()
     {
@@ -403,6 +407,356 @@ public sealed class SemanticIncrementalLocalReuseTests
                 snapshot.Dispose();
             }
         }
+    }
+
+    [Fact]
+    public async Task ResidualCycle_LeafConsumerAndStableExport_NarrowCyclicWeakComponentAndInvalidateSurface()
+    {
+        using var workspace = new TempWorkspace("local-residual-cycle");
+        WriteResidualCycleFixture(workspace, Config, includePinnedNodeProbe: false);
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+
+            var leafEdit = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "import type { CoreA } from \"./core-a\";\nexport const leafValue: string = \"leaf-v2\";\n");
+            var leafStep = await UpdateObservedAsync(
+                session,
+                baseline,
+                leafEdit,
+                totalFileCount: 6,
+                expectedChecked: ["src/core-a.ts", "src/core-b.ts", "src/leaf.ts"]);
+            snapshots.Add(leafStep.Generation.Snapshot);
+            Assert.True(leafStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(leafStep.Generation.Result.Stats.FallbackReasons);
+            Assert.Contains(
+                leafStep.Generation.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.CycleDetected);
+            Assert.True(FindFile(leafStep.Generation.Result, "src/other.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, leafEdit, leafStep.Generation.Result);
+
+            var stableProducerEdit = leafEdit
+                .WithFile(
+                    "src/producer.ts",
+                    "export function stableFlag(enabled: boolean): boolean { return enabled ? true : false; }\n");
+            var stableStep = await UpdateObservedAsync(
+                session,
+                leafStep.Generation,
+                stableProducerEdit,
+                totalFileCount: 6,
+                expectedChecked: ["src/producer.ts"]);
+            snapshots.Add(stableStep.Generation.Snapshot);
+            Assert.True(stableStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.True(FindFile(stableStep.Generation.Result, "src/consumer.ts").WasReused);
+            Assert.True(FindFile(stableStep.Generation.Result, "src/core-a.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, stableProducerEdit, stableStep.Generation.Result);
+
+            var breakingProducerEdit = leafEdit
+                .WithFile(
+                    "src/producer.ts",
+                    "export function stableFlag(enabled: boolean): string { return enabled ? \"yes\" : \"no\"; }\n");
+            var breakingStep = await UpdateObservedAsync(
+                session,
+                stableStep.Generation,
+                breakingProducerEdit,
+                totalFileCount: 6,
+                expectedChecked:
+                [
+                    "src/consumer.ts",
+                    "src/core-a.ts",
+                    "src/core-b.ts",
+                    "src/leaf.ts",
+                    "src/other.ts",
+                    "src/producer.ts",
+                ]);
+            snapshots.Add(breakingStep.Generation.Snapshot);
+            Assert.False(breakingStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Contains(
+                FindFile(breakingStep.Generation.Result, "src/consumer.ts").Diagnostics,
+                static diagnostic => diagnostic.Code == 2322);
+            await AssertColdParityAsync(workspace.Root, breakingProducerEdit, breakingStep.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ResidualCycle_PinnedGlobalClosure_ValidatesCurrentLibraryClosure()
+    {
+        using var workspace = new TempWorkspace("local-pinned-residual-cycle");
+        WriteResidualCycleFixture(workspace, PinnedConfig, includePinnedNodeProbe: true);
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.True(baseline.Result.Stats.BundledLibrarySemanticCheckEntryCount > 0);
+            var baselineBundledEntries = baseline.Result.Stats.BundledLibrarySemanticCheckEntryCount;
+
+            var leafEdit = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "import { value } from \"node:probe\";\n" +
+                    "import type { CoreA } from \"./core-a\";\n" +
+                    "export const leafValue: number = value + 2;\n");
+            var leafStep = await UpdateObservedAsync(
+                session,
+                baseline,
+                leafEdit,
+                totalFileCount: 9,
+                expectedChecked: ["src/core-a.ts", "src/core-b.ts", "src/leaf.ts"]);
+            snapshots.Add(leafStep.Generation.Snapshot);
+            Assert.True(leafStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, leafStep.Generation.Result.LoadedLibraryFiles);
+            Assert.True(leafStep.Generation.Result.Stats.BundledLibrarySemanticCheckEntryCount < baselineBundledEntries);
+            await AssertColdParityAsync(workspace.Root, leafEdit, leafStep.Generation.Result);
+
+            var stableProducerEdit = leafEdit
+                .WithFile(
+                    "src/producer.ts",
+                    "export function stableFlag(enabled: boolean): boolean { return enabled ? true : false; }\n");
+            var stableStep = await UpdateObservedAsync(
+                session,
+                leafStep.Generation,
+                stableProducerEdit,
+                totalFileCount: 9,
+                expectedChecked: ["src/producer.ts"]);
+            snapshots.Add(stableStep.Generation.Snapshot);
+            Assert.True(stableStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, stableStep.Generation.Result.LoadedLibraryFiles);
+            Assert.True(stableStep.Generation.Result.Stats.BundledLibrarySemanticCheckEntryCount < baselineBundledEntries);
+            await AssertColdParityAsync(workspace.Root, stableProducerEdit, stableStep.Generation.Result);
+
+            var breakingProducerEdit = leafEdit
+                .WithFile(
+                    "src/producer.ts",
+                    "export function stableFlag(enabled: boolean): string { return enabled ? \"yes\" : \"no\"; }\n");
+            var breakingStep = await UpdateObservedAsync(
+                session,
+                stableStep.Generation,
+                breakingProducerEdit,
+                totalFileCount: 9,
+                expectedChecked:
+                [
+                    "src/consumer.ts",
+                    "src/core-a.ts",
+                    "src/core-b.ts",
+                    "src/leaf.ts",
+                    "src/other.ts",
+                    "src/producer.ts",
+                ]);
+            snapshots.Add(breakingStep.Generation.Snapshot);
+            Assert.False(breakingStep.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Contains(
+                FindFile(breakingStep.Generation.Result, "src/consumer.ts").Diagnostics,
+                static diagnostic => diagnostic.Code == 2322);
+            await AssertColdParityAsync(workspace.Root, breakingProducerEdit, breakingStep.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ResidualCycle_PinnedGlobalClosure_LibraryShrinkMatchesFreshColdClosure()
+    {
+        using var workspace = new TempWorkspace("local-pinned-library-shrink");
+        WriteResidualCycleFixture(workspace, PinnedConfig, includePinnedNodeProbe: true);
+        workspace.Write(
+            "src/other2.ts",
+            "import type { CoreB } from \"./core-b\";\n" +
+            "export const otherValues2: Map<string, number> = new Map();\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Contains(
+                baseline.Result.LoadedLibraryFiles,
+                static item => item.Contains("es2015.collection", StringComparison.OrdinalIgnoreCase));
+
+            var firstOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "import { value } from \"node:probe\";\n" +
+                    "import type { CoreA } from \"./core-a\";\n" +
+                    "export const leafValue: number = value + 2;\n");
+            var first = await session.UpdateForDiagnosticsAsync(baseline, firstOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(first.Snapshot);
+            Assert.True(first.Result.Stats.LocalReuseApplied, first.Result.Stats.FallbackDetail);
+            Assert.Equal(3, first.Result.Stats.CheckedFileCount);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, first.Result.LoadedLibraryFiles);
+            await AssertColdParityAsync(workspace.Root, firstOverlay, first.Result);
+
+            var shrinkOverlay = firstOverlay
+                .WithFile(
+                    "src/other.ts",
+                    "import type { CoreB } from \"./core-b\";\n" +
+                    "export const otherValue: string = \"other\";\n");
+            var partial = await session.UpdateForDiagnosticsAsync(first, shrinkOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(partial.Snapshot);
+            Assert.False(partial.Result.Stats.LocalReuseApplied);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, partial.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                partial.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged));
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, partial.Result.LoadedLibraryFiles);
+            await AssertColdParityAsync(workspace.Root, shrinkOverlay, partial.Result);
+
+            var finalOverlay = shrinkOverlay.WithFile(
+                "src/other2.ts",
+                "import type { CoreB } from \"./core-b\";\n" +
+                "export const otherValue2: string = \"other-2\";\n");
+            var shrunk = await session.UpdateForDiagnosticsAsync(partial, finalOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(shrunk.Snapshot);
+            Assert.True(shrunk.Result.Stats.LocalReuseApplied);
+            Assert.Equal(3, shrunk.Result.Stats.CheckedFileCount);
+            Assert.Empty(shrunk.Result.LoadedLibraryFiles);
+            await AssertColdParityAsync(workspace.Root, finalOverlay, shrunk.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ResidualCycle_ModuleAugmentationWithoutExplicitImport_KeepsTargetInClosureAndPreservesTS2666()
+    {
+        using var workspace = new TempWorkspace("local-pinned-augmentation-closure");
+        workspace.Write("tsconfig.json", PinnedConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write("src/target.ts", "export interface Foo { a: number }\n");
+        var augmentSource = "export {};\ndeclare module \"./target\" {\n  export {};\n}\n";
+        Assert.DoesNotContain("import", augmentSource, StringComparison.Ordinal);
+        workspace.Write("src/augment.ts", augmentSource);
+        workspace.Write(
+            "src/bridge.ts",
+            "import \"./augment\";\nexport const bridge: number = 1;\n");
+        workspace.Write(
+            "src/cycle-a.ts",
+            "import type { CoreB } from \"./cycle-b\";\nexport interface CoreA { b: CoreB; }\n");
+        workspace.Write(
+            "src/cycle-b.ts",
+            "import type { CoreA } from \"./cycle-a\";\nexport interface CoreB { a: CoreA; }\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var baselineDiagnostic = Assert.Single(baseline.Result.FullDiagnostics);
+            Assert.Equal(2666, baselineDiagnostic.Code);
+            Assert.Equal("augment.ts", Path.GetFileName(baselineDiagnostic.FilePath));
+
+            var augmentPath = workspace.PathOf("src/augment.ts");
+            var augmentModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, augmentPath, StringComparison.OrdinalIgnoreCase));
+            var augmentationEdge = Assert.Single(
+                augmentModule.Edges,
+                static edge => string.Equals(edge.Kind, "module-augmentation", StringComparison.Ordinal));
+            Assert.EndsWith(
+                workspace.PathOf("src/target.ts"),
+                augmentationEdge.ResolvedPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/bridge.ts", "import \"./augment\";\nexport const bridge: number = 2;\n");
+            var updated = await UpdateObservedAsync(
+                session,
+                baseline,
+                overlay,
+                totalFileCount: 6,
+                expectedChecked: ["src/augment.ts", "src/bridge.ts", "src/target.ts"]);
+            snapshots.Add(updated.Generation.Snapshot);
+            Assert.True(updated.Generation.Result.Stats.LocalReuseApplied);
+            var incrementalDiagnostic = Assert.Single(updated.Generation.Result.FullDiagnostics);
+            Assert.Equal(2666, incrementalDiagnostic.Code);
+            Assert.Equal("augment.ts", Path.GetFileName(incrementalDiagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    private static void WriteResidualCycleFixture(TempWorkspace workspace, string config, bool includePinnedNodeProbe)
+    {
+        workspace.Write("tsconfig.json", config);
+        if (includePinnedNodeProbe)
+        {
+            workspace.Write(
+                "node_modules/@types/node/package.json",
+                "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+            workspace.Write(
+                "node_modules/@types/node/index.d.ts",
+                "/// <reference path=\"ambient.d.ts\" />\n" +
+                "/// <reference path=\"undici-like.d.ts\" />\n" +
+                "/// <reference lib=\"es2020\" />\n" +
+                "declare module \"node:probe\" {\n  export const value: number;\n}\n");
+            workspace.Write("node_modules/@types/node/ambient.d.ts", "export {};\n");
+            workspace.Write("node_modules/@types/node/undici-like.d.ts", "/// <reference types=\"node\" />\nexport {};\n");
+        }
+
+        workspace.Write(
+            "src/core-a.ts",
+            "import type { CoreB } from \"./core-b\";\nexport interface CoreA { b: CoreB; }\n");
+        workspace.Write(
+            "src/core-b.ts",
+            "import type { CoreA } from \"./core-a\";\nexport interface CoreB { a: CoreA; }\n");
+        workspace.Write(
+            "src/leaf.ts",
+            includePinnedNodeProbe
+                ? "import { value } from \"node:probe\";\nimport type { CoreA } from \"./core-a\";\nexport const leafValue: number = value + 1;\n"
+                : "import type { CoreA } from \"./core-a\";\nexport const leafValue: string = \"leaf-v1\";\n");
+        workspace.Write(
+            "src/other.ts",
+            includePinnedNodeProbe
+                ? "import type { CoreB } from \"./core-b\";\nexport const otherValues: Map<string, number> = new Map();\n"
+                : "import type { CoreB } from \"./core-b\";\nexport const otherValue: string = \"other\";\n");
+        workspace.Write(
+            "src/producer.ts",
+            "export function stableFlag(enabled: boolean): boolean { return enabled; }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { stableFlag } from \"./producer\";\n" +
+            "import type { CoreA } from \"./core-a\";\n" +
+            "export const consumerFlag: boolean = stableFlag(true);\n");
     }
 
     [Fact]

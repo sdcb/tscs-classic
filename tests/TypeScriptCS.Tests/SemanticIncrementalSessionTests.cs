@@ -15,6 +15,18 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
         {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
         """;
 
+    private const string PinnedTypeDirectiveConfig = """
+        {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["src/**/*.ts"]}
+        """;
+
+    private const string PinnedPathsConfig = """
+        {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"],"paths":{"@bridge-target":["./src/reexport-target"]}},"include":["src/**/*.ts"]}
+        """;
+
+    private const string PinnedTargetPathsConfig = """
+        {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"],"paths":{"@target":["./src/m"]}},"include":["src/**/*.ts"]}
+        """;
+
     [Fact]
     public async Task Update_IndependentComponentEdit_SkipsClosedUnchangedComponentsAndMatchesCold()
     {
@@ -717,6 +729,836 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task PinnedExplicitTypes_StationaryClosureSkipsIndependentComponentAndAccountsCheckerEntries()
+    {
+        using var workspace = new TempWorkspace("pinned-type-directives");
+        WritePinnedTypeDirectiveFixture(workspace);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Equal(5, baseline.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(8, baseline.Result.Stats.CheckedFileCount);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/change.ts",
+                    "import { value } from \"node:probe\";\nexport const plusOne: number = value + 2;\n");
+            var incremental = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(incremental.Snapshot);
+
+            Assert.True(incremental.Eligible, incremental.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, incremental.Result.Stats.Decision);
+            Assert.Empty(incremental.Result.Stats.FallbackReasons);
+            Assert.Empty(incremental.Result.Stats.PlanFallbackReasons);
+            Assert.True(incremental.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(4, incremental.Result.Stats.CheckedFileCount);
+            Assert.Equal(4, incremental.Result.Stats.SkippedFileCount);
+            Assert.Equal(4, incremental.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(2, incremental.Result.Stats.ActiveComponentCount);
+            Assert.Equal(1, incremental.Result.Stats.SkippedComponentCount);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, incremental.Result.LoadedLibraryFiles);
+
+            foreach (var checkedPath in new[]
+                     {
+                         "src/augment.ts",
+                         "src/change.ts",
+                         "src/render.ts",
+                         "src/types.ts",
+                     })
+            {
+                Assert.True(FindFile(incremental.Result, checkedPath).WasChecked, checkedPath);
+                Assert.False(FindFile(incremental.Result, checkedPath).WasReused, checkedPath);
+            }
+
+            foreach (var reusedPath in new[]
+                     {
+                         "src/independent.ts",
+                         "node_modules/@types/node/ambient.d.ts",
+                         "node_modules/@types/node/index.d.ts",
+                         "node_modules/@types/node/undici-like.d.ts",
+                     })
+            {
+                Assert.False(FindFile(incremental.Result, reusedPath).WasChecked, reusedPath);
+                Assert.True(FindFile(incremental.Result, reusedPath).WasReused, reusedPath);
+            }
+
+            Assert.Empty(incremental.Result.DiagnosticsAdded);
+            Assert.Empty(incremental.Result.DiagnosticsRemoved);
+            await AssertColdParityAsync(workspace.Root, overlay, incremental.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedExplicitTypes_AmbientAndDirectiveClosureChangesForceFullRebuild()
+    {
+        using var workspace = new TempWorkspace("pinned-closure-fallback");
+        WritePinnedTypeDirectiveFixture(workspace);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+
+            var declarationEdit = FileOverlay.Create(workspace.Root)
+                .WithFile("node_modules/@types/node/ambient.d.ts", "export {};\n// revised pinned declaration\n");
+            var declarationFallback = await session.UpdateForDiagnosticsAsync(baseline, declarationEdit)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(declarationFallback.Snapshot);
+            Assert.True(declarationFallback.Eligible, declarationFallback.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, declarationFallback.Result.Stats.Decision);
+            Assert.Equal(0, declarationFallback.Result.Stats.SkippedFileCount);
+            Assert.Equal(
+                1,
+                declarationFallback.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.PlannerFullRebuild));
+            Assert.Contains(
+                declarationFallback.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            await AssertColdParityAsync(workspace.Root, declarationEdit, declarationFallback.Result);
+
+            var augmentEdit = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/augment.ts",
+                    "import type { ContextValue } from \"./types\";\nexport {};\ndeclare module \"./types\" {\n  interface ContextValue { extra: number }\n}\n// revised pinned ambient augmentation\n");
+            var augmentFallback = await session.UpdateForDiagnosticsAsync(baseline, augmentEdit)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(augmentFallback.Snapshot);
+            Assert.True(augmentFallback.Eligible, augmentFallback.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, augmentFallback.Result.Stats.Decision);
+            Assert.Equal(0, augmentFallback.Result.Stats.SkippedFileCount);
+            Assert.Equal(
+                1,
+                augmentFallback.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.PlannerFullRebuild));
+            Assert.Contains(
+                augmentFallback.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            await AssertColdParityAsync(workspace.Root, augmentEdit, augmentFallback.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedExplicitTypes_ParseTypeRootsAndSourceReferenceChangesFailClosedAndRecover()
+    {
+        using var workspace = new TempWorkspace("pinned-policy-guards");
+        WritePinnedTypeDirectiveFixture(workspace);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+
+            var parseFailure = FileOverlay.Create(workspace.Root)
+                .WithFile("src/change.ts", "import { value } from \"node:probe\";\nexport const plusOne: number = ;\n");
+            var ineligible = await session.UpdateForDiagnosticsAsync(baseline, parseFailure)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(ineligible.Snapshot);
+            Assert.False(ineligible.Eligible);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, ineligible.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                ineligible.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+            Assert.Equal("parse-errors", ineligible.Result.Stats.FallbackCause?.Code);
+            Assert.Equal(0, ineligible.Result.Stats.SkippedFileCount);
+            await AssertColdParityAsync(workspace.Root, parseFailure, ineligible.Result);
+
+            var recoveredSource = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/change.ts",
+                    "import { value } from \"node:probe\";\nexport const plusOne: number = value + 3;\n");
+            var recovered = await session.UpdateForDiagnosticsAsync(ineligible, recoveredSource)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(recovered.Snapshot);
+            Assert.True(recovered.Eligible, recovered.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, recovered.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                recovered.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.SessionIneligible));
+            Assert.Equal("parse-errors", recovered.Result.Stats.FallbackCause?.Code);
+            await AssertColdParityAsync(workspace.Root, recoveredSource, recovered.Result);
+
+            var afterRecovery = recoveredSource
+                .WithFile(
+                    "src/independent.ts",
+                    "export const independent: number = 2;\n");
+            var resumed = await session.UpdateForDiagnosticsAsync(recovered, afterRecovery)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(resumed.Snapshot);
+            Assert.True(resumed.Eligible, resumed.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, resumed.Result.Stats.Decision);
+            Assert.Empty(resumed.Result.Stats.FallbackReasons);
+            Assert.True(FindFile(resumed.Result, "src/change.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, afterRecovery, resumed.Result);
+
+            var explicitTypeRoots = afterRecovery
+                .WithFile(
+                    "tsconfig.json",
+                    """{"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","moduleResolution":"bundler","skipLibCheck":true,"types":["node"],"typeRoots":["node_modules/@types"]},"include":["src/**/*.ts"]}""");
+            var rootsFallback = await session.UpdateForDiagnosticsAsync(resumed, explicitTypeRoots)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(rootsFallback.Snapshot);
+            Assert.False(rootsFallback.Eligible);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, rootsFallback.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                rootsFallback.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+            Assert.Equal("type-directives", rootsFallback.Result.Stats.FallbackCause?.Code);
+            Assert.Equal(0, rootsFallback.Result.Stats.SkippedFileCount);
+            await AssertColdParityAsync(workspace.Root, explicitTypeRoots, rootsFallback.Result);
+
+            var restoredConfig = afterRecovery
+                .WithFile("tsconfig.json", PinnedTypeDirectiveConfig);
+            var restored = await session.UpdateForDiagnosticsAsync(rootsFallback, restoredConfig)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(restored.Snapshot);
+            Assert.True(restored.Eligible, restored.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, restored.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                restored.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.SessionIneligible));
+            await AssertColdParityAsync(workspace.Root, restoredConfig, restored.Result);
+
+            var sourceReference = afterRecovery
+                .WithFile("tsconfig.json", PinnedTypeDirectiveConfig)
+                .WithFile(
+                    "src/independent.ts",
+                    "/// <reference types=\"node\" />\nexport const independent: number = 3;\n");
+            var referenceFallback = await session.UpdateForDiagnosticsAsync(restored, sourceReference)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(referenceFallback.Snapshot);
+            Assert.False(referenceFallback.Eligible);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, referenceFallback.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                referenceFallback.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+            Assert.Equal("reference-type-edges", referenceFallback.Result.Stats.FallbackCause?.Code);
+            Assert.Equal(0, referenceFallback.Result.Stats.SkippedFileCount);
+            await AssertColdParityAsync(workspace.Root, sourceReference, referenceFallback.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ModuleAugmentationWithoutExplicitImport_KeepsTargetActiveAndPreservesMergedSemantics()
+    {
+        using var workspace = new TempWorkspace("augmentation-no-import-positive");
+        WritePinnedNodeOnlyFixture(workspace);
+        workspace.Write("src/target.ts", "export interface Foo { a: number }\n");
+        workspace.Write(
+            "src/augment.ts",
+            "export {};\ndeclare module \"./target\" {\n  interface Foo { b: string }\n}\n");
+        workspace.Write(
+            "src/case.ts",
+            "import type { Foo } from \"./target\";\n" +
+            "export const bad: Foo = { a: 1, b: 42 };\n");
+        workspace.Write("src/independent.ts", "export const independent: number = 1;\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var baselineDiagnostic = Assert.Single(baseline.Result.FullDiagnostics);
+            Assert.Equal(2322, baselineDiagnostic.Code);
+            Assert.Equal("case.ts", Path.GetFileName(baselineDiagnostic.FilePath));
+
+            var augmentPath = workspace.PathOf("src/augment.ts");
+            var augmentModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, augmentPath, StringComparison.OrdinalIgnoreCase));
+            var augmentationEdge = Assert.Single(
+                augmentModule.Edges,
+                static edge => string.Equals(edge.Kind, "module-augmentation", StringComparison.Ordinal));
+            Assert.EndsWith(
+                workspace.PathOf("src/target.ts"),
+                augmentationEdge.ResolvedPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/independent.ts", "export const independent: number = 2;\n");
+            var incremental = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(incremental.Snapshot);
+
+            Assert.True(incremental.Eligible, incremental.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, incremental.Result.Stats.Decision);
+            Assert.Empty(incremental.Result.Stats.FallbackReasons);
+            Assert.Empty(incremental.Result.Stats.PlanFallbackReasons);
+            Assert.Equal(4, incremental.Result.Stats.CheckedFileCount);
+            Assert.Equal(1, incremental.Result.Stats.SkippedFileCount);
+            Assert.Equal(4, incremental.Result.Stats.ProjectSemanticCheckEntryCount);
+            foreach (var path in new[]
+                     {
+                         "src/augment.ts",
+                         "src/case.ts",
+                         "src/independent.ts",
+                         "src/target.ts",
+                     })
+            {
+                Assert.True(FindFile(incremental.Result, path).WasChecked, path);
+            }
+
+            Assert.True(FindFile(incremental.Result, "node_modules/@types/node/index.d.ts").WasReused);
+            var incrementalDiagnostic = Assert.Single(incremental.Result.FullDiagnostics);
+            Assert.Equal(2322, incrementalDiagnostic.Code);
+            Assert.Equal("case.ts", Path.GetFileName(incrementalDiagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, incremental.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ModuleAugmentationWithoutExplicitImport_IndependentEditPreservesTS2666()
+    {
+        using var workspace = new TempWorkspace("augmentation-no-import-negative");
+        WritePinnedNodeOnlyFixture(workspace);
+        workspace.Write("src/target.ts", "export interface Foo { a: number }\n");
+        var augmentSource = "export {};\ndeclare module \"./target\" {\n  export {};\n}\n";
+        Assert.DoesNotContain("import", augmentSource, StringComparison.Ordinal);
+        workspace.Write("src/augment.ts", augmentSource);
+        workspace.Write("src/independent.ts", "export const x: number = 1;\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var baselineDiagnostic = Assert.Single(baseline.Result.FullDiagnostics);
+            Assert.Equal(2666, baselineDiagnostic.Code);
+            Assert.Equal("augment.ts", Path.GetFileName(baselineDiagnostic.FilePath));
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/independent.ts", "export const x: number = 2;\n");
+            var incremental = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(incremental.Snapshot);
+
+            Assert.True(incremental.Eligible, incremental.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, incremental.Result.Stats.Decision);
+            Assert.Empty(incremental.Result.Stats.FallbackReasons);
+            Assert.Equal(3, incremental.Result.Stats.CheckedFileCount);
+            Assert.Equal(1, incremental.Result.Stats.SkippedFileCount);
+            Assert.Equal(3, incremental.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.True(FindFile(incremental.Result, "src/target.ts").WasChecked);
+            Assert.True(FindFile(incremental.Result, "src/augment.ts").WasChecked);
+            Assert.True(FindFile(incremental.Result, "node_modules/@types/node/index.d.ts").WasReused);
+
+            var incrementalDiagnostic = Assert.Single(incremental.Result.FullDiagnostics);
+            Assert.Equal(2666, incrementalDiagnostic.Code);
+            Assert.Equal("augment.ts", Path.GetFileName(incrementalDiagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, incremental.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("export { ReexportedThing } from \"@bridge-target\";")]
+    [InlineData("export * from \"@bridge-target\";")]
+    public async Task PinnedDeclaration_NestedAmbientReexport_LeafEditKeepsTargetInActiveCompilation(
+        string reexportStatement)
+    {
+        using var workspace = new TempWorkspace("nested-ambient-reexport-leaf");
+        WriteNestedAmbientReexportFixture(workspace, reexportStatement);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var bridgePath = workspace.PathOf("node_modules/@types/node/bridge.d.ts");
+            var bridgeModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, bridgePath, StringComparison.OrdinalIgnoreCase));
+            var reexportEdge = Assert.Single(
+                bridgeModule.Edges,
+                static edge => string.Equals(edge.Kind, "reexport-value", StringComparison.Ordinal));
+            Assert.EndsWith(
+                workspace.PathOf("src/reexport-target.ts"),
+                reexportEdge.ResolvedPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "import type { ReexportedThing } from \"node:bridge\";\n" +
+                    "export const leafValue: ReexportedThing = { label: \"v2\" };\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Result.Stats.Decision);
+            Assert.Empty(updated.Result.Stats.FallbackReasons);
+            Assert.Empty(updated.Result.Stats.PlanFallbackReasons);
+            Assert.Equal(2, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(2, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(2, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.True(FindFile(updated.Result, "src/leaf.ts").WasChecked);
+            Assert.True(FindFile(updated.Result, "src/reexport-target.ts").WasChecked);
+            Assert.True(FindFile(updated.Result, "node_modules/@types/node/bridge.d.ts").WasReused);
+            Assert.True(FindFile(updated.Result, "node_modules/@types/node/index.d.ts").WasReused);
+            Assert.Empty(updated.Result.FullDiagnostics);
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedDeclaration_NestedAmbientReexport_TargetTypeChangeForcesColdExactInvalidation()
+    {
+        using var workspace = new TempWorkspace("nested-ambient-reexport-type-change");
+        WriteNestedAmbientReexportFixture(
+            workspace,
+            "export { ReexportedThing } from \"@bridge-target\";");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/reexport-target.ts",
+                    "export interface ReexportedThing { label: number; }\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                updated.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.PlannerFullRebuild));
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            Assert.Equal(4, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(2, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Equal("leaf.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedDeclaration_NestedAmbientReexport_TransitiveProjectDependencyChangeFallsBack()
+    {
+        using var workspace = new TempWorkspace("nested-ambient-reexport-transitive");
+        WriteNestedAmbientReexportFixture(
+            workspace,
+            "export { ReexportedThing } from \"@bridge-target\";");
+        workspace.Write(
+            "src/deep-target.ts",
+            "export interface DeepThing { label: string; }\n");
+        workspace.Write(
+            "src/reexport-target.ts",
+            "import type { DeepThing } from \"./deep-target\";\n" +
+            "export type ReexportedThing = DeepThing;\n");
+        workspace.Write(
+            "src/leaf.ts",
+            "import type { ReexportedThing } from \"node:bridge\";\n" +
+            "export const leafValue: ReexportedThing = { label: \"v1\" };\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/deep-target.ts",
+                    "export interface DeepThing { label: number; }\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Equal("leaf.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedSourceAugmentation_AmbientTargetDependencyChangeForcesGlobalScopeFallback()
+    {
+        using var workspace = new TempWorkspace("augmentation-ambient-combo");
+        WritePinnedAugmentationAmbientFixture(workspace);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var augmentPath = workspace.PathOf("src/aug.ts");
+            var augmentModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, augmentPath, StringComparison.OrdinalIgnoreCase));
+            Assert.False(augmentModule.HasGlobalAugmentation);
+            Assert.False(augmentModule.HasUnresolvedModuleAugmentation);
+            Assert.Contains(
+                augmentModule.Edges,
+                edge => string.Equals(edge.Kind, "module-augmentation", StringComparison.Ordinal) &&
+                    string.Equals(
+                        edge.ResolvedPath,
+                        workspace.PathOf("src/m.ts"),
+                        StringComparison.OrdinalIgnoreCase));
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type Extra = number;\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                updated.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.PlannerFullRebuild));
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            Assert.Equal(6, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(4, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Equal("g.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedSourceAugmentation_AmbientConsumerEditStaysIncrementalAndColdExact()
+    {
+        using var workspace = new TempWorkspace("augmentation-ambient-consumer");
+        WritePinnedAugmentationAmbientFixture(workspace);
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/g.ts",
+                    "import type { ReexportedThing } from \"node:bridge\";\n" +
+                    "export const leafValue: ReexportedThing = { label: \"v2\", extra: \"ok\" };\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Result.Stats.Decision);
+            Assert.Empty(updated.Result.Stats.FallbackReasons);
+            Assert.Empty(updated.Result.Stats.PlanFallbackReasons);
+            Assert.Equal(4, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(2, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(4, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Empty(updated.Result.FullDiagnostics);
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedSourceAugmentation_GlobalAugmentationDependencyChangeForcesFullRebuild()
+    {
+        using var workspace = new TempWorkspace("global-augmentation-combo");
+        WritePinnedNodeOnlyFixture(workspace);
+        workspace.Write("src/a.ts", "export type Extra = string;\n");
+        workspace.Write(
+            "src/globals.ts",
+            "import type { Extra } from \"./a\";\n" +
+            "export {};\n" +
+            "declare global {\n" +
+            "  interface GlobalProbe { extra: Extra }\n" +
+            "}\n");
+        workspace.Write(
+            "src/use.ts",
+            "export const probe: GlobalProbe = { extra: \"ok\" };\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+            var globalModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(
+                    module.Path,
+                    workspace.PathOf("src/globals.ts"),
+                    StringComparison.OrdinalIgnoreCase));
+            Assert.True(globalModule.HasGlobalAugmentation);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type Extra = number;\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Equal("use.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedSourceAugmentation_NonPinnedTargetDependencyChangeStaysIncrementalAndColdExact()
+    {
+        using var workspace = new TempWorkspace("augmentation-nonpinned-target");
+        WritePinnedNodeOnlyFixture(workspace);
+        workspace.Write("src/a.ts", "export type Extra = string;\n");
+        workspace.Write("src/m.ts", "export interface Thing { label: string }\n");
+        workspace.Write(
+            "src/aug.ts",
+            "import type { Extra } from \"./a\";\n" +
+            "export {};\n" +
+            "declare module \"./m\" {\n" +
+            "  interface Thing { extra: Extra }\n" +
+            "}\n");
+        workspace.Write(
+            "src/g.ts",
+            "import type { Thing } from \"./m\";\n" +
+            "export const leafValue: Thing = { label: \"v1\", extra: \"ok\" };\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type Extra = number;\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Result.Stats.Decision);
+            Assert.Empty(updated.Result.Stats.FallbackReasons);
+            Assert.Empty(updated.Result.Stats.PlanFallbackReasons);
+            Assert.Equal(4, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(1, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(4, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Equal("g.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedSourceAugmentation_UnresolvedAmbientModuleTargetDependencyChangeForcesFullRebuild()
+    {
+        using var workspace = new TempWorkspace("unresolved-ambient-augmentation-combo");
+        WritePinnedNodeOnlyFixture(workspace);
+        workspace.Write(
+            "node_modules/@types/node/index.d.ts",
+            "/// <reference path=\"bridge.d.ts\" />\nexport {};\n");
+        workspace.Write(
+            "node_modules/@types/node/bridge.d.ts",
+            "declare module \"node:bridge\" {\n" +
+            "  export interface ReexportedThing { label: string }\n" +
+            "}\n");
+        workspace.Write("src/a.ts", "export type Extra = string;\n");
+        workspace.Write(
+            "src/aug.ts",
+            "import type { Extra } from \"./a\";\n" +
+            "export {};\n" +
+            "declare module \"node:bridge\" {\n" +
+            "  interface ReexportedThing { extra: Extra; }\n" +
+            "}\n");
+        workspace.Write(
+            "src/g.ts",
+            "import type { ReexportedThing } from \"node:bridge\";\n" +
+            "export const leafValue: ReexportedThing = { label: \"v1\", extra: \"ok\" };\n");
+
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var baselineDiagnostic = Assert.Single(baseline.Result.FullDiagnostics);
+            Assert.Equal(2304, baselineDiagnostic.Code);
+            Assert.Equal("aug.ts", Path.GetFileName(baselineDiagnostic.FilePath));
+            var augmentModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(
+                    module.Path,
+                    workspace.PathOf("src/aug.ts"),
+                    StringComparison.OrdinalIgnoreCase));
+            Assert.True(augmentModule.HasUnresolvedModuleAugmentation);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type Extra = number;\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.True(updated.Eligible, updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics);
+            Assert.Equal(2304, diagnostic.Code);
+            Assert.Equal("aug.ts", Path.GetFileName(diagnostic.FilePath));
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
     public async Task DependencyOutsideInclude_RemainsInActiveWeakComponentAndIsRecomputed()
     {
         using var workspace = new TempWorkspace("dependency-outside-include");
@@ -872,6 +1714,101 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
             report.Accepted,
             string.Join("; ", report.Differences.Select(static difference =>
                 difference.Kind + ":" + difference.Path + ":" + difference.Detail)));
+    }
+
+    private static void WritePinnedTypeDirectiveFixture(TempWorkspace workspace)
+    {
+        workspace.Write("tsconfig.json", PinnedTypeDirectiveConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write(
+            "node_modules/@types/node/index.d.ts",
+            "/// <reference path=\"ambient.d.ts\" />\n" +
+            "/// <reference path=\"undici-like.d.ts\" />\n" +
+            "/// <reference lib=\"es2020\" />\n" +
+            "declare module \"node:probe\" {\n  export const value: number;\n}\n");
+        workspace.Write("node_modules/@types/node/ambient.d.ts", "export {};\n");
+        workspace.Write("node_modules/@types/node/undici-like.d.ts", "/// <reference types=\"node\" />\nexport {};\n");
+        workspace.Write("src/types.ts", "export interface ContextValue { base: string }\n");
+        workspace.Write(
+            "src/augment.ts",
+            "import type { ContextValue } from \"./types\";\n" +
+            "export {};\n" +
+            "declare module \"./types\" {\n" +
+            "  interface ContextValue { extra: number }\n" +
+            "}\n");
+        workspace.Write(
+            "src/render.ts",
+            "import type { ContextValue } from \"./types\";\n" +
+            "export const rendered: ContextValue = { base: \"x\", extra: 1 };\n");
+        workspace.Write(
+            "src/change.ts",
+            "import { value } from \"node:probe\";\nexport const plusOne: number = value + 1;\n");
+        workspace.Write("src/independent.ts", "export const independent: number = 1;\n");
+    }
+
+    private static void WritePinnedNodeOnlyFixture(TempWorkspace workspace)
+    {
+        workspace.Write("tsconfig.json", PinnedTypeDirectiveConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+    }
+
+    private static void WriteNestedAmbientReexportFixture(
+        TempWorkspace workspace,
+        string reexportStatement)
+    {
+        workspace.Write("tsconfig.json", PinnedPathsConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write(
+            "node_modules/@types/node/index.d.ts",
+            "/// <reference path=\"bridge.d.ts\" />\n" +
+            "declare module \"node:probe\" {\n  export const value: number;\n}\n");
+        workspace.Write(
+            "node_modules/@types/node/bridge.d.ts",
+            "declare module \"node:bridge\" {\n  " + reexportStatement + "\n}\n");
+        workspace.Write(
+            "src/reexport-target.ts",
+            "export interface ReexportedThing { label: string; }\n");
+        workspace.Write(
+            "src/leaf.ts",
+            "import type { ReexportedThing } from \"node:bridge\";\n" +
+            "export const leafValue: ReexportedThing = { label: \"v1\" };\n");
+    }
+
+    private static void WritePinnedAugmentationAmbientFixture(TempWorkspace workspace)
+    {
+        workspace.Write("tsconfig.json", PinnedTargetPathsConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write(
+            "node_modules/@types/node/index.d.ts",
+            "/// <reference path=\"bridge.d.ts\" />\n" +
+            "declare module \"node:probe\" {\n  export const value: number;\n}\n");
+        workspace.Write(
+            "node_modules/@types/node/bridge.d.ts",
+            "declare module \"node:bridge\" {\n" +
+            "  export { ReexportedThing } from \"@target\";\n" +
+            "}\n");
+        workspace.Write("src/m.ts", "export interface ReexportedThing { label: string; }\n");
+        workspace.Write("src/a.ts", "export type Extra = string;\n");
+        workspace.Write(
+            "src/aug.ts",
+            "import type { Extra } from \"./a\";\n" +
+            "export {};\n" +
+            "declare module \"./m\" {\n" +
+            "  interface ReexportedThing { extra: Extra; }\n" +
+            "}\n");
+        workspace.Write(
+            "src/g.ts",
+            "import type { ReexportedThing } from \"node:bridge\";\n" +
+            "export const leafValue: ReexportedThing = { label: \"v1\", extra: \"ok\" };\n");
     }
 
     private static SemanticIncrementalFileResult FindFile(
