@@ -17,7 +17,8 @@ internal sealed record WarmToolOptions(
     bool TscsIncremental,
     bool TscsIncrementalLocal,
     bool GcProbe,
-    string ServerOrder);
+    string ServerOrder,
+    string Scenario);
 
 internal sealed record WarmTimingSample(
     string Operation,
@@ -38,12 +39,13 @@ internal sealed class WarmStepResult
     public bool Measured { get; init; }
     public double DurationMs { get; init; }
     public double? RequestLatencyMs { get; init; }
-    public bool Passed { get; init; }
-    public string? Error { get; init; }
+    public bool Passed { get; set; }
+    public string? Error { get; set; }
     public List<string> Checks { get; init; } = [];
     public JsonNode? Canonical { get; init; }
+    public JsonObject? FullCanonical { get; init; }
     public JsonNode? Raw { get; init; }
-    public JsonObject? Details { get; init; }
+    public JsonObject? Details { get; set; }
     public List<WarmSubTiming> SubTimings { get; init; } = [];
 
     public JsonObject ToJson()
@@ -64,7 +66,7 @@ internal sealed class WarmStepResult
             });
         }
 
-        return new JsonObject
+        var json = new JsonObject
         {
             ["name"] = Name,
             ["operation"] = Operation,
@@ -82,6 +84,12 @@ internal sealed class WarmStepResult
             ["details"] = Details?.DeepClone(),
             ["subTimings"] = timings,
         };
+        if (FullCanonical is not null)
+        {
+            json["fullCanonical"] = FullCanonical.DeepClone();
+        }
+
+        return json;
     }
 }
 
@@ -91,8 +99,8 @@ internal sealed class WarmRoundResult
     public int ProcessRound { get; init; }
     public bool Warmup { get; init; }
     public required string Phase { get; init; }
-    public bool Passed { get; init; }
-    public string? FatalError { get; init; }
+    public bool Passed { get; set; }
+    public string? FatalError { get; set; }
     public double DurationMs { get; init; }
     public List<WarmStepResult> Steps { get; init; } = [];
     public JsonObject Canonical { get; init; } = new();
@@ -229,8 +237,10 @@ internal sealed class WarmSessionResult
     public int HealthChecks { get; init; }
     public int FailedHealthChecks { get; init; }
     public bool SameProcessForAllRounds { get; init; }
-    public bool Passed { get; init; }
-    public string? FatalError { get; init; }
+    public bool Passed { get; set; }
+    public string? FatalError { get; set; }
+    public string Scenario { get; init; } = WarmScenarioNames.TwoModule;
+    public WarmScenarioReport? ScenarioReport { get; set; }
 
     public JsonObject ToJson()
     {
@@ -265,7 +275,7 @@ internal sealed class WarmSessionResult
             });
         }
 
-        return new JsonObject
+        var json = new JsonObject
         {
             ["server"] = Server,
             ["workspacePath"] = WorkspacePath,
@@ -293,6 +303,17 @@ internal sealed class WarmSessionResult
             ["gcProbe"] = GcProbe?.ToJson(),
             ["exit"] = Exit is null ? null : JsonDefaults.ToNode(Exit),
         };
+        if (!string.Equals(Scenario, WarmScenarioNames.TwoModule, StringComparison.Ordinal))
+        {
+            json["scenario"] = Scenario;
+        }
+
+        if (ScenarioReport is not null)
+        {
+            json["scenarioReport"] = ScenarioReport.ToJson();
+        }
+
+        return json;
     }
 }
 

@@ -28,7 +28,8 @@ internal static class WarmSummaryBuilder
         IReadOnlyList<WarmRoundComparison> roundComparisons,
         WarmSessionDifferentialResult sessionDifferential,
         string tscsSpecDescription,
-        string goSpecDescription)
+        string goSpecDescription,
+        string? coldTscsSpecDescription = null)
     {
         var finishedUtc = DateTimeOffset.UtcNow;
         var expectedProcessRounds = options.Rounds + options.WarmupRounds;
@@ -61,6 +62,7 @@ internal static class WarmSummaryBuilder
             sessionDifferential.Pass &&
             roundsComplete &&
             roundComparisons.All(static comparison => comparison.Diff.Pass) &&
+            (tscs.ScenarioReport?.Passed ?? true) &&
             allCritical.Count == 0;
 
         var rounds = new JsonArray();
@@ -114,7 +116,28 @@ internal static class WarmSummaryBuilder
         var tscsSummary = BuildServerSummary(tscs);
         var goSummary = BuildServerSummary(go);
         var transport = BuildTransportSummary(tscs, go);
-        return new JsonObject
+        var configuration = new JsonObject
+        {
+            ["rounds"] = options.Rounds,
+            ["warmupRounds"] = options.WarmupRounds,
+            ["expectedProcessRounds"] = expectedProcessRounds,
+            ["timeoutMs"] = options.TimeoutMs,
+            ["tscsIncrementalFlag"] = options.TscsIncremental,
+            ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
+            ["gcProbe"] = options.GcProbe,
+            ["serverOrder"] = options.ServerOrder,
+            ["serializedProcesses"] = true,
+            ["quiet"] = options.Quiet,
+            ["tscsProcessSpec"] = tscsSpecDescription,
+            ["goProcessSpec"] = goSpecDescription,
+        };
+        if (options.Scenario != WarmScenarioNames.TwoModule)
+        {
+            configuration["scenario"] = options.Scenario;
+            configuration["coldControlTscsProcessSpec"] = coldTscsSpecDescription;
+        }
+
+        var summary = new JsonObject
         {
             ["schemaVersion"] = SchemaVersion,
             ["tool"] = "tscs-lsp-warmlab",
@@ -124,21 +147,7 @@ internal static class WarmSummaryBuilder
             ["startedAtLocal"] = startedLocal.ToString("O"),
             ["finishedAtUtc"] = finishedUtc.ToString("O"),
             ["finishedAtLocal"] = finishedUtc.ToLocalTime().ToString("O"),
-            ["configuration"] = new JsonObject
-            {
-                ["rounds"] = options.Rounds,
-                ["warmupRounds"] = options.WarmupRounds,
-                ["expectedProcessRounds"] = expectedProcessRounds,
-                ["timeoutMs"] = options.TimeoutMs,
-                ["tscsIncrementalFlag"] = options.TscsIncremental,
-                ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
-                ["gcProbe"] = options.GcProbe,
-                ["serverOrder"] = options.ServerOrder,
-                ["serializedProcesses"] = true,
-                ["quiet"] = options.Quiet,
-                ["tscsProcessSpec"] = tscsSpecDescription,
-                ["goProcessSpec"] = goSpecDescription,
-            },
+            ["configuration"] = configuration,
             ["environment"] = environment.DeepClone(),
             ["pins"] = pins.DeepClone(),
             ["artifacts"] = artifacts.DeepClone(),
@@ -196,12 +205,18 @@ internal static class WarmSummaryBuilder
             },
             ["rounds"] = rounds,
         };
+        if (tscs.ScenarioReport is not null)
+        {
+            summary["scenarioValidation"] = tscs.ScenarioReport.ToJson();
+        }
+
+        return summary;
     }
 
     private static JsonObject BuildServerSummary(WarmSessionResult session)
     {
         var timing = BuildTimingStats(session);
-        return new JsonObject
+        var summary = new JsonObject
         {
             ["passed"] = session.Passed,
             ["fatalError"] = session.FatalError,
@@ -232,6 +247,12 @@ internal static class WarmSummaryBuilder
             ["protocolPath"] = session.ProtocolPath,
             ["stderrPath"] = session.StderrPath,
         };
+        if (session.ScenarioReport is not null)
+        {
+            summary["scenarioReport"] = session.ScenarioReport.ToJson();
+        }
+
+        return summary;
     }
 
     private static JsonObject BuildProcessReuse(WarmSessionResult session) => new()

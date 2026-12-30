@@ -1486,7 +1486,7 @@ internal sealed class WarmSessionRunner
         ["position"] = PathTools.PositionToJson(position),
     };
 
-    private static JsonObject BuildClientCapabilities() => new()
+    internal static JsonObject BuildClientCapabilities() => new()
     {
         ["general"] = new JsonObject
         {

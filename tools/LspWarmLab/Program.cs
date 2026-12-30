@@ -26,11 +26,9 @@ internal static class Program
             return 0;
         }
 
-        if (args.Length == 1 && args[0] == "--self-test")
+        if (args.Length > 0 && args.Contains("--self-test", StringComparer.Ordinal))
         {
-            var (selfTestPassed, report) = WarmSelfTests.Run();
-            Console.WriteLine(report.ToJsonString(JsonDefaults.SerializerOptions));
-            return selfTestPassed ? 0 : 1;
+            return RunSelfTestMode(args);
         }
 
         try
@@ -40,11 +38,11 @@ internal static class Program
             var startedUtc = DateTimeOffset.UtcNow;
             var startedLocal = startedUtc.ToLocalTime();
             var identity = VerifyPins(options);
-            var allowedArtifactRoot = Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "day"));
-            if (!PathTools.IsWithin(options.ArtifactRoot, allowedArtifactRoot))
+            var allowedArtifactRoots = GetAllowedArtifactRoots(repoRoot);
+            if (!allowedArtifactRoots.Any(root => PathTools.IsWithin(options.ArtifactRoot, root)))
             {
                 throw new ArgumentException(
-                    $"Artifact root must stay under {allowedArtifactRoot}; got {options.ArtifactRoot}.");
+                    $"Artifact root must stay under {string.Join(" or ", allowedArtifactRoots)}; got {options.ArtifactRoot}.");
             }
 
             var runId = ResolveRunId(options);
@@ -65,13 +63,29 @@ internal static class Program
             Directory.CreateDirectory(differentialDir);
             Directory.CreateDirectory(timeoutGuardDir);
 
-            var fixture = new WarmFixture();
-            fixture.MaterializeTemplate(Path.Combine(inputsDir, "fixture"));
-            fixture.MaterializeTemplate(tscsWorkspace);
-            fixture.MaterializeTemplate(goWorkspace);
-            WriteJson(Path.Combine(inputsDir, "fixture-manifest.json"), fixture.BuildManifest());
-            WriteJson(Path.Combine(inputsDir, "tscs", "workspace-manifest.json"), fixture.BuildManifest());
-            WriteJson(Path.Combine(inputsDir, "go", "workspace-manifest.json"), fixture.BuildManifest());
+            WarmFixture? fixture = null;
+            WarmScenarioDefinition? scenarioDefinition = null;
+            if (options.Scenario == WarmScenarioNames.TwoModule)
+            {
+                fixture = new WarmFixture();
+                fixture.MaterializeTemplate(Path.Combine(inputsDir, "fixture"));
+                fixture.MaterializeTemplate(tscsWorkspace);
+                fixture.MaterializeTemplate(goWorkspace);
+                WriteJson(Path.Combine(inputsDir, "fixture-manifest.json"), fixture.BuildManifest());
+                WriteJson(Path.Combine(inputsDir, "tscs", "workspace-manifest.json"), fixture.BuildManifest());
+                WriteJson(Path.Combine(inputsDir, "go", "workspace-manifest.json"), fixture.BuildManifest());
+            }
+            else
+            {
+                scenarioDefinition = WarmScenarioCatalog.Create(options.Scenario);
+                scenarioDefinition.MaterializeTemplate(Path.Combine(inputsDir, "fixture"));
+                scenarioDefinition.MaterializeTemplate(tscsWorkspace);
+                scenarioDefinition.MaterializeTemplate(goWorkspace);
+                var manifest = scenarioDefinition.BuildManifest();
+                WriteJson(Path.Combine(inputsDir, "fixture-manifest.json"), manifest);
+                WriteJson(Path.Combine(inputsDir, "tscs", "workspace-manifest.json"), manifest);
+                WriteJson(Path.Combine(inputsDir, "go", "workspace-manifest.json"), manifest);
+            }
 
             var environment = BuildEnvironment();
             var pins = BuildPins(options, identity);
@@ -80,14 +94,48 @@ internal static class Program
                 options.TscsIncremental,
                 options.TscsIncrementalLocal,
                 tscsWorkspace);
+            var coldTscsSpec = BuildTscsLspSpec(
+                options.TscsLspPath,
+                incremental: false,
+                incrementalLocal: false,
+                tscsWorkspace);
             var goSpec = new LspProcessSpec(
                 options.TsgoPath,
                 ["--lsp", "--stdio"],
                 goWorkspace,
                 "fixed Go tsgo --lsp --stdio");
-            var artifacts = BuildArtifacts(inputsDir, outputsDir, baselinesDir, tscsOutputDir, goBaselineDir, differentialDir, timeoutGuardDir);
+            var artifacts = BuildArtifacts(
+                inputsDir,
+                outputsDir,
+                baselinesDir,
+                tscsOutputDir,
+                goBaselineDir,
+                differentialDir,
+                timeoutGuardDir,
+                options.Scenario != WarmScenarioNames.TwoModule ? Path.Combine(tscsOutputDir, "cold") : null);
             var tscsSpecDescription = DescribeProcessSpec(tscsSpec);
             var goSpecDescription = DescribeProcessSpec(goSpec);
+            var coldTscsSpecDescription = DescribeProcessSpec(coldTscsSpec);
+            var configuration = new JsonObject
+            {
+                ["rounds"] = options.Rounds,
+                ["warmupRounds"] = options.WarmupRounds,
+                ["timeoutMs"] = options.TimeoutMs,
+                ["tscsIncrementalFlag"] = options.TscsIncremental,
+                ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
+                ["gcProbe"] = options.GcProbe,
+                ["serverOrder"] = options.ServerOrder,
+                ["quiet"] = options.Quiet,
+                ["tscsProcessSpec"] = tscsSpecDescription,
+                ["goProcessSpec"] = goSpecDescription,
+                ["longLivedSession"] = true,
+                ["roundsPerServerProcess"] = options.Rounds + options.WarmupRounds,
+            };
+            if (options.Scenario != WarmScenarioNames.TwoModule)
+            {
+                configuration["scenario"] = options.Scenario;
+                configuration["coldControlTscsProcessSpec"] = coldTscsSpecDescription;
+            }
             WriteJson(
                 Path.Combine(outputsDir, "run-manifest.json"),
                 new JsonObject
@@ -100,26 +148,51 @@ internal static class Program
                     ["environment"] = environment.DeepClone(),
                     ["pins"] = pins.DeepClone(),
                     ["artifacts"] = artifacts.DeepClone(),
-                    ["configuration"] = new JsonObject
-                    {
-                        ["rounds"] = options.Rounds,
-                        ["warmupRounds"] = options.WarmupRounds,
-                        ["timeoutMs"] = options.TimeoutMs,
-                        ["tscsIncrementalFlag"] = options.TscsIncremental,
-                        ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
-                        ["gcProbe"] = options.GcProbe,
-                        ["serverOrder"] = options.ServerOrder,
-                        ["quiet"] = options.Quiet,
-                        ["tscsProcessSpec"] = tscsSpecDescription,
-                        ["goProcessSpec"] = goSpecDescription,
-                        ["longLivedSession"] = true,
-                        ["roundsPerServerProcess"] = options.Rounds + options.WarmupRounds,
-                    },
+                    ["configuration"] = configuration,
                 });
 
             using var cancellation = new CancellationTokenSource();
             var supportsCancelKey = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
             ConsoleCancelEventHandler? cancelHandler = null;
+            async Task<WarmSessionResult> RunConfiguredSessionAsync(
+                string server,
+                LspProcessSpec spec,
+                string workspace,
+                string protocolPath,
+                string stderrPath,
+                string evidencePath,
+                string gcDirectory)
+            {
+                if (scenarioDefinition is null)
+                {
+                    return await RunSessionAsync(
+                        server,
+                        spec,
+                        fixture!,
+                        workspace,
+                        protocolPath,
+                        stderrPath,
+                        evidencePath,
+                        gcDirectory,
+                        options,
+                        cancellation.Token).ConfigureAwait(false);
+                }
+
+                return await RunScenarioSessionAsync(
+                    server,
+                    spec,
+                    string.Equals(server, "tscs", StringComparison.Ordinal) ? coldTscsSpec : null,
+                    scenarioDefinition,
+                    workspace,
+                    protocolPath,
+                    stderrPath,
+                    evidencePath,
+                    gcDirectory,
+                    Path.Combine(tscsOutputDir, "cold"),
+                    options,
+                    cancellation.Token).ConfigureAwait(false);
+            }
+
             if (supportsCancelKey)
             {
                 cancelHandler = (_, eventArgs) =>
@@ -139,56 +212,44 @@ internal static class Program
                 WarmSessionResult go;
                 if (options.ServerOrder == "go-first")
                 {
-                    go = await RunSessionAsync(
+                    go = await RunConfiguredSessionAsync(
                         "go",
                         goSpec,
-                        fixture,
                         goWorkspace,
                         Path.Combine(goBaselineDir, "session.protocol.jsonl"),
                         Path.Combine(goBaselineDir, "session.stderr.log"),
                         Path.Combine(goBaselineDir, "session.json"),
-                        Path.Combine(goBaselineDir, "gc"),
-                        options,
-                        cancellation.Token).ConfigureAwait(false);
+                        Path.Combine(goBaselineDir, "gc")).ConfigureAwait(false);
                     PrintSessionLine(go, options);
-                    tscs = await RunSessionAsync(
+                    tscs = await RunConfiguredSessionAsync(
                         "tscs",
                         tscsSpec,
-                        fixture,
                         tscsWorkspace,
                         Path.Combine(tscsOutputDir, "session.protocol.jsonl"),
                         Path.Combine(tscsOutputDir, "session.stderr.log"),
                         Path.Combine(tscsOutputDir, "session.json"),
-                        Path.Combine(tscsOutputDir, "gc"),
-                        options,
-                        cancellation.Token).ConfigureAwait(false);
+                        Path.Combine(tscsOutputDir, "gc")).ConfigureAwait(false);
                     PrintSessionLine(tscs, options);
                 }
                 else
                 {
-                    tscs = await RunSessionAsync(
+                    tscs = await RunConfiguredSessionAsync(
                         "tscs",
                         tscsSpec,
-                        fixture,
                         tscsWorkspace,
                         Path.Combine(tscsOutputDir, "session.protocol.jsonl"),
                         Path.Combine(tscsOutputDir, "session.stderr.log"),
                         Path.Combine(tscsOutputDir, "session.json"),
-                        Path.Combine(tscsOutputDir, "gc"),
-                        options,
-                        cancellation.Token).ConfigureAwait(false);
+                        Path.Combine(tscsOutputDir, "gc")).ConfigureAwait(false);
                     PrintSessionLine(tscs, options);
-                    go = await RunSessionAsync(
+                    go = await RunConfiguredSessionAsync(
                         "go",
                         goSpec,
-                        fixture,
                         goWorkspace,
                         Path.Combine(goBaselineDir, "session.protocol.jsonl"),
                         Path.Combine(goBaselineDir, "session.stderr.log"),
                         Path.Combine(goBaselineDir, "session.json"),
-                        Path.Combine(goBaselineDir, "gc"),
-                        options,
-                        cancellation.Token).ConfigureAwait(false);
+                        Path.Combine(goBaselineDir, "gc")).ConfigureAwait(false);
                     PrintSessionLine(go, options);
                 }
 
@@ -266,7 +327,8 @@ internal static class Program
                     roundComparisons,
                     sessionDifferential,
                     tscsSpecDescription,
-                    goSpecDescription);
+                    goSpecDescription,
+                    options.Scenario != WarmScenarioNames.TwoModule ? coldTscsSpecDescription : null);
                 var summaryPath = Path.Combine(outputsDir, "summary.json");
                 WriteJson(summaryPath, summary);
                 var passed = summary["pass"] is JsonValue passNode &&
@@ -296,6 +358,78 @@ internal static class Program
         }
     }
 
+    private static int RunSelfTestMode(string[] args)
+    {
+        try
+        {
+            string? reportPath = null;
+            var sawSelfTest = false;
+            for (var index = 0; index < args.Length; index++)
+            {
+                var argument = args[index];
+                if (string.Equals(argument, "--self-test", StringComparison.Ordinal))
+                {
+                    if (sawSelfTest)
+                    {
+                        throw new ArgumentException("--self-test may only be specified once.");
+                    }
+
+                    sawSelfTest = true;
+                    continue;
+                }
+
+                if (string.Equals(argument, "--self-test-report", StringComparison.Ordinal))
+                {
+                    if (reportPath is not null || index + 1 >= args.Length)
+                    {
+                        throw new ArgumentException("--self-test-report requires one path value.");
+                    }
+
+                    reportPath = args[++index];
+                    continue;
+                }
+
+                throw new ArgumentException($"Unknown self-test option '{argument}'.");
+            }
+
+            var (selfTestPassed, report) = WarmSelfTests.Run();
+            var json = report.ToJsonString(JsonDefaults.SerializerOptions);
+            if (reportPath is not null)
+            {
+                var repoRoot = FindRepositoryRoot();
+                var fullPath = ResolveOutputPath(reportPath, repoRoot);
+                var allowedArtifactRoots = GetAllowedArtifactRoots(repoRoot);
+                if (!allowedArtifactRoots.Any(root => PathTools.IsWithin(fullPath, root)))
+                {
+                    throw new ArgumentException(
+                        $"Self-test report must stay under {string.Join(" or ", allowedArtifactRoots)}; got {fullPath}.");
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                using var stream = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                using var writer = new StreamWriter(stream, Utf8NoBom);
+                writer.Write(json);
+                writer.Write('\n');
+            }
+
+            Console.WriteLine(json);
+            return selfTestPassed ? 0 : 1;
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"lsp-warmlab: {exception.GetType().Name}: {exception.Message}");
+            return 2;
+        }
+    }
+
+    private static string[] GetAllowedArtifactRoots(string repoRoot) =>
+    [
+        Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "day")),
+        Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "liveA")),
+        Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "liveB")),
+        Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "night1")),
+    ];
+
     private static async Task<WarmSessionResult> RunSessionAsync(
         string server,
         LspProcessSpec spec,
@@ -317,6 +451,49 @@ internal static class Program
             stderrPath,
             evidencePath,
             gcDirectory,
+            options,
+            cancellationToken);
+        var result = await runner.RunAsync().ConfigureAwait(false);
+        if (!File.Exists(protocolPath))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(protocolPath)!);
+            File.WriteAllText(protocolPath, string.Empty, Utf8NoBom);
+        }
+
+        if (!File.Exists(stderrPath))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(stderrPath)!);
+            File.WriteAllText(stderrPath, string.Empty, Utf8NoBom);
+        }
+
+        return result;
+    }
+
+    private static async Task<WarmSessionResult> RunScenarioSessionAsync(
+        string server,
+        LspProcessSpec spec,
+        LspProcessSpec? coldSpec,
+        WarmScenarioDefinition scenario,
+        string workspace,
+        string protocolPath,
+        string stderrPath,
+        string evidencePath,
+        string gcDirectory,
+        string coldDirectory,
+        WarmToolOptions options,
+        CancellationToken cancellationToken)
+    {
+        var runner = new WarmLocalReuseRunner(
+            server,
+            spec,
+            coldSpec,
+            scenario,
+            workspace,
+            protocolPath,
+            stderrPath,
+            evidencePath,
+            gcDirectory,
+            coldDirectory,
             options,
             cancellationToken);
         var result = await runner.RunAsync().ConfigureAwait(false);
@@ -522,6 +699,7 @@ internal static class Program
         var tscsIncrementalLocal = false;
         var gcProbe = true;
         var serverOrder = "tscs-first";
+        var scenario = WarmScenarioNames.TwoModule;
         for (var index = 0; index < args.Length; index++)
         {
             var argument = args[index];
@@ -583,6 +761,15 @@ internal static class Program
                     }
 
                     break;
+                case "--scenario":
+                    scenario = NextValue();
+                    if (!WarmScenarioNames.IsSupported(scenario))
+                    {
+                        throw new ArgumentException(
+                            "--scenario must be 'two-module', 'connected', or 'components'.");
+                    }
+
+                    break;
                 case "--quiet":
                     quiet = true;
                     break;
@@ -601,10 +788,14 @@ internal static class Program
             throw new ArgumentException("--incremental and --incremental-local are mutually exclusive.");
         }
 
-        var defaultTscs = FindDefaultTscsLsp(repoRoot);
-        var tscsPath = ResolveExistingFile(tscsLsp ?? defaultTscs, repoRoot, "tscs-lsp");
-        var defaultTsgo = FindDefaultTsgo(repoRoot);
-        var tsgoPath = ResolveExistingFile(tsgo ?? defaultTsgo, repoRoot, "fixed Go tsgo");
+        if (WarmScenarioNames.RequiresLocalReuse(scenario) && !tscsIncrementalLocal)
+        {
+            throw new ArgumentException(
+                $"--scenario {scenario} requires --incremental-local so tscs exposes real local-reuse telemetry.");
+        }
+
+        var tscsPath = ResolveExistingFile(tscsLsp ?? FindDefaultTscsLsp(repoRoot), repoRoot, "tscs-lsp");
+        var tsgoPath = ResolveExistingFile(tsgo ?? FindDefaultTsgo(repoRoot), repoRoot, "fixed Go tsgo");
         var defaultGoTree = Path.GetFullPath(Path.Combine(repoRoot, "..", "typescript-go"));
         var goTreePath = ResolveExistingDirectory(goTree ?? defaultGoTree, repoRoot, "fixed Go tree");
         var defaultArtifactRoot = Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "day", "warmLab"));
@@ -623,7 +814,8 @@ internal static class Program
             tscsIncremental,
             tscsIncrementalLocal,
             gcProbe,
-            serverOrder);
+            serverOrder,
+            scenario);
     }
 
     private static string ResolveRunId(WarmToolOptions options)
@@ -842,19 +1034,29 @@ internal static class Program
         string tscsOutputDir,
         string goBaselineDir,
         string differentialDir,
-        string timeoutGuardDir) => new()
+        string timeoutGuardDir,
+        string? coldControlDirectory = null)
     {
-        ["inputs"] = inputsDir,
-        ["outputs"] = outputsDir,
-        ["baselines"] = baselinesDir,
-        ["fixtureTemplate"] = Path.Combine(inputsDir, "fixture"),
-        ["tscsWorkspace"] = Path.Combine(inputsDir, "tscs", "workspace"),
-        ["goWorkspace"] = Path.Combine(inputsDir, "go", "workspace"),
-        ["tscsOutput"] = tscsOutputDir,
-        ["goBaseline"] = goBaselineDir,
-        ["differential"] = differentialDir,
-        ["timeoutGuard"] = timeoutGuardDir,
-    };
+        var result = new JsonObject
+        {
+            ["inputs"] = inputsDir,
+            ["outputs"] = outputsDir,
+            ["baselines"] = baselinesDir,
+            ["fixtureTemplate"] = Path.Combine(inputsDir, "fixture"),
+            ["tscsWorkspace"] = Path.Combine(inputsDir, "tscs", "workspace"),
+            ["goWorkspace"] = Path.Combine(inputsDir, "go", "workspace"),
+            ["tscsOutput"] = tscsOutputDir,
+            ["goBaseline"] = goBaselineDir,
+            ["differential"] = differentialDir,
+            ["timeoutGuard"] = timeoutGuardDir,
+        };
+        if (coldControlDirectory is not null)
+        {
+            result["coldControl"] = coldControlDirectory;
+        }
+
+        return result;
+    }
 
     private static void WriteJson(string path, JsonNode node)
     {
@@ -893,12 +1095,15 @@ internal static class Program
         Usage:
           tscs-lsp-warmlab [options]
           tscs-lsp-warmlab --self-test
+          tscs-lsp-warmlab --self-test --self-test-report <path>
 
         Options:
           --tscs-lsp <path>       tscs-lsp executable or .dll (default: Release build output)
           --tsgo <path>           pinned Go tsgo executable (default: sibling ../tscs/artifacts/tools)
           --go-tree <path>        pinned Go source checkout (default: sibling ../typescript-go)
-          --artifact-root <path>  evidence root under artifacts/day (default artifacts/day/warmLab)
+          --artifact-root <path>  evidence under artifacts/day, artifacts/night/liveA,
+                                  artifacts/night/liveB, or artifacts/night/night1
+                                  (default artifacts/day/warmLab)
           --rounds <n>            measured editing rounds per long-lived server process (default: 100)
           --warmup-rounds <n>     unmeasured process rounds before measured rounds (default: 0)
           --timeout-ms <n>        per-operation timeout (default: 15000)
@@ -906,6 +1111,9 @@ internal static class Program
           --tscs-incremental      alias of --incremental
           --incremental-local     pass --incremental-local to tscs-lsp (experimental local reuse)
           --tscs-incremental-local alias of --incremental-local
+          --scenario <name>       two-module (default), connected, or components;
+                                  connected/components require --incremental-local
+          --self-test-report <path> write --self-test JSON under an allowed artifact root
           --gc-probe              run dotnet-gcdump after timing when available (default)
           --no-gc-probe           disable the post-timing GC heap probe
           --server-order <order>  tscs-first or go-first (default: tscs-first)

@@ -9,7 +9,8 @@ internal sealed record WarmDiagnosticRecord(
     string Path,
     DiagnosticSignature Signature,
     string Message,
-    string? Source);
+    string? Source,
+    JsonObject FullDiagnostic);
 
 internal sealed record WarmDiagnosticBatch(
     Dictionary<string, List<WarmDiagnosticRecord>> ByPath,
@@ -88,7 +89,9 @@ internal static class WarmProtocol
                 range.End.Character,
                 severity,
                 code);
-            records.Add(new WarmDiagnosticRecord(relativePath, signature, message, source));
+            var fullDiagnostic = diagnostic.DeepClone() as JsonObject ?? new JsonObject();
+            fullDiagnostic["path"] = relativePath;
+            records.Add(new WarmDiagnosticRecord(relativePath, signature, message, source, fullDiagnostic));
         }
 
         records.Sort(CompareDiagnostics);
@@ -126,6 +129,28 @@ internal static class WarmProtocol
             result[path] = byPath.TryGetValue(path, out var diagnostics)
                 ? DiagnosticSignaturesNode(diagnostics)
                 : new JsonArray();
+        }
+
+        return result;
+    }
+
+    public static JsonObject BuildBatchFullCanonical(
+        IReadOnlyDictionary<string, List<WarmDiagnosticRecord>> byPath,
+        IEnumerable<string> observedPaths)
+    {
+        var result = new JsonObject();
+        foreach (var path in observedPaths.Distinct(StringComparer.Ordinal).OrderBy(static path => path, StringComparer.Ordinal))
+        {
+            var items = new JsonArray();
+            if (byPath.TryGetValue(path, out var diagnostics))
+            {
+                foreach (var diagnostic in diagnostics)
+                {
+                    items.Add(diagnostic.FullDiagnostic.DeepClone());
+                }
+            }
+
+            result[path] = items;
         }
 
         return result;

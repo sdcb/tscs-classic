@@ -15,6 +15,7 @@ param(
     [ValidateRange(0, 10000)][int]$WarmupRounds = 0,
     [ValidateRange(100, 3600000)][int]$TimeoutMs = 15000,
     [ValidateSet('tscs-first', 'go-first')][string]$ServerOrder = 'tscs-first',
+    [ValidateSet('', 'two-module', 'connected', 'components')][string]$Scenario = '',
     [switch]$TscsIncremental,
     [switch]$TscsIncrementalLocal,
     [switch]$NoGcProbe,
@@ -101,6 +102,13 @@ if ($TscsIncrementalLocal) {
 }
 if ($NoGcProbe) {
     $arguments += '--no-gc-probe'
+}
+if (-not [string]::IsNullOrWhiteSpace($Scenario)) {
+    if ($Scenario -in @('connected', 'components') -and -not $TscsIncrementalLocal) {
+        throw 'The connected/components scenarios require -TscsIncrementalLocal.'
+    }
+
+    $arguments += @('--scenario', $Scenario)
 }
 
 Write-Host "Long-lived single-process LSP run: $Rounds measured / $WarmupRounds warmup rounds (run id: $RunId)"

@@ -6,6 +6,11 @@ editing sessions against the real `tscs-lsp` process and the pinned Go
 existing JSON-RPC/Job Object infrastructure as source files, but does not modify
 `tools/LspScenarios`, `tools/LspScenarios/run-formal.ps1`, or any product source.
 
+The default `two-module` scenario and its commands are unchanged. Two additional scenarios,
+`connected` and `components`, are selected explicitly with `--scenario`; they require
+`--incremental-local` and validate actual local-reuse checker skips, API invalidation,
+parse-error fallback/recovery, UTF-16 range edits, and per-generation cold controls.
+
 Each server is started once, initialized once, exercised for all configured rounds in the
 same server process, health-checked every round, and shut down once. The two server sessions
 run serially in one harness invocation. Existing evidence is never overwritten; existing run
@@ -40,6 +45,63 @@ The journey covers both tscs completion and signatureHelp, unsaved incremental o
 cross-project switching, dependency propagation in both directions, health checks, and clean
 round boundaries.
 
+## Explicit local-reuse scenarios
+
+`--scenario two-module` is the default and runs the original two-project journey above.
+`--scenario connected` and `--scenario components` are opt-in functional scenarios; both
+reject invocations without `--incremental-local` before creating evidence.
+
+- **`connected`**: one project contains the connected chain `value.ts -> consumer.ts ->
+  entry.ts` plus two isolated modules. Each round executes eight edits: a safe leaf edit
+  (`checked=1`, `skipped=4`, `localReuseApplied=true`), a stable-export implementation edit
+  (`1/4`, applied), an API invalidation (`checked=3`, `skipped=2`, applied=`false`, `TS2322`
+  in `consumer.ts`), API restore (`3/2`, applied=`false`), a parse error (`FullRebuild`,
+  `eligible=false`, `checked=5`, `skipped=0`, `fallbacks=GraphCaptureUnsupported:1`), parser
+  recovery (`FullRebuild`, `eligible=true`, `5/0`, `fallbacks=SessionIneligible:1`), a safe
+  leaf edit that resumes local reuse (`1/4`, applied=`true`), and the restoring leaf edit
+  (`1/4`, applied=`true`).
+- **`components`**: one project contains two disconnected two-module components,
+  `alpha/value.ts -> alpha/leaf.ts` and `beta/value.ts -> beta/leaf.ts`. Each round executes
+  ten edits covering safe leaf edits in each component (`1/3`, applied=`true`), alpha API
+  invalidation (`2/2`, applied=`false`, alpha `TS2322`), a beta leaf edit while alpha keeps
+  its diagnostic (`1/3`, applied=`true`), alpha restore (`2/2`, applied=`false`), alpha
+  parse-error fallback and recovery (`4/0`), resumed alpha local reuse, and restoration of
+  both components.
+
+The edited leaf line in both fixtures contains an astral emoji before the changed token.
+The harness requires the server to advertise UTF-16 position encoding and
+`textDocumentSyncKind=2`, sends real minimal `textDocument/didChange` UTF-16 ranges, and
+records the prefix code-unit/scalar counts in `details.utf16RangeCheck`. Both warm sessions
+run on one long-lived PID per server. Every warm tscs edit also starts a fresh default-mode
+`tscs-lsp` cold-control process, opens all unsaved overlays in that process, collects
+authoritative diagnostics, and compares both the signature canonical (path, severity, code,
+and range) and the complete diagnostic-field canonical (all emitted fields, including
+`message`, `source`, `tags`, `relatedInformation`, `codeDescription`, and `data`) with the
+warm local-reuse generation before gracefully shutting the cold process down. The fixed Go
+warm session is still compared through the normal round differential, whose presentation
+differences remain informational.
+
+The tscs `session.stderr.log` incremental lines are parsed and validated for every baseline
+open and edit. All 17 emitted fields must be present and match the expected generation:
+decision, eligibility, modules, parsed, checked, skipped, entries, observed, local-reuse
+enablement/application, active/skipped/cyclic component counts, fallback and plan-fallback
+reasons, recovery mode, and detail. Conservation guards additionally require
+`modules == parsed`, `checked + skipped == modules`, `cyclic <= activeComponents`,
+skipped-file/skipped-component agreement, `observed=true`, and a valid applied-local-reuse
+shape. Missing, duplicate, malformed, mutated, or unexpected incremental lines fail the run.
+`summary.json` exposes the machine-readable result under `scenarioValidation` and
+`servers.tscs.scenarioReport`; each open/edit step in `session.json` and
+`rounds/<roundId>.json` also carries `details.localReuseTelemetry`,
+`details.localReuseValidation`, and `details.coldControl`. Raw evidence remains at the
+recorded protocol, stderr, and cold-control paths. Cold controls and warmup rounds are
+functional validation and are not included in the per-step timing samples.
+
+`--self-test` includes positive and negative regressions for the review counterexamples:
+incomplete/zeroed telemetry fields, broken `checked + skipped` conservation, a signature-only
+cold comparison that hides `message`/`source` differences, extra-field (`tags`) mismatches,
+and exact full-field matches. `--self-test-report <path>` writes the same JSON under an
+allowed artifact root without overwriting an existing report.
+
 ## Protocol negotiation and stale-diagnostic guard
 
 The client negotiates each server's real protocol:
@@ -58,6 +120,10 @@ The client negotiates each server's real protocol:
   combinations exit 2 before creating evidence). Current `tscs-lsp` also advertises
   `textDocumentSyncKind = 2` with push diagnostics; local reuse changes which modules
   diagnostics compile, while range sync changes the edit transport.
+- `--scenario connected|components` requires `--incremental-local` and requires
+  `textDocumentSyncKind = 2` and UTF-16 position encoding from both servers. The default
+  command without `--scenario` keeps the original `two-module` journey and capability
+  handling.
 
 Stale diagnostic correlation is guarded in both transport modes:
 
@@ -150,6 +216,9 @@ These are functional checks, not performance sampling.
 ```powershell
 .\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe --self-test
 
+.\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe --self-test `
+  --self-test-report artifacts\night\liveB\selftest.json
+
 .\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe `
   --rounds 3 --warmup-rounds 1 --incremental --server-order go-first `
   --run-id warmlab-functional-check
@@ -166,11 +235,33 @@ For a measured first phase use `--warmup-rounds 0` (the default):
   --rounds 2 --warmup-rounds 0 --run-id warmlab-first-subsequent-check
 ```
 
-The artifact root must stay under `artifacts/day` (the default remains
-`artifacts/day/warmLab`); paths outside that safe root or using `..`/absolute escapes are
-rejected with exit code 2. Int7 evidence uses `--artifact-root artifacts\day\int7\warmLab`
-to keep inputs, outputs and Go baselines separated. Pin mismatch or invalid options also exit
-2. A protocol/differential failure writes evidence and returns 1; a complete pass returns 0.
+For the default two-module commands, the artifact root stays under `artifacts/day` (the
+default remains `artifacts/day/warmLab`). The explicit night evidence root
+`artifacts/night/liveA`, `artifacts/night/liveB`, and `artifacts/night/night1` are also
+allowed; paths outside those roots, or using `..`/absolute escapes, are rejected with exit code 2. For a night run
+use, for example, `--artifact-root artifacts\night\liveB\warmLab` so inputs, outputs, Go
+baselines, and cold controls remain separated. Pin mismatch or invalid options also exit 2. A
+protocol/differential/scenario failure writes evidence and returns 1; a complete pass returns
+0.
+
+Additional functional checks for the explicit scenarios:
+
+```powershell
+.\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe `
+  --rounds 1 --warmup-rounds 0 --incremental-local --scenario connected `
+  --no-gc-probe --run-id warmlab-connected-check
+
+.\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe `
+  --rounds 1 --warmup-rounds 0 --incremental-local --scenario components `
+  --no-gc-probe --run-id warmlab-components-check
+```
+
+The existing timeout guard runs on every invocation. Per-operation timeouts also cover the
+cold-control initialize/observe/shutdown path; any timeout or exception force-stops the
+owned process tree and records `clientTimeouts`, `forcedTreeCleanup`, `resourceReclaimed`, and
+`residualDescendantPids` in the evidence. A deliberately short timeout (for example
+`--timeout-ms 100`) must return non-zero promptly without residual `tscs-lsp`/`tsgo`
+processes; it is a failure-path check, not a normal workload.
 
 ## Dedicated-machine 100-round run
 
@@ -194,7 +285,8 @@ $runId = 'warmlab-formal-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 subsequent). Pass `-WarmupRounds 1` for 100 measured subsequent rounds after one unmeasured
 initial round (101 process rounds total). Add `-TscsIncremental` to forward `--incremental`, or
 `-TscsIncrementalLocal` for the explicit experimental local-reuse mode (mutually exclusive);
-add `-NoGcProbe` to skip `dotnet-gcdump`. Use
+optionally add `-Scenario connected` or `-Scenario components` (requires
+`-TscsIncrementalLocal`), and add `-NoGcProbe` to skip `dotnet-gcdump`. Use
 `-ServerOrder go-first` to reverse the serial server order across separate runs.
 
 Equivalent direct invocation (with `--quiet`):
@@ -230,6 +322,8 @@ artifacts/day/warmLab/
     tscs/session.protocol.jsonl           raw JSON-RPC frames, c2s and s2c
     tscs/session.stderr.log
     tscs/rounds/<roundId>.json            per-round tscs evidence
+    tscs/cold/<roundId>/<step>/           fresh default-mode cold-control process evidence:
+                                          result.json, protocol, stderr, canonical, exit
     tscs/gc/                              optional post-timing gcdump + heapstat
     differential/<roundId>.json           canonical + critical/informational differences
     differential/session.json             cold-start/open/transport session differences
@@ -250,10 +344,17 @@ Key `summary.json` fields:
 - `servers.{tscs,go}.gcProbe`: applicable/available/succeeded, heap bytes/objects, paths;
 - `servers.{tscs,go}.counters` and top-level `transport`: negotiated sync kind, diagnostic
   mode, push/pull counters, observed edit sync modes, and explicit difference strings;
+- `scenarioValidation` and `servers.tscs.scenarioReport` (explicit scenarios): parsed
+  telemetry records, baseline-open and per-edit expectations/checks, raw stderr path, and
+  cold-control signature/full canonical diagnostics, `signatureCanonicalEqual` /
+  `fullCanonicalEqual` flags, process IDs, paths, durations, and exit records;
 - `totals`, `differential`, and `rounds`: measured/warmup pass counts, critical and
   informational counts, and evidence paths.
 
 Formal-run boundaries: this tool does not make a performance claim from the functional smoke
 runs, does not run a 100-round formal sample on the development host, and does not alter the
-validated default command or verdict of `tools/LspScenarios/run-formal.ps1`. The Windows Job
-Object removal path is locally exercised; the Linux `/proc` fallback remains unexercised.
+validated default command or verdict of `tools/LspScenarios/run-formal.ps1`. The default
+`two-module` WarmLab command remains the baseline; the expanded scenarios are targeted
+functional verification of skip, invalidation, fallback/recovery, UTF-16 editing, cold parity,
+telemetry, and timeout cleanup only. The Windows Job Object removal path is locally exercised;
+the Linux `/proc` fallback remains unexercised.
