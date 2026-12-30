@@ -737,6 +737,30 @@ internal static class ObservationRunner
             violations.Add("semantic-detail-map-missing-required-keys");
         }
 
+        if ((warm.Driver.Engine?.Contains("LocalReuse", StringComparison.Ordinal) ?? false) &&
+            details is not null)
+        {
+            if (!details.TryGetValue("localReuse", out var localReuseMode) ||
+                !string.Equals(localReuseMode, "experimental-enabled", StringComparison.Ordinal))
+            {
+                violations.Add("local-reuse-driver-missing-experimental-marker");
+            }
+
+            if (!details.TryGetValue("localReuseApplied", out var localReuseApplied) ||
+                localReuseApplied is not ("true" or "false"))
+            {
+                violations.Add("local-reuse-driver-missing-applied-flag");
+            }
+            else if (localReuseApplied == "true" &&
+                     (semantic.SemanticCheckEntriesObserved != true ||
+                      semantic.FallbackCount != 0 ||
+                      semantic.SemanticCheckEntryCount != semantic.CheckedFileCount))
+            {
+                violations.Add(
+                    $"local-reuse-applied-stats-mismatch entries={semantic.SemanticCheckEntryCount} checked={semantic.CheckedFileCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={semantic.FallbackCount}");
+            }
+        }
+
         var parseFiles = warm.ParseReuse?.Files.ToDictionary(
             static file => file.RelativePath,
             StringComparer.Ordinal);

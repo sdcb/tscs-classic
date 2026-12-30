@@ -39,6 +39,22 @@ internal static class ScenarioSuite
             SemanticScenarioDefinitions.Build(seed, longSteps),
             cancellationToken);
 
+    internal static Task<int> RunSemanticLocalReuseSuiteAsync(
+        string outRoot,
+        uint seed,
+        int longSteps,
+        string? label,
+        CancellationToken cancellationToken) =>
+        RunBuiltInSuiteAsync(
+            outRoot,
+            seed,
+            longSteps,
+            label,
+            ObserverDriverKind.SemanticLocalReuse,
+            "semantic-local-suite",
+            SemanticLocalReuseScenarioDefinitions.Build(seed, longSteps),
+            cancellationToken);
+
     private static async Task<int> RunBuiltInSuiteAsync(
         string outRoot,
         uint seed,

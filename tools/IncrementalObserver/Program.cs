@@ -27,9 +27,10 @@ internal static class Program
             {
                 "scenario-suite" or "validate" => await RunScenarioSuiteAsync(args[1..], cancellation.Token).ConfigureAwait(false),
                 "semantic-suite" => await RunSemanticSuiteAsync(args[1..], cancellation.Token).ConfigureAwait(false),
+                "semantic-local-suite" => await RunSemanticLocalReuseSuiteAsync(args[1..], cancellation.Token).ConfigureAwait(false),
                 "observe" => await RunObserveAsync(args[1..], cancellation.Token).ConfigureAwait(false),
                 _ => throw new ArgumentException(
-                    $"Unknown command '{args[0]}'. Use 'scenario-suite', 'validate', 'semantic-suite', or 'observe'."),
+                    $"Unknown command '{args[0]}'. Use 'scenario-suite', 'validate', 'semantic-suite', 'semantic-local-suite', or 'observe'."),
             };
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -148,6 +149,53 @@ internal static class Program
             cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task<int> RunSemanticLocalReuseSuiteAsync(
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        string? outRoot = null;
+        string? label = null;
+        uint seed = 20261230;
+        var longSteps = 320;
+        for (var index = 0; index < args.Length; index++)
+        {
+            var option = args[index];
+            switch (option)
+            {
+                case "--out-root":
+                    outRoot = RequireValue(args, ref index, option);
+                    break;
+                case "--label":
+                    label = RequireValue(args, ref index, option);
+                    break;
+                case "--seed":
+                    seed = ParseSeed(RequireValue(args, ref index, option));
+                    break;
+                case "--long-steps":
+                    if (!int.TryParse(RequireValue(args, ref index, option), NumberStyles.Integer, CultureInfo.InvariantCulture, out longSteps))
+                    {
+                        throw new ArgumentException("--long-steps requires an integer.");
+                    }
+
+                    break;
+                default:
+                    throw new ArgumentException($"Unrecognized semantic-local-suite option '{option}'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(outRoot))
+        {
+            throw new ArgumentException("semantic-local-suite requires --out-root <fresh-directory>.");
+        }
+
+        return await ScenarioSuite.RunSemanticLocalReuseSuiteAsync(
+            outRoot,
+            seed,
+            longSteps,
+            label,
+            cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task<int> RunObserveAsync(string[] args, CancellationToken cancellationToken)
     {
         string? project = null;
@@ -236,12 +284,13 @@ internal static class Program
         [
             "tscs-incremental-observer - post-edit diagnostics differential observer",
             "",
-            "The warm side uses a real ProjectSnapshot with SyntaxReuseSession (default) or the explicit",
-            "SemanticIncrementalSession driver; every generation is compared with a fresh cold ProjectSnapshot",
+            "The warm side uses a real ProjectSnapshot with SyntaxReuseSession (default), the explicit",
+            "SemanticIncrementalSession driver, or its explicit semantic-local local-reuse driver; every",
+            "generation is compared with a fresh cold ProjectSnapshot",
             "in DiagnosticsOnly capture mode.",
             "",
             "Commands:",
-            "  scenario-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--driver syntax|semantic] [--label TEXT]",
+            "  scenario-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--driver syntax|semantic|semantic-local] [--label TEXT]",
             "      Materialize checked-in real fixtures under inputs/, run local/API/chain/cycle/",
             "      add-delete-modify/error-recovery/long-sequence cases, and write separated evidence.",
             "  validate ...",
@@ -249,8 +298,12 @@ internal static class Program
             "  semantic-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--label TEXT]",
             "      Run semantic public-API/global/third-party/cycle/add-delete/recovery scenarios and a",
             "      seeded long sequence (default 320 edits, 321 generations) with the explicit semantic driver.",
+            "  semantic-local-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--label TEXT]",
+            "      Run explicit experimental semantic-local reuse scenarios and a seeded 320-edit",
+            "      cold-differential sequence covering stable/nonstable APIs, expando, re-exports, cycles,",
+            "      external dependencies, recovery, fallback and real checker-entry statistics.",
             "  observe --project <dir-or-tsconfig> --sequence <edits.json> --out-root <fresh-dir>",
-            "          [--driver syntax|semantic] [--name NAME] [--label TEXT]",
+            "          [--driver syntax|semantic|semantic-local] [--name NAME] [--label TEXT]",
             "      Run a user-provided real project fixture with a reusable JSON edit sequence.",
             "",
             "Default seed: 20261230; default long sequence: 56 edit generations.",

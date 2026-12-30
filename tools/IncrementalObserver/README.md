@@ -2,7 +2,8 @@
 
 `tscs-incremental-observer` is a standalone, reusable post-edit diagnostics observation and
 differential tool. It exercises the real `ProjectSnapshot` plus either the bench1 default
-`SyntaxReuseSession` or the explicit inc2 `SemanticIncrementalSession` through the single
+`SyntaxReuseSession`, the explicit inc2 `SemanticIncrementalSession`, or its explicit
+experimental local-reuse driver through the single
 `InternalsVisibleTo` entry in `TypeScriptCS.Core.csproj`; it does not change compiler behavior.
 
 ## What each generation measures
@@ -60,11 +61,20 @@ changing the tool.
   edits (default 320 edits / 321 generations), with parse and semantic recovery inside each
   20-step repetition.
 
+`semantic-local-suite` uses `Fixtures/LocalReuseDailyProject` plus focused cycle and expando
+fixtures. It exercises the explicit experimental local-reuse driver on stable primitive exports,
+non-stable inferred APIs, external dependencies, error recovery, object expando fallback,
+re-export chains, dynamically introduced/removed cycles, global/third-party fallback and a
+seeded 320-edit/321-generation cold differential. Each local generation records the actual
+checker entry count, skipped flags, `localReuseApplied`, and session/planner fallback reasons.
+
 ## Semantic incremental extension point
 
 `IIncrementalWarmDriver` is the reusable seam. `SyntaxReuseWarmDriver` remains the default and
 reports syntax reuse only. `SemanticIncrementalWarmDriver` is explicitly selected with
-`--driver semantic` or `semantic-suite`; it wraps the real `SemanticIncrementalSession`, does not
+`--driver semantic` or `semantic-suite`; `--driver semantic-local` and `semantic-local-suite`
+enable `SemanticIncrementalSession(enableExperimentalLocalReuse: true)` explicitly. The default
+driver, default semantic driver and default product paths remain unchanged. The wrapper uses the real `SemanticIncrementalSession`, does not
 construct a fake `CompilationResult`/`SemanticModel`, and keeps the cold baseline outside the
 warm counters.
 
@@ -97,6 +107,10 @@ dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.d
 dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
   semantic-suite --out-root artifacts/day/bench2/final --long-steps 320 --seed 20261230
 
+# Explicit experimental local-reuse suite with 320 edit steps (321 generations)
+dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
+  semantic-local-suite --out-root artifacts/day/deep2/semantic-local-320 --long-steps 320 --seed 20261230
+
 # Any real fixture plus a supplied sequence with the explicit semantic driver
 dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
   observe --driver semantic --project tools/IncrementalObserver/Fixtures/SemanticDailyProject `
@@ -106,7 +120,7 @@ dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.d
 
 Without `--driver`, `scenario-suite`, `validate` and `observe` retain the bench1
 `SyntaxReuseSession` default and their existing scenarios/assertions. `--driver` accepts
-`syntax` (default) or `semantic`.
+`syntax` (default), `semantic`, or `semantic-local`.
 
 The tool uses `DiagnosticsOnly` snapshots and never emits files. It performs no networking and
 rejects a non-empty `--out-root`, preserving earlier evidence.

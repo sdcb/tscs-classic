@@ -13,6 +13,9 @@ internal static class FixtureCatalog
     {
         "DailyProject" => Root,
         "SemanticDailyProject" => Path.Combine(AppContext.BaseDirectory, "Fixtures", "SemanticDailyProject"),
+        "LocalReuseDailyProject" => Path.Combine(AppContext.BaseDirectory, "Fixtures", "LocalReuseDailyProject"),
+        "LocalReuseCycleProject" => Path.Combine(AppContext.BaseDirectory, "Fixtures", "LocalReuseCycleProject"),
+        "LocalReuseExpandoProject" => Path.Combine(AppContext.BaseDirectory, "Fixtures", "LocalReuseExpandoProject"),
         _ => throw new ArgumentException($"Unknown checked-in fixture '{fixtureName}'.", nameof(fixtureName)),
     };
 

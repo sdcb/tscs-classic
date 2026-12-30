@@ -13,6 +13,7 @@ internal enum ObserverDriverKind
 {
     SyntaxReuse,
     SemanticIncremental,
+    SemanticLocalReuse,
 }
 
 internal static class ObserverDrivers
@@ -21,14 +22,17 @@ internal static class ObserverDrivers
     {
         "syntax" or "syntax-reuse" => ObserverDriverKind.SyntaxReuse,
         "semantic" or "semantic-incremental" => ObserverDriverKind.SemanticIncremental,
+        "semantic-local" or "semantic-local-reuse" or "local-reuse" => ObserverDriverKind.SemanticLocalReuse,
         _ => throw new ArgumentException(
-            $"Unsupported driver '{value}'. Expected 'syntax' (bench1 default) or 'semantic'."),
+            $"Unsupported driver '{value}'. Expected 'syntax' (bench1 default), 'semantic', or 'semantic-local'."),
     };
 
     internal static IIncrementalWarmDriver Create(ObserverDriverKind kind) => kind switch
     {
         ObserverDriverKind.SyntaxReuse => new SyntaxReuseWarmDriver(),
         ObserverDriverKind.SemanticIncremental => new SemanticIncrementalWarmDriver(),
+        ObserverDriverKind.SemanticLocalReuse => new SemanticIncrementalWarmDriver(
+            enableExperimentalLocalReuse: true),
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported warm driver kind."),
     };
 
@@ -36,6 +40,7 @@ internal static class ObserverDrivers
     {
         ObserverDriverKind.SyntaxReuse => "SyntaxReuseSession+ProjectSnapshot",
         ObserverDriverKind.SemanticIncremental => "SemanticIncrementalSession+ProjectSnapshot",
+        ObserverDriverKind.SemanticLocalReuse => "SemanticIncrementalSession+LocalReuse+ProjectSnapshot",
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported warm driver kind."),
     };
 }
@@ -176,9 +181,18 @@ internal sealed class SyntaxReuseWarmDriver : IIncrementalWarmDriver
 
 internal sealed class SemanticIncrementalWarmDriver : IIncrementalWarmDriver
 {
-    private readonly SemanticIncrementalSession _session = new();
+    private readonly bool _enableExperimentalLocalReuse;
+    private readonly SemanticIncrementalSession _session;
 
-    public string Name => "SemanticIncrementalSession+ProjectSnapshot";
+    internal SemanticIncrementalWarmDriver(bool enableExperimentalLocalReuse = false)
+    {
+        _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
+        _session = new SemanticIncrementalSession(enableExperimentalLocalReuse);
+    }
+
+    public string Name => _enableExperimentalLocalReuse
+        ? "SemanticIncrementalSession+LocalReuse+ProjectSnapshot"
+        : "SemanticIncrementalSession+ProjectSnapshot";
 
     public bool SupportsSemanticIncremental => true;
 
@@ -252,6 +266,11 @@ internal sealed class SemanticIncrementalWarmDriver : IIncrementalWarmDriver
             ["hasErrors"] = result.HasErrors ? "true" : "false",
             ["semanticObjectReuse"] = "immutable-diagnostics-only",
         };
+        if (_enableExperimentalLocalReuse)
+        {
+            details["localReuse"] = "experimental-enabled";
+            details["localReuseApplied"] = stats.LocalReuseApplied ? "true" : "false";
+        }
         var semantic = new SemanticIncrementalObservation(
             Provider: "SemanticIncrementalSession",
             Enabled: true,
