@@ -102,7 +102,7 @@ attempted.
   (`observations/vue-6gen-candidate-r2/outputs/summary.md` SHA-256
   `36C8D37DD04F678188EB5F9559206162B185558A4DB5E7477D6CB7991F934136`): **6/6
   generations, 60/60 assertions**, each generation exact cold/warm 45 diagnostics:
-  
+
   | Gen | Edit | Decision | Checked / skipped | Project entries (warm) | Fallback |
   | ---: | --- | --- | ---: | ---: | --- |
   | 0 | baseline | Baseline | 259 / 0 | 127 | none |
