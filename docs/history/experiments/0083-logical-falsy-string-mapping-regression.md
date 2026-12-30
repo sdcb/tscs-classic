@@ -72,3 +72,33 @@ is `"" | "x"`, matching Go declaration output).
   stale-deferred-relation cases (`13:9`, `20:9/24:9/28:9`, long-chain `6:9`) are also
   absent from `9e032c3` and remain recorded as old boundaries. No old evidence was edited,
   no full xUnit run was performed, and no performance claim is made.
+
+## Night2 integration addendum
+
+- Source candidate migrated as `32a85fc`; tooling evidence-root adaptation `00c56a3`;
+  Experiments 0082/0083 and index `6ec3c41`. The immutable StringMapping/non-strict probe
+  inputs and old/new candidate probe/baseline/outputs copies are preserved under
+  `artifacts/night/night2/inputs/vueB-probes/` and `baseline/vueB/`.
+- The first combined full xUnit at `6ec3c41` exposed one non-strict control-flow regression
+  not covered by the source candidate's 106-test cohort: **4,331/4,332**, failing
+  `ClassTransformerResidualWaveTests.TypeofIntrinsicFunctionNarrowsUnionBranches` with
+  `(18, 16, 2339, "Property 'apply' does not exist on type 'never'.")`; retained TRX
+  SHA-256 `CCD708B2D4453106D211D3F7F73E648EB7486C96419D21285ECA675A2326EE0C`.
+  The fixed Go binary reports zero diagnostics for the same probe; the pre-fix candidate
+  behavior was recorded under `artifacts/night/night2/runs/failure-probe/`.
+- Root cause: vueB correctly changed `falsyLeft` to a result-type contribution computed
+  from the base type of the right operand in non-strict mode, but `CheckLogicalAndWithLeft`
+  also used `falsyLeft == never` to discard the falsy control-flow branch. A non-strict
+  logical chain such as `typeof targetType !== "function" && targetType` can have a
+  right-derived result contribution of `never` while its left operand still has a reachable
+  false/short-circuit branch; dropping `falsyState` narrowed `targetType` to `never` at the
+  later `typeof targetType === "function"` check.
+- Integration fix `98c90a1`: keep the separate Go result-type reduction, but always merge
+  `[falsyState, afterRight]` for logical-AND control flow; `MergeStates` removes only truly
+  unreachable states. The existing test was not changed or weakened. Revalidation: failed
+  case **1/1** TRX `A00247AA0CAC268DCD5FCACE31409AC1DD1CE8911E8B841DB2A4B93ABD1D8FE2`,
+  targeted cohort **106/106** TRX
+  `1BDD4A4EE4ED8A66BC93B30001E42A6B1BC6DF0697838443B32F1613B969051D`,
+  minimal non-strict probe exits 0 with zero diagnostics like Go, and the combined full
+  gate records **4,332/4,332**. The full integration result and retained path-length
+  failure round are in Experiment 0084.
