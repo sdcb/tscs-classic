@@ -1605,6 +1605,14 @@ public sealed record TsProperty(
         ? TsPropertyKey.Symbol(Name)
         : TsPropertyKey.Named(Name);
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getPropertyOfTypeEx / getPropertyOfObjectType index resolved.members by symbol
+    // name. TsProperty.Name is display-oriented (a unique-symbol property displays as
+    // "[sym]"), so a name-based lookup only accepts string and well-known-symbol keys.
+    internal bool MatchesName(string name) =>
+        Name == name &&
+        Key.Kind is TsPropertyKeyKind.String or TsPropertyKeyKind.Symbol;
+
     /// <summary>
     /// Evaluated key type for computed unique-symbol properties. Keeping this type lets
     /// <c>keyof</c> and mapped types project the original unique-symbol literal instead of a
@@ -2153,7 +2161,8 @@ public sealed class ObjectType : TsType
             }
         }
         else if (GenericSymbol is InterfaceSymbol interfaceSymbol &&
-                 interfaceSymbol.TryGetProvisionalProperty(name, TypeArguments) is { } provisionalProperty)
+                 interfaceSymbol.TryGetProvisionalProperty(name, TypeArguments) is { } provisionalProperty &&
+                 provisionalProperty.MatchesName(name))
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
             // resolveObjectTypeMembers resolves member types lazily from the already-bound symbol

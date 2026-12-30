@@ -3451,7 +3451,7 @@ public sealed class TypeResolver
             {
                 for (var i = 0; i < properties.Count; i++)
                 {
-                    if (properties[i].Name == name)
+                    if (properties[i].MatchesName(name))
                     {
                         return properties[i];
                     }
@@ -8181,7 +8181,7 @@ public sealed class TypeResolver
         var resolved = ResolveMembers(matchingMembers, memberEnvironment);
         for (var i = 0; i < resolved.Properties.Count; i++)
         {
-            if (resolved.Properties[i].Name == name)
+            if (resolved.Properties[i].MatchesName(name))
             {
                 return resolved.Properties[i];
             }
@@ -8296,7 +8296,7 @@ public sealed class TypeResolver
             var resolved = ResolveMembers(matchingMembers, activeResolution.MemberEnvironment);
             for (var i = 0; i < resolved.Properties.Count; i++)
             {
-                if (resolved.Properties[i].Name == name)
+                if (resolved.Properties[i].MatchesName(name))
                 {
                     return resolved.Properties[i];
                 }
@@ -8310,7 +8310,7 @@ public sealed class TypeResolver
 
         for (var i = 0; i < inheritedProperties.Count; i++)
         {
-            if (inheritedProperties[i].Name == name)
+            if (inheritedProperties[i].MatchesName(name))
             {
                 return inheritedProperties[i];
             }
@@ -8490,7 +8490,7 @@ public sealed class TypeResolver
 
         for (var i = 0; i < properties.Count; i++)
         {
-            if (properties[i].Name == name)
+            if (properties[i].MatchesName(name))
             {
                 return properties[i];
             }

@@ -113,6 +113,65 @@ public sealed class TypeRepairRegressionTests
     }
 
     [Fact]
+    public void CrossFileProvisionalInheritedUniqueSymbolDoesNotMatchStringName()
+    {
+        const string useNodeSource = """
+            import type { Node } from './node'
+            export const useNode = {
+              check(v: Node) {
+                const { "[sym]": n } = v
+                const ok: number = n
+              }
+            }
+            """;
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                import { useNode } from './use-node'
+                declare const sym: unique symbol
+                interface Base { [sym]: number }
+                export interface Node extends Base { kind: typeof useNode }
+                """),
+            ("use-node.ts", useNodeSource));
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(2339, diagnostic.Code);
+        Assert.Equal(useNodeSource.IndexOf("\"[sym]\"", StringComparison.Ordinal), diagnostic.Span.Start);
+        Assert.Equal("Property '[sym]' does not exist on type 'Node'.", diagnostic.Message);
+    }
+
+    [Fact]
+    public void CrossFileProvisionalInheritedStringRemainsVisibleBesideUniqueSymbol()
+    {
+        const string useNodeSource = """
+            import type { Node } from './node'
+            export const useNode = {
+              check(v: Node) {
+                const { "[sym]": value } = v
+                const ok: string = value
+                const wrong: number = value
+                return [ok, wrong]
+              }
+            }
+            """;
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                import { useNode } from './use-node'
+                declare const sym: unique symbol
+                interface Base {
+                  [sym]: number
+                  "[sym]": string
+                }
+                export interface Node extends Base { kind: typeof useNode }
+                """),
+            ("use-node.ts", useNodeSource));
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Equal(useNodeSource.IndexOf("wrong: number", StringComparison.Ordinal), diagnostic.Span.Start);
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
+    }
+
+    [Fact]
     public void CrossFilePartialThisCycleKeepsProjectedProperties()
     {
         var diagnostics = CompileProject(
