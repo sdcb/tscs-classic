@@ -3335,7 +3335,34 @@ public static class TypeRelations
     private static bool t_strictNullChecks;
 
     [ThreadStatic]
-    private static int t_targetIntersectionRelationDepth;
+    private static TsType? t_directIntersectionTarget;
+
+    [ThreadStatic]
+    private static int t_targetIntersectionSignatureDepth;
+
+    private readonly struct TargetIntersectionSignatureScope : IDisposable
+    {
+        private readonly bool _entered;
+
+        private TargetIntersectionSignatureScope(bool entered)
+        {
+            _entered = entered;
+            if (entered)
+            {
+                t_targetIntersectionSignatureDepth++;
+            }
+        }
+
+        internal static TargetIntersectionSignatureScope Enter(bool enabled) => new(enabled);
+
+        public void Dispose()
+        {
+            if (_entered)
+            {
+                t_targetIntersectionSignatureDepth--;
+            }
+        }
+    }
 
     [ThreadStatic]
     private static SemanticDiagnosticContext? t_lastStrictFunctionTypesContext;
@@ -4429,6 +4456,17 @@ public static class TypeRelations
     {
         failure = null;
         var target = MaterializeIfDeferred(rawTarget);
+        // Only the immediately related constituent of a target intersection suppresses
+        // the weak-type common-property gate. Clear the direct marker before descending so
+        // nested property and array-element comparisons use normal semantics; signature
+        // relations explicitly re-enter the scoped target-intersection state below.
+        var isTargetIntersectionMember = ReferenceEquals(target, t_directIntersectionTarget);
+        if (isTargetIntersectionMember)
+        {
+            t_directIntersectionTarget = null;
+        }
+        var isDirectTargetIntersectionMember =
+            isTargetIntersectionMember || t_targetIntersectionSignatureDepth > 0;
         // Compare identities before UnwrapMappedIntersectionObject below drops the mapped
         // intersection view that carries them. Independently resolved instances of the same
         // recursive alias can retain different deferred or defaulted argument shapes, so the
@@ -4600,7 +4638,7 @@ public static class TypeRelations
         // isWeakType / hasCommonProperties. A weak target has only optional properties and no
         // index or call/construct signatures; sources with apparent properties or signatures
         // must share a known property with it.
-        if (TryCheckWeakTypeFailure(source, target, out failure))
+        if (TryCheckWeakTypeFailure(source, target, isDirectTargetIntersectionMember, out failure))
         {
             return false;
         }
@@ -5474,10 +5512,11 @@ public static class TypeRelations
         {
             if (target is IntersectionType targetIntersection)
             {
-                t_targetIntersectionRelationDepth++;
-                try
+                foreach (var type in targetIntersection.Types)
                 {
-                    foreach (var type in targetIntersection.Types)
+                    var previousDirectTarget = t_directIntersectionTarget;
+                    t_directIntersectionTarget = Materialize(type);
+                    try
                     {
                         if (!IsAssignableTo(source, type, active, out var itemFailure))
                         {
@@ -5485,10 +5524,10 @@ public static class TypeRelations
                             return false;
                         }
                     }
-                }
-                finally
-                {
-                    t_targetIntersectionRelationDepth--;
+                    finally
+                    {
+                        t_directIntersectionTarget = previousDirectTarget;
+                    }
                 }
 
                 return true;
@@ -5709,10 +5748,18 @@ public static class TypeRelations
                     return false;
                 }
 
-                if (target is ObjectType targetArrayObject &&
-                    IsArrayLikeTargetAssignableTo(sourceArray, targetArrayObject, active))
+                if (target is ObjectType targetArrayObject)
                 {
-                    return true;
+                    if (isDirectTargetIntersectionMember &&
+                        IsWeakObjectType(targetArrayObject))
+                    {
+                        return IsArrayOrTupleAssignableToWeakObject(sourceArray, targetArrayObject, active);
+                    }
+
+                    if (IsArrayLikeTargetAssignableTo(sourceArray, targetArrayObject, active))
+                    {
+                        return true;
+                    }
                 }
             }
 
@@ -5922,6 +5969,12 @@ public static class TypeRelations
 
                 if (target is ObjectType targetTupleObject)
                 {
+                    if (isDirectTargetIntersectionMember &&
+                        IsWeakObjectType(targetTupleObject))
+                    {
+                        return IsArrayOrTupleAssignableToWeakObject(sourceTuple, targetTupleObject, active);
+                    }
+
                     TsType tupleElementType = sourceTuple.ElementTypes.Count == 0
                         ? PrimitiveType.Never
                         : new UnionType(sourceTuple.ElementTypes.Select((element, index) =>
@@ -6028,7 +6081,12 @@ public static class TypeRelations
                     }
                 }
 
-                if (IsObjectAssignableTo(sourceObj, targetObj, active, out failure))
+                if (IsObjectAssignableTo(
+                        sourceObj,
+                        targetObj,
+                        active,
+                        out failure,
+                        propagateTargetIntersectionSignatureState: isDirectTargetIntersectionMember))
                 {
                     return true;
                 }
@@ -6039,6 +6097,7 @@ public static class TypeRelations
 
             if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
             {
+                using var signatureScope = TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember);
                 return IsFunctionAssignableTo(
                     sourceFunction,
                     targetFunction,
@@ -6049,6 +6108,7 @@ public static class TypeRelations
 
             if (source is ConstructorType sourceConstructor && target is ConstructorType directTargetConstructor)
             {
+                using var signatureScope = TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember);
                 return IsConstructorAssignableTo(sourceConstructor, directTargetConstructor, active, out failure);
             }
 
@@ -6081,6 +6141,7 @@ public static class TypeRelations
                     constructable.ConstructSignatures,
                     constructable,
                     CanBindReceiverThis(constructable));
+                using var signatureScope = TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember);
                 return AreConstructSignaturesAssignableTo(
                     sourceConstructSignatures,
                     [targetConstructor],
@@ -6113,6 +6174,7 @@ public static class TypeRelations
                 targetConstructableObject.Properties.Count == 0 &&
                 targetConstructableObject.IndexSignatures.Count == 0)
             {
+                using var signatureScope = TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember);
                 return AreConstructSignaturesAssignableTo(
                     [sourceConstructorType],
                     targetConstructableObject.ConstructSignatures,
@@ -6188,7 +6250,8 @@ public static class TypeRelations
                         targetCallableObject,
                         active,
                         out failure,
-                        enforceLoneConstructSignature: true);
+                        enforceLoneConstructSignature: true,
+                        propagateTargetIntersectionSignatureState: isDirectTargetIntersectionMember);
                 }
 
                 // Provenance: pinned typescript-go internal/checker/relater.go
@@ -6211,7 +6274,13 @@ public static class TypeRelations
                             ? (FunctionType)SubstituteThis(callSignature, targetCallableObject)
                             : callSignature;
                         var comparedTarget = EraseCallSignatureGenericsCore(boundSignature);
-                        if (IsFunctionAssignableTo(comparedSource, comparedTarget, active, out var signatureFailure))
+                        bool related;
+                        RelationFailure? signatureFailure;
+                        using (TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember))
+                        {
+                            related = IsFunctionAssignableTo(comparedSource, comparedTarget, active, out signatureFailure);
+                        }
+                        if (related)
                         {
                             continue;
                         }
@@ -6243,7 +6312,13 @@ public static class TypeRelations
                     var boundSignature = CanBindReceiverThis(targetCallableObject)
                         ? (FunctionType)SubstituteThis(callSignature, targetCallableObject)
                         : callSignature;
-                    if (IsFunctionAssignableTo(sourceCallableFunction, boundSignature, active, out var signatureFailure))
+                    bool related;
+                    RelationFailure? signatureFailure;
+                    using (TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember))
+                    {
+                        related = IsFunctionAssignableTo(sourceCallableFunction, boundSignature, active, out signatureFailure);
+                    }
+                    if (related)
                     {
                         if (allTargetFailure is not null)
                         {
@@ -6285,6 +6360,7 @@ public static class TypeRelations
                     sourceCallable.CallSignatures,
                     sourceCallable,
                     CanBindReceiverThis(sourceCallable));
+                using var signatureScope = TargetIntersectionSignatureScope.Enter(isDirectTargetIntersectionMember);
                 return AreCallSignaturesAssignableTo(
                     sourceCallSignatures,
                     [targetSignatureType],
@@ -10787,7 +10863,8 @@ public static class TypeRelations
         HashSet<ComparisonPair> active,
         out RelationFailure? failure,
         bool enforceLoneConstructSignature = false,
-        bool skipGenericVariance = false)
+        bool skipGenericVariance = false,
+        bool propagateTargetIntersectionSignatureState = false)
     {
         failure = null;
         if (source.GenericSymbol is InterfaceSymbol sourceGeneric &&
@@ -10839,7 +10916,8 @@ public static class TypeRelations
                     active,
                     out var structuralFailure,
                     enforceLoneConstructSignature,
-                    skipGenericVariance: true))
+                    skipGenericVariance: true,
+                    propagateTargetIntersectionSignatureState: propagateTargetIntersectionSignatureState))
             {
                 failure = genericFailure;
             }
@@ -11209,13 +11287,20 @@ public static class TypeRelations
         {
             var sourceCallSignatures = BindCallSignaturesForRelation(source.CallSignatures, source, bindSourceThis);
             var targetCallSignatures = BindCallSignaturesForRelation(target.CallSignatures, target, bindTargetThis);
-            if (!AreCallSignaturesAssignableTo(
+            bool callableRelated;
+            RelationFailure? callableFailure;
+            using (TargetIntersectionSignatureScope.Enter(propagateTargetIntersectionSignatureState))
+            {
+                callableRelated = AreCallSignaturesAssignableTo(
                     sourceCallSignatures,
                     targetCallSignatures,
                     source,
                     target,
                     active,
-                    out var callableFailure))
+                    out callableFailure);
+            }
+
+            if (!callableRelated)
             {
                 failure = callableFailure;
                 return false;
@@ -11227,13 +11312,20 @@ public static class TypeRelations
         {
             var sourceConstructSignatures = BindConstructSignaturesForRelation(source.ConstructSignatures, source, bindSourceThis);
             var targetConstructSignatures = BindConstructSignaturesForRelation(target.ConstructSignatures, target, bindTargetThis);
-            if (!AreConstructSignaturesAssignableTo(
+            bool constructorRelated;
+            RelationFailure? constructorFailure;
+            using (TargetIntersectionSignatureScope.Enter(propagateTargetIntersectionSignatureState))
+            {
+                constructorRelated = AreConstructSignaturesAssignableTo(
                     sourceConstructSignatures,
                     targetConstructSignatures,
                     source,
                     target,
                     active,
-                    out var constructorFailure))
+                    out constructorFailure);
+            }
+
+            if (!constructorRelated)
             {
                 failure = constructorFailure;
                 return false;
@@ -11608,10 +11700,11 @@ public static class TypeRelations
     private static bool TryCheckWeakTypeFailure(
         TsType source,
         TsType target,
+        bool isDirectTargetIntersectionMember,
         out RelationFailure? failure)
     {
         failure = null;
-        if (t_targetIntersectionRelationDepth > 0)
+        if (isDirectTargetIntersectionMember)
         {
             return false;
         }
@@ -14651,6 +14744,43 @@ public static class TypeRelations
             source.IsReadonly,
             freshElements?.Count,
             freshElements is null ? null : index => freshElements[index]);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go
+    // isRelatedTo / unionOrIntersectionRelatedTo / propertiesRelatedTo. A weak target
+    // suppresses its common-property check while relating a constituent of a target
+    // intersection; the array or tuple then relates its apparent members to any matching
+    // optional properties. Missing optional properties are valid, but overlapping members
+    // such as length or push must still be checked by type.
+    private static bool IsArrayOrTupleAssignableToWeakObject(
+        TsType source,
+        ObjectType target,
+        HashSet<ComparisonPair> active)
+    {
+        foreach (var targetProperty in target.Properties)
+        {
+            if (TryGetArrayOrTuplePropertyTypeForRelation(
+                    source,
+                    targetProperty,
+                    out var sourcePropertyType,
+                    out var sourcePropertyIsOptional))
+            {
+                var targetPropertyType = AddOptionalPropertyUndefinedForRelation(
+                    targetProperty.Type,
+                    targetProperty.IsOptional && !ExactOptionalPropertyTypes);
+                if (sourcePropertyIsOptional && !ExactOptionalPropertyTypes)
+                {
+                    sourcePropertyType = AddOptionalPropertyUndefinedForRelation(sourcePropertyType, isOptional: true);
+                }
+
+                if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out _))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static bool IsArrayLikeTargetAssignableTo(
