@@ -21,6 +21,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="TypeScriptCS.Tests" />
     <InternalsVisibleTo Include="tscs-watch" />
+    <InternalsVisibleTo Include="TypeScriptCS.Watch.Core" />
     <InternalsVisibleTo Include="tscs-incremental-observer" />
   </ItemGroup>
   <ItemGroup>

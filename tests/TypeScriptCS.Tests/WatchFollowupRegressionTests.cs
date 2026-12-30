@@ -13,7 +13,7 @@ public sealed class WatchConsoleCollectionDefinition
 }
 
 // The Watch host keeps its queue/watcher state machine private. These tests load the built
-// tscs-watch assembly and exercise those exact runtime objects without adding a test seam to the
+// shared Watch core assembly and exercise those exact runtime objects without adding a test seam to the
 // product. The collection is non-parallel because two tests capture process-wide Console.Error.
 [Collection("WatchConsole")]
 public sealed class WatchFollowupRegressionTests
@@ -22,7 +22,7 @@ public sealed class WatchFollowupRegressionTests
     private const BindingFlags AnyStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private static readonly Assembly WatchAssembly =
-        Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "tscs-watch.dll"));
+        Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "TypeScriptCS.Watch.Core.dll"));
 
     private static readonly Type ProgramType =
         WatchAssembly.GetType("TypeScriptCS.Watch.Program", throwOnError: true)!;

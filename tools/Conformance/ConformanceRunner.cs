@@ -2337,7 +2337,7 @@ internal sealed class ConformanceRunner
         };
     }
 
-    private static (List<ToolPayloadEntry> Entries, string Digest) BuildToolPayload(string executablePath)
+    internal static (List<ToolPayloadEntry> Entries, string Digest) BuildToolPayload(string executablePath)
     {
         var directory = Path.GetDirectoryName(executablePath)!;
         var fileName = Path.GetFileName(executablePath);
@@ -2349,6 +2349,7 @@ internal sealed class ConformanceRunner
                 "tscs.exe",
                 "tscs.dll",
                 "TypeScriptCS.Core.dll",
+                "TypeScriptCS.Watch.Core.dll",
                 "tscs.deps.json",
                 "tscs.runtimeconfig.json",
             }

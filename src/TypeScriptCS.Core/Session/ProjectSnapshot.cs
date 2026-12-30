@@ -120,6 +120,7 @@ public sealed class ProjectSnapshot : IDisposable
     // Preserve the directory-or-config input so deriving snapshots issues the same loader probes as Create;
     // ProjectPath itself is normalized to the resolved tsconfig.json path.
     private readonly string _projectInputPath;
+    private readonly Action<CompilerOptions>? _applyCommandLine;
     private int _activeLeases;
     private bool _disposeRequested;
     private int _disposed;
@@ -137,6 +138,7 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotObservation observation,
         long generation,
         ProjectSnapshotCaptureMode captureMode,
+        Action<CompilerOptions>? applyCommandLine,
         bool graphOnlyCapture = false,
         bool requiresClosedWorldQuery = false)
     {
@@ -149,6 +151,7 @@ public sealed class ProjectSnapshot : IDisposable
         ModulePaths = Array.AsReadOnly(modulePaths.ToArray());
         _files = files;
         _projectInputPath = projectInputPath;
+        _applyCommandLine = applyCommandLine;
         _observation = observation;
         Generation = generation;
         _captureMode = captureMode;
@@ -214,6 +217,7 @@ public sealed class ProjectSnapshot : IDisposable
             _observation,
             Generation,
             _captureMode,
+            applyCommandLine: _applyCommandLine,
             graphOnlyCapture: false,
             requiresClosedWorldQuery: true);
     }
@@ -297,6 +301,13 @@ public sealed class ProjectSnapshot : IDisposable
         string projectPath,
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default)
+        => CreateAsync(projectPath, overlay, cancellationToken, applyCommandLine: null);
+
+    internal static Task<ProjectSnapshot> CreateAsync(
+        string projectPath,
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        Action<CompilerOptions>? applyCommandLine)
     {
         var fullPath = Path.GetFullPath(projectPath);
         var effectiveOverlay = overlay ?? FileOverlay.Empty;
@@ -312,7 +323,9 @@ public sealed class ProjectSnapshot : IDisposable
                 effectiveOverlay,
                 generation: 0,
                 cancellationToken,
-                ProjectSnapshotCaptureMode.FullEmitInputs).Snapshot,
+                ProjectSnapshotCaptureMode.FullEmitInputs,
+                checkpointObserver: null,
+                applyCommandLine: applyCommandLine).Snapshot,
             cancellationToken);
     }
 
@@ -339,7 +352,8 @@ public sealed class ProjectSnapshot : IDisposable
         string projectPath,
         FileOverlay? overlay,
         CancellationToken cancellationToken,
-        Action<CompilationCheckpoint>? checkpointObserver)
+        Action<CompilationCheckpoint>? checkpointObserver,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         var fullPath = Path.GetFullPath(projectPath);
         var effectiveOverlay = overlay ?? FileOverlay.Empty;
@@ -356,7 +370,8 @@ public sealed class ProjectSnapshot : IDisposable
                 generation: 0,
                 cancellationToken,
                 ProjectSnapshotCaptureMode.DiagnosticsOnly,
-                checkpointObserver).ToCompilation(),
+                checkpointObserver,
+                applyCommandLine).ToCompilation(),
             cancellationToken);
     }
 
@@ -415,7 +430,8 @@ public sealed class ProjectSnapshot : IDisposable
             refreshFromDisk ? null : _baseFileSystem,
             Generation + 1,
             cancellationToken,
-            _observation);
+            _observation,
+            _applyCommandLine);
     }
 
     private CapturedSnapshot UpdateCore(
@@ -436,7 +452,8 @@ public sealed class ProjectSnapshot : IDisposable
             Generation + 1,
             cancellationToken,
             captureMode,
-            checkpointObserver);
+            checkpointObserver,
+            _applyCommandLine);
     }
 
     public ProjectSnapshot WithOverlay(FileOverlay overlay) => Update(overlay);
@@ -498,7 +515,8 @@ public sealed class ProjectSnapshot : IDisposable
                             Generation + 1,
                             cancellationToken,
                             captureMode,
-                            checkpointObserver);
+                            checkpointObserver,
+                            _applyCommandLine);
                     }
                     finally
                     {
@@ -611,7 +629,8 @@ public sealed class ProjectSnapshot : IDisposable
         long generation,
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         return CaptureSnapshot(
             projectInputPath,
@@ -621,7 +640,8 @@ public sealed class ProjectSnapshot : IDisposable
             generation,
             cancellationToken,
             captureMode,
-            checkpointObserver);
+            checkpointObserver,
+            applyCommandLine);
     }
 
     private static CapturedSnapshot CaptureSnapshot(
@@ -632,7 +652,8 @@ public sealed class ProjectSnapshot : IDisposable
         long generation,
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(overlayBaseDirectory);
@@ -647,7 +668,7 @@ public sealed class ProjectSnapshot : IDisposable
                 cancellationToken,
                 ComposeCheckpointObservers(checkpointObserver, ambientCheckpointObserver));
         observationFileSystem.BeginConfigFileReads();
-        var project = ProjectLoader.Load(projectInputPath);
+        var project = ProjectLoader.Load(projectInputPath, applyCommandLine);
         var configFiles = observationFileSystem.EndConfigFileReads();
         // Full snapshots preflight emit while recording so declaration-only and emit-only
         // file-system probes enter the snapshot; diagnostics-only snapshots stop at check.
@@ -714,7 +735,8 @@ public sealed class ProjectSnapshot : IDisposable
             projectInputPath,
             observation,
             generation,
-            captureMode);
+            captureMode,
+            applyCommandLine);
         return new CapturedSnapshot(
             snapshot,
             captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null);
@@ -738,7 +760,8 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotFileSystem? capturedBase,
         long generation,
         CancellationToken cancellationToken,
-        SnapshotObservation previousObservation)
+        SnapshotObservation previousObservation,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(overlayBaseDirectory);
@@ -748,7 +771,7 @@ public sealed class ProjectSnapshot : IDisposable
         using (CompilationFileSystem.Use(observationFileSystem, cancellationToken))
         {
             observationFileSystem.BeginConfigFileReads();
-            var project = ProjectLoader.Load(projectInputPath);
+            var project = ProjectLoader.Load(projectInputPath, applyCommandLine);
             var configFiles = observationFileSystem.EndConfigFileReads();
             if (!IncrementalSemanticEligibility.TryCheckProject(project, out var projectEligibility))
             {
@@ -827,6 +850,7 @@ public sealed class ProjectSnapshot : IDisposable
                 observation,
                 generation,
                 ProjectSnapshotCaptureMode.DiagnosticsOnly,
+                applyCommandLine,
                 graphOnlyCapture: true);
             return IncrementalGraphCapture.Supported(snapshot, parsedModules);
         }

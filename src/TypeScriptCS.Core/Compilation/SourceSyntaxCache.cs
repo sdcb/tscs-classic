@@ -1,4 +1,5 @@
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
 using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -290,11 +291,21 @@ internal sealed class SourceSyntaxCache : IDisposable
 internal sealed class SyntaxReuseSession : IDisposable
 {
     private readonly SourceSyntaxCache _cache = new();
+    private readonly Action<CompilerOptions>? _applyCommandLine;
+
+    internal SyntaxReuseSession(Action<CompilerOptions>? applyCommandLine = null)
+    {
+        _applyCommandLine = applyCommandLine;
+    }
 
     internal SourceSyntaxCache Cache => _cache;
 
     internal ProjectSnapshot CreateSnapshot(string projectPath, FileOverlay? overlay = null)
-        => RunInGeneration(() => ProjectSnapshot.Create(projectPath, overlay));
+        => RunInGeneration(() => ProjectSnapshot.CreateAsync(
+            projectPath,
+            overlay,
+            CancellationToken.None,
+            _applyCommandLine).GetAwaiter().GetResult());
 
     internal ProjectSnapshot UpdateSnapshot(ProjectSnapshot previous, FileOverlay? overlay = null)
         => RunInGeneration(() => previous.Update(overlay));
@@ -302,7 +313,12 @@ internal sealed class SyntaxReuseSession : IDisposable
     internal ProjectSnapshotCompilation CreateForDiagnostics(
         string projectPath,
         FileOverlay? overlay = null)
-        => RunInGeneration(() => ProjectSnapshot.CreateForDiagnostics(projectPath, overlay));
+        => RunInGeneration(() => ProjectSnapshot.CreateForDiagnosticsAsync(
+            projectPath,
+            overlay,
+            CancellationToken.None,
+            checkpointObserver: null,
+            applyCommandLine: _applyCommandLine).GetAwaiter().GetResult());
 
     internal Task<ProjectSnapshotCompilation> CreateForDiagnosticsAsync(
         string projectPath,
@@ -314,7 +330,8 @@ internal sealed class SyntaxReuseSession : IDisposable
                 projectPath,
                 overlay,
                 cancellationToken,
-                checkpointObserver));
+                checkpointObserver,
+                _applyCommandLine));
 
     internal ProjectSnapshotCompilation UpdateForDiagnostics(
         ProjectSnapshot previous,

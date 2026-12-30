@@ -43,6 +43,26 @@ if (commandLine.Help.IsTrue)
     return 0;
 }
 
+if (commandLine.Watch.IsTrue)
+{
+    if (!WatchCommand.TryPrepare(commandLine, out var watchProjectPath, out var watchError))
+    {
+        Console.WriteLine(watchError);
+        return CompilerExitCodes.UsageOrConfigurationError;
+    }
+
+    // Watch loads compiler options from tsconfig.json; forward the one CLI override it supports
+    // through the same loader merge point used by the ordinary CLI.
+    Action<CompilerOptions>? watchOverrides = commandLine.NoEmit.IsTrue
+        ? static options => options.NoEmit = true
+        : null;
+    return await TypeScriptCS.Watch.Program.RunProjectWatchAsync(
+        watchProjectPath,
+        emitEnabled: !commandLine.NoEmit.IsTrue,
+        diagnosticPrefix: "tscs",
+        applyProjectOptions: watchOverrides).ConfigureAwait(false);
+}
+
 if (commandLine.Project is null &&
     commandLine.Files.Count > 0 &&
     !commandLine.IgnoreConfig.IsTrue &&
@@ -288,6 +308,9 @@ static void PrintHelp()
     Console.WriteLine("  --useDefineForClassFields Use define semantics for class fields.");
     Console.WriteLine("  --pretty <boolean>    Accepted for tsc compatibility.");
     Console.WriteLine("  --workMetrics         Print deterministic module/symbol/work counts to stderr.");
+    Console.WriteLine("  -w, --watch           Watch one tsconfig project in-process with safe emit.");
+    Console.WriteLine("                        Uses tsconfig.json options; --noEmit selects diagnostics-only;");
+    Console.WriteLine("                        no incremental build or .tsbuildinfo state is written.");
     Console.WriteLine("  -v, --version         Print the compiler version.");
 }
 
@@ -448,6 +471,7 @@ internal sealed class CommandLineOptions
 {
     public BooleanOption Version { get; private set; }
     public BooleanOption Help { get; private set; }
+    public BooleanOption Watch { get; private set; }
     public string? Project { get; private set; }
     public List<string> Files { get; } = [];
     public BooleanOption NoEmit { get; private set; }
@@ -464,6 +488,7 @@ internal sealed class CommandLineOptions
     public BooleanOption NoResolve { get; private set; }
     public bool PhaseTimings { get; private set; }
     public bool WorkMetrics { get; private set; }
+    public bool CheckersSpecified { get; private set; }
 
     public BooleanOption NoEmitHelpers { get; private set; }
     public BooleanOption AllowImportingTsExtensions { get; private set; }
@@ -516,6 +541,10 @@ internal sealed class CommandLineOptions
                 case "-h":
                 case "?":
                     options.Help = ReadBooleanValue(args, ref i);
+                    break;
+                case "--watch":
+                case "-w":
+                    options.Watch = ReadBooleanValue(args, ref i);
                     break;
                 case "-p":
                 case "--project":
@@ -718,6 +747,7 @@ internal sealed class CommandLineOptions
                         return false;
                     }
 
+                    options.CheckersSpecified = true;
                     break;
                 case "--lib":
                     if (!TryTakeValue(args, ref i, argument, out var lib, out error))

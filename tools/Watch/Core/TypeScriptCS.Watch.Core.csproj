@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>TypeScriptCS.Watch.Core</AssemblyName>
+    <RootNamespace>TypeScriptCS.Watch</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>false</IsPackable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Program.cs" Link="Program.cs" />
+    <Compile Include="../WatchEmitter.cs" Link="WatchEmitter.cs" />
+    <Compile Include="../WatchIncremental.cs" Link="WatchIncremental.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="TypeScriptCS.Tests" />
+    <InternalsVisibleTo Include="tscs" />
+    <InternalsVisibleTo Include="tscs-watch" />
+  </ItemGroup>
+</Project>

@@ -5,9 +5,11 @@
     <AssemblyName>tscs-watch</AssemblyName>
     <RootNamespace>TypeScriptCS.Watch</RootNamespace>
     <IsPackable>false</IsPackable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
+    <Compile Include="WatchHostEntry.cs" />
+    <ProjectReference Include="Core/TypeScriptCS.Watch.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="TypeScriptCS.Tests" />

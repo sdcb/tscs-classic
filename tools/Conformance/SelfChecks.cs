@@ -44,6 +44,7 @@ internal static class SelfCheckRunner
             ("expected-diagnostics-keep-unrelated-root-path-forms", ExpectedDiagnosticsKeepUnrelatedRootPathForms),
             ("map-baseline-loader-parses-multiple-map-sections", MapBaselineLoaderParsesSections),
             ("emit-baseline-loader-parses-glued-declaration-map-headers", EmitBaselineLoaderParsesGluedHeaders),
+            ("tool-payload-includes-managed-watch-assembly", ToolPayloadIncludesManagedWatchAssembly),
         };
 
         var failed = 0;
@@ -1416,6 +1417,48 @@ internal static class SelfCheckRunner
             Checks = checks,
             Differences = [],
         };
+    }
+
+    private static void ToolPayloadIncludesManagedWatchAssembly()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "tscs-conformance-selfcheck-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var names = new[]
+            {
+                "tscs.exe",
+                "tscs.dll",
+                "TypeScriptCS.Core.dll",
+                "TypeScriptCS.Watch.Core.dll",
+                "tscs.deps.json",
+                "tscs.runtimeconfig.json",
+            };
+            for (var index = 0; index < names.Length; index++)
+            {
+                File.WriteAllBytes(
+                    Path.Combine(root, names[index]),
+                    new[] { (byte)(index + 1) });
+            }
+
+            var executable = Path.Combine(root, "tscs.dll");
+            var before = ConformanceRunner.BuildToolPayload(executable);
+            AssertTrue(
+                before.Entries.Any(static entry => entry.Name == "TypeScriptCS.Watch.Core.dll"),
+                "managed candidate payload is missing TypeScriptCS.Watch.Core.dll.");
+
+            File.AppendAllText(Path.Combine(root, "TypeScriptCS.Watch.Core.dll"), "tamper");
+            var after = ConformanceRunner.BuildToolPayload(executable);
+            AssertTrue(
+                !string.Equals(before.Digest, after.Digest, StringComparison.Ordinal),
+                "managed candidate payload digest ignored TypeScriptCS.Watch.Core.dll tampering.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     private static void AssertOutcomeEqual(NormalizedCaseOutcome expected, NormalizedCaseOutcome actual)

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
 using TypeScriptCS.Session;
 using TypeScriptCS.Text;
 
@@ -14,8 +15,14 @@ internal static class Program
     private const int RetryDelayMs = 150;
     private const int StdOutputHandle = -11;
 
-    public static async Task<int> Main(string[] args)
+    public static Task<int> Main(string[] args) => RunAsync(args, "tscs-watch");
+
+    internal static async Task<int> RunAsync(
+        string[] args,
+        string diagnosticPrefix,
+        Action<CompilerOptions>? applyProjectOptions = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(diagnosticPrefix);
         Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         string? projectArgument = null;
@@ -55,7 +62,7 @@ internal static class Program
                     }
                     catch (Exception exception) when (IsControlledOutputFailure(exception))
                     {
-                        TryReportError(exception);
+                        TryReportError(exception, diagnosticPrefix);
                         return 1;
                     }
                 default:
@@ -65,7 +72,7 @@ internal static class Program
                     }
                     else
                     {
-                        TryWriteStderr($"tscs-watch: unrecognized argument '{args[i]}'.");
+                        TryWriteStderr($"{diagnosticPrefix}: unrecognized argument '{args[i]}'.");
                         return 2;
                     }
 
@@ -75,20 +82,38 @@ internal static class Program
 
         if (incrementalEnabled && incrementalLocalEnabled)
         {
-            TryWriteStderr("tscs-watch: --incremental and --incremental-local are mutually exclusive.");
+            TryWriteStderr($"{diagnosticPrefix}: --incremental and --incremental-local are mutually exclusive.");
             return 2;
         }
 
         if (emitEnabled && (incrementalEnabled || incrementalLocalEnabled))
         {
             var flag = incrementalLocalEnabled ? "--incremental-local" : "--incremental";
-            TryWriteStderr($"tscs-watch: {flag} is diagnostics-only and cannot be combined with --emit.");
+            TryWriteStderr($"{diagnosticPrefix}: {flag} is diagnostics-only and cannot be combined with --emit.");
+            return 2;
+        }
+
+        if (applyProjectOptions is not null && (incrementalEnabled || incrementalLocalEnabled))
+        {
+            TryWriteStderr($"{diagnosticPrefix}: project option overrides are not supported in incremental watch modes.");
             return 2;
         }
 
         incrementalEnabled |= incrementalLocalEnabled;
 
         projectArgument ??= ".";
+        if (!incrementalEnabled)
+        {
+            return await RunProjectWatchAsync(
+                projectArgument,
+                emitEnabled,
+                diagnosticPrefix,
+                applyProjectOptions,
+                maxEvents,
+                debounceMs,
+                idleExitMs).ConfigureAwait(false);
+        }
+
         using var cancellation = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, eventArgs) =>
         {
@@ -97,7 +122,7 @@ internal static class Program
         };
         Console.CancelKeyPress += handler;
 
-        using var syntaxReuse = new SyntaxReuseSession();
+        using var syntaxReuse = new SyntaxReuseSession(applyProjectOptions);
         SemanticIncrementalSession? incrementalSession = null;
         SemanticIncrementalGeneration? incrementalGeneration = null;
         long publishedSnapshots = 0;
@@ -108,7 +133,7 @@ internal static class Program
         try
         {
             changeEvents = new WatchEventQueue();
-            watchers = new ProjectWatchers(changeEvents);
+            watchers = new ProjectWatchers(changeEvents, diagnosticPrefix);
             var startupDirectory = TryGetStartupWatchDirectory(projectArgument);
             if (startupDirectory is not null)
             {
@@ -123,6 +148,7 @@ internal static class Program
                 var initialCompilation = await CreateInitialEmitAsync(
                     syntaxReuse,
                     projectArgument,
+                    applyProjectOptions,
                     cancellationToken: cancellation.Token).ConfigureAwait(false);
                 currentSnapshot = initialCompilation.Snapshot;
                 cancellation.Token.ThrowIfCancellationRequested();
@@ -203,6 +229,7 @@ internal static class Program
             }
 
             publishedSnapshots = 1;
+            steadyExitCode = initialExitCode;
 
             if (maxEvents == 0)
             {
@@ -448,7 +475,7 @@ internal static class Program
             }
             catch (Exception exception) when (IsControlledOutputFailure(exception))
             {
-                TryReportError(exception);
+                TryReportError(exception, diagnosticPrefix);
                 return 1;
             }
         }
@@ -456,7 +483,7 @@ internal static class Program
             exception is IOException or UnauthorizedAccessException or FileNotFoundException or
                 JsonException or ArgumentException or ObjectDisposedException)
         {
-            TryReportError(exception);
+            TryReportError(exception, diagnosticPrefix);
             return 1;
         }
         finally
@@ -465,6 +492,251 @@ internal static class Program
             changeEvents?.Dispose();
             Console.CancelKeyPress -= handler;
             incrementalSession?.Dispose();
+            currentSnapshot?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Minimal project-watch entry shared by the official CLI and standalone default/emit modes.
+    /// It intentionally does not reference incremental-session types so Native AOT can trim the
+    /// standalone-only incremental paths from the released CLI.
+    /// </summary>
+    internal static async Task<int> RunProjectWatchAsync(
+        string projectPath,
+        bool emitEnabled,
+        string diagnosticPrefix,
+        Action<CompilerOptions>? applyProjectOptions = null,
+        int maxEvents = -1,
+        int debounceMs = 150,
+        int idleExitMs = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(projectPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(diagnosticPrefix);
+        Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        using var cancellation = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancellation.Cancel();
+        };
+        Console.CancelKeyPress += handler;
+
+        using var syntaxReuse = new SyntaxReuseSession(applyProjectOptions);
+        long publishedSnapshots = 0;
+        var steadyExitCode = 0;
+        ProjectSnapshot? currentSnapshot = null;
+        WatchEventQueue? changeEvents = null;
+        ProjectWatchers? watchers = null;
+        try
+        {
+            changeEvents = new WatchEventQueue();
+            watchers = new ProjectWatchers(changeEvents, diagnosticPrefix);
+            var startupDirectory = TryGetStartupWatchDirectory(projectPath);
+            if (startupDirectory is not null)
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.SetRoot(startupDirectory);
+            }
+
+            cancellation.Token.ThrowIfCancellationRequested();
+            int initialExitCode;
+            if (emitEnabled)
+            {
+                var initialCompilation = await CreateInitialEmitAsync(
+                    syntaxReuse,
+                    projectPath,
+                    applyProjectOptions,
+                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                currentSnapshot = initialCompilation.Snapshot;
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.Reconcile(currentSnapshot);
+                var initialEmitOutcome = await WatchEmitter.EmitAsync(
+                    currentSnapshot,
+                    initialCompilation.Result,
+                    watchers.RegisterIgnoredOutputs,
+                    cancellation.Token).ConfigureAwait(false);
+                var initialResult = PrintCompilationResult(
+                    currentSnapshot,
+                    initialEmitOutcome.Result,
+                    generation: 1,
+                    reason: "initial",
+                    emitRequested: true,
+                    emitOutcome: initialEmitOutcome);
+                initialExitCode = CompilerExitCodes.FromResult(
+                    initialResult,
+                    currentSnapshot.Project.Options,
+                    emitRequested: true);
+            }
+            else
+            {
+                var initialCompilation = await CreateInitialDiagnosticsAsync(
+                    syntaxReuse,
+                    projectPath,
+                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                currentSnapshot = initialCompilation.Snapshot;
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.Reconcile(currentSnapshot);
+                var initialResult = PrintCompilationResult(
+                    currentSnapshot,
+                    initialCompilation.Result,
+                    generation: 1,
+                    reason: "initial");
+                initialExitCode = CompilerExitCodes.FromResult(
+                    initialResult,
+                    currentSnapshot.Project.Options,
+                    emitRequested: false);
+            }
+
+            publishedSnapshots = 1;
+            steadyExitCode = initialExitCode;
+            if (maxEvents == 0)
+            {
+                PrintStopped(publishedSnapshots);
+                return initialExitCode;
+            }
+
+            var handledVersion = 0L;
+            var processed = 0;
+            var startupPending = changeEvents.Version != handledVersion;
+            while (!cancellation.IsCancellationRequested)
+            {
+                if (startupPending)
+                {
+                    startupPending = false;
+                }
+                else
+                {
+                    if (!await changeEvents.WaitForChangeAsync(handledVersion, idleExitMs, cancellation.Token).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    if (debounceMs > 0)
+                    {
+                        await Task.Delay(debounceMs, cancellation.Token).ConfigureAwait(false);
+                    }
+                }
+
+                var handled = changeEvents.MarkHandled();
+                ProjectSnapshot? nextSnapshot = null;
+                CompilationResult? nextResult = null;
+                ProjectSnapshotCompilation? nextCompilation = null;
+                int nextExitCode;
+                while (true)
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    nextCompilation = null;
+                    try
+                    {
+                        nextCompilation = emitEnabled
+                            ? await RefreshEmitAsync(
+                                syntaxReuse,
+                                currentSnapshot,
+                                cancellationToken: cancellation.Token).ConfigureAwait(false)
+                            : await RefreshDiagnosticsAsync(
+                                syntaxReuse,
+                                currentSnapshot,
+                                cancellationToken: cancellation.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        await Task.Delay(RetryDelayMs, cancellation.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    nextSnapshot = nextCompilation.Snapshot;
+                    try
+                    {
+                        // Only refresh/capture I/O is retryable. Output, formatting, and watcher
+                        // failures must terminate rather than re-enter the refresh retry loop.
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        watchers.Reconcile(nextSnapshot);
+                        if (emitEnabled)
+                        {
+                            var nextEmitOutcome = await WatchEmitter.EmitAsync(
+                                nextSnapshot,
+                                nextCompilation.Result,
+                                watchers.RegisterIgnoredOutputs,
+                                cancellation.Token).ConfigureAwait(false);
+                            nextResult = PrintCompilationResult(
+                                nextSnapshot,
+                                nextEmitOutcome.Result,
+                                publishedSnapshots + 1,
+                                "change",
+                                emitRequested: true,
+                                emitOutcome: nextEmitOutcome);
+                            nextExitCode = CompilerExitCodes.FromResult(
+                                nextResult,
+                                nextSnapshot.Project.Options,
+                                emitRequested: true);
+                        }
+                        else
+                        {
+                            nextResult = PrintCompilationResult(
+                                nextSnapshot,
+                                nextCompilation.Result,
+                                publishedSnapshots + 1,
+                                "change");
+                            nextExitCode = CompilerExitCodes.FromResult(
+                                nextResult,
+                                nextSnapshot.Project.Options,
+                                emitRequested: false);
+                        }
+                    }
+                    catch
+                    {
+                        nextSnapshot.Dispose();
+                        nextSnapshot = null;
+                        nextResult = null;
+                        throw;
+                    }
+
+                    break;
+                }
+
+                var previousSnapshot = currentSnapshot;
+                currentSnapshot = nextSnapshot!;
+                nextSnapshot = null;
+                publishedSnapshots++;
+                previousSnapshot.Dispose();
+                handledVersion = handled.Version;
+                steadyExitCode = nextExitCode;
+                processed++;
+                if (maxEvents >= 0 && processed >= maxEvents)
+                {
+                    break;
+                }
+            }
+
+            PrintStopped(publishedSnapshots);
+            return steadyExitCode;
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            try
+            {
+                PrintStopped(publishedSnapshots);
+                return steadyExitCode;
+            }
+            catch (Exception exception) when (IsControlledOutputFailure(exception))
+            {
+                TryReportError(exception, diagnosticPrefix);
+                return 1;
+            }
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or FileNotFoundException or
+                JsonException or ArgumentException or ObjectDisposedException)
+        {
+            TryReportError(exception, diagnosticPrefix);
+            return 1;
+        }
+        finally
+        {
+            watchers?.Dispose();
+            changeEvents?.Dispose();
+            Console.CancelKeyPress -= handler;
             currentSnapshot?.Dispose();
         }
     }
@@ -488,6 +760,7 @@ internal static class Program
     private static async Task<ProjectSnapshotCompilation> CreateInitialEmitAsync(
         SyntaxReuseSession syntaxReuse,
         string projectPath,
+        Action<CompilerOptions>? applyProjectOptions,
         CancellationToken cancellationToken)
     {
         ProjectSnapshot? snapshot = null;
@@ -497,7 +770,9 @@ internal static class Program
             using var cacheScope = CompilationFileSystem.UseSyntaxCache(syntaxReuse.Cache);
             snapshot = await ProjectSnapshot.CreateAsync(
                 projectPath,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                overlay: null,
+                cancellationToken: cancellationToken,
+                applyCommandLine: applyProjectOptions).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             return new ProjectSnapshotCompilation(
                 snapshot,
@@ -767,8 +1042,8 @@ internal static class Program
     private static bool IsControlledOutputFailure(Exception exception) =>
         exception is IOException or UnauthorizedAccessException or ObjectDisposedException;
 
-    private static void TryReportError(Exception exception) =>
-        TryWriteStderr($"tscs-watch: {exception.Message}");
+    private static void TryReportError(Exception exception, string diagnosticPrefix) =>
+        TryWriteStderr($"{diagnosticPrefix}: {exception.Message}");
 
     private static void TryWriteStderr(string message)
     {
@@ -938,6 +1213,7 @@ internal static class Program
         private const int WatcherRetryBaseDelayMs = 250;
 
         private readonly WatchEventQueue _events;
+        private readonly string _diagnosticPrefix;
         private readonly OutputPathFilter _ignoredOutputPaths = new();
         private readonly Dictionary<string, ExternalWatcher> _externalWatchers = new(PathComparer);
         private readonly Dictionary<string, WatcherFailure> _watcherFailures = new(PathComparer);
@@ -947,8 +1223,14 @@ internal static class Program
         private bool _disposed;
 
         public ProjectWatchers(WatchEventQueue events)
+            : this(events, "tscs-watch")
+        {
+        }
+
+        public ProjectWatchers(WatchEventQueue events, string diagnosticPrefix)
         {
             _events = events;
+            _diagnosticPrefix = diagnosticPrefix;
         }
 
         public void RegisterIgnoredOutputs(
@@ -1180,11 +1462,11 @@ internal static class Program
             }
         }
 
-        private static void WriteWatcherError(string message)
+        private void WriteWatcherError(string message)
         {
             try
             {
-                Console.Error.WriteLine($"tscs-watch: {message}");
+                Console.Error.WriteLine($"{_diagnosticPrefix}: {message}");
             }
             catch (Exception exception) when (
                 exception is IOException or UnauthorizedAccessException or ObjectDisposedException)

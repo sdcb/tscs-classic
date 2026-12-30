@@ -428,4 +428,43 @@ public sealed class HarnessSafetyTests
             }
         }
     }
+
+    [Fact]
+    public void RobustnessToolPayloadIncludesManagedWatchAssemblyAndTracksTampering()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "tscs-harness-payload-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var names = new[]
+            {
+                "tscs.exe",
+                "tscs.dll",
+                "TypeScriptCS.Core.dll",
+                "TypeScriptCS.Watch.Core.dll",
+                "tscs.deps.json",
+                "tscs.runtimeconfig.json",
+            };
+            for (var index = 0; index < names.Length; index++)
+            {
+                File.WriteAllBytes(
+                    Path.Combine(root, names[index]),
+                    new[] { (byte)(index + 1) });
+            }
+
+            var executable = Path.Combine(root, "tscs.dll");
+            var before = RobustnessRunner.BuildToolPayload(executable, usesDotnet: true);
+            Assert.Contains(before.Entries, static entry => entry.Name == "TypeScriptCS.Watch.Core.dll");
+
+            File.AppendAllText(Path.Combine(root, "TypeScriptCS.Watch.Core.dll"), "tamper");
+            var after = RobustnessRunner.BuildToolPayload(executable, usesDotnet: true);
+            Assert.NotEqual(before.Digest, after.Digest);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

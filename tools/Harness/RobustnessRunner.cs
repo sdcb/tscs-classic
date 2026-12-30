@@ -572,6 +572,7 @@ internal static class RobustnessRunner
                 "tscs.exe",
                 "tscs.dll",
                 "TypeScriptCS.Core.dll",
+                "TypeScriptCS.Watch.Core.dll",
                 "tscs.deps.json",
                 "tscs.runtimeconfig.json",
             }

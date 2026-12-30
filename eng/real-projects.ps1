@@ -77,7 +77,7 @@ function Get-ToolIdentity([string]$Path) {
     $fileName = Split-Path -Leaf $fullPath
     $isManagedTscs = $fileName -ieq 'tscs.exe' -or $fileName -ieq 'tscs.dll'
     $candidateNames = if ($isManagedTscs) {
-        @('tscs.exe', 'tscs.dll', 'TypeScriptCS.Core.dll', 'tscs.deps.json', 'tscs.runtimeconfig.json')
+        @('tscs.exe', 'tscs.dll', 'TypeScriptCS.Core.dll', 'TypeScriptCS.Watch.Core.dll', 'tscs.deps.json', 'tscs.runtimeconfig.json')
     }
     else {
         @($fileName)

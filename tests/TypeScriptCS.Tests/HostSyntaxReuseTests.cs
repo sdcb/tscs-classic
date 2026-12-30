@@ -36,7 +36,7 @@ public sealed class HostSyntaxReuseTests
         """;
 
     private static readonly Assembly WatchAssembly =
-        Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "tscs-watch.dll"));
+        Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "TypeScriptCS.Watch.Core.dll"));
 
     private static readonly Type WatchProgramType =
         WatchAssembly.GetType("TypeScriptCS.Watch.Program", throwOnError: true)!;
