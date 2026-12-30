@@ -127,5 +127,3 @@ separated:
   `idleExitMs=0`.
 - Windows host only; non-Windows watcher behavior and a full integration gate remain for the
   integrator. Changes are intentionally left uncommitted in `n31-watchRace`.
-
-

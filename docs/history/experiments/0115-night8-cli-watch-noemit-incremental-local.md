@@ -218,5 +218,3 @@ fresh immutable `inputs/minimal-watch-clean/` fixture was used for all final pro
 - Windows x64 AOT was exercised; Linux/macOS AOT, full xUnit, formal performance sampling and
   release packaging were not run. This is a functional and size-budget result, not a performance
   claim.
-
-

@@ -504,5 +504,3 @@ Open items, stated without inflating the results:
 Original evidence remains at the read-only sibling roots and main-tree absolute paths above;
 no old evidence, earlier `evidenceN` files, product source, tests or reports were altered,
 replaced, cleaned or moved.
-
-

@@ -101,5 +101,3 @@ baseline build are separated. Prior `artifacts/night/watchRace/` evidence was le
   boundary when idle exit is enabled.
 - Windows host only; the full integration correctness gate remains for the integrator. Changes
   remain uncommitted in `n31-watchRace`.
-
-
