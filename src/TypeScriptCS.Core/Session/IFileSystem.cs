@@ -77,11 +77,70 @@ public sealed class PhysicalFileSystem : IFileSystem
 internal enum CompilationCheckpoint
 {
     SemanticCheckEntry,
+    BundledLibrarySemanticCheckEntry,
     TopLevelStatements,
     ModuleParse,
     ModuleGraph,
     ModuleBind,
     BundledLibraryLoad,
+}
+
+internal static class CompilationCheckpointKinds
+{
+    internal static bool IsSemanticCheckEntry(CompilationCheckpoint checkpoint) => checkpoint switch
+    {
+        CompilationCheckpoint.SemanticCheckEntry or
+        CompilationCheckpoint.BundledLibrarySemanticCheckEntry => true,
+        CompilationCheckpoint.TopLevelStatements or
+        CompilationCheckpoint.ModuleParse or
+        CompilationCheckpoint.ModuleGraph or
+        CompilationCheckpoint.ModuleBind or
+        CompilationCheckpoint.BundledLibraryLoad => false,
+        _ => throw new ArgumentOutOfRangeException(nameof(checkpoint), checkpoint, "Unclassified compilation checkpoint."),
+    };
+
+    internal static bool IsProjectSemanticCheckEntry(CompilationCheckpoint checkpoint) => checkpoint switch
+    {
+        CompilationCheckpoint.SemanticCheckEntry => true,
+        CompilationCheckpoint.BundledLibrarySemanticCheckEntry or
+        CompilationCheckpoint.TopLevelStatements or
+        CompilationCheckpoint.ModuleParse or
+        CompilationCheckpoint.ModuleGraph or
+        CompilationCheckpoint.ModuleBind or
+        CompilationCheckpoint.BundledLibraryLoad => false,
+        _ => throw new ArgumentOutOfRangeException(nameof(checkpoint), checkpoint, "Unclassified compilation checkpoint."),
+    };
+}
+
+internal sealed class SemanticCheckEntryCounter
+{
+    private int _total;
+    private int _project;
+    private int _bundledLibrary;
+
+    internal int Total => Volatile.Read(ref _total);
+
+    internal int Project => Volatile.Read(ref _project);
+
+    internal int BundledLibrary => Volatile.Read(ref _bundledLibrary);
+
+    internal void Observe(CompilationCheckpoint checkpoint)
+    {
+        if (!CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _total);
+        if (CompilationCheckpointKinds.IsProjectSemanticCheckEntry(checkpoint))
+        {
+            Interlocked.Increment(ref _project);
+        }
+        else
+        {
+            Interlocked.Increment(ref _bundledLibrary);
+        }
+    }
 }
 
 /// <summary>
@@ -94,6 +153,7 @@ public static class CompilationFileSystem
 {
     private static readonly AsyncLocal<AmbientState?> State = new();
     private static readonly AsyncLocal<int> PathCasingProbeDepth = new();
+    private static readonly AsyncLocal<int> BundledLibrarySemanticCheckDepth = new();
     private static readonly AsyncLocal<Compilation.SourceSyntaxCache?> SyntaxCacheState = new();
 
     internal static bool IsPathCasingProbe => PathCasingProbeDepth.Value > 0;
@@ -111,6 +171,8 @@ public static class CompilationFileSystem
 
     internal static Compilation.SourceSyntaxCache? CurrentSyntaxCache => SyntaxCacheState.Value;
 
+    internal static Action<CompilationCheckpoint>? CurrentCheckpointObserver => State.Value?.CheckpointObserver;
+
     internal static SyntaxCacheScope UseSyntaxCache(Compilation.SourceSyntaxCache cache)
     {
         ArgumentNullException.ThrowIfNull(cache);
@@ -118,6 +180,23 @@ public static class CompilationFileSystem
         SyntaxCacheState.Value = cache;
         return new SyntaxCacheScope(previous);
     }
+
+    /// <summary>
+    /// Marks semantic checks performed while lazily loading compiler-owned bundled libraries. The
+    /// default checkpoint remains unclassified/project so only this explicit scope can exclude a
+    /// bundled-library entry from the active project-file contract.
+    /// </summary>
+    internal static BundledLibrarySemanticCheckScope UseBundledLibrarySemanticCheck()
+    {
+        var previous = BundledLibrarySemanticCheckDepth.Value;
+        BundledLibrarySemanticCheckDepth.Value = previous + 1;
+        return new BundledLibrarySemanticCheckScope(previous);
+    }
+
+    internal static void CheckSemanticCheckEntry() => CheckCancellation(
+        BundledLibrarySemanticCheckDepth.Value > 0
+            ? CompilationCheckpoint.BundledLibrarySemanticCheckEntry
+            : CompilationCheckpoint.SemanticCheckEntry);
 
     public static Scope Use(IFileSystem fileSystem, CancellationToken cancellationToken = default) =>
         Use(fileSystem, cancellationToken, State.Value?.CheckpointObserver);
@@ -217,6 +296,15 @@ public static class CompilationFileSystem
                 State.Value = _previous;
             }
         }
+    }
+
+    internal readonly struct BundledLibrarySemanticCheckScope : IDisposable
+    {
+        private readonly int _previous;
+
+        internal BundledLibrarySemanticCheckScope(int previous) => _previous = previous;
+
+        public void Dispose() => BundledLibrarySemanticCheckDepth.Value = _previous;
     }
 
     internal readonly struct PathCasingProbeScope : IDisposable

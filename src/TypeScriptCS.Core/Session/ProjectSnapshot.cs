@@ -329,6 +329,17 @@ public sealed class ProjectSnapshot : IDisposable
         string projectPath,
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default)
+        => CreateForDiagnosticsAsync(
+            projectPath,
+            overlay,
+            cancellationToken,
+            checkpointObserver: null);
+
+    internal static Task<ProjectSnapshotCompilation> CreateForDiagnosticsAsync(
+        string projectPath,
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        Action<CompilationCheckpoint>? checkpointObserver)
     {
         var fullPath = Path.GetFullPath(projectPath);
         var effectiveOverlay = overlay ?? FileOverlay.Empty;
@@ -344,7 +355,8 @@ public sealed class ProjectSnapshot : IDisposable
                 effectiveOverlay,
                 generation: 0,
                 cancellationToken,
-                ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation(),
+                ProjectSnapshotCaptureMode.DiagnosticsOnly,
+                checkpointObserver).ToCompilation(),
             cancellationToken);
     }
 
@@ -371,7 +383,17 @@ public sealed class ProjectSnapshot : IDisposable
     public ProjectSnapshotCompilation UpdateForDiagnostics(
         FileOverlay? overlay,
         CancellationToken cancellationToken)
-        => UpdateCore(overlay, cancellationToken, ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation();
+        => UpdateForDiagnostics(overlay, cancellationToken, checkpointObserver: null);
+
+    internal ProjectSnapshotCompilation UpdateForDiagnostics(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        Action<CompilationCheckpoint>? checkpointObserver)
+        => UpdateCore(
+            overlay,
+            cancellationToken,
+            ProjectSnapshotCaptureMode.DiagnosticsOnly,
+            checkpointObserver).ToCompilation();
 
     /// <summary>
     /// Capture the next module graph for the semantic incremental session. The default keeps
@@ -399,7 +421,8 @@ public sealed class ProjectSnapshot : IDisposable
     private CapturedSnapshot UpdateCore(
         FileOverlay? overlay,
         CancellationToken cancellationToken,
-        ProjectSnapshotCaptureMode captureMode)
+        ProjectSnapshotCaptureMode captureMode,
+        Action<CompilationCheckpoint>? checkpointObserver = null)
     {
         using var operationLease = RetainForOperation();
         cancellationToken.ThrowIfCancellationRequested();
@@ -412,7 +435,8 @@ public sealed class ProjectSnapshot : IDisposable
             _baseFileSystem,
             Generation + 1,
             cancellationToken,
-            captureMode);
+            captureMode,
+            checkpointObserver);
     }
 
     public ProjectSnapshot WithOverlay(FileOverlay overlay) => Update(overlay);
@@ -434,18 +458,29 @@ public sealed class ProjectSnapshot : IDisposable
     public async Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default)
+        => await RefreshForDiagnosticsAsync(
+            overlay,
+            cancellationToken,
+            checkpointObserver: null).ConfigureAwait(false);
+
+    internal async Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken,
+        Action<CompilationCheckpoint>? checkpointObserver)
     {
         var captured = await RefreshCapturedAsync(
             overlay,
             cancellationToken,
-            ProjectSnapshotCaptureMode.DiagnosticsOnly).ConfigureAwait(false);
+            ProjectSnapshotCaptureMode.DiagnosticsOnly,
+            checkpointObserver).ConfigureAwait(false);
         return captured.ToCompilation();
     }
 
     private Task<CapturedSnapshot> RefreshCapturedAsync(
         FileOverlay? overlay,
         CancellationToken cancellationToken,
-        ProjectSnapshotCaptureMode captureMode)
+        ProjectSnapshotCaptureMode captureMode,
+        Action<CompilationCheckpoint>? checkpointObserver = null)
     {
         var operationLease = RetainForOperation();
         try
@@ -462,7 +497,8 @@ public sealed class ProjectSnapshot : IDisposable
                             overlay ?? FileOverlay.Empty,
                             Generation + 1,
                             cancellationToken,
-                            captureMode);
+                            captureMode,
+                            checkpointObserver);
                     }
                     finally
                     {
@@ -574,7 +610,8 @@ public sealed class ProjectSnapshot : IDisposable
         FileOverlay overlay,
         long generation,
         CancellationToken cancellationToken,
-        ProjectSnapshotCaptureMode captureMode)
+        ProjectSnapshotCaptureMode captureMode,
+        Action<CompilationCheckpoint>? checkpointObserver = null)
     {
         return CaptureSnapshot(
             projectInputPath,
@@ -583,7 +620,8 @@ public sealed class ProjectSnapshot : IDisposable
             capturedBase: null,
             generation,
             cancellationToken,
-            captureMode);
+            captureMode,
+            checkpointObserver);
     }
 
     private static CapturedSnapshot CaptureSnapshot(
@@ -593,89 +631,105 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotFileSystem? capturedBase,
         long generation,
         CancellationToken cancellationToken,
-        ProjectSnapshotCaptureMode captureMode)
+        ProjectSnapshotCaptureMode captureMode,
+        Action<CompilationCheckpoint>? checkpointObserver = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(overlayBaseDirectory);
         var recording = new RecordingFileSystem(PhysicalFileSystem.Instance, capturedBase, cancellationToken);
         var overlayFileSystem = new OverlayFileSystem(recording, resolved);
         var observationFileSystem = new ObservationFileSystem(overlayFileSystem);
-        using (CompilationFileSystem.Use(observationFileSystem, cancellationToken))
-        {
-            observationFileSystem.BeginConfigFileReads();
-            var project = ProjectLoader.Load(projectInputPath);
-            var configFiles = observationFileSystem.EndConfigFileReads();
-            // Full snapshots preflight emit while recording so declaration-only and emit-only
-            // file-system probes enter the snapshot; diagnostics-only snapshots stop at check.
-            SnapshotModuleGraphObservation? observedGraph = null;
-            IReadOnlyList<string>? referencedLibraries = null;
-            var finalGraphCaptured = false;
-            var preflight = Compiler.CompileProjectForSnapshot(
-                project,
-                captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
-                out var modulePaths,
-                (compiledGraph, libraries, referenceTypeEdges, parseErrorModuleCount) =>
-                {
-                    observedGraph = SnapshotObservationBuilder.CaptureGraph(
-                        compiledGraph,
-                        referenceTypeEdges,
-                        parseErrorModuleCount);
-                    referencedLibraries = libraries.ToArray();
-                    finalGraphCaptured = true;
-                });
-            cancellationToken.ThrowIfCancellationRequested();
-            var baseFileSystem = recording.CreateSnapshot(capturedBase);
-            var effective = new OverlayFileSystem(baseFileSystem, resolved);
-            var files = BuildFileTable(baseFileSystem, resolved);
-            var fileObservations = files.Values
-                .Select(static file => new SnapshotFileObservation(
-                    file.Path,
-                    file.Length,
-                    file.ContentVersion,
-                    file.IsOverlay))
-                .ToArray();
-            var incompleteReasons = observationFileSystem
-                .GetIncompleteReasons(baseFileSystem.GetDiagnostics().NotCapturedQueryCount)
-                .ToList();
-            var graphObservation = observedGraph ?? new SnapshotModuleGraphObservation([], []);
-            if (!finalGraphCaptured || observedGraph is null)
+        var ambientCheckpointObserver = CompilationFileSystem.CurrentCheckpointObserver;
+        using var fileSystemScope = checkpointObserver is null
+            ? CompilationFileSystem.Use(observationFileSystem, cancellationToken)
+            : CompilationFileSystem.Use(
+                observationFileSystem,
+                cancellationToken,
+                ComposeCheckpointObservers(checkpointObserver, ambientCheckpointObserver));
+        observationFileSystem.BeginConfigFileReads();
+        var project = ProjectLoader.Load(projectInputPath);
+        var configFiles = observationFileSystem.EndConfigFileReads();
+        // Full snapshots preflight emit while recording so declaration-only and emit-only
+        // file-system probes enter the snapshot; diagnostics-only snapshots stop at check.
+        SnapshotModuleGraphObservation? observedGraph = null;
+        IReadOnlyList<string>? referencedLibraries = null;
+        var finalGraphCaptured = false;
+        var preflight = Compiler.CompileProjectForSnapshot(
+            project,
+            captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
+            out var modulePaths,
+            (compiledGraph, libraries, referenceTypeEdges, parseErrorModuleCount) =>
             {
-                incompleteReasons.Add("FinalModuleGraphNotCaptured");
-            }
-
-            var libraryObservation = SnapshotObservationBuilder.CaptureLibraries(
-                referencedLibraries ?? [],
-                preflight.LoadedLibraryFiles,
-                graphObservation,
-                fileObservations);
-            var observation = SnapshotObservationBuilder.Capture(
-                generation,
-                project,
-                fileObservations,
-                observationFileSystem.GetQueries(),
-                graphObservation,
-                libraryObservation,
-                configFiles,
-                incompleteReasons);
-            var configPath = string.IsNullOrEmpty(project.ConfigPath) ? projectInputPath : project.ConfigPath;
-            var snapshot = new ProjectSnapshot(
-                configPath,
-                project.Directory,
-                project,
-                overlay,
-                effective,
-                baseFileSystem,
-                modulePaths,
-                files,
-                projectInputPath,
-                observation,
-                generation,
-                captureMode);
-            return new CapturedSnapshot(
-                snapshot,
-                captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null);
+                observedGraph = SnapshotObservationBuilder.CaptureGraph(
+                    compiledGraph,
+                    referenceTypeEdges,
+                    parseErrorModuleCount);
+                referencedLibraries = libraries.ToArray();
+                finalGraphCaptured = true;
+            });
+        cancellationToken.ThrowIfCancellationRequested();
+        var baseFileSystem = recording.CreateSnapshot(capturedBase);
+        var effective = new OverlayFileSystem(baseFileSystem, resolved);
+        var files = BuildFileTable(baseFileSystem, resolved);
+        var fileObservations = files.Values
+            .Select(static file => new SnapshotFileObservation(
+                file.Path,
+                file.Length,
+                file.ContentVersion,
+                file.IsOverlay))
+            .ToArray();
+        var incompleteReasons = observationFileSystem
+            .GetIncompleteReasons(baseFileSystem.GetDiagnostics().NotCapturedQueryCount)
+            .ToList();
+        var graphObservation = observedGraph ?? new SnapshotModuleGraphObservation([], []);
+        if (!finalGraphCaptured || observedGraph is null)
+        {
+            incompleteReasons.Add("FinalModuleGraphNotCaptured");
         }
+
+        var libraryObservation = SnapshotObservationBuilder.CaptureLibraries(
+            referencedLibraries ?? [],
+            preflight.LoadedLibraryFiles,
+            graphObservation,
+            fileObservations);
+        var observation = SnapshotObservationBuilder.Capture(
+            generation,
+            project,
+            fileObservations,
+            observationFileSystem.GetQueries(),
+            graphObservation,
+            libraryObservation,
+            configFiles,
+            incompleteReasons);
+        var configPath = string.IsNullOrEmpty(project.ConfigPath) ? projectInputPath : project.ConfigPath;
+        var snapshot = new ProjectSnapshot(
+            configPath,
+            project.Directory,
+            project,
+            overlay,
+            effective,
+            baseFileSystem,
+            modulePaths,
+            files,
+            projectInputPath,
+            observation,
+            generation,
+            captureMode);
+        return new CapturedSnapshot(
+            snapshot,
+            captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null);
     }
+
+    private static Action<CompilationCheckpoint> ComposeCheckpointObservers(
+        Action<CompilationCheckpoint> checkpointObserver,
+        Action<CompilationCheckpoint>? ambientObserver) =>
+        ambientObserver is null || ReferenceEquals(ambientObserver, checkpointObserver)
+            ? checkpointObserver
+            : checkpoint =>
+            {
+                checkpointObserver(checkpoint);
+                ambientObserver(checkpoint);
+            };
 
     private static IncrementalGraphCapture CaptureIncrementalGraph(
         string projectInputPath,

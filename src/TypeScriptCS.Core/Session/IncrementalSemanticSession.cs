@@ -69,6 +69,67 @@ internal sealed record SemanticIncrementalFallbackReasonCount(
     SemanticIncrementalFallbackReason Reason,
     int Count);
 
+internal sealed record SemanticIncrementalFailureDetail(
+    SemanticIncrementalFallbackReason Reason,
+    string Code,
+    string? Subject = null)
+{
+    internal static SemanticIncrementalFailureDetail FromDetail(
+        SemanticIncrementalFallbackReason reason,
+        string? detail)
+    {
+        var code = reason switch
+        {
+            SemanticIncrementalFallbackReason.PlannerFullRebuild => "planner-full-rebuild",
+            SemanticIncrementalFallbackReason.QueryEscape => "query-escape",
+            SemanticIncrementalFallbackReason.ProjectDiagnosticsChanged => "project-diagnostics-changed",
+            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged => "loaded-library-closure-changed",
+            SemanticIncrementalFallbackReason.ActiveProjectShapeMismatch => "active-project-shape-mismatch",
+            SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch => "semantic-check-entry-mismatch",
+            SemanticIncrementalFallbackReason.DiagnosticCacheMismatch => "diagnostic-cache-mismatch",
+            SemanticIncrementalFallbackReason.LocalReuseGuardFailed => "local-reuse-guard-failed",
+            SemanticIncrementalFallbackReason.SessionIneligible when string.IsNullOrWhiteSpace(detail) =>
+                "previous-generation-ineligible",
+            SemanticIncrementalFallbackReason.GraphCaptureUnsupported when string.IsNullOrWhiteSpace(detail) =>
+                "unsupported-graph-capture",
+            _ => reason.ToString(),
+        };
+        string? subject = null;
+        if ((reason is SemanticIncrementalFallbackReason.SessionIneligible or
+            SemanticIncrementalFallbackReason.GraphCaptureUnsupported) &&
+            !string.IsNullOrWhiteSpace(detail))
+        {
+            var separator = detail.IndexOf(':');
+            if (separator > 0)
+            {
+                code = detail[..separator];
+                subject = detail[(separator + 1)..];
+            }
+            else
+            {
+                code = detail;
+            }
+        }
+
+        return new SemanticIncrementalFailureDetail(reason, code, subject);
+    }
+}
+
+internal static class SemanticIncrementalCheckpointGuard
+{
+    internal static bool IsExactShape(
+        bool exactActiveFileSet,
+        int activePathCount,
+        int projectCheckEntryCount,
+        int bundledLibraryCheckEntryCount,
+        int totalCheckEntryCount) =>
+        exactActiveFileSet &&
+        activePathCount >= 0 &&
+        projectCheckEntryCount == activePathCount &&
+        bundledLibraryCheckEntryCount >= 0 &&
+        totalCheckEntryCount == projectCheckEntryCount + bundledLibraryCheckEntryCount;
+}
+
 internal sealed class SemanticIncrementalStats
 {
     internal SemanticIncrementalStats(
@@ -80,6 +141,8 @@ internal sealed class SemanticIncrementalStats
         int checkedFileCount,
         int skippedFileCount,
         int semanticCheckEntryCount,
+        int projectSemanticCheckEntryCount,
+        int bundledLibrarySemanticCheckEntryCount,
         bool semanticCheckEntriesObserved,
         int activeComponentCount,
         int skippedComponentCount,
@@ -87,7 +150,8 @@ internal sealed class SemanticIncrementalStats
         bool localReuseApplied,
         IEnumerable<IncrementalFallbackReasonCount> planFallbackReasons,
         IEnumerable<SemanticIncrementalFallbackReasonCount> fallbackReasons,
-        string? fallbackDetail)
+        string? fallbackDetail,
+        SemanticIncrementalFailureDetail? fallbackCause = null)
     {
         Decision = decision;
         FromGeneration = fromGeneration;
@@ -97,6 +161,8 @@ internal sealed class SemanticIncrementalStats
         CheckedFileCount = checkedFileCount;
         SkippedFileCount = skippedFileCount;
         SemanticCheckEntryCount = semanticCheckEntryCount;
+        ProjectSemanticCheckEntryCount = projectSemanticCheckEntryCount;
+        BundledLibrarySemanticCheckEntryCount = bundledLibrarySemanticCheckEntryCount;
         SemanticCheckEntriesObserved = semanticCheckEntriesObserved;
         ActiveComponentCount = activeComponentCount;
         SkippedComponentCount = skippedComponentCount;
@@ -105,6 +171,7 @@ internal sealed class SemanticIncrementalStats
         PlanFallbackReasons = Array.AsReadOnly(planFallbackReasons.ToArray());
         FallbackReasons = Array.AsReadOnly(fallbackReasons.ToArray());
         FallbackDetail = fallbackDetail;
+        FallbackCause = fallbackCause;
     }
 
     internal SemanticIncrementalDecision Decision { get; }
@@ -123,6 +190,10 @@ internal sealed class SemanticIncrementalStats
 
     internal int SemanticCheckEntryCount { get; }
 
+    internal int ProjectSemanticCheckEntryCount { get; }
+
+    internal int BundledLibrarySemanticCheckEntryCount { get; }
+
     internal bool SemanticCheckEntriesObserved { get; }
 
     internal int ActiveComponentCount { get; }
@@ -138,6 +209,8 @@ internal sealed class SemanticIncrementalStats
     internal IReadOnlyList<SemanticIncrementalFallbackReasonCount> FallbackReasons { get; }
 
     internal string? FallbackDetail { get; }
+
+    internal SemanticIncrementalFailureDetail? FallbackCause { get; }
 
     internal int GetFallbackCount(SemanticIncrementalFallbackReason reason)
     {
@@ -376,12 +449,14 @@ internal sealed class SemanticIncrementalSession : IDisposable
         ProjectSnapshotCompilation? captured = null;
         try
         {
+            var checkEntries = new SemanticCheckEntryCounter();
             captured = await _syntaxSession.CreateForDiagnosticsAsync(
                 projectPath,
                 overlay,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                checkEntries.Observe).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            return CreateBaselineGeneration(captured);
+            return CreateBaselineGeneration(captured, checkEntries);
         }
         catch
         {
@@ -447,7 +522,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
         }
     }
 
-    private SemanticIncrementalGeneration CreateBaselineGeneration(ProjectSnapshotCompilation captured)
+    private SemanticIncrementalGeneration CreateBaselineGeneration(
+        ProjectSnapshotCompilation captured,
+        SemanticCheckEntryCounter checkEntries)
     {
         var parsedModules = captured.Result.Files
             .Select(static file => new IncrementalParsedModule(
@@ -470,8 +547,10 @@ internal sealed class SemanticIncrementalSession : IDisposable
             parsedModules.Length,
             checkedFileCount: parsedModules.Length,
             skippedFileCount: 0,
-            semanticCheckEntryCount: parsedModules.Length,
-            semanticCheckEntriesObserved: false,
+            semanticCheckEntryCount: checkEntries.Total,
+            projectSemanticCheckEntryCount: checkEntries.Project,
+            bundledLibrarySemanticCheckEntryCount: checkEntries.BundledLibrary,
+            semanticCheckEntriesObserved: true,
             activeComponentCount: 0,
             skippedComponentCount: 0,
             cyclicActiveComponentCount: 0,
@@ -508,7 +587,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 SemanticIncrementalFallbackReason.SessionIneligible,
                 planFallbackReasons: [],
                 graphCapture: null,
-                detail: "previous generation was outside the narrow eligible session shape",
+                detail: string.IsNullOrWhiteSpace(previous.EligibilityDetail)
+                    ? "previous-generation-ineligible"
+                    : previous.EligibilityDetail,
                 refreshFromDisk: refreshFromDisk);
         }
 
@@ -646,7 +727,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     refreshFromDisk: refreshFromDisk);
             }
 
-            var semanticCheckEntryCount = 0;
+            var checkEntries = new SemanticCheckEntryCounter();
             CompilationResult? activeCompilation = null;
             if (activePaths.Count != 0)
             {
@@ -656,11 +737,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     PathComparer);
                 Action<CompilationCheckpoint> observer = checkpoint =>
                 {
-                    if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
-                    {
-                        Interlocked.Increment(ref semanticCheckEntryCount);
-                    }
-
+                    checkEntries.Observe(checkpoint);
                     checkpointObserver?.Invoke(checkpoint);
                 };
                 using (CompilationFileSystem.Use(nextSnapshot.FileSystem, cancellationToken, observer))
@@ -732,8 +809,13 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         refreshFromDisk: refreshFromDisk);
                 }
 
-                if (!HasExactFileSet(activeCompilation.Files, activePaths) ||
-                    semanticCheckEntryCount != activePaths.Count)
+                var exactActiveFileSet = HasExactFileSet(activeCompilation.Files, activePaths);
+                if (!SemanticIncrementalCheckpointGuard.IsExactShape(
+                        exactActiveFileSet,
+                        activePaths.Count,
+                        checkEntries.Project,
+                        checkEntries.BundledLibrary,
+                        checkEntries.Total))
                 {
                     nextSnapshot.Dispose();
                     return FullFallback(
@@ -743,10 +825,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active compilation file/checkpoint shape differed from the selected components " +
-                            "(files=" + activeCompilation.Files.Count +
-                            ",expectedFiles=" + activePaths.Count +
-                            ",checkEntries=" + semanticCheckEntryCount + ")",
+                        detail: $"active compilation file/checkpoint shape differed: files={activeCompilation.Files.Count}/{activePaths.Count}, projectCheckpoints={checkEntries.Project}/{activePaths.Count}, bundledLibraryCheckpoints={checkEntries.BundledLibrary}, totalCheckpoints={checkEntries.Total}, loadedLibraries={activeCompilation.LoadedLibraryFiles.Count}",
                         refreshFromDisk: refreshFromDisk);
                 }
             }
@@ -828,7 +907,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 parsedFileCount: nextSnapshot.ModulePaths.Count,
                 checkedFileCount: activePaths.Count,
                 skippedFileCount: skippedPaths.Count,
-                semanticCheckEntryCount,
+                semanticCheckEntryCount: checkEntries.Total,
+                projectSemanticCheckEntryCount: checkEntries.Project,
+                bundledLibrarySemanticCheckEntryCount: checkEntries.BundledLibrary,
                 semanticCheckEntriesObserved: true,
                 activeComponentCount: activeComponents.Count,
                 skippedComponentCount: skippedComponents.Count,
@@ -872,9 +953,13 @@ internal sealed class SemanticIncrementalSession : IDisposable
         graphCapture?.Snapshot?.Dispose();
         // A Watch disk-refresh step must also bypass the previous captured base on full
         // fallback; reusing it would publish stale inputs after create/delete/config changes.
+        var checkEntries = new SemanticCheckEntryCounter();
         var captured = refreshFromDisk
-            ? previous.Snapshot.RefreshForDiagnosticsAsync(overlay, cancellationToken).GetAwaiter().GetResult()
-            : previous.Snapshot.UpdateForDiagnostics(overlay, cancellationToken);
+            ? previous.Snapshot.RefreshForDiagnosticsAsync(
+                overlay,
+                cancellationToken,
+                checkEntries.Observe).GetAwaiter().GetResult()
+            : previous.Snapshot.UpdateForDiagnostics(overlay, cancellationToken, checkEntries.Observe);
         try
         {
             var parsedModules = captured.Result.Files
@@ -898,15 +983,18 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 parsedFileCount: parsedModules.Length,
                 checkedFileCount: parsedModules.Length,
                 skippedFileCount: 0,
-                semanticCheckEntryCount: parsedModules.Length,
-                semanticCheckEntriesObserved: false,
+                semanticCheckEntryCount: checkEntries.Total,
+                projectSemanticCheckEntryCount: checkEntries.Project,
+                bundledLibrarySemanticCheckEntryCount: checkEntries.BundledLibrary,
+                semanticCheckEntriesObserved: true,
                 activeComponentCount: 0,
                 skippedComponentCount: 0,
                 cyclicActiveComponentCount: 0,
                 localReuseApplied: false,
                 planFallbackReasons,
                 fallbackReasons: [new SemanticIncrementalFallbackReasonCount(reason, 1)],
-                fallbackDetail: detail);
+                fallbackDetail: detail,
+                fallbackCause: SemanticIncrementalFailureDetail.FromDetail(reason, detail));
             var result = BuildResultFromFullCompilation(
                 captured.Result,
                 previous.Result.FullDiagnostics,
@@ -1321,9 +1409,15 @@ internal static class IncrementalSemanticEligibility
     {
         ArgumentNullException.ThrowIfNull(project);
         var options = project.Options;
-        if (project.ConfigDiagnostics.Count != 0 || project.TypeDirectiveFiles.Count != 0)
+        if (project.ConfigDiagnostics.Count != 0)
         {
-            reason = "config-diagnostics-or-type-directives";
+            reason = "config-diagnostics";
+            return false;
+        }
+
+        if (project.TypeDirectiveFiles.Count != 0)
+        {
+            reason = "type-directives";
             return false;
         }
 
@@ -1370,12 +1464,27 @@ internal static class IncrementalSemanticEligibility
             return false;
         }
 
-        if (snapshot.Observation.Config.ConfigDiagnostics.Count != 0 ||
-            snapshot.Observation.Config.TypeDirectiveFiles.Count != 0 ||
-            snapshot.Observation.Libraries.ExplicitDeclarationFiles.Count != 0 ||
-            snapshot.Observation.Graph.ParseErrorModuleCount != 0)
+        if (snapshot.Observation.Config.ConfigDiagnostics.Count != 0)
         {
-            reason = "config-declaration-or-parse-boundary";
+            reason = "config-diagnostics";
+            return false;
+        }
+
+        if (snapshot.Observation.Config.TypeDirectiveFiles.Count != 0)
+        {
+            reason = "type-directives";
+            return false;
+        }
+
+        if (snapshot.Observation.Libraries.ExplicitDeclarationFiles.Count != 0)
+        {
+            reason = "explicit-declaration-files";
+            return false;
+        }
+
+        if (snapshot.Observation.Graph.ParseErrorModuleCount != 0)
+        {
+            reason = "parse-errors";
             return false;
         }
 

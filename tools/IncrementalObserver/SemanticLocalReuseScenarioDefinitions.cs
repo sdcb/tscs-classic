@@ -341,7 +341,7 @@ internal static class SemanticLocalReuseAssertions
             assertions.Add(Check(
                 $"local-stable-export-generation-{index}-real-entry-statistics",
                 LocalReuseApplied(semantic) && semantic.CheckedFileCount == 1 &&
-                semantic.SkippedFileCount == 12 && semantic.SemanticCheckEntryCount == 1 &&
+                semantic.SkippedFileCount == 12 && HasProjectEntries(semantic, 1) &&
                 semantic.SemanticCheckEntriesObserved == true && semantic.FallbackCount == 0,
                 FormatSemantic(semantic)));
         }
@@ -372,11 +372,11 @@ internal static class SemanticLocalReuseAssertions
             Check("local-nonstable-api-falls-back-to-component-check",
                 !LocalReuseApplied(breakGeneration) && breakGeneration.FallbackCount == 0 &&
                 breakGeneration.CheckedFileCount == 2 && breakGeneration.SkippedFileCount == 11 &&
-                breakGeneration.SemanticCheckEntryCount == 2 && breakGeneration.SemanticCheckEntriesObserved == true,
+                HasProjectEntries(breakGeneration, 2) && breakGeneration.SemanticCheckEntriesObserved == true,
                 FormatSemantic(breakGeneration)),
             Check("local-nonstable-api-recovery-clean",
                 !LocalReuseApplied(recoveryGeneration) && warm[2].Compilation.DiagnosticCounts.Errors == 0 &&
-                recoveryGeneration.CheckedFileCount == 2 && recoveryGeneration.SemanticCheckEntryCount == 2 &&
+                recoveryGeneration.CheckedFileCount == 2 && HasProjectEntries(recoveryGeneration, 2) &&
                 diffs.All(static diff => diff.Passed),
                 FormatSemantic(recoveryGeneration)),
         ];
@@ -396,23 +396,23 @@ internal static class SemanticLocalReuseAssertions
         [
             Check("local-reexport-stable-source-skips-chain",
                 LocalReuseApplied(stable) && stable.CheckedFileCount == 1 && stable.SkippedFileCount == 12 &&
-                stable.SemanticCheckEntryCount == 1 && stable.SemanticCheckEntriesObserved == true,
+                HasProjectEntries(stable, 1) && stable.SemanticCheckEntriesObserved == true,
                 FormatSemantic(stable)),
             Check("local-reexport-type-change-rechecks-chain",
                 !LocalReuseApplied(typeBreak) && typeBreak.CheckedFileCount == 3 && typeBreak.SkippedFileCount == 10 &&
-                typeBreak.SemanticCheckEntryCount == 3 && HasErrorAt(warm[2].Compilation, "src/reexport/consumer.ts"),
+                HasProjectEntries(typeBreak, 3) && HasErrorAt(warm[2].Compilation, "src/reexport/consumer.ts"),
                 FormatSemantic(typeBreak)),
             Check("local-reexport-type-recovery-clean",
                 !LocalReuseApplied(recovery) && recovery.CheckedFileCount == 3 &&
-                recovery.SemanticCheckEntryCount == 3 && warm[3].Compilation.DiagnosticCounts.Errors == 0,
+                HasProjectEntries(recovery, 3) && warm[3].Compilation.DiagnosticCounts.Errors == 0,
                 FormatSemantic(recovery)),
             Check("local-reexport-barrel-change-rechecks-chain-with-error",
                 !LocalReuseApplied(barrelBreak) && barrelBreak.CheckedFileCount == 3 &&
-                barrelBreak.SemanticCheckEntryCount == 3 && HasErrorAt(warm[4].Compilation, "src/reexport/consumer.ts"),
+                HasProjectEntries(barrelBreak, 3) && HasErrorAt(warm[4].Compilation, "src/reexport/consumer.ts"),
                 FormatSemantic(barrelBreak)),
             Check("local-reexport-barrel-recovery-clean",
                 !LocalReuseApplied(barrelRecovery) && barrelRecovery.CheckedFileCount == 3 &&
-                barrelRecovery.SemanticCheckEntryCount == 3 && warm[5].Compilation.DiagnosticCounts.Errors == 0 &&
+                HasProjectEntries(barrelRecovery, 3) && warm[5].Compilation.DiagnosticCounts.Errors == 0 &&
                 diffs.All(static diff => diff.Passed),
                 FormatSemantic(barrelRecovery)),
         ];
@@ -429,11 +429,11 @@ internal static class SemanticLocalReuseAssertions
         [
             Check("local-cycle-break-rebuilds-only-cycle-component",
                 !LocalReuseApplied(cycleBreak) && cycleBreak.CheckedFileCount == 3 && cycleBreak.SkippedFileCount == 1 &&
-                cycleBreak.SemanticCheckEntryCount == 3 && HasPlanFallback(cycleBreak, "CycleDetected") &&
+                HasProjectEntries(cycleBreak, 3) && HasPlanFallback(cycleBreak, "CycleDetected") &&
                 HasErrorAt(warm[1].Compilation, "src/cycle/consumer.ts"),
                 FormatSemantic(cycleBreak)),
             Check("local-cycle-recovery-clean",
-                cycleRecovery.CheckedFileCount == 3 && cycleRecovery.SemanticCheckEntryCount == 3 &&
+                cycleRecovery.CheckedFileCount == 3 && HasProjectEntries(cycleRecovery, 3) &&
                 cycleRecovery.SkippedFileCount == 1 && warm[2].Compilation.DiagnosticCounts.Errors == 0 &&
                 diffs.All(static diff => diff.Passed),
                 FormatSemantic(cycleRecovery)),
@@ -449,14 +449,16 @@ internal static class SemanticLocalReuseAssertions
         var recovery = Semantic(warm[2]);
         return
         [
-            Check("local-expando-change-fails-closed-to-full-rebuild",
-                !LocalReuseApplied(change) && change.CheckedFileCount == 3 &&
-                change.SkippedFileCount == 0 && change.SemanticCheckEntryCount == 3 &&
-                change.FallbackCount == 1 && change.SemanticCheckEntriesObserved == false,
+            Check("local-expando-change-fails-closed-to-component-check",
+                !LocalReuseApplied(change) && change.Decision == "Incremental" &&
+                change.CheckedFileCount == 2 && change.SkippedFileCount == 1 &&
+                HasProjectEntries(change, 2) && change.FallbackCount == 0 &&
+                change.SemanticCheckEntriesObserved == true && diffs[1].Passed,
                 FormatSemantic(change)),
             Check("local-expando-recovery-cold-identical",
-                !LocalReuseApplied(recovery) && recovery.CheckedFileCount == 3 &&
-                recovery.SkippedFileCount == 0 && recovery.SemanticCheckEntryCount == 3 &&
+                !LocalReuseApplied(recovery) && recovery.Decision == "Incremental" &&
+                recovery.CheckedFileCount == 2 && recovery.SkippedFileCount == 1 &&
+                HasProjectEntries(recovery, 2) && recovery.FallbackCount == 0 &&
                 warm[2].Compilation.DiagnosticCounts.Errors == 0 &&
                 diffs.All(static diff => diff.Passed),
                 FormatSemantic(recovery)),
@@ -485,7 +487,7 @@ internal static class SemanticLocalReuseAssertions
             assertions.Add(Check($"local-error-external-full-fallback-{index}",
                 !LocalReuseApplied(semantic) && semantic.FallbackCount > 0 &&
                 semantic.CheckedFileCount is ModuleCount or (ModuleCount + 1) && semantic.SkippedFileCount == 0 &&
-                semantic.SemanticCheckEntryCount == semantic.CheckedFileCount,
+                HasProjectEntries(semantic, cold[index].ProjectCheckerEntryCount),
                 FormatSemantic(semantic)));
         }
 
@@ -497,7 +499,7 @@ internal static class SemanticLocalReuseAssertions
             FormatErrors(warm[3].Compilation)));
         assertions.Add(Check("local-error-external-local-reuse-resumes",
             LocalReuseApplied(Semantic(warm[9])) && Semantic(warm[9]).CheckedFileCount == 1 &&
-            Semantic(warm[9]).SkippedFileCount == 12 && Semantic(warm[9]).SemanticCheckEntryCount == 1 &&
+            Semantic(warm[9]).SkippedFileCount == 12 && HasProjectEntries(Semantic(warm[9]), 1) &&
             diffs.All(static diff => diff.Passed),
             FormatSemantic(Semantic(warm[9]))));
         return assertions;
@@ -528,11 +530,24 @@ internal static class SemanticLocalReuseAssertions
         var componentRechecks = semantic.Count(static item =>
             item.FallbackCount == 0 && !LocalReuseApplied(item) && item.Decision is not (null or "Baseline" or "NoChanges"));
         var fullFallbacks = semantic.Count(static item => (item.FallbackCount ?? 0) > 0);
-        var entryStatsMatch = semantic.All(static item =>
-            item.SemanticCheckEntryCount == item.CheckedFileCount);
+        var entryStatsMatch = warm.Count == cold.Count && warm.Select((generation, index) =>
+        {
+            var item = generation.Driver.SemanticIncremental;
+            if (!item.Enabled)
+            {
+                return true;
+            }
+
+            var fullCompile = item.Decision == "Baseline" || (item.FallbackCount ?? 0) > 0;
+            return item.SemanticCheckEntryCount ==
+                       item.ProjectSemanticCheckEntryCount + item.BundledLibrarySemanticCheckEntryCount &&
+                   (fullCompile
+                       ? item.ProjectSemanticCheckEntryCount == cold[index].ProjectCheckerEntryCount
+                       : item.ProjectSemanticCheckEntryCount == item.CheckedFileCount);
+        }).All(static match => match);
         var localStatsValid = semantic.Where(LocalReuseApplied).All(static item =>
             item.CheckedFileCount == 1 && item.SkippedFileCount > 0 &&
-            item.SemanticCheckEntryCount == 1 && item.SemanticCheckEntriesObserved == true &&
+            HasProjectEntries(item, 1) && item.SemanticCheckEntriesObserved == true &&
             item.FallbackCount == 0);
         assertions.Add(Check("local-long-sequence-real-checker-statistics",
             localApplied > 0 && componentRechecks > 0 && fullFallbacks > 0 && entryStatsMatch && localStatsValid,
@@ -573,7 +588,7 @@ internal static class SemanticLocalReuseAssertions
             {
                 var full = Semantic(warm[start + offset]);
                 if ((full.FallbackCount ?? 0) == 0 || full.SkippedFileCount != 0 ||
-                    full.SemanticCheckEntryCount != full.CheckedFileCount)
+                    !HasProjectEntries(full, cold[start + offset].ProjectCheckerEntryCount))
                 {
                     violations.Add($"b{block}:full{offset}");
                 }
@@ -620,6 +635,12 @@ internal static class SemanticLocalReuseAssertions
         semantic.Details.TryGetValue("localReuseApplied", out var value) &&
         string.Equals(value, "true", StringComparison.Ordinal);
 
+    private static bool HasProjectEntries(SemanticIncrementalObservation semantic, int? expectedProjectEntries) =>
+        semantic.ProjectSemanticCheckEntryCount == expectedProjectEntries &&
+        semantic.BundledLibrarySemanticCheckEntryCount is >= 0 &&
+        semantic.SemanticCheckEntryCount ==
+            semantic.ProjectSemanticCheckEntryCount + semantic.BundledLibrarySemanticCheckEntryCount;
+
     private static bool HasPlanFallback(SemanticIncrementalObservation semantic, string reason) =>
         semantic.PlanFallbackReasons?.Any(item => item.Reason == reason && item.Count > 0) == true;
 
@@ -628,7 +649,7 @@ internal static class SemanticLocalReuseAssertions
             diagnostic.Severity == "error" && string.Equals(diagnostic.RelativePath, relativePath, StringComparison.Ordinal));
 
     private static string FormatSemantic(SemanticIncrementalObservation semantic) =>
-        $"decision={semantic.Decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} observed={semantic.SemanticCheckEntriesObserved} local={LocalReuseApplied(semantic)} fallbacks={semantic.FallbackCount}";
+        $"decision={semantic.Decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} observed={semantic.SemanticCheckEntriesObserved} local={LocalReuseApplied(semantic)} fallbacks={semantic.FallbackCount}";
 
     private static string FormatErrors(CompilationObservation observation) =>
         observation.Diagnostics.Count == 0

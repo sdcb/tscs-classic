@@ -1,7 +1,10 @@
 using System.Text.Json;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.Session;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 using Xunit.Abstractions;
 
 namespace TypeScriptCS.Tests;
@@ -32,6 +35,8 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
             Assert.Equal(SemanticIncrementalDecision.Baseline, baseline.Result.Stats.Decision);
             Assert.Equal(4, baseline.Result.Stats.CheckedFileCount);
             Assert.Equal(0, baseline.Result.Stats.SkippedFileCount);
+            Assert.True(baseline.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(4, baseline.Result.Stats.SemanticCheckEntryCount);
 
             var overlay = FileOverlay.Create(workspace.Root)
                 .WithFile("src/a/leaf.ts", "export const value: string = \"bad\";\n");
@@ -318,7 +323,7 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
                 cancellation.Token,
                 checkpoint =>
                 {
-                    if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                    if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
                         Interlocked.Increment(ref entries) == 1)
                     {
                         cancellation.Cancel();
@@ -340,7 +345,7 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
                 cancellationToken: default,
                 checkpointObserver: checkpoint =>
                 {
-                    if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+                    if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                     {
                         throw new InvalidOperationException("synthetic observer failure");
                     }
@@ -492,9 +497,13 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
                 Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
                 Assert.Equal(2, updated.Result.Stats.CheckedFileCount);
                 Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+                Assert.True(updated.Result.Stats.SemanticCheckEntriesObserved);
+                Assert.Equal(2, updated.Result.Stats.SemanticCheckEntryCount);
                 Assert.Equal(
                     1,
                     updated.Result.Stats.GetFallbackCount(SemanticIncrementalFallbackReason.SessionIneligible));
+                Assert.Equal("global-scope-module", updated.Result.Stats.FallbackCause?.Code);
+                Assert.EndsWith("global.ts", updated.Result.Stats.FallbackCause?.Subject, StringComparison.OrdinalIgnoreCase);
                 await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
             }
             finally
@@ -505,6 +514,205 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
         finally
         {
             baseline.Snapshot.Dispose();
+        }
+    }
+
+    [Fact]
+    public void StandaloneChecker_DefaultCheckpointRemainsProjectUnclassified()
+    {
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(
+            SourceText.FromString("export const value: number = 1;\n", "probe.ts"),
+            diagnostics);
+        var observer = new SemanticCheckEntryCounter();
+        using (CompilationFileSystem.Use(PhysicalFileSystem.Instance, CancellationToken.None, observer.Observe))
+        {
+            _ = new Checker(syntax, diagnostics).Check();
+        }
+
+        Assert.True(observer.Project >= 1);
+        Assert.Equal(0, observer.BundledLibrary);
+        Assert.Equal(observer.Project, observer.Total);
+    }
+
+    [Theory]
+    [InlineData(true, 1, 1, 1, 2, true)]
+    [InlineData(true, 1, 2, 1, 3, false)]
+    [InlineData(true, 1, 0, 1, 1, false)]
+    [InlineData(true, 1, 1, 1, 3, false)]
+    [InlineData(false, 1, 1, 1, 2, false)]
+    public void CheckpointGuard_RejectsUnclassifiedOrUnaccountedEntries(
+        bool exactActiveFileSet,
+        int activePathCount,
+        int projectCheckEntryCount,
+        int bundledLibraryCheckEntryCount,
+        int totalCheckEntryCount,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            SemanticIncrementalCheckpointGuard.IsExactShape(
+                exactActiveFileSet,
+                activePathCount,
+                projectCheckEntryCount,
+                bundledLibraryCheckEntryCount,
+                totalCheckEntryCount));
+    }
+
+    [Fact]
+    public async Task BundledLibraryEntries_AreClassifiedWithoutWeakeningActiveShapeGuard()
+    {
+        using var workspace = new TempWorkspace("bundled-library-origin");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", "export type ARecord = Record<string, number>;\n");
+        workspace.Write("src/b.ts", "export type BRecord = Record<string, number>;\n");
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.True(baseline.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(2, baseline.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.True(baseline.Result.Stats.BundledLibrarySemanticCheckEntryCount > 0);
+            Assert.Equal(
+                baseline.Result.Stats.SemanticCheckEntryCount,
+                baseline.Result.Stats.ProjectSemanticCheckEntryCount + baseline.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+
+            var editARecord = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type ARecord = Record<string, string>;\n");
+            var incremental = await session.UpdateForDiagnosticsAsync(baseline, editARecord)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(incremental.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, incremental.Result.Stats.Decision);
+            Assert.Equal(1, incremental.Result.Stats.CheckedFileCount);
+            Assert.Equal(1, incremental.Result.Stats.SkippedFileCount);
+            Assert.Empty(incremental.Result.Stats.FallbackReasons);
+            Assert.Equal(1, incremental.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.True(incremental.Result.Stats.BundledLibrarySemanticCheckEntryCount > 0);
+            Assert.Equal(
+                incremental.Result.Stats.SemanticCheckEntryCount,
+                incremental.Result.Stats.ProjectSemanticCheckEntryCount + incremental.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+            Assert.True(FindFile(incremental.Result, "src/b.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, editARecord, incremental.Result);
+
+            var removeBRecord = FileOverlay.Create(workspace.Root)
+                .WithFile("src/a.ts", "export type ARecord = Record<string, string>;\n")
+                .WithFile("src/b.ts", "export type BRecord = string;\n");
+            var closureChanged = await session.UpdateForDiagnosticsAsync(incremental, removeBRecord)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(closureChanged.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, closureChanged.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                closureChanged.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged));
+            Assert.Equal(0, closureChanged.Result.Stats.SkippedFileCount);
+            Assert.Equal(2, closureChanged.Result.Stats.ProjectSemanticCheckEntryCount);
+            await AssertColdParityAsync(workspace.Root, removeBRecord, closureChanged.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DeclarationFallback_RecordsGraphCauseAndTrueCheckerEntriesThroughRecovery()
+    {
+        using var workspace = new TempWorkspace("declaration-fallback-cause");
+        workspace.Write(
+            "tsconfig.json",
+            """{"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[],"skipLibCheck":true},"include":["src/**/*.ts"]}""");
+        workspace.Write("src/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/b.ts", "export const b: number = 2;\n");
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.True(baseline.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(2, baseline.Result.Stats.SemanticCheckEntryCount);
+            Assert.Equal(2, baseline.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(0, baseline.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+
+            var addDeclaration = FileOverlay.Create(workspace.Root)
+                .WithFile("src/vendor.d.ts", "export declare const vendorProbe: number;\n");
+            var ineligible = await session.UpdateForDiagnosticsAsync(baseline, addDeclaration)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            try
+            {
+                Assert.False(ineligible.Eligible);
+                Assert.Equal(SemanticIncrementalDecision.FullRebuild, ineligible.Result.Stats.Decision);
+                Assert.Equal(
+                    1,
+                    ineligible.Result.Stats.GetFallbackCount(SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+                Assert.Equal("explicit-declaration-files", ineligible.Result.Stats.FallbackCause?.Code);
+                Assert.True(ineligible.Result.Stats.SemanticCheckEntriesObserved);
+                Assert.Equal(3, ineligible.Result.Stats.CheckedFileCount);
+                Assert.Equal(2, ineligible.Result.Stats.SemanticCheckEntryCount);
+                Assert.Equal(2, ineligible.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(0, ineligible.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+                await AssertColdParityAsync(workspace.Root, addDeclaration, ineligible.Result);
+            }
+            finally
+            {
+                snapshots.Add(ineligible.Snapshot);
+            }
+
+            var removeDeclaration = FileOverlay.Create(workspace.Root).WithDelete("src/vendor.d.ts");
+            var recovered = await session.UpdateForDiagnosticsAsync(ineligible, removeDeclaration)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            try
+            {
+                Assert.True(recovered.Eligible, recovered.EligibilityDetail);
+                Assert.Equal(SemanticIncrementalDecision.FullRebuild, recovered.Result.Stats.Decision);
+                Assert.Equal(
+                    1,
+                    recovered.Result.Stats.GetFallbackCount(SemanticIncrementalFallbackReason.SessionIneligible));
+                Assert.Equal("explicit-declaration-files", recovered.Result.Stats.FallbackCause?.Code);
+                Assert.True(recovered.Result.Stats.SemanticCheckEntriesObserved);
+                Assert.Equal(2, recovered.Result.Stats.SemanticCheckEntryCount);
+                Assert.Equal(2, recovered.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(0, recovered.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+                await AssertColdParityAsync(workspace.Root, removeDeclaration, recovered.Result);
+            }
+            finally
+            {
+                snapshots.Add(recovered.Snapshot);
+            }
+
+            var edit = FileOverlay.Create(workspace.Root)
+                .WithDelete("src/vendor.d.ts")
+                .WithFile("src/a.ts", "export const a: number = 3;\n");
+            var incremental = await session.UpdateForDiagnosticsAsync(recovered, edit)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            try
+            {
+                Assert.Equal(SemanticIncrementalDecision.Incremental, incremental.Result.Stats.Decision);
+                Assert.True(incremental.Result.Stats.SemanticCheckEntriesObserved);
+                Assert.Equal(1, incremental.Result.Stats.SemanticCheckEntryCount);
+                Assert.Equal(1, incremental.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(0, incremental.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+                Assert.Equal(1, incremental.Result.Stats.SkippedFileCount);
+                Assert.Null(incremental.Result.Stats.FallbackCause);
+                await AssertColdParityAsync(workspace.Root, edit, incremental.Result);
+            }
+            finally
+            {
+                snapshots.Add(incremental.Snapshot);
+            }
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
         }
     }
 
@@ -637,6 +845,8 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
         Checked = result.Stats.CheckedFileCount,
         Skipped = result.Stats.SkippedFileCount,
         CheckEntries = result.Stats.SemanticCheckEntryCount,
+        ProjectCheckEntries = result.Stats.ProjectSemanticCheckEntryCount,
+        BundledLibraryCheckEntries = result.Stats.BundledLibrarySemanticCheckEntryCount,
         Added = result.DiagnosticsAdded.Select(DescribeDiagnostic).ToArray(),
         Removed = result.DiagnosticsRemoved.Select(DescribeDiagnostic).ToArray(),
         Fallbacks = result.Stats.FallbackReasons.Select(static item => item.Reason + ":" + item.Count).ToArray(),

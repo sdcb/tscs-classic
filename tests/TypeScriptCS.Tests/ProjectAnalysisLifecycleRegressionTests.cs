@@ -236,7 +236,7 @@ public sealed class ProjectAnalysisLifecycleRegressionTests
             var checkpointHits = 0;
             void Observe(CompilationCheckpoint checkpoint)
             {
-                if (checkpoint != CompilationCheckpoint.SemanticCheckEntry)
+                if (!CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                 {
                     return;
                 }

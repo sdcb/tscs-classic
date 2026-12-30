@@ -903,7 +903,7 @@ public sealed class LspSnapshotConsistencyRegressionTests
         var pauseCompile = 0;
         void Observe(CompilationCheckpoint checkpoint)
         {
-            if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+            if (CompilationCheckpointKinds.IsProjectSemanticCheckEntry(checkpoint) &&
                 Volatile.Read(ref pauseCompile) != 0)
             {
                 compileEntered.TrySetResult();
@@ -1016,7 +1016,7 @@ public sealed class LspSnapshotConsistencyRegressionTests
         var pauseCompile = 0;
         void Observe(CompilationCheckpoint checkpoint)
         {
-            if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+            if (CompilationCheckpointKinds.IsProjectSemanticCheckEntry(checkpoint) &&
                 Volatile.Read(ref pauseCompile) != 0)
             {
                 compileEntered.TrySetResult();

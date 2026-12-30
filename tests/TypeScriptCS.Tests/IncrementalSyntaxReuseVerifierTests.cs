@@ -349,7 +349,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
             CancellationToken.None,
             checkpoint =>
             {
-                if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
                     Interlocked.Exchange(ref observedCheckpoint, 1) == 0)
                 {
                     cts.Cancel();
@@ -673,7 +673,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
             CancellationToken.None,
             checkpoint =>
             {
-                if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
                     Interlocked.Exchange(ref checkpointCount, 1) == 0)
                 {
                     entered.TrySetResult();
@@ -755,7 +755,7 @@ public sealed class IncrementalSyntaxReuseVerifierTests
             CancellationToken.None,
             checkpoint =>
             {
-                if (checkpoint == CompilationCheckpoint.SemanticCheckEntry &&
+                if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
                     Interlocked.Exchange(ref checkpointCount, 1) == 0)
                 {
                     entered.TrySetResult();

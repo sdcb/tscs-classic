@@ -91,6 +91,7 @@ public sealed class ProjectAnalysisCancellationRegressionTests
                     Interlocked.Increment(ref bindHits);
                     break;
                 case CompilationCheckpoint.SemanticCheckEntry:
+                case CompilationCheckpoint.BundledLibrarySemanticCheckEntry:
                     Interlocked.Increment(ref semanticHits);
                     break;
                 case CompilationCheckpoint.TopLevelStatements:
@@ -189,6 +190,7 @@ public sealed class ProjectAnalysisCancellationRegressionTests
 
                     break;
                 case CompilationCheckpoint.SemanticCheckEntry:
+                case CompilationCheckpoint.BundledLibrarySemanticCheckEntry:
                     Interlocked.Increment(ref semanticHits);
                     break;
                 case CompilationCheckpoint.TopLevelStatements:

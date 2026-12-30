@@ -164,7 +164,7 @@ public sealed class HostSyntaxReuseTests
             CancellationToken.None,
             checkpoint =>
             {
-                if (checkpoint != CompilationCheckpoint.SemanticCheckEntry)
+                if (!CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                 {
                     return;
                 }
@@ -737,7 +737,7 @@ public sealed class HostSyntaxReuseTests
                    CancellationToken.None,
                    checkpoint =>
                    {
-                       if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+                       if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                        {
                            throw new InvalidOperationException("synthetic Watch syntax-reuse failure");
                        }
@@ -756,7 +756,7 @@ public sealed class HostSyntaxReuseTests
                    CancellationToken.None,
                    checkpoint =>
                    {
-                       if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+                       if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                        {
                            throw new OutOfMemoryException("synthetic Watch syntax-reuse OOM");
                        }
@@ -946,7 +946,7 @@ public sealed class HostSyntaxReuseTests
 
         public void OnCheckpoint(CompilationCheckpoint checkpoint)
         {
-            if (checkpoint != CompilationCheckpoint.SemanticCheckEntry)
+            if (!CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
             {
                 return;
             }

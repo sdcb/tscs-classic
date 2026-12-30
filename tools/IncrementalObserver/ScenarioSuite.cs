@@ -192,6 +192,15 @@ internal static class ScenarioSuite
             SemanticFallbackReasons = AggregateReasons(summaries.SelectMany(static summary => summary.SemanticFallbackReasons)),
             SemanticPlanFallbackReasons = AggregateReasons(summaries.SelectMany(static summary => summary.SemanticPlanFallbackReasons)),
             SemanticDecisions = AggregateDecisions(summaries),
+            TotalColdCheckerEntries = summaries.Sum(static summary => summary.TotalColdCheckerEntries),
+            TotalWarmCheckerEntries = summaries.Sum(static summary => summary.TotalWarmCheckerEntries),
+            TotalColdProjectCheckerEntries = summaries.Sum(static summary => summary.TotalColdProjectCheckerEntries),
+            TotalWarmProjectCheckerEntries = summaries.Sum(static summary => summary.TotalWarmProjectCheckerEntries),
+            TotalColdBundledLibraryCheckerEntries = summaries.Sum(static summary => summary.TotalColdBundledLibraryCheckerEntries),
+            TotalWarmBundledLibraryCheckerEntries = summaries.Sum(static summary => summary.TotalWarmBundledLibraryCheckerEntries),
+            ColdCheckerEntriesObservedGenerations = summaries.Sum(static summary => summary.ColdCheckerEntriesObservedGenerations),
+            WarmCheckerEntriesObservedGenerations = summaries.Sum(static summary => summary.WarmCheckerEntriesObservedGenerations),
+            SemanticFallbackCauses = AggregateFailureCauses(summaries.SelectMany(static summary => summary.SemanticFallbackCauses)),
             PathGuard = pathGuard,
         };
         JsonIo.Write(Path.Combine(layout.Outputs, "report.json"), suite);
@@ -329,6 +338,15 @@ internal static class ScenarioSuite
             SemanticFallbackReasons = summary.SemanticFallbackReasons,
             SemanticPlanFallbackReasons = summary.SemanticPlanFallbackReasons,
             SemanticDecisions = AggregateDecisions([summary]),
+            TotalColdCheckerEntries = summary.TotalColdCheckerEntries,
+            TotalWarmCheckerEntries = summary.TotalWarmCheckerEntries,
+            TotalColdProjectCheckerEntries = summary.TotalColdProjectCheckerEntries,
+            TotalWarmProjectCheckerEntries = summary.TotalWarmProjectCheckerEntries,
+            TotalColdBundledLibraryCheckerEntries = summary.TotalColdBundledLibraryCheckerEntries,
+            TotalWarmBundledLibraryCheckerEntries = summary.TotalWarmBundledLibraryCheckerEntries,
+            ColdCheckerEntriesObservedGenerations = summary.ColdCheckerEntriesObservedGenerations,
+            WarmCheckerEntriesObservedGenerations = summary.WarmCheckerEntriesObservedGenerations,
+            SemanticFallbackCauses = summary.SemanticFallbackCauses,
             PathGuard = pathGuard,
         };
         JsonIo.Write(Path.Combine(layout.Outputs, "report.json"), suite);
@@ -374,6 +392,11 @@ internal static class ScenarioSuite
             semanticItems.SelectMany(static semantic => semantic.FallbackReasons ?? []));
         var semanticPlanFallbackReasons = AggregateReasons(
             semanticItems.SelectMany(static semantic => semantic.PlanFallbackReasons ?? []));
+        var semanticFallbackCauses = AggregateFailureCauses(
+            semanticItems.Select(static semantic => new FailureCauseObservation(
+                semantic.FallbackReasons?.FirstOrDefault(static reason => reason.Count > 0)?.Reason ?? "Unknown",
+                semantic.FallbackCode ?? string.Empty,
+                semantic.FallbackCount ?? 0)));
         var semanticDecisionCounts = semanticItems
             .Where(static semantic => semantic.Decision is not null)
             .GroupBy(static semantic => semantic.Decision!, StringComparer.Ordinal)
@@ -419,6 +442,15 @@ internal static class ScenarioSuite
             SemanticFallbackReasons = semanticFallbackReasons,
             SemanticPlanFallbackReasons = semanticPlanFallbackReasons,
             SemanticDecisionCounts = semanticDecisionCounts,
+            TotalColdCheckerEntries = result.Baseline.Generations.Sum(static generation => (long)(generation.CheckerEntryCount ?? 0)),
+            TotalWarmCheckerEntries = warmGenerations.Sum(static generation => (long)(generation.Compilation.CheckerEntryCount ?? 0)),
+            TotalColdProjectCheckerEntries = result.Baseline.Generations.Sum(static generation => (long)(generation.ProjectCheckerEntryCount ?? 0)),
+            TotalWarmProjectCheckerEntries = warmGenerations.Sum(static generation => (long)(generation.Compilation.ProjectCheckerEntryCount ?? 0)),
+            TotalColdBundledLibraryCheckerEntries = result.Baseline.Generations.Sum(static generation => (long)(generation.BundledLibraryCheckerEntryCount ?? 0)),
+            TotalWarmBundledLibraryCheckerEntries = warmGenerations.Sum(static generation => (long)(generation.Compilation.BundledLibraryCheckerEntryCount ?? 0)),
+            ColdCheckerEntriesObservedGenerations = result.Baseline.Generations.Count(static generation => generation.CheckerEntriesObserved == true),
+            WarmCheckerEntriesObservedGenerations = warmGenerations.Count(static generation => generation.Compilation.CheckerEntriesObserved == true),
+            SemanticFallbackCauses = semanticFallbackCauses,
         };
         JsonIo.Write(layout.ScenarioSummaryPath(name), summary);
         return summary;
@@ -428,6 +460,18 @@ internal static class ScenarioSuite
         reasons.GroupBy(static reason => reason.Reason, StringComparer.Ordinal)
             .Select(static group => new ReasonCountObservation(group.Key, group.Sum(static reason => reason.Count)))
             .OrderBy(static reason => reason.Reason, StringComparer.Ordinal)
+            .ToArray();
+
+    private static IReadOnlyList<FailureCauseObservation> AggregateFailureCauses(
+        IEnumerable<FailureCauseObservation> causes) =>
+        causes.Where(static cause => !string.IsNullOrWhiteSpace(cause.Code))
+            .GroupBy(static cause => (cause.Reason, cause.Code))
+            .Select(static group => new FailureCauseObservation(
+                group.Key.Reason,
+                group.Key.Code,
+                group.Sum(static cause => cause.Count)))
+            .OrderBy(static cause => cause.Reason, StringComparer.Ordinal)
+            .ThenBy(static cause => cause.Code, StringComparer.Ordinal)
             .ToArray();
 
     private static IReadOnlyList<DecisionCountObservation> AggregateDecisions(IEnumerable<ScenarioSummary> summaries)
@@ -459,6 +503,11 @@ internal static class ScenarioSuite
         reasons.Count == 0
             ? "none"
             : string.Join(",", reasons.Select(static reason => $"{reason.Reason}:{reason.Count}"));
+
+    private static string FormatFailureCauses(IReadOnlyList<FailureCauseObservation> causes) =>
+        causes.Count == 0
+            ? "none"
+            : string.Join(",", causes.Select(static cause => $"{cause.Reason}/{cause.Code}:{cause.Count}"));
 
     private static void WriteSummaryMarkdown(string path, SuiteReport suite)
     {
@@ -493,7 +542,12 @@ internal static class ScenarioSuite
                 $"- Semantic incremental: decisions={string.Join(',', suite.SemanticDecisions.Select(static decision => $"{decision.Decision}:{decision.Count}"))}; " +
                 $"skippedFiles={suite.TotalSemanticSkippedFiles}; checkedFiles={suite.TotalSemanticCheckedFiles}; " +
                 $"semanticCheckEntries={suite.TotalSemanticCheckEntries}; fallbackGenerations={suite.SemanticFallbackGenerations}; " +
-                $"fallbackReasons={FormatReasons(suite.SemanticFallbackReasons)}; planFallbackReasons={FormatReasons(suite.SemanticPlanFallbackReasons)}");
+                $"fallbackReasons={FormatReasons(suite.SemanticFallbackReasons)}; fallbackCauses={FormatFailureCauses(suite.SemanticFallbackCauses)}; " +
+                $"planFallbackReasons={FormatReasons(suite.SemanticPlanFallbackReasons)}; " +
+                $"observedCheckerEntries=cold {suite.ColdCheckerEntriesObservedGenerations}/{suite.GenerationCount}:{suite.TotalColdCheckerEntries} " +
+                $"(project={suite.TotalColdProjectCheckerEntries}, bundledLibrary={suite.TotalColdBundledLibraryCheckerEntries}), " +
+                $"warm {suite.WarmCheckerEntriesObservedGenerations}/{suite.GenerationCount}:{suite.TotalWarmCheckerEntries} " +
+                $"(project={suite.TotalWarmProjectCheckerEntries}, bundledLibrary={suite.TotalWarmBundledLibraryCheckerEntries})");
         }
 
         builder.AppendLine($"- Final forced-GC managed heap: {suite.PostDisposeForcedGcManagedHeapBytes.ToString("N0", CultureInfo.InvariantCulture)} bytes");
@@ -521,12 +575,12 @@ internal static class ScenarioSuite
             builder.AppendLine();
             builder.AppendLine("## Semantic fallback reasons");
             builder.AppendLine();
-            builder.AppendLine("| Scenario | Decision counts | Fallback reasons | Plan fallback reasons |");
-            builder.AppendLine("| --- | --- | --- | --- |");
+            builder.AppendLine("| Scenario | Decision counts | Fallback reasons | Fallback causes | Plan fallback reasons |");
+            builder.AppendLine("| --- | --- | --- | --- | --- |");
             foreach (var scenario in suite.Scenarios)
             {
                 var decisionCounts = string.Join(",", scenario.SemanticDecisionCounts.Select(static pair => $"{pair.Key}:{pair.Value}"));
-                builder.AppendLine($"| {scenario.Name} | {decisionCounts} | {FormatReasons(scenario.SemanticFallbackReasons)} | {FormatReasons(scenario.SemanticPlanFallbackReasons)} |");
+                builder.AppendLine($"| {scenario.Name} | {decisionCounts} | {FormatReasons(scenario.SemanticFallbackReasons)} | {FormatFailureCauses(scenario.SemanticFallbackCauses)} | {FormatReasons(scenario.SemanticPlanFallbackReasons)} |");
             }
         }
 

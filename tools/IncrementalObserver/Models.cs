@@ -89,6 +89,8 @@ internal sealed record ProjectFileObservation(
 
 internal sealed record ReasonCountObservation(string Reason, int Count);
 
+internal sealed record FailureCauseObservation(string Reason, string Code, int Count);
+
 internal sealed record DecisionCountObservation(string Decision, int Count);
 
 internal sealed record PathGuardObservation(
@@ -163,7 +165,16 @@ internal sealed record CompilationObservation(
     IReadOnlyList<DiagnosticObservation> Diagnostics,
     DiagnosticCounts DiagnosticCounts,
     TimingObservation Timing,
-    MemoryObservation Memory);
+    MemoryObservation Memory)
+{
+    public int? CheckerEntryCount { get; init; }
+
+    public int? ProjectCheckerEntryCount { get; init; }
+
+    public int? BundledLibraryCheckerEntryCount { get; init; }
+
+    public bool? CheckerEntriesObserved { get; init; }
+}
 
 internal sealed record SyntaxCacheObservation(
     int Hits,
@@ -226,6 +237,10 @@ internal sealed record SemanticIncrementalObservation(
 
     public int? SemanticCheckEntryCount { get; init; }
 
+    public int? ProjectSemanticCheckEntryCount { get; init; }
+
+    public int? BundledLibrarySemanticCheckEntryCount { get; init; }
+
     public bool? SemanticCheckEntriesObserved { get; init; }
 
     public int? ActiveComponentCount { get; init; }
@@ -243,6 +258,10 @@ internal sealed record SemanticIncrementalObservation(
     public IReadOnlyList<ReasonCountObservation>? PlanFallbackReasons { get; init; }
 
     public string? FallbackDetail { get; init; }
+
+    public string? FallbackCode { get; init; }
+
+    public string? FallbackSubject { get; init; }
 
     public int? ExitCode { get; init; }
 
@@ -320,6 +339,22 @@ internal sealed record GenerationDiffObservation(
     public IReadOnlyList<ReasonCountObservation>? SemanticFallbackReasons { get; init; }
 
     public IReadOnlyList<ReasonCountObservation>? SemanticPlanFallbackReasons { get; init; }
+
+    public int? ColdCheckerEntries { get; init; }
+
+    public int? WarmCheckerEntries { get; init; }
+
+    public int? ColdProjectCheckerEntries { get; init; }
+
+    public int? WarmProjectCheckerEntries { get; init; }
+
+    public int? ColdBundledLibraryCheckerEntries { get; init; }
+
+    public int? WarmBundledLibraryCheckerEntries { get; init; }
+
+    public string? SemanticFallbackCode { get; init; }
+
+    public string? SemanticFallbackSubject { get; init; }
 }
 
 internal sealed record GenerationDiffDocument(
@@ -378,6 +413,24 @@ internal sealed record ScenarioSummary(
 
     public IReadOnlyDictionary<string, int> SemanticDecisionCounts { get; init; } =
         new Dictionary<string, int>(StringComparer.Ordinal);
+
+    public long TotalColdCheckerEntries { get; init; }
+
+    public long TotalWarmCheckerEntries { get; init; }
+
+    public long TotalColdProjectCheckerEntries { get; init; }
+
+    public long TotalWarmProjectCheckerEntries { get; init; }
+
+    public long TotalColdBundledLibraryCheckerEntries { get; init; }
+
+    public long TotalWarmBundledLibraryCheckerEntries { get; init; }
+
+    public int ColdCheckerEntriesObservedGenerations { get; init; }
+
+    public int WarmCheckerEntriesObservedGenerations { get; init; }
+
+    public IReadOnlyList<FailureCauseObservation> SemanticFallbackCauses { get; init; } = [];
 }
 
 internal sealed record EnvironmentObservation(
@@ -454,6 +507,24 @@ internal sealed record SuiteReport(
     public IReadOnlyList<ReasonCountObservation> SemanticPlanFallbackReasons { get; init; } = [];
 
     public IReadOnlyList<DecisionCountObservation> SemanticDecisions { get; init; } = [];
+
+    public long TotalColdCheckerEntries { get; init; }
+
+    public long TotalWarmCheckerEntries { get; init; }
+
+    public long TotalColdProjectCheckerEntries { get; init; }
+
+    public long TotalWarmProjectCheckerEntries { get; init; }
+
+    public long TotalColdBundledLibraryCheckerEntries { get; init; }
+
+    public long TotalWarmBundledLibraryCheckerEntries { get; init; }
+
+    public int ColdCheckerEntriesObservedGenerations { get; init; }
+
+    public int WarmCheckerEntriesObservedGenerations { get; init; }
+
+    public IReadOnlyList<FailureCauseObservation> SemanticFallbackCauses { get; init; } = [];
 
     public PathGuardObservation? PathGuard { get; init; }
 }

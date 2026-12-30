@@ -1434,7 +1434,11 @@ internal sealed class BundledLibraryLoader(
             }
 
             var checker = new Checker(syntax, diagnostics, this);
-            var model = checker.Check();
+            SemanticModel model;
+            using (CompilationFileSystem.UseBundledLibrarySemanticCheck())
+            {
+                model = checker.Check();
+            }
             CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             _loaded[fileName] = new ParsedLibrary(checker, model);
             _loadedFileNames.Add(fileName);

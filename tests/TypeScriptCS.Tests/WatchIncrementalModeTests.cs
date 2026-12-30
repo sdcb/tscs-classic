@@ -57,7 +57,7 @@ public sealed class WatchIncrementalModeTests
             "6");
         await WaitForSnapshotAsync(watch, 1);
         Assert.Contains(
-            "=== snapshot 1 reason=initial exit=0 diagnostics=0 incremental:decision=Baseline,eligible=true,modules=5,parsed=5,checked=5,skipped=0,entries=5,observed=false",
+            "=== snapshot 1 reason=initial exit=0 diagnostics=0 incremental:decision=Baseline,eligible=true,modules=5,parsed=5,checked=5,skipped=0,entries=5,observed=true",
             watch.Stdout);
         await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 1);
 
@@ -416,7 +416,7 @@ public sealed class WatchIncrementalModeTests
                 CancellationToken.None,
                 checkpointObserver: checkpoint =>
                 {
-                    if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+                    if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                     {
                         sessionCancellation.Cancel();
                     }
@@ -435,7 +435,7 @@ public sealed class WatchIncrementalModeTests
                 CancellationToken.None,
                 checkpointObserver: checkpoint =>
                 {
-                    if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+                    if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
                     {
                         throw new InvalidOperationException("synthetic watch incremental failure");
                     }

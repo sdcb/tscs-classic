@@ -307,9 +307,14 @@ internal sealed class SyntaxReuseSession : IDisposable
     internal Task<ProjectSnapshotCompilation> CreateForDiagnosticsAsync(
         string projectPath,
         FileOverlay? overlay = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<CompilationCheckpoint>? checkpointObserver = null)
         => RunInGenerationAsync(
-            () => ProjectSnapshot.CreateForDiagnosticsAsync(projectPath, overlay, cancellationToken));
+            () => ProjectSnapshot.CreateForDiagnosticsAsync(
+                projectPath,
+                overlay,
+                cancellationToken,
+                checkpointObserver));
 
     internal ProjectSnapshotCompilation UpdateForDiagnostics(
         ProjectSnapshot previous,

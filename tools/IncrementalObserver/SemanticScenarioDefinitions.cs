@@ -327,7 +327,9 @@ internal static class SemanticScenarioAssertions
             Check("semantic-public-api-break-skips-unrelated-components",
                 breakGeneration.Enabled && breakGeneration.Decision == "Incremental" &&
                 breakGeneration.CheckedFileCount == 6 && breakGeneration.SkippedFileCount == 5 &&
-                breakGeneration.SemanticCheckEntryCount == 6,
+                breakGeneration.ProjectSemanticCheckEntryCount == 6 &&
+                breakGeneration.SemanticCheckEntryCount ==
+                    breakGeneration.ProjectSemanticCheckEntryCount + breakGeneration.BundledLibrarySemanticCheckEntryCount,
                 FormatSemantic(breakGeneration)),
             Check("semantic-public-api-recovery-clean-and-skipping",
                 warm[2].Compilation.DiagnosticCounts.Errors == 0 &&
@@ -489,16 +491,35 @@ internal static class SemanticScenarioAssertions
         var skipped = semantic.Sum(static item => item.SkippedFileCount ?? 0);
         var checkedFiles = semantic.Sum(static item => item.CheckedFileCount ?? 0);
         var checkEntries = semantic.Sum(static item => item.SemanticCheckEntryCount ?? 0);
+        var projectCheckEntries = semantic.Sum(static item => item.ProjectSemanticCheckEntryCount ?? 0);
+        var bundledLibraryCheckEntries = semantic.Sum(static item => item.BundledLibrarySemanticCheckEntryCount ?? 0);
         var fallbackGenerations = semantic.Count(static item => (item.FallbackCount ?? 0) > 0);
         var fallbackReasons = semantic.SelectMany(static item => item.FallbackReasons ?? []).Sum(static reason => reason.Count);
         var decisions = semantic.Where(static item => item.Decision is not null)
             .GroupBy(static item => item.Decision!, StringComparer.Ordinal)
             .ToDictionary(static group => group.Key, static group => group.Count(), StringComparer.Ordinal);
+        var projectAccountingMatches = warm.Count == cold.Count && warm.Select((generation, index) =>
+        {
+            var item = generation.Driver.SemanticIncremental;
+            if (!item.Enabled)
+            {
+                return true;
+            }
+
+            var fullCompile = item.Decision == "Baseline" || (item.FallbackCount ?? 0) > 0;
+            return item.SemanticCheckEntryCount ==
+                       item.ProjectSemanticCheckEntryCount + item.BundledLibrarySemanticCheckEntryCount &&
+                   (fullCompile
+                       ? item.ProjectSemanticCheckEntryCount == cold[index].ProjectCheckerEntryCount
+                       : item.ProjectSemanticCheckEntryCount == item.CheckedFileCount);
+        }).All(static match => match);
         assertions.Add(Check("semantic-long-sequence-real-skip-and-fallback-budget",
-            skipped > 0 && checkedFiles > 0 && checkEntries == checkedFiles && fallbackGenerations > 0 && fallbackReasons > 0 &&
+            skipped > 0 && checkedFiles > 0 && projectAccountingMatches &&
+            checkEntries == projectCheckEntries + bundledLibraryCheckEntries &&
+            fallbackGenerations > 0 && fallbackReasons > 0 &&
             decisions.GetValueOrDefault("Baseline") == 1 && decisions.GetValueOrDefault("Incremental") > 0 &&
             decisions.GetValueOrDefault("FullRebuild") > 0,
-            $"skip={skipped} checked={checkedFiles} checkEntries={checkEntries} fallbackGens={fallbackGenerations} fallbackReasons={fallbackReasons} decisions={string.Join(',', decisions.Select(static pair => pair.Key + ":" + pair.Value))}"));
+            $"skip={skipped} checked={checkedFiles} checkEntries={checkEntries} projectEntries={projectCheckEntries} bundledLibraryEntries={bundledLibraryCheckEntries} projectAccountingMatches={projectAccountingMatches} fallbackGens={fallbackGenerations} fallbackReasons={fallbackReasons} decisions={string.Join(',', decisions.Select(static pair => pair.Key + ":" + pair.Value))}"));
 
         var fullBlocks = steps / 20;
         var blockViolations = new List<string>();
@@ -566,6 +587,8 @@ internal static class SemanticScenarioAssertions
     private static bool ContainsSurface(SemanticIncrementalObservation semantic, string marker) =>
         (semantic.EligibilityDetail?.Contains(marker, StringComparison.OrdinalIgnoreCase) ?? false) ||
         (semantic.FallbackDetail?.Contains(marker, StringComparison.OrdinalIgnoreCase) ?? false) ||
+        (semantic.FallbackCode?.Contains(marker, StringComparison.OrdinalIgnoreCase) ?? false) ||
+        (semantic.FallbackSubject?.Contains(marker, StringComparison.OrdinalIgnoreCase) ?? false) ||
         (semantic.Details?.Values.Any(value => value.Contains(marker, StringComparison.OrdinalIgnoreCase)) ?? false);
 
     private static bool HasErrorAt(CompilationObservation observation, string relativePath) =>
@@ -573,7 +596,7 @@ internal static class SemanticScenarioAssertions
             diagnostic.Severity == "error" && string.Equals(diagnostic.RelativePath, relativePath, StringComparison.Ordinal));
 
     private static string FormatSemantic(SemanticIncrementalObservation semantic) =>
-        $"decision={semantic.Decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} fallbacks={semantic.FallbackCount} reasons={string.Join(',', (semantic.FallbackReasons ?? []).Select(static item => item.Reason + ":" + item.Count))}";
+        $"decision={semantic.Decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} fallbacks={semantic.FallbackCount} reasons={string.Join(',', (semantic.FallbackReasons ?? []).Select(static item => item.Reason + ":" + item.Count))}";
 
     private static string FormatErrors(CompilationObservation observation) =>
         observation.Diagnostics.Count == 0

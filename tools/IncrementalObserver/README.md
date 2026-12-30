@@ -16,6 +16,15 @@ experimental local-reuse driver through the single
 - Diagnostics are compared as an exact multiset of file path, relative path, byte span, 0-based
   and 1-based start/end positions, severity, TypeScript code and complete message. Per-generation
   diffs also show diagnostics added or removed relative to the previous cold baseline.
+- Every cold and semantic-warm generation installs a real `CompilationCheckpoint.SemanticCheckEntry`
+  observer and records `checkerEntryCount` / `checkerEntriesObserved`. These are actual checker
+  entry callbacks (including compiler-invoked bundled-library checks), never a file-count estimate.
+  Counts are split into `projectCheckerEntryCount` (default/unclassified checkers) and
+  `bundledLibraryCheckerEntryCount` (only the explicit `BundledLibraryLoader` check scope), with
+  `checkerEntryCount = project + bundledLibrary`. Candidate incremental guards compare only the
+  project count to the selected project files and also require exact total accounting, so unknown
+  or unclassified extra checkers still fail closed. Invariants also compare warm/cold snapshot
+  file lengths and content hashes for identical inputs.
 - Warm observations include `SyntaxReuseSession` cache totals and per-generation hits/misses,
   cache entry count, generation number, per-file syntax/source reference reuse and stable object
   identity ids. Unchanged source bytes must reuse syntax; changed bytes must not.
@@ -66,7 +75,8 @@ fixtures. It exercises the explicit experimental local-reuse driver on stable pr
 non-stable inferred APIs, external dependencies, error recovery, object expando fallback,
 re-export chains, dynamically introduced/removed cycles, global/third-party fallback and a
 seeded 320-edit/321-generation cold differential. Each local generation records the actual
-checker entry count, skipped flags, `localReuseApplied`, and session/planner fallback reasons.
+project and bundled-library checker entry counts, skipped flags, `localReuseApplied`, and
+session/planner fallback reasons.
 
 ## Semantic incremental extension point
 
@@ -80,13 +90,20 @@ warm counters.
 
 Each warm semantic generation reports the actual session decision (`Baseline`, `NoChanges`,
 `Incremental`, `FullRebuild`), parsed/checked/skipped counts, real
-`SemanticCheckEntryCount` (with `SemanticCheckEntriesObserved`), active/skipped/cyclic component
-counts, session-level `FallbackReasons`, planner-level `PlanFallbackReasons`, and fallback detail.
+`SemanticCheckEntryCount` split into `ProjectSemanticCheckEntryCount` and
+`BundledLibrarySemanticCheckEntryCount` (with `SemanticCheckEntriesObserved`), active/skipped/cyclic
+component counts, session-level `FallbackReasons`, planner-level `PlanFallbackReasons`, and fallback
+detail.
+Fallback causes are additionally split into a stable `(reason, code, subject)` tuple: for example
+`SessionIneligible / type-directives` or `GraphCaptureUnsupported / explicit-declaration-files`.
+Per-generation JSON keeps the exact detail (including active checkpoint counts on shape mismatch),
+and report/summary aggregates `semanticFallbackCauses` without parsing prose.
 Per-file identities carry `WasChecked`/`WasReused`; skipped files must have unchanged content and
 identical syntax references. Declarations, types and symbols reused across generations remain
 zero because inc2 reuses only detached immutable diagnostics. Aggregates in `report.json` and
 `summary.md` report real skipped checks, checked files, checker entries, decision counts and
-fallback reasons. `CycleDetected` in plan reasons is a conservative cycle boundary carried in
+fallback reasons/causes plus observed cold and warm checker totals. `CycleDetected` in plan
+reasons is a conservative cycle boundary carried in
 incremental plans; actual full fallback generations are counted separately in
 `semanticFallbackGenerations` / `fallbackReasons`.
 

@@ -44,7 +44,7 @@ public sealed class CompilationCancellationCheckpointTests
 
         void Observe(CompilationCheckpoint checkpoint)
         {
-            if (checkpoint == CompilationCheckpoint.SemanticCheckEntry)
+            if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
             {
                 Interlocked.Increment(ref semanticCheckpoints);
                 return;

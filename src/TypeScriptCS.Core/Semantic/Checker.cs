@@ -473,7 +473,7 @@ public sealed partial class Checker
     public SemanticModel Check()
     {
         CheckEntered = true;
-        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.SemanticCheckEntry);
+        CompilationFileSystem.CheckSemanticCheckEntry();
         if (_checkedSemanticModel is not null)
         {
             return _checkedSemanticModel;

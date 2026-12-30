@@ -68,7 +68,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             "decision=Baseline",
             "checked=4",
             "skipped=0",
-            "observed=false");
+            "observed=true");
         Assert.Equal("4", TelemetryField(baselineLine, "checked"));
         output.WriteLine(baselineLine);
 
@@ -164,7 +164,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             "decision=Baseline",
             "checked=4",
             "skipped=0",
-            "observed=false");
+            "observed=true");
         output.WriteLine(reopenLine);
         await AssertColdDiagnosticsMatchAsync(
             server,
@@ -312,7 +312,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             "decision=Baseline",
             "checked=5",
             "skipped=0",
-            "observed=false",
+            "observed=true",
             "localReuse=experimental-enabled",
             "localReuseApplied=false");
         Assert.Equal("false", TelemetryField(baselineLine, "localReuseApplied"));

@@ -87,7 +87,19 @@ internal static class ObservationRunner
                     projectDirectory,
                     warmIdentity,
                     warmStopwatch,
-                    MemorySampler.Between(warmBefore, warmAfter));
+                    MemorySampler.Between(warmBefore, warmAfter),
+                    checkerEntryCount: warm.Driver.SemanticIncremental.Enabled
+                        ? warm.Driver.SemanticIncremental.SemanticCheckEntryCount
+                        : null,
+                    checkerEntriesObserved: warm.Driver.SemanticIncremental.Enabled
+                        ? warm.Driver.SemanticIncremental.SemanticCheckEntriesObserved
+                        : null,
+                    projectCheckerEntryCount: warm.Driver.SemanticIncremental.Enabled
+                        ? warm.Driver.SemanticIncremental.ProjectSemanticCheckEntryCount
+                        : null,
+                    bundledLibraryCheckerEntryCount: warm.Driver.SemanticIncremental.Enabled
+                        ? warm.Driver.SemanticIncremental.BundledLibrarySemanticCheckEntryCount
+                        : null);
                 var warmParsed = previousProjectStates is null
                     ? BuildInitialParseReuse(warmObserved.States, generation)
                     : BuildParseReuse(previousProjectStates, warmObserved.States, generation - 1, generation);
@@ -109,10 +121,12 @@ internal static class ObservationRunner
 
                 var coldBefore = MemorySampler.Capture(process);
                 var coldStopwatch = Stopwatch.StartNew();
+                var coldCheckEntries = new SemanticCheckEntryCounter();
                 var coldCompilation = await ProjectSnapshot.CreateForDiagnosticsAsync(
                     projectInput,
                     currentOverlay,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    coldCheckEntries.Observe).ConfigureAwait(false);
                 coldStopwatch.Stop();
                 var coldAfter = MemorySampler.Capture(process);
                 CompilationObservation coldObservation;
@@ -126,7 +140,11 @@ internal static class ObservationRunner
                         projectDirectory,
                         coldIdentity,
                         coldStopwatch,
-                        MemorySampler.Between(coldBefore, coldAfter)).Observation;
+                        MemorySampler.Between(coldBefore, coldAfter),
+                        checkerEntryCount: coldCheckEntries.Total,
+                        checkerEntriesObserved: true,
+                        projectCheckerEntryCount: coldCheckEntries.Project,
+                        bundledLibraryCheckerEntryCount: coldCheckEntries.BundledLibrary).Observation;
                 }
                 finally
                 {
@@ -176,6 +194,14 @@ internal static class ObservationRunner
                     SemanticFallbackCount = semantic.Enabled ? semantic.FallbackCount : null,
                     SemanticFallbackReasons = semantic.Enabled ? semantic.FallbackReasons : null,
                     SemanticPlanFallbackReasons = semantic.Enabled ? semantic.PlanFallbackReasons : null,
+                    ColdCheckerEntries = coldObservation.CheckerEntryCount,
+                    WarmCheckerEntries = warmGeneration.Compilation.CheckerEntryCount,
+                    ColdProjectCheckerEntries = coldObservation.ProjectCheckerEntryCount,
+                    WarmProjectCheckerEntries = warmGeneration.Compilation.ProjectCheckerEntryCount,
+                    ColdBundledLibraryCheckerEntries = coldObservation.BundledLibraryCheckerEntryCount,
+                    WarmBundledLibraryCheckerEntries = warmGeneration.Compilation.BundledLibraryCheckerEntryCount,
+                    SemanticFallbackCode = semantic.Enabled ? semantic.FallbackCode : null,
+                    SemanticFallbackSubject = semantic.Enabled ? semantic.FallbackSubject : null,
                 });
                 previousColdDiagnostics = coldObservation.Diagnostics;
             }
@@ -236,7 +262,11 @@ internal static class ObservationRunner
         string projectDirectory,
         ObjectIdentityTracker identityTracker,
         Stopwatch stopwatch,
-        MemoryObservation memory)
+        MemoryObservation memory,
+        int? checkerEntryCount = null,
+        bool? checkerEntriesObserved = null,
+        int? projectCheckerEntryCount = null,
+        int? bundledLibraryCheckerEntryCount = null)
     {
         var snapshot = compilation.Snapshot;
         var snapshotFiles = snapshot.Files.Values
@@ -304,7 +334,13 @@ internal static class ObservationRunner
             diagnostics,
             DiagnosticFormatter.Count(diagnostics),
             MemorySampler.Timing(stopwatch),
-            memory);
+            memory)
+        {
+            CheckerEntryCount = checkerEntryCount,
+            CheckerEntriesObserved = checkerEntriesObserved,
+            ProjectCheckerEntryCount = projectCheckerEntryCount,
+            BundledLibraryCheckerEntryCount = bundledLibraryCheckerEntryCount,
+        };
         return new ObservedCompilation(observation, states);
     }
 
@@ -438,6 +474,47 @@ internal static class ObservationRunner
             fileSetParity
                 ? $"files={warmFiles.Count} identical"
                 : $"warm={string.Join(',', warmFiles)} cold={string.Join(',', coldFiles)}"));
+
+        var warmSnapshotFiles = warm.Compilation.Snapshot.Files.ToDictionary(
+            static file => file.RelativePath,
+            StringComparer.Ordinal);
+        var coldSnapshotFiles = cold.Snapshot.Files.ToDictionary(
+            static file => file.RelativePath,
+            StringComparer.Ordinal);
+        var contentViolations = new List<string>();
+        foreach (var path in warmSnapshotFiles.Keys.Union(coldSnapshotFiles.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            if (!warmSnapshotFiles.TryGetValue(path, out var warmFile))
+            {
+                contentViolations.Add(path + ":cold-only");
+            }
+            else if (!coldSnapshotFiles.TryGetValue(path, out var coldFile))
+            {
+                contentViolations.Add(path + ":warm-only");
+            }
+            else if (warmFile.Length != coldFile.Length ||
+                     !string.Equals(warmFile.ContentVersion, coldFile.ContentVersion, StringComparison.Ordinal))
+            {
+                contentViolations.Add(path + ":content-version-mismatch");
+            }
+        }
+        assertions.Add(new AssertionObservation(
+            "cold-warm-snapshot-content-parity",
+            contentViolations.Count == 0,
+            contentViolations.Count == 0
+                ? $"files={warmSnapshotFiles.Count} identical lengths and content hashes"
+                : string.Join("; ", contentViolations.Take(8))));
+
+        var coldCheckerObserved = cold.CheckerEntriesObserved == true &&
+            cold.CheckerEntryCount is >= 0 &&
+            cold.ProjectCheckerEntryCount is >= 0 &&
+            cold.BundledLibraryCheckerEntryCount is >= 0;
+        assertions.Add(new AssertionObservation(
+            "cold-checker-entry-observation",
+            coldCheckerObserved,
+            coldCheckerObserved
+                ? $"coldCheckerEntries={cold.CheckerEntryCount} project={cold.ProjectCheckerEntryCount} bundledLibrary={cold.BundledLibraryCheckerEntryCount} observed=true"
+                : $"coldCheckerEntries={cold.CheckerEntryCount} project={cold.ProjectCheckerEntryCount} bundledLibrary={cold.BundledLibraryCheckerEntryCount} observed={cold.CheckerEntriesObserved}"));
 
         var reuseViolations = new List<string>();
         var parseReuse = warm.ParseReuse;
@@ -596,13 +673,15 @@ internal static class ObservationRunner
 
         if (warm.Driver.SemanticIncrementalSupported || warm.Driver.SemanticIncremental.Enabled)
         {
-            assertions.Add(EvaluateSemanticInvariants(warm));
+            assertions.Add(EvaluateSemanticInvariants(warm, cold));
         }
 
         return assertions;
     }
 
-    private static AssertionObservation EvaluateSemanticInvariants(WarmGenerationObservation warm)
+    private static AssertionObservation EvaluateSemanticInvariants(
+        WarmGenerationObservation warm,
+        CompilationObservation cold)
     {
         var semantic = warm.Driver.SemanticIncremental;
         var violations = new List<string>();
@@ -646,7 +725,65 @@ internal static class ObservationRunner
         CompareInt("reusedDeclarations", checkedInt(semantic.ReusedDeclarations), 0);
         CompareInt("reusedTypes", checkedInt(semantic.ReusedTypes), 0);
         CompareInt("reusedSymbols", checkedInt(semantic.ReusedSymbols), 0);
-        CompareInt("semanticCheckEntryCount", semantic.SemanticCheckEntryCount, checkedFlags);
+        if (semantic.SemanticCheckEntryCount is null)
+        {
+            violations.Add("semanticCheckEntryCount=missing");
+        }
+        else if (warm.Compilation.CheckerEntryCount is { } observedEntries &&
+                 semantic.SemanticCheckEntryCount != observedEntries)
+        {
+            violations.Add(
+                $"semanticCheckEntryCount={semantic.SemanticCheckEntryCount} compilationObserved={observedEntries}");
+        }
+
+        if (semantic.ProjectSemanticCheckEntryCount is null ||
+            semantic.BundledLibrarySemanticCheckEntryCount is null ||
+            semantic.SemanticCheckEntryCount is null ||
+            semantic.ProjectSemanticCheckEntryCount + semantic.BundledLibrarySemanticCheckEntryCount !=
+                semantic.SemanticCheckEntryCount)
+        {
+            violations.Add(
+                $"semanticCheckEntryBreakdown project={semantic.ProjectSemanticCheckEntryCount} bundledLibrary={semantic.BundledLibrarySemanticCheckEntryCount} total={semantic.SemanticCheckEntryCount}");
+        }
+
+        if (warm.Compilation.ProjectCheckerEntryCount is { } compilationProjectEntries &&
+            semantic.ProjectSemanticCheckEntryCount != compilationProjectEntries)
+        {
+            violations.Add(
+                $"projectSemanticCheckEntryCount={semantic.ProjectSemanticCheckEntryCount} compilationObserved={compilationProjectEntries}");
+        }
+
+        if (warm.Compilation.BundledLibraryCheckerEntryCount is { } compilationBundledEntries &&
+            semantic.BundledLibrarySemanticCheckEntryCount != compilationBundledEntries)
+        {
+            violations.Add(
+                $"bundledLibrarySemanticCheckEntryCount={semantic.BundledLibrarySemanticCheckEntryCount} compilationObserved={compilationBundledEntries}");
+        }
+
+        if (warm.Compilation.CheckerEntryCount is { } compilationTotalEntries &&
+            (warm.Compilation.ProjectCheckerEntryCount is not { } observedProjectEntries ||
+             warm.Compilation.BundledLibraryCheckerEntryCount is not { } observedBundledEntries ||
+             observedProjectEntries + observedBundledEntries != compilationTotalEntries))
+        {
+            violations.Add(
+                $"warmCheckerEntryBreakdown project={warm.Compilation.ProjectCheckerEntryCount} bundledLibrary={warm.Compilation.BundledLibraryCheckerEntryCount} total={compilationTotalEntries}");
+        }
+
+        if (cold.CheckerEntryCount is { } coldTotalEntries &&
+            (cold.ProjectCheckerEntryCount is not { } coldProjectEntries ||
+             cold.BundledLibraryCheckerEntryCount is not { } coldBundledEntries ||
+             coldProjectEntries + coldBundledEntries != coldTotalEntries))
+        {
+            violations.Add(
+                $"coldCheckerEntryBreakdown project={cold.ProjectCheckerEntryCount} bundledLibrary={cold.BundledLibraryCheckerEntryCount} total={coldTotalEntries}");
+        }
+
+        if (warm.Compilation.CheckerEntriesObserved is { } compilationObserved &&
+            semantic.SemanticCheckEntriesObserved != compilationObserved)
+        {
+            violations.Add(
+                $"semanticCheckEntriesObserved={semantic.SemanticCheckEntriesObserved} compilationObserved={compilationObserved}");
+        }
         if (semantic.CheckedFileCount is { } checkedCount &&
             semantic.SkippedFileCount is { } skippedCount &&
             semantic.ModuleCount is { } moduleCount &&
@@ -662,6 +799,15 @@ internal static class ObservationRunner
         if (fallbackCount < 0 || fallbackCount != fallbackTotal)
         {
             violations.Add($"fallbackCount={fallbackCount} reasonsTotal={fallbackTotal}");
+        }
+
+        if (fallbackCount > 0 && string.IsNullOrWhiteSpace(semantic.FallbackCode))
+        {
+            violations.Add("fallback-cause-code-missing");
+        }
+        else if (fallbackCount == 0 && !string.IsNullOrWhiteSpace(semantic.FallbackCode))
+        {
+            violations.Add($"unexpected-fallback-cause-code={semantic.FallbackCode}");
         }
 
         if (planFallbackCount < 0 || planFallbackCount != planFallbackTotal)
@@ -691,19 +837,29 @@ internal static class ObservationRunner
         {
             violations.Add("semanticCheckEntriesObserved-missing");
         }
-        else if (string.Equals(decision, "Baseline", StringComparison.Ordinal) && observed.Value)
+        else if (!observed.Value)
         {
-            violations.Add("baseline-claimed-checkpoint-observation");
+            violations.Add("checker-entry-count-not-observed-from-checkpoint");
         }
-        else if (fallbackCount > 0 && observed.Value)
+
+        if (fallbackCount == 0 &&
+            !string.Equals(decision, "Baseline", StringComparison.Ordinal))
         {
-            violations.Add("full-fallback-claimed-checkpoint-observation");
+            CompareInt("candidateProjectCheckerEntries", semantic.ProjectSemanticCheckEntryCount, checkedFlags);
         }
-        else if (!string.Equals(decision, "Baseline", StringComparison.Ordinal) &&
-                 fallbackCount == 0 &&
-                 !observed.Value)
+
+        if ((string.Equals(decision, "Baseline", StringComparison.Ordinal) || fallbackCount > 0) &&
+            cold.CheckerEntryCount is { } coldCheckerEntries)
         {
-            violations.Add("candidate-path-missed-checkpoint-observation");
+            CompareInt("fullCompileCheckerEntries", semantic.SemanticCheckEntryCount, coldCheckerEntries);
+            CompareInt(
+                "fullCompileProjectCheckerEntries",
+                semantic.ProjectSemanticCheckEntryCount,
+                cold.ProjectCheckerEntryCount ?? -1);
+            CompareInt(
+                "fullCompileBundledLibraryCheckerEntries",
+                semantic.BundledLibrarySemanticCheckEntryCount,
+                cold.BundledLibraryCheckerEntryCount ?? -1);
         }
 
         if (semantic.HasErrors is not { } hasErrors ||
@@ -727,10 +883,13 @@ internal static class ObservationRunner
             "checkedFiles",
             "skippedFiles",
             "semanticCheckEntries",
+            "projectSemanticCheckEntries",
+            "bundledLibrarySemanticCheckEntries",
             "semanticCheckEntriesObserved",
             "fallbackReasons",
             "planFallbackReasons",
             "fallbackDetail",
+            "fallbackCode",
         };
         if (details is null || requiredDetailKeys.Any(key => !details.ContainsKey(key)))
         {
@@ -754,10 +913,12 @@ internal static class ObservationRunner
             else if (localReuseApplied == "true" &&
                      (semantic.SemanticCheckEntriesObserved != true ||
                       semantic.FallbackCount != 0 ||
-                      semantic.SemanticCheckEntryCount != semantic.CheckedFileCount))
+                      semantic.ProjectSemanticCheckEntryCount != semantic.CheckedFileCount ||
+                      semantic.SemanticCheckEntryCount !=
+                          semantic.ProjectSemanticCheckEntryCount + semantic.BundledLibrarySemanticCheckEntryCount))
             {
                 violations.Add(
-                    $"local-reuse-applied-stats-mismatch entries={semantic.SemanticCheckEntryCount} checked={semantic.CheckedFileCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={semantic.FallbackCount}");
+                    $"local-reuse-applied-stats-mismatch entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} checked={semantic.CheckedFileCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={semantic.FallbackCount}");
             }
         }
 
@@ -779,7 +940,7 @@ internal static class ObservationRunner
             "semantic-incremental-session-invariants",
             violations.Count == 0,
             violations.Count == 0
-                ? $"decision={decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={fallbackCount} reasons={FormatReasons(semantic.FallbackReasons)}"
+                ? $"decision={decision} checked={semantic.CheckedFileCount} skipped={semantic.SkippedFileCount} entries={semantic.SemanticCheckEntryCount} projectEntries={semantic.ProjectSemanticCheckEntryCount} bundledLibraryEntries={semantic.BundledLibrarySemanticCheckEntryCount} observed={semantic.SemanticCheckEntriesObserved} fallbacks={fallbackCount} reasons={FormatReasons(semantic.FallbackReasons)} cause={semantic.FallbackCode ?? "none"}"
                 : string.Join("; ", violations.Take(12)));
 
         static int checkedInt(long value) => checked((int)value);
