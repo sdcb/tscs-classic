@@ -12098,6 +12098,11 @@ public sealed partial class Checker
     private TsType CheckUpdateExpression(ExpressionSyntax operandExpression)
     {
         var target = ResolveAssignmentTarget(operandExpression, recordRead: true);
+        if (target.Symbol is { } updatedSymbol)
+        {
+            MarkUnreachableAssignmentFallback(_flow, updatedSymbol);
+        }
+
         var operand = target.Type ?? CheckExpression(operandExpression);
         operand = CheckUnknownTypeWithReporter(operandExpression, operand);
         _ = ValidateReferenceExpression(operandExpression, 2357, 2777);
@@ -32206,6 +32211,7 @@ public sealed partial class Checker
                     _flow.Assigned[logicalSymbol] = true;
                     SetFlowType(_flow, logicalSymbol, WidenForAssignmentPreservingUniqueSymbols(logicalRightType, logicalSymbol.Type, reduceToDeclared: true));
                     ClearFlowPathsForSymbol(_flow, logicalSymbol);
+                    MarkUnreachableAssignmentFallback(_flow, logicalSymbol);
                 }
                 else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
                 {
@@ -32290,7 +32296,14 @@ public sealed partial class Checker
             var compoundRightExpressionType = contextualType is null
                 ? CheckExpression(assignment.Right)
                 : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
-            if (assignment.OperatorToken == SyntaxKind.PlusEqualsToken)
+            if (TryGetIdentifierSymbol(assignment.Left, out var compoundSymbol))
+            {
+                MarkUnreachableAssignmentFallback(_flow, compoundSymbol);
+            }
+
+            var preserveUnreachableCompoundFlow =
+                _flow.IsUnreachable && _flow.PreserveNarrowingWhenUnreachable;
+            if (!preserveUnreachableCompoundFlow && assignment.OperatorToken == SyntaxKind.PlusEqualsToken)
             {
                 TryReportBigIntCompoundAssignmentError(
                     assignment,
@@ -32299,11 +32312,27 @@ public sealed partial class Checker
             }
             else
             {
-                _ = CheckCompoundAssignmentOperands(
+                var identifierCompoundOperands = CheckCompoundAssignmentOperands(
                     assignment,
                     compoundLeftExpressionType,
                     compoundRightExpressionType,
                     propertyWriteType: null);
+                if (preserveUnreachableCompoundFlow && identifierCompoundOperands.ShouldCheckTarget)
+                {
+                    var checkedCompoundResult = WidenForAssignmentPreservingUniqueSymbols(
+                        identifierCompoundOperands.ResultType,
+                        identifierCompoundOperands.TargetType);
+                    if (!IsSameInstantiationOrAssignable(checkedCompoundResult, identifierCompoundOperands.TargetType))
+                    {
+                        ReportAssignmentRelationFailure(
+                            assignment.Left,
+                            assignment.Right,
+                            identifierCompoundOperands.ResultType,
+                            checkedCompoundResult,
+                            identifierCompoundOperands.TargetType,
+                            isExactOptionalPropertyWrite: false);
+                    }
+                }
             }
 
             return compoundRightExpressionType;
@@ -32479,6 +32508,7 @@ public sealed partial class Checker
             }
 
             ClearFlowPathsForSymbol(_flow, symbol);
+            MarkUnreachableAssignmentFallback(_flow, symbol);
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
         {

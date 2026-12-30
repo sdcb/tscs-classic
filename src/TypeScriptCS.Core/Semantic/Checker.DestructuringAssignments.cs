@@ -103,6 +103,7 @@ public sealed partial class Checker
             state.Assigned[symbol] = true;
             SetFlowType(state, symbol, update.Type);
             ClearFlowPathsForSymbol(state, symbol);
+            MarkUnreachableAssignmentFallback(state, symbol);
         }
         else if (update.Path is { Root: not null } path)
         {

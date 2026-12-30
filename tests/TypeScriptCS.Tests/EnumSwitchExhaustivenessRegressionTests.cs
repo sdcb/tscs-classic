@@ -237,6 +237,233 @@ public sealed class EnumSwitchExhaustivenessRegressionTests
             (diagnostic.Line, diagnostic.Code, diagnostic.Message));
     }
 
+    [Fact]
+    public void ExhaustiveSwitchesPreserveNarrowingForTrailingNeverChecks()
+    {
+        Assert.Empty(CompileCheck("""
+            declare function assertNever(x: never): never;
+
+            const enum Choice { Yes, No }
+            type YesNo = Choice.Yes | Choice.No;
+            type Item =
+              | { kind: Choice.Yes; a: string }
+              | { kind: Choice.No; b: string };
+
+            function enumLiteralUnion(x: YesNo) {
+              switch (x) {
+                case Choice.Yes: return 'yes';
+                case Choice.No: return 'no';
+              }
+              return assertNever(x);
+            }
+
+            function enumType(x: Choice) {
+              switch (x) {
+                case Choice.Yes: return 'yes';
+                case Choice.No: return 'no';
+              }
+              return assertNever(x);
+            }
+
+            function discriminantRoot(x: Item) {
+              switch (x.kind) {
+                case Choice.Yes: return x.a;
+                case Choice.No: return x.b;
+              }
+              return assertNever(x);
+            }
+
+            function literalUnion(x: 'a' | 'b') {
+              switch (x) {
+                case 'a': return 'a';
+                case 'b': return 'b';
+              }
+              return assertNever(x);
+            }
+
+            function typeofUnion(x: string | number) {
+              switch (typeof x) {
+                case 'string': return x.length;
+                case 'number': return x.toFixed();
+              }
+              return assertNever(x);
+            }
+            """));
+    }
+
+    [Fact]
+    public void NonExhaustiveSwitchesReportResidualArgumentAtNever()
+    {
+        var diagnostics = CompileCheck("""
+            declare function assertNever(x: never): never;
+
+            const enum Choice { Yes, No }
+            type YesNo = Choice.Yes | Choice.No;
+
+            function missingEnum(x: YesNo) {
+              switch (x) {
+                case Choice.Yes: return 'yes';
+              }
+              return assertNever(x);
+            }
+
+            function missingLiteral(x: 'a' | 'b' | 1 | 2) {
+              switch (x) {
+                case 'a': return 'a';
+                case 'b': return 'b';
+                case 1: return 'one';
+              }
+              return assertNever(x);
+            }
+            """);
+
+        Assert.Equal(
+            [
+                (10, 22, 2345, "Argument of type 'Choice.No' is not assignable to parameter of type 'never'."),
+                (19, 22, 2345, "Argument of type '2' is not assignable to parameter of type 'never'."),
+            ],
+            diagnostics.Select(static item => (item.Line, item.Column, item.Code, item.Message)).ToArray());
+    }
+
+    [Fact]
+    public void UnreachableCodeAfterReturnKeepsDeclaredFlowType()
+    {
+        var diagnostics = CompileCheck("""
+            function afterReturn(x: string | number) {
+              if (typeof x === 'string') {
+                return;
+                x.toUpperCase();
+              }
+              return;
+              x.toFixed();
+            }
+            """);
+
+        Assert.Equal([(4, 7, 2339), (7, 5, 2339)],
+            diagnostics.Select(static item => (item.Line, item.Column, item.Code)).ToArray());
+        Assert.Contains("does not exist on type 'string | number'.", diagnostics[0].Message);
+        Assert.Contains("does not exist on type 'string | number'.", diagnostics[1].Message);
+    }
+
+    [Fact]
+    public void UnreachableAssignmentAfterExhaustiveSwitchFallsBackToDeclaredType()
+    {
+        var diagnostic = Assert.Single(CompileCheck("""
+            declare function assertNever(x: never): never;
+            function afterAssignment(x: 'a' | 'b') {
+              switch (x) {
+                case 'a': return 'a';
+                case 'b': return 'b';
+              }
+              x = 'a';
+              return assertNever(x);
+            }
+            """));
+
+        Assert.Equal((8, 22, 2345), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains(
+            "Argument of type '\"a\" | \"b\"' is not assignable to parameter of type 'never'.",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void ExplicitDefaultTerminationUsesDeclaredFlowAfterExhaustiveSwitch()
+    {
+        var diagnostic = Assert.Single(CompileCheck("""
+            declare function assertNever(x: never): never;
+            function f(x: "a" | "b") {
+              switch (x) {
+                case "a": return;
+                case "b": return;
+                default: return;
+              }
+              return assertNever(x);
+            }
+            """));
+
+        Assert.Equal((8, 22, 2345), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains(
+            "Argument of type '\"a\" | \"b\"' is not assignable to parameter of type 'never'.",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void UnreachableUpdateExpressionsFallBackToDeclaredType()
+    {
+        var diagnostics = CompileCheck("""
+            declare function assertNever(x: never): never;
+
+            function postfixIncrement(x: 1 | 2) {
+              switch (x) {
+                case 1: return "one";
+                case 2: return "two";
+              }
+              x++;
+              return assertNever(x);
+            }
+
+            function prefixIncrement(x: 1 | 2) {
+              switch (x) {
+                case 1: return "one";
+                case 2: return "two";
+              }
+              ++x;
+              return assertNever(x);
+            }
+
+            function postfixDecrement(x: 1 | 2) {
+              switch (x) {
+                case 1: return "one";
+                case 2: return "two";
+              }
+              x--;
+              return assertNever(x);
+            }
+            """);
+
+        Assert.Equal(
+            [(9, 22, 2345), (18, 22, 2345), (27, 22, 2345)],
+            diagnostics.Select(static item => (item.Line, item.Column, item.Code)).ToArray());
+        Assert.All(diagnostics, diagnostic => Assert.Contains(
+            "Argument of type '1 | 2' is not assignable to parameter of type 'never'.",
+            diagnostic.Message));
+    }
+
+    [Fact]
+    public void UnreachableCompoundAssignmentsRegisterDeclaredFallback()
+    {
+        var diagnostics = CompileCheck("""
+            declare function assertNever(x: never): never;
+
+            function compoundAdd(x: 1 | 2) {
+              switch (x) {
+                case 1: return "one";
+                case 2: return "two";
+              }
+              x += 1;
+              return assertNever(x);
+            }
+
+            function compoundMinus(x: 1 | 2) {
+              switch (x) {
+                case 1: return "one";
+                case 2: return "two";
+              }
+              x -= 1;
+              return assertNever(x);
+            }
+            """);
+
+        Assert.Equal(
+            [(8, 3, 2322), (9, 22, 2345), (17, 3, 2322), (18, 22, 2345)],
+            diagnostics.Select(static item => (item.Line, item.Column, item.Code)).ToArray());
+        Assert.Equal("Type 'number' is not assignable to type 'never'.", diagnostics[0].Message);
+        Assert.Equal("Type 'number' is not assignable to type 'never'.", diagnostics[2].Message);
+        Assert.All(new[] { diagnostics[1], diagnostics[3] }, diagnostic => Assert.Contains(
+            "Argument of type '1 | 2' is not assignable to parameter of type 'never'.",
+            diagnostic.Message));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
         CompileProject(("index.ts", source));
 

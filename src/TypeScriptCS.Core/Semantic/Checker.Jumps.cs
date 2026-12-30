@@ -279,6 +279,11 @@ public sealed partial class Checker
             {
                 _flow = noMatchState.Clone();
                 _flow.IsUnreachable = true;
+                // Provenance: pinned typescript-go internal/binder/binder.go
+                // bindSwitchStatement adds the empty switch-clause bypass flow only when the
+                // switch has no default clause. An explicit default that terminates every
+                // branch reaches the ordinary unreachable flow and falls back to declared types.
+                _flow.PreserveNarrowingWhenUnreachable = !hasDefault;
             }
 
             return result;

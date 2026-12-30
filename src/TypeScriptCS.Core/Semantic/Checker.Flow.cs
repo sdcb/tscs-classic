@@ -129,6 +129,15 @@ public sealed partial class Checker
 
         public bool IsUnreachable { get; set; }
 
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // getFlowTypeOfReferenceEx only replaces the synthetic unreachableNeverType with the
+        // declared type. The empty switch-clause bypass flow remains unavailable for
+        // reachability when all cases are covered, but getTypeAtSwitchClause still evaluates
+        // its accumulated narrowing (for example to never) when a reference is read there.
+        public bool PreserveNarrowingWhenUnreachable { get; set; }
+
+        public HashSet<ValueSymbol>? UnreachableDeclaredFallbacks { get; set; }
+
         public bool PreserveLabelReferencesWhenUnreachable { get; set; }
 
         public FlowState([CallerMemberName] string? caller = null)
@@ -146,6 +155,7 @@ public sealed partial class Checker
             var clone = new FlowState
             {
                 IsUnreachable = IsUnreachable,
+                PreserveNarrowingWhenUnreachable = PreserveNarrowingWhenUnreachable,
                 PreserveLabelReferencesWhenUnreachable = PreserveLabelReferencesWhenUnreachable,
                 JumpKind = JumpKind,
                 JumpLabel = JumpLabel,
@@ -160,6 +170,11 @@ public sealed partial class Checker
             foreach (var pair in Narrowed)
             {
                 clone.Narrowed[pair.Key] = pair.Value;
+            }
+
+            if (UnreachableDeclaredFallbacks is not null)
+            {
+                clone.UnreachableDeclaredFallbacks = new(UnreachableDeclaredFallbacks, ReferenceEqualityComparer.Instance);
             }
 
             clone.Paths.CopyFrom(Paths, static path => path.Property != OptionalFlowPathProperty);
@@ -1756,6 +1771,13 @@ public sealed partial class Checker
         state.Owner ??= this;
         if (state.IsUnreachable)
         {
+            if (state.UnreachableDeclaredFallbacks?.Contains(symbol) != true &&
+                state.PreserveNarrowingWhenUnreachable &&
+                state.Narrowed.TryGetValue(symbol, out var preservedNarrowing))
+            {
+                return preservedNarrowing;
+            }
+
             // Provenance: pinned typescript-go internal/checker/flow.go
             // getTypeAtFlowNode default branch: unreachable flow returns the declared
             // type (auto converts to any) instead of carrying branch-local narrowings.
@@ -1879,6 +1901,18 @@ public sealed partial class Checker
         else
         {
             state.Narrowed[symbol] = type;
+        }
+    }
+
+    private static void MarkUnreachableAssignmentFallback(FlowState state, ValueSymbol symbol)
+    {
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // getTypeAtFlowAssignment returns unreachableNeverType for an assignment to the
+        // reference in unreachable code, which getFlowTypeOfReferenceEx turns back into the
+        // declared type. Other references still traverse to the switch-clause bypass flow.
+        if (state.IsUnreachable && state.PreserveNarrowingWhenUnreachable)
+        {
+            (state.UnreachableDeclaredFallbacks ??= new(ReferenceEqualityComparer.Instance)).Add(symbol);
         }
     }
 
