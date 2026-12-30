@@ -177,8 +177,9 @@ Go 1.26.3 to build the pinned oracle (`pwsh ./eng/bootstrap-oracle.ps1`, `pwsh .
 `pwsh ./eng/conformance.ps1`); the oracle scripts currently target Windows x64. Build and test
 work on Windows, Linux and macOS.
 
-The released `tscs` CLI and packages do not include the experimental Watch, LSP, incremental
-observer, LSP scenarios or WarmLab hosts under `tools/`. See the concise English
+The released `tscs` CLI includes only the bounded project watch mode documented below and does
+not expose the standalone Watch extra modes, LSP, incremental observer, LSP scenarios or WarmLab
+hosts under `tools/` as commands. See the concise English
 [developer guide](docs/developer-guide.md) for their `net11.0` build commands, copyable usage
 steps, supported modes and boundaries.
 
@@ -210,9 +211,12 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Known limitations
 
-- This is an early preview, not a complete replacement for `tsc`. The official `tscs` CLI has no
-  `--watch`, incremental/build (`.tsbuildinfo` or project-reference build), or language-server
-  mode. Independent experimental tools under `tools/` provide a bounded stdio LSP host
+- This is an early preview, not a complete replacement for `tsc`. The official `tscs` CLI has a
+  narrow in-process `-w/--watch` mode for one tsconfig project, but no incremental/build
+  (`.tsbuildinfo` or project-reference build) or language-server mode. Watch mode takes compiler
+  options only from tsconfig.json, rejects CLI compiler overrides and source-file mode with
+  TS6370, writes only changed artifact bytes and retains stale outputs. Independent experimental
+  tools under `tools/` provide a bounded stdio LSP host
   (`tscs-lsp`), a Watch host (`tscs-watch`), a diagnostics observer
   (`tscs-incremental-observer`), a pinned-Go LSP differential harness (`tscs-lsp-scenarios`) and
   a long-lived LSP warm lab (`tscs-lsp-warmlab`). They are manually built `net11.0` developer
@@ -232,9 +236,14 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Experimental watch, LSP and incremental tooling
 
-The official `tscs` CLI remains single-shot compile/check/emit. The following entry points are
-independent, source-built experiments targeting `net11.0` and make no maturity, editor-parity or
-performance claim:
+The official `tscs` CLI supports one narrow watch mode: `tscs -w/--watch [-p <project-or-tsconfig>]`
+runs the shared Watch host in-process against one tsconfig project. Compiler options come only
+from tsconfig.json; other CLI compiler overrides and source-file mode are rejected with TS6370.
+Watch emits by default through the byte-compare writer used by `tscs-watch --emit` (only changed
+bytes are written and stale/removed outputs are retained); `--noEmit` selects diagnostics-only.
+It has no `--incremental`, `--incremental-local`, `--build`, `.tsbuildinfo` or LSP mode. The
+following entry points are independent, source-built experiments targeting `net11.0` and make no
+maturity, editor-parity or performance claim:
 
 | Entry point | Manual purpose | Important boundaries |
 | --- | --- | --- |
@@ -245,8 +254,9 @@ performance claim:
 | `tscs-lsp-warmlab` (`tools/LspWarmLab`) | Long-lived single-process, multi-round LSP differential; negotiates Full versus UTF-16 range sync and forwards `--incremental` or `--incremental-local` | Functional runs are not performance samples; 100-round runs belong on a quiet dedicated host; the artifact root must stay under `artifacts/day`. |
 
 There is no `tsc`-style incremental build: the official CLI has no `--incremental`,
-`--incremental-local`, `--build` or `.tsbuildinfo` cache. Syntax reuse (`SyntaxReuseSession`) is
-in-memory and distinct from the narrow, diagnostics-only semantic reuse in
+`--incremental-local`, `--build` or `.tsbuildinfo` cache, including in `--watch` mode. Syntax
+reuse (`SyntaxReuseSession`) is in-memory and distinct from the narrow, diagnostics-only
+semantic reuse in
 `SemanticIncrementalSession`. Classic `--incremental` skips unchanged closed acyclic components;
 `--incremental-local` adds an experimental, fail-closed projection for one local edit. Both fall
 back to full diagnostics at eligibility, recovery and guard boundaries, and neither provides a
