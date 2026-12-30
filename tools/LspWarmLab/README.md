@@ -237,8 +237,8 @@ For a measured first phase use `--warmup-rounds 0` (the default):
 
 For the default two-module commands, the artifact root stays under `artifacts/day` (the
 default remains `artifacts/day/warmLab`). The explicit night evidence root
-`artifacts/night/liveA`, `artifacts/night/liveB`, and `artifacts/night/night1` are also
-allowed; paths outside those roots, or using `..`/absolute escapes, are rejected with exit code 2. For a night run
+`artifacts/night/liveA`, `artifacts/night/liveB`, `artifacts/night/night1`, and
+`artifacts/night/night2` are also allowed; paths outside those roots, or using `..`/absolute escapes, are rejected with exit code 2. For a night run
 use, for example, `--artifact-root artifacts\night\liveB\warmLab` so inputs, outputs, Go
 baselines, and cold controls remain separated. Pin mismatch or invalid options also exit 2. A
 protocol/differential/scenario failure writes evidence and returns 1; a complete pass returns

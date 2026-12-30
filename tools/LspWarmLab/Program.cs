@@ -428,6 +428,7 @@ internal static class Program
         Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "liveA")),
         Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "liveB")),
         Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "night1")),
+        Path.GetFullPath(Path.Combine(repoRoot, "artifacts", "night", "night2")),
     ];
 
     private static async Task<WarmSessionResult> RunSessionAsync(
@@ -1102,8 +1103,8 @@ internal static class Program
           --tsgo <path>           pinned Go tsgo executable (default: sibling ../tscs/artifacts/tools)
           --go-tree <path>        pinned Go source checkout (default: sibling ../typescript-go)
           --artifact-root <path>  evidence under artifacts/day, artifacts/night/liveA,
-                                  artifacts/night/liveB, or artifacts/night/night1
-                                  (default artifacts/day/warmLab)
+                                  artifacts/night/liveB, artifacts/night/night1, or
+                                  artifacts/night/night2 (default artifacts/day/warmLab)
           --rounds <n>            measured editing rounds per long-lived server process (default: 100)
           --warmup-rounds <n>     unmeasured process rounds before measured rounds (default: 0)
           --timeout-ms <n>        per-operation timeout (default: 15000)
