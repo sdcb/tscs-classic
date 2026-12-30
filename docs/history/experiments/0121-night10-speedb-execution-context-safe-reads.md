@@ -86,4 +86,3 @@ global-count assumption.
 - Isolated deterministic measurement under `artifacts/night/night10/measurement/`: checkpoint counts remain exactly **2708 / 1330 / 1348** for `huge-file` / `medium` / `declarations`; file-system API calls are **29 / 91 / 91** in the deeper isolated layout (cliA source layout recorded 27 / 90 / 91, difference from ancestor probing), so safe AsyncLocal-read consolidation is 30 / 155 / 156; no timing or formal performance claim.
 - Final-source observer 320-step suites match night9 exactly: default **6 scenarios / 345 generations / 3,477 assertions** and local **7 / 351 / 3,544**.
 - Real Hono joinedC under `artifacts/night/night10/compJoin/joinedC/`: **6/6** generations PASS, 53/53 diagnostics (generation 4: 54/54), 47-library order equal, real Checker callbacks 204→63→32→12→203→203 exactly equal to session stats and night7 Hono baseline. No new risk found; no speedB rollback required.
-
