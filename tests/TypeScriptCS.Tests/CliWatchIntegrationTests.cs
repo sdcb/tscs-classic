@@ -38,6 +38,7 @@ public sealed class CliWatchIntegrationTests
         AssertWatch(Parse("-w", "null"), specified: true, expected: null);
         AssertWatch(Parse("--watch", "true", "--watch", "false"), specified: true, expected: false);
         AssertWatch(Parse("--watch", "--strict", "bad.ts"), specified: true, expected: true);
+        Assert.True(Parse("--watch", "--noEmit", "--incremental-local").IncrementalLocal);
 
         using var workspace = CreateWorkspace("surface");
         workspace.Write("ok.ts", "export const value: number = 1;\n");
@@ -48,6 +49,9 @@ public sealed class CliWatchIntegrationTests
         Assert.StartsWith("tscs compiler\n", help.Stdout);
         Assert.Contains("-w, --watch", help.Stdout);
         Assert.Contains("--noEmit", help.Stdout);
+        Assert.Contains("--incremental-local", help.Stdout);
+        Assert.Contains("Experimental tscs mode", help.Stdout);
+        Assert.Contains("Requires --watch --noEmit", help.Stdout);
         Assert.Equal(string.Empty, help.Stderr);
 
         var version = await RunCliAsync(workspace.Root, "--watch", "--version");
@@ -125,6 +129,101 @@ public sealed class CliWatchIntegrationTests
         Assert.Equal(0, normalCheckers.ExitCode);
         Assert.Equal(string.Empty, normalCheckers.Stdout);
         Assert.Equal(string.Empty, normalCheckers.Stderr);
+    }
+
+    [Fact]
+    public async Task WatchIncrementalLocal_GatePrecedesEarlyExitsAndExplicitBooleanOrderDoesNotBypass()
+    {
+        using var workspace = CreateWorkspace("incremental-local-gate");
+        workspace.Write("ok.ts", "export const value: number = 1;\n");
+        workspace.Write("bad.ts", "const value: number = \"bad\";\n");
+        var originalFiles = Directory.GetFiles(workspace.Root, "*", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(workspace.Root, path).Replace('\\', '/'))
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .ToArray();
+
+        var invalidCases = new[]
+        {
+            new[] { "--incremental-local", "--version" },
+            new[] { "--version", "--incremental-local" },
+            new[] { "--incremental-local", "--help" },
+            new[] { "--help", "--incremental-local" },
+            new[] { "--watch", "--incremental-local", "--version" },
+            new[] { "--watch", "--incremental-local", "--help" },
+            new[] { "--watch", "false", "--noEmit", "--incremental-local", "--version" },
+            new[] { "--watch", "true", "--noEmit", "false", "--incremental-local", "--help" },
+            new[] { "--watch", "true", "--noEmit", "null", "--incremental-local", "--version" },
+            new[] { "--incremental-local", "--composite", "true" },
+            new[] { "--composite", "true", "--incremental-local" },
+            new[] { "--incremental-local", "-p", "tsconfig.json", "ok.ts" },
+            new[] { "-p", "tsconfig.json", "ok.ts", "--incremental-local" },
+            new[] { "--incremental-local", "false", "--version" },
+        };
+        foreach (var invalid in invalidCases)
+        {
+            var result = await RunCliAsync(workspace.Root, invalid);
+            Assert.Equal(1, result.ExitCode);
+            Assert.Equal("error TS5023: Unknown compiler option '--incremental-local'.", result.Stdout.Trim());
+            Assert.Equal(string.Empty, result.Stderr);
+        }
+
+        foreach (var validVersion in new[]
+                 {
+                     new[] { "--watch", "--noEmit", "--incremental-local", "--version" },
+                     new[] { "--incremental-local", "--watch", "--noEmit", "--version" },
+                     new[] { "--version", "--noEmit", "--watch", "--incremental-local" },
+                     new[] { "--watch", "true", "--noEmit", "true", "--incremental-local", "--version" },
+                     new[] { "--watch", "true", "--noEmit", "false", "--noEmit", "true", "--incremental-local", "--version" },
+                 })
+        {
+            var result = await RunCliAsync(workspace.Root, validVersion);
+            Assert.Equal(0, result.ExitCode);
+            Assert.StartsWith("Version ", result.Stdout);
+            Assert.Equal(string.Empty, result.Stderr);
+        }
+
+        foreach (var validHelp in new[]
+                 {
+                     new[] { "--watch", "--noEmit", "--incremental-local", "--help" },
+                     new[] { "--help", "--noEmit", "--incremental-local", "--watch" },
+                 })
+        {
+            var result = await RunCliAsync(workspace.Root, validHelp);
+            Assert.Equal(0, result.ExitCode);
+            Assert.Contains("Experimental tscs mode", result.Stdout);
+            Assert.Contains("Requires --watch --noEmit", result.Stdout);
+            Assert.Equal(string.Empty, result.Stderr);
+        }
+
+        var projectSource = await RunCliAsync(
+            workspace.Root,
+            "--watch",
+            "--noEmit",
+            "--incremental-local",
+            "-p",
+            "tsconfig.json",
+            "ok.ts");
+        Assert.Equal(1, projectSource.ExitCode);
+        Assert.Contains("error TS5042:", projectSource.Stdout);
+        Assert.Equal(string.Empty, projectSource.Stderr);
+
+        var composite = await RunCliAsync(
+            workspace.Root,
+            "--watch",
+            "--noEmit",
+            "--incremental-local",
+            "--composite",
+            "true");
+        Assert.Equal(1, composite.ExitCode);
+        Assert.Contains("error TS6230:", composite.Stdout);
+        Assert.Equal(string.Empty, composite.Stderr);
+
+        Assert.Equal(
+            originalFiles,
+            Directory.GetFiles(workspace.Root, "*", SearchOption.AllDirectories)
+                .Select(path => Path.GetRelativePath(workspace.Root, path).Replace('\\', '/'))
+                .OrderBy(path => path, StringComparer.Ordinal)
+                .ToArray());
     }
 
     [Fact]
@@ -319,6 +418,102 @@ public sealed class CliWatchIntegrationTests
         Assert.DoesNotContain("TS5096", watch.Stdout);
         AssertNoEmitOutputs(workspace);
         Assert.Equal(string.Empty, watch.Stderr.Trim());
+    }
+
+    [Fact]
+    public async Task WatchIncrementalLocal_RequiresWatchNoEmitAndFallsBackAcrossGraphChanges()
+    {
+        using var workspace = CreateWorkspace("watch-incremental-local");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "skipLibCheck": true,
+                "allowImportingTsExtensions": true,
+                "outDir": "out",
+                "types": []
+              },
+              "include": ["src/**/*.ts"]
+            }
+            """);
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 1;\n" +
+            "export function stableAdd(input: number): number { return input + 1; }\n");
+        workspace.Write(
+            "src/stable/consumer.ts",
+            "import { stableValue, stableAdd } from \"./value.ts\";\n" +
+            "export const stableResult: number = stableAdd(stableValue);\n");
+        workspace.Write("src/other/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/other/b.ts", "export const b: string = \"b\";\n");
+
+        foreach (var rejected in new[]
+                 {
+                     new[] { "--incremental-local", "-p", "tsconfig.json", "--noEmit" },
+                     new[] { "--watch", "--incremental-local", "-p", "tsconfig.json" },
+                     new[] { "--watch", "--noEmit", "--incremental-local", "--incremental", "-p", "tsconfig.json" },
+                     new[] { "--watch", "--noEmit", "--incremental-local", "--tsBuildInfoFile", "x.tsbuildinfo", "-p", "tsconfig.json" },
+                 })
+        {
+            var result = await RunCliAsync(workspace.Root, rejected);
+            Assert.Equal(1, result.ExitCode);
+            Assert.Contains("error TS5023: Unknown compiler option", result.Stdout);
+            Assert.Equal(string.Empty, result.Stderr);
+        }
+
+        await using var watch = WatchProcess.Start(
+            workspace.Root,
+            "--watch",
+            "--noEmit",
+            "--incremental-local",
+            "-p",
+            "tsconfig.json");
+        await watch.WaitForTextAsync(
+            @"incremental:decision=Baseline,eligible=true,modules=4,parsed=4,checked=4,skipped=0,entries=4,observed=true,localReuse=experimental-enabled,localReuseApplied=false");
+        Assert.DoesNotContain("TS5096", watch.Stdout);
+        Assert.False(Directory.Exists(workspace.PathOf("out")));
+
+        workspace.Write(
+            "src/stable/value.ts",
+            "export const stableValue: number = 2;\n" +
+            "export function stableAdd(input: number): number { return input + 2; }\n");
+        await watch.WaitForTextAsync(
+            @"=== snapshot 2 reason=change exit=0 diagnostics=0 incremental:decision=Incremental,eligible=true,modules=4,parsed=4,checked=1,skipped=3,entries=1,observed=true,localReuse=experimental-enabled,localReuseApplied=true");
+        Assert.Contains("fallbacks=none,planFallbacks=none", watch.Stdout);
+
+        workspace.Write("src/other/a.ts", "export const a: number = \"bad\";\n");
+        await watch.WaitForTextAsync(
+            @"=== snapshot 3 reason=change exit=2 diagnostics=1 incremental:decision=Incremental,eligible=true,modules=4,parsed=4,checked=1,skipped=3,entries=1,observed=true,localReuse=experimental-enabled,localReuseApplied=true");
+        await watch.WaitForTextAsync(@"src/other/a.ts\(1,14\): error TS2322:");
+
+        workspace.Write("src/other/a.ts", "export const a: number = 1;\n");
+        await watch.WaitForTextAsync(
+            @"=== snapshot 4 reason=change exit=0 diagnostics=0 incremental:decision=Incremental,eligible=true,modules=4,parsed=4,checked=1,skipped=3,entries=1,observed=true,localReuse=experimental-enabled,localReuseApplied=true");
+
+        workspace.Write("src/other/added.ts", "export const added: number = \"bad\";\n");
+        await watch.WaitForTextAsync(
+            @"=== snapshot 5 reason=change exit=2 diagnostics=1 incremental:decision=FullRebuild,eligible=true,modules=5,parsed=5,checked=5,skipped=0");
+        Assert.Contains("fallbacks=PlannerFullRebuild:1", watch.Stdout);
+        Assert.Contains("FileCreated:1", watch.Stdout);
+        Assert.Contains("ModuleAdded:1", watch.Stdout);
+        await watch.WaitForTextAsync(@"src/other/added.ts\(1,14\): error TS2322:");
+
+        File.Delete(workspace.PathOf("src", "other", "added.ts"));
+        await watch.WaitForTextAsync(
+            @"=== snapshot 6 reason=change exit=0 diagnostics=0 incremental:decision=FullRebuild,eligible=true,modules=4,parsed=4,checked=4,skipped=0");
+        Assert.Contains("FileDeleted:1", watch.Stdout);
+        Assert.Contains("ModuleRemoved:1", watch.Stdout);
+        Assert.DoesNotContain("TS5096", watch.Stdout);
+        Assert.Equal(string.Empty, watch.Stderr.Trim());
+        Assert.False(Directory.Exists(workspace.PathOf("out")));
+        Assert.True(
+            Directory.GetFiles(workspace.Root, "*", SearchOption.AllDirectories)
+                .All(path => !path.EndsWith(".tsbuildinfo", StringComparison.OrdinalIgnoreCase)));
     }
 
     [Fact]

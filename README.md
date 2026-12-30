@@ -212,10 +212,12 @@ upstream.lock.json           Pinned upstream and oracle versions
 ## Known limitations
 
 - This is an early preview, not a complete replacement for `tsc`. The official `tscs` CLI has a
-  narrow in-process `-w/--watch` mode for one tsconfig project, but no incremental/build
-  (`.tsbuildinfo` or project-reference build) or language-server mode. Watch mode takes compiler
-  options only from tsconfig.json, rejects CLI compiler overrides and source-file mode with
-  TS6370, writes only changed artifact bytes and retains stale outputs. Independent experimental
+  narrow in-process `-w/--watch` mode for one tsconfig project, but no tsc-style
+  incremental/build (`.tsbuildinfo` or project-reference build) or language-server mode. An
+  explicit review-stage switch, `--incremental-local`, is accepted only with `--watch --noEmit`
+  for diagnostics-only semantic-local reuse (not emit or `.tsbuildinfo`). Watch mode takes
+  compiler options only from tsconfig.json, rejects CLI compiler overrides and source-file mode
+  with TS6370, writes only changed artifact bytes and retains stale outputs. Independent experimental
   tools under `tools/` provide a bounded stdio LSP host
   (`tscs-lsp`), a Watch host (`tscs-watch`), a diagnostics observer
   (`tscs-incremental-observer`), a pinned-Go LSP differential harness (`tscs-lsp-scenarios`) and
@@ -241,20 +243,25 @@ runs the shared Watch host in-process against one tsconfig project. Compiler opt
 from tsconfig.json; other CLI compiler overrides and source-file mode are rejected with TS6370.
 Watch emits by default through the byte-compare writer used by `tscs-watch --emit` (only changed
 bytes are written and stale/removed outputs are retained); `--noEmit` selects diagnostics-only.
-It has no `--incremental`, `--incremental-local`, `--build`, `.tsbuildinfo` or LSP mode. The
-following entry points are independent, source-built experiments targeting `net11.0` and make no
-maturity, editor-parity or performance claim:
+Its default contract has no `--incremental`, `--build`, `.tsbuildinfo` or LSP mode; the explicit
+review-stage `--watch --noEmit --incremental-local` combination enables diagnostics-only
+semantic-local reuse and never writes emit or `.tsbuildinfo`. The
+following entry points and the review-stage CLI switch make no maturity, editor-parity or
+performance claim (the `tools/` hosts are independent source-built `net11.0` experiments):
 
 | Entry point | Manual purpose | Important boundaries |
 | --- | --- | --- |
+| `tscs --watch --noEmit --incremental-local` (`src/TypeScriptCS.Cli`, review-stage switch) | Explicit experimental semantic-local diagnostics over one tsconfig project; flag order is irrelevant | Must be combined with `--watch` and explicit `--noEmit true`; any occurrence without both conditions is `TS5023` before `--version`/`--help` early exits, while the exact combination keeps normal early-exit behavior. Diagnostics-only, fail-closed, no emit or `.tsbuildinfo`; not tsc `--incremental` and not a formal/default CLI mode. |
 | `tscs-watch` (`tools/Watch`) | Full diagnostics by default; `--emit` writes only changed artifact bytes; `--incremental` opts into classic semantic diagnostics reuse; `--incremental-local` opts into experimental local semantic reuse | Standalone host, not `tsc --watch`; `--emit` is mutually exclusive with `--incremental` and `--incremental-local`; those two flags are also mutually exclusive; stale/removed outputs are retained; no persistent build state. |
 | `tscs-lsp` (`tools/Lsp`) | Minimal stdio LSP with hover, definition, type definition, references, rename, completion and signature help | Default text sync is Full (`textDocumentSync: 1`); `--incremental` and `--incremental-local` opt into UTF-16 range sync (`2`), watched-file refresh and their respective semantic diagnostics sessions. Diagnostics are push-only; queries, multi-edit notifications and shutdown use cooperative cancellation; closing the last document retires the session. No emit, pull diagnostics or rich editor features. |
 | `tscs-incremental-observer` (`tools/IncrementalObserver`) | Diagnostics-only differential observer for syntax reuse, classic semantic reuse and experimental semantic-local reuse | Uses internal sessions, never emits, requires a fresh output root with separated evidence trees; single-pass timings are not performance samples. |
 | `tscs-lsp-scenarios` (`tools/LspScenarios`) | Serial real-process editing journeys against pinned Go `tsgo --lsp --stdio`, including capability negotiation and `$/cancelRequest` | One-iteration runs are functional checks only; 100-iteration runs belong on a quiet dedicated host; no small-run timing claim. |
 | `tscs-lsp-warmlab` (`tools/LspWarmLab`) | Long-lived single-process, multi-round LSP differential; negotiates Full versus UTF-16 range sync and forwards `--incremental` or `--incremental-local` | Functional runs are not performance samples; 100-round runs belong on a quiet dedicated host; the artifact root must stay under `artifacts/day`. |
 
-There is no `tsc`-style incremental build: the official CLI has no `--incremental`,
-`--incremental-local`, `--build` or `.tsbuildinfo` cache, including in `--watch` mode. Syntax
+There is no `tsc`-style incremental build: the official CLI has no `--incremental`, `--build` or
+`.tsbuildinfo` cache, including in `--watch` mode. The explicit review-stage
+`--watch --noEmit --incremental-local` switch provides in-memory semantic-local diagnostics
+only; it does not persist build state or emit. Syntax
 reuse (`SyntaxReuseSession`) is in-memory and distinct from the narrow, diagnostics-only
 semantic reuse in
 `SemanticIncrementalSession`. Classic `--incremental` skips unchanged closed acyclic components;

@@ -1,4 +1,5 @@
 using TypeScriptCS.Session;
+using TypeScriptCS.Project;
 
 namespace TypeScriptCS.Watch;
 
@@ -27,7 +28,8 @@ internal static class WatchIncrementalRunner
         SemanticIncrementalSession session,
         string projectPath,
         CancellationToken cancellationToken,
-        CancellationToken sessionCancellationToken = default)
+        CancellationToken sessionCancellationToken = default,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(projectPath);
@@ -45,7 +47,10 @@ internal static class WatchIncrementalRunner
         {
             var fallback = await ProjectSnapshot.CreateForDiagnosticsAsync(
                 projectPath,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                overlay: null,
+                cancellationToken: cancellationToken,
+                checkpointObserver: null,
+                applyCommandLine: applyCommandLine).ConfigureAwait(false);
             return new WatchIncrementalUpdate(
                 Generation: null,
                 fallback,
@@ -56,7 +61,10 @@ internal static class WatchIncrementalRunner
         {
             var fallback = await ProjectSnapshot.CreateForDiagnosticsAsync(
                 projectPath,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                overlay: null,
+                cancellationToken: cancellationToken,
+                checkpointObserver: null,
+                applyCommandLine: applyCommandLine).ConfigureAwait(false);
             return new WatchIncrementalUpdate(
                 Generation: null,
                 fallback,

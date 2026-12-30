@@ -419,7 +419,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
         : StringComparer.Ordinal;
 
     private readonly object _lifecycleGate = new();
-    private readonly SyntaxReuseSession _syntaxSession = new();
+    private readonly SyntaxReuseSession _syntaxSession;
     private readonly int _sessionId = Interlocked.Increment(ref s_nextSessionId);
     private readonly bool _enableExperimentalLocalReuse;
     private bool _allowPinnedGlobalTypes;
@@ -427,9 +427,12 @@ internal sealed class SemanticIncrementalSession : IDisposable
     private bool _disposeRequested;
     private int _disposed;
 
-    internal SemanticIncrementalSession(bool enableExperimentalLocalReuse = false)
+    internal SemanticIncrementalSession(
+        bool enableExperimentalLocalReuse = false,
+        Action<CompilerOptions>? applyCommandLine = null)
     {
         _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
+        _syntaxSession = new SyntaxReuseSession(applyCommandLine);
     }
 
     internal int CacheEntryCount => _syntaxSession.Cache.EntryCount;

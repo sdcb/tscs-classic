@@ -93,12 +93,6 @@ internal static class Program
             return 2;
         }
 
-        if (applyProjectOptions is not null && (incrementalEnabled || incrementalLocalEnabled))
-        {
-            TryWriteStderr($"{diagnosticPrefix}: project option overrides are not supported in incremental watch modes.");
-            return 2;
-        }
-
         incrementalEnabled |= incrementalLocalEnabled;
 
         projectArgument ??= ".";
@@ -175,11 +169,13 @@ internal static class Program
             else if (incrementalEnabled)
             {
                 incrementalSession = new SemanticIncrementalSession(
-                    enableExperimentalLocalReuse: incrementalLocalEnabled);
+                    enableExperimentalLocalReuse: incrementalLocalEnabled,
+                    applyCommandLine: applyProjectOptions);
                 var initialUpdate = await WatchIncrementalRunner.CreateAsync(
                     incrementalSession,
                     projectArgument,
-                    cancellation.Token).ConfigureAwait(false);
+                    cancellation.Token,
+                    applyCommandLine: applyProjectOptions).ConfigureAwait(false);
                 currentSnapshot = initialUpdate.Snapshot;
                 cancellation.Token.ThrowIfCancellationRequested();
                 watchers.Reconcile(currentSnapshot);
@@ -307,11 +303,13 @@ internal static class Program
                             else if (incrementalSession is null || incrementalGeneration is null)
                             {
                                 incrementalSession = new SemanticIncrementalSession(
-                                    enableExperimentalLocalReuse: incrementalLocalEnabled);
+                                    enableExperimentalLocalReuse: incrementalLocalEnabled,
+                                    applyCommandLine: applyProjectOptions);
                                 nextIncrementalUpdate = await WatchIncrementalRunner.CreateAsync(
                                     incrementalSession,
                                     projectArgument,
-                                    cancellation.Token).ConfigureAwait(false);
+                                    cancellation.Token,
+                                    applyCommandLine: applyProjectOptions).ConfigureAwait(false);
                                 nextIncrementalGeneration = nextIncrementalUpdate.Generation;
                             }
                             else

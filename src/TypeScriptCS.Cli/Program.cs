@@ -18,6 +18,16 @@ if (!CommandLineOptions.TryParse(expandedArgs.ToArray(), out var commandLine, ou
     return CompilerExitCodes.UsageOrConfigurationError;
 }
 
+// The experimental semantic-local switch is accepted only for the exact watch + noEmit
+// diagnostics combination. Validate it before project/source/composite/version/help exits,
+// matching the pinned Go parser's precedence of command-line parse errors over early exits.
+if (commandLine.IncrementalLocal &&
+    !(commandLine.Watch.IsTrue && commandLine.NoEmit.IsTrue))
+{
+    Console.WriteLine("error TS5023: Unknown compiler option '--incremental-local'.");
+    return CompilerExitCodes.UsageOrConfigurationError;
+}
+
 if (commandLine.Project is not null && commandLine.Files.Count > 0)
 {
     Console.WriteLine("error TS5042: Option 'project' cannot be mixed with source files on a command line.");
@@ -56,6 +66,14 @@ if (commandLine.Watch.IsTrue)
     Action<CompilerOptions>? watchOverrides = commandLine.NoEmit.IsTrue
         ? static options => options.NoEmit = true
         : null;
+    if (commandLine.IncrementalLocal)
+    {
+        return await TypeScriptCS.Watch.Program.RunAsync(
+            ["--incremental-local", watchProjectPath],
+            "tscs",
+            watchOverrides).ConfigureAwait(false);
+    }
+
     return await TypeScriptCS.Watch.Program.RunProjectWatchAsync(
         watchProjectPath,
         emitEnabled: !commandLine.NoEmit.IsTrue,
@@ -311,6 +329,8 @@ static void PrintHelp()
     Console.WriteLine("  -w, --watch           Watch one tsconfig project in-process with safe emit.");
     Console.WriteLine("                        Uses tsconfig.json options; --noEmit selects diagnostics-only;");
     Console.WriteLine("                        no incremental build or .tsbuildinfo state is written.");
+    Console.WriteLine("  --incremental-local   Experimental tscs mode: diagnostics-only local reuse.");
+    Console.WriteLine("                        Requires --watch --noEmit; not tsc --incremental; no .tsbuildinfo.");
     Console.WriteLine("  -v, --version         Print the compiler version.");
 }
 
@@ -498,6 +518,7 @@ internal sealed class CommandLineOptions
     public string? ModuleResolution { get; private set; }
     public BooleanOption Composite { get; private set; }
     public BooleanOption IgnoreConfig { get; private set; }
+    public bool IncrementalLocal { get; private set; }
     public BooleanOption SkipLibCheck { get; private set; }
     public BooleanOption SkipDefaultLibCheck { get; private set; }
     public BooleanOption AllowJs { get; private set; }
@@ -557,6 +578,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--noEmit":
                     options.NoEmit = ReadBooleanValue(args, ref i);
+                    break;
+                case "--incremental-local":
+                    options.IncrementalLocal = true;
                     break;
                 case "--declaration":
                     options.Declaration = ReadBooleanValue(args, ref i);

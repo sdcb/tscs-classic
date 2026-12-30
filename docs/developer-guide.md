@@ -2,16 +2,17 @@
 
 `tsc#` (tscs) targets `net11.0` with SDK `11.0.101` pinned in `global.json`. The released `tscs`
 executable is a single-shot compiler, checker and emitter with one narrow in-process project
-watch mode (`-w/--watch`). Standalone Watch extra modes, LSP, incremental diagnostics,
-incremental observation and Go differential harnesses are independent experimental hosts under
-`tools/`. They are not subcommands of the released `tscs` tool and make no broad editor-parity or
-performance claim.
+watch mode (`-w/--watch`). An explicit review-stage experimental switch,
+`--watch --noEmit --incremental-local`, reuses the validated diagnostics-only semantic-local
+session in-process. Standalone Watch extra modes, LSP, incremental observation and Go
+differential harnesses are independent experimental hosts under `tools/`. They are not
+subcommands of the released `tscs` tool and make no broad editor-parity or performance claim.
 
 ## Support status
 
 | Surface | Project | Target | Packaging and support |
 | --- | --- | --- | --- |
-| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | Shipped as the .NET tool and release executables. Single-shot compile/check/emit plus narrow in-process project `-w/--watch`; no incremental/build, `.tsbuildinfo` or LSP mode. |
+| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | Shipped as the .NET tool and release executables. Single-shot compile/check/emit plus narrow in-process project `-w/--watch`; explicit review-stage `--watch --noEmit --incremental-local` semantic-local diagnostics; no `--incremental`/build, `.tsbuildinfo` or LSP mode. |
 | `tscs-watch` | `tools/Watch` | `net11.0` | Source-built standalone experimental host; its shared assembly backs `tscs --watch` in-process, but the standalone extra modes are not exposed as `tscs` commands or options. |
 | `tscs-lsp` | `tools/Lsp` | `net11.0` | Standalone experimental stdio server, source-built and not packaged or released as `tscs`. |
 | `tscs-incremental-observer` | `tools/IncrementalObserver` | `net11.0` | Standalone experimental diagnostics observer; never emits. |
@@ -89,9 +90,11 @@ The last command emits JavaScript under `artifacts/local-demo/dist`. Change `add
 `$demo/src/main.ts` to `add(1, "2")` and rerun with `--noEmit` to see a nonzero diagnostic exit;
 restore `add(1, 2)` to return to zero.
 
-The official CLI accepts `-w/--watch` for one tsconfig project. It has no `--incremental`,
-`--incremental-local`, `--lsp`, `--build` or `.tsbuildinfo` mode; those flags are rejected as
-unknown compiler options (TS5023).
+The official CLI accepts `-w/--watch` for one tsconfig project. Its default contract has no
+`--incremental`, `--lsp`, `--build` or `.tsbuildinfo` mode; those flags are rejected as unknown
+compiler options (TS5023). A review-stage experimental switch, `--incremental-local`, is
+accepted only together with `--watch --noEmit` for diagnostics-only semantic-local reuse; it is
+not `tsc --incremental` and never writes emit or `.tsbuildinfo`.
 
 ## Official CLI project watch
 
@@ -107,6 +110,9 @@ $cliExe = '.\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'
 
 # Diagnostics only
 & $cliExe --watch -p $demo --noEmit
+
+# Review-stage experimental semantic-local diagnostics (exact combination only)
+& $cliExe --watch --noEmit --incremental-local -p $demo
 ```
 
 - Compiler option overrides on the command line (for example `--strict` or `--outDir`),
@@ -115,10 +121,20 @@ $cliExe = '.\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'
 - Emit is enabled by default like the normal CLI. Only changed artifact bytes are written;
   unchanged files keep their timestamps and stale/removed outputs are retained. `--noEmit`
   selects diagnostics-only snapshots.
+- Experimental `--incremental-local` is accepted only when both `--watch` and explicit
+  `--noEmit` are true (flag order is irrelevant). Any command containing `--incremental-local`
+  without both conditions fails with `error TS5023: Unknown compiler option
+  '--incremental-local'.` before project/source/composite or `--version`/`--help` early exits.
+  It uses `SemanticIncrementalSession` plus the
+  fail-closed local-reuse planner in-process, prints `incremental:decision=...` and
+  `localReuse=experimental-enabled,localReuseApplied=...`, never emits, and conservatively falls
+  back to full diagnostics for ineligible projects and graph/config/parse/recovery changes.
+  It remains a review candidate and is not tsc incremental-build compatibility.
 - Ctrl+C cancels through the Watch host's cooperative cancellation path and returns the last
   published snapshot's exit code. Runtime errors use exit code 1.
-- Watch mode writes no `.tsbuildinfo` or other persistent build state, has no
-  `--incremental`/`--incremental-local` modes, and retains the existing single-project boundary.
+- Default Watch mode and the experimental semantic-local switch write no `.tsbuildinfo` or other
+  persistent build state, keep `--incremental` unsupported, and retain the single-project
+  boundary.
 
 ## Watch tool
 
@@ -256,10 +272,11 @@ LSP capabilities and boundaries:
 
 | Mechanism | Entry points | Scope and storage | Main limits |
 | --- | --- | --- | --- |
-| Official CLI | `tscs` | Single-shot compile/check/emit; narrow in-process project `-w/--watch` with safe emit | No `--incremental`, `--incremental-local`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. |
+| Official CLI | `tscs` | Single-shot compile/check/emit; narrow in-process project `-w/--watch` with safe emit | No `--incremental`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. The review-stage `--watch --noEmit --incremental-local` combination is diagnostics-only and fail-closed. |
+| Experimental CLI watch semantic-local reuse | `tscs --watch --noEmit --incremental-local` | Same in-memory `SemanticIncrementalSession` plus local-reuse planner over one project | Explicit exact-three-option gate (order-insensitive); diagnostics only; no emit, no `.tsbuildinfo`, no persistent cache; review candidate, not tsc `--incremental`. |
 | Syntax reuse | Watch default/`--emit`, LSP default, observer default | In-memory parsed syntax; Watch `--emit` writes changed artifact bytes | Checking remains broad; no persistent cache or stale-output deletion. |
 | Classic semantic diagnostics reuse | Watch/LSP `--incremental`, observer `--driver semantic` or `semantic-suite` | In-memory detached diagnostics for unchanged closed acyclic components | Diagnostics only; narrow eligibility; fallback to full diagnostics. LSP also switches to range text sync. |
-| Experimental local semantic reuse | Watch/LSP `--incremental-local`, observer `--driver semantic-local` or `semantic-local-suite` | Same session plus selective checking of one changed acyclic module with safe imports/stable exports | Explicitly experimental and fail-closed; diagnostics only; no binder/checker/symbol reuse. LSP also switches to range text sync. |
+| Experimental local semantic reuse | CLI `--watch --noEmit --incremental-local`, Watch/LSP `--incremental-local`, observer `--driver semantic-local` or `semantic-local-suite` | Same session plus selective checking of one changed acyclic module with safe imports/stable exports | Explicitly experimental and fail-closed; diagnostics only; no binder/checker/symbol reuse. LSP also switches to range text sync. |
 
 Classic semantic reuse is deliberately fail-closed. Ordinary projects reject global surfaces,
 declarations, `/// <reference>` directives, type directives, unresolved or dynamic edges, JSON,
