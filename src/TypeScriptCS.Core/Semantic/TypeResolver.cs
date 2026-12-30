@@ -2479,6 +2479,23 @@ internal sealed class InferenceConditionalType(
                 return;
             }
 
+            // Provenance: pinned typescript-go internal/checker/inference.go
+            // inferFromTypes / inferFromObjectTypes. The apparent source type of Array<T> is
+            // the ReadonlyArray<T> reference, so a target Array<U> or ReadonlyArray<U>
+            // infers U from the source element type.
+            if (check is ArrayType checkArray &&
+                TryGetArrayPatternElementType(patternObject, out var patternElementType))
+            {
+                BindInferTypes(
+                    checkArray.ElementType,
+                    patternElementType,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth + 1);
+                return;
+            }
+
             if (check is not ObjectType checkObject)
             {
                 return;
@@ -2894,6 +2911,26 @@ internal sealed class InferenceConditionalType(
                 active.Remove(type);
             }
         }
+    }
+
+    private static bool TryGetArrayPatternElementType(ObjectType patternObject, out TsType elementType)
+    {
+        if (patternObject.GenericSymbol is InterfaceSymbol { Name: "Array" or "ReadonlyArray" } &&
+            patternObject.GenericArguments is { Count: 1 } genericArguments)
+        {
+            elementType = genericArguments[0];
+            return true;
+        }
+
+        if (patternObject.Name is "Array" or "ReadonlyArray" &&
+            patternObject.TypeArguments is { Count: 1 } typeArguments)
+        {
+            elementType = typeArguments.Values.First();
+            return true;
+        }
+
+        elementType = null!;
+        return false;
     }
 
     private static void BindInferFromSignature(

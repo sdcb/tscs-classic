@@ -3363,6 +3363,7 @@ public sealed partial class Checker
             typePredicate: signature.TypePredicate,
             aliasDisplayName: signature.AliasDisplayName,
             bivariantParameters: signature.BivariantParameters,
+            thisParameter: signature.ThisParameter,
             contextualThisType: signature.ContextualThisType);
     }
 

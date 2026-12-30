@@ -439,23 +439,43 @@ public sealed partial class Checker
         }
     }
 
-    private TsType CheckCallCallee(ExpressionSyntax expression)
+    private (TsType Type, TsType? ReceiverType) CheckCallCallee(ExpressionSyntax expression)
     {
         if (expression is PropertyAccessExpressionSyntax access &&
             access.Name.Value is "push" or "unshift" &&
             TryGetIdentifierSymbol(access.Expression, out var symbol) &&
             IsCurrentEvolvingArraySymbol(symbol))
         {
-            return CheckExpressionWithEvolvingArrayOperationTarget(expression, symbol);
+            return (CheckExpressionWithEvolvingArrayOperationTarget(expression, symbol), null);
         }
 
-        var callee = CheckExpression(expression, contextualType: null, inConstraintPosition: true);
+        TsType callee;
+        TsType? receiverType = null;
+        if (expression is PropertyAccessExpressionSyntax propertyAccess)
+        {
+            callee = CheckPropertyAccess(propertyAccess, out var propertyReceiver);
+            receiverType = IsOptionalChainParticipant(propertyAccess)
+                ? RemoveNullishIncludingVoid(propertyReceiver)
+                : propertyReceiver;
+        }
+        else if (expression is ElementAccessExpressionSyntax elementAccess)
+        {
+            callee = CheckElementAccess(elementAccess, out var elementReceiver, out _);
+            receiverType = IsOptionalChainParticipant(elementAccess)
+                ? RemoveNullishIncludingVoid(elementReceiver)
+                : elementReceiver;
+        }
+        else
+        {
+            callee = CheckExpression(expression, contextualType: null, inConstraintPosition: true);
+        }
+
         if (HasThisTypePredicateSignature(callee))
         {
             _pendingThisTypePredicateCallCallees.Push(expression);
         }
 
-        return callee;
+        return (callee, receiverType);
     }
 
     private static bool HasThisTypePredicateSignature(TsType rawType, int depth = 0)

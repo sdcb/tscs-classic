@@ -14343,9 +14343,10 @@ public sealed partial class Checker
         }
 
         TsType callee;
+        TsType? receiverType;
         try
         {
-            callee = CheckCallCallee(call.Expression);
+            (callee, receiverType) = CheckCallCallee(call.Expression);
         }
         finally
         {
@@ -14379,16 +14380,18 @@ public sealed partial class Checker
                 isOptionalUnknownCall
                     ? new ObjectType(null)
                     : CheckUnknownTypeWithReporter(call.Expression, callee),
-                receiverType: null),
+                receiverType),
             contextualReturnType,
-            reportedOptionalUnknownCall: isOptionalUnknownCall);
+            reportedOptionalUnknownCall: isOptionalUnknownCall,
+            receiverType: receiverType);
     }
 
     private TsType CheckCallWithCallee(
         CallExpressionSyntax call,
         TsType callee,
         TsType? contextualReturnType,
-        bool reportedOptionalUnknownCall = false)
+        bool reportedOptionalUnknownCall = false,
+        TsType? receiverType = null)
     {
         var contextualReturnFromBindingPattern =
             ReferenceEquals(call, _contextualBindingPatternCall);
@@ -14410,7 +14413,7 @@ public sealed partial class Checker
                 var declaredNonNullish = RemoveNullishIncludingVoid(declaredCallee);
                 if (!declaredNonNullish.IsNever && declaredCallee is not ErrorType)
                 {
-                    callee = WithResolvedDeclaredDefaults(declaredNonNullish, receiverType: null);
+                    callee = WithResolvedDeclaredDefaults(declaredNonNullish, receiverType);
                 }
                 else
                 {
@@ -14419,7 +14422,7 @@ public sealed partial class Checker
             }
             else if (TypeRelations.Materialize(callee) is UnionType)
             {
-                callee = WithResolvedDeclaredDefaults(nonNullishCallee, receiverType: null);
+                callee = WithResolvedDeclaredDefaults(nonNullishCallee, receiverType);
             }
         }
 
@@ -14467,7 +14470,7 @@ public sealed partial class Checker
             (TsType[] ArgumentTypes, IReadOnlyDictionary<object, TsType> InferredTypeArguments) initial;
             try
             {
-                initial = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+                initial = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
             }
             finally
             {
@@ -14476,7 +14479,7 @@ public sealed partial class Checker
 
             if (CanInvokeWithoutReporting(callee, initial.ArgumentTypes, explicitTypeArguments, initial.InferredTypeArguments, isNew: false))
             {
-                (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+                (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
             }
             else
             {
@@ -14485,7 +14488,7 @@ public sealed partial class Checker
                 _diagnosticSuppressionDepth++;
                 try
                 {
-                    (expandedArgumentTypes, expandedInferredTypeArguments) = CheckArgumentsWithContext(expandedCallee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+                    (expandedArgumentTypes, expandedInferredTypeArguments) = CheckArgumentsWithContext(expandedCallee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
                 }
                 finally
                 {
@@ -14495,17 +14498,17 @@ public sealed partial class Checker
                 if (CanInvokeWithoutReporting(expandedCallee, expandedArgumentTypes, explicitTypeArguments, expandedInferredTypeArguments, isNew: false))
                 {
                     callee = expandedCallee;
-                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
                 }
                 else
                 {
-                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+                    (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
                 }
             }
         }
         else if (!handledSingleSpread)
         {
-            (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern);
+            (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false, contextualReturnFromBindingPattern: contextualReturnFromBindingPattern, receiverType: receiverType);
         }
 
         var mismatchCode = 2345;
@@ -14884,7 +14887,8 @@ public sealed partial class Checker
         IReadOnlyList<TsType> explicitTypeArguments,
         TsType? contextualReturnType,
         bool isNew,
-        bool contextualReturnFromBindingPattern = false)
+        bool contextualReturnFromBindingPattern = false,
+        TsType? receiverType = null)
     {
         var callee = ResolveOverloadCallTarget(rawCallee);
         if (callee is UnionType calleeUnion)
@@ -14921,7 +14925,7 @@ public sealed partial class Checker
             return (arguments.Select(CheckExpression).ToArray(), new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance));
         }
 
-        var (parameters, typeParameters, returnType, _) = signature.Value;
+        var (parameters, typeParameters, returnType, declaredThisType) = signature.Value;
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var contextualReturnMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         if (selectedTypeArguments is { Count: > 0 })
@@ -14981,6 +14985,47 @@ public sealed partial class Checker
             }
         }
 
+        var receiverInferredIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var receiverInferredPriorities = new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+        if (!isNew && receiverType is not null && declaredThisType is not null && typeParameters.Count > 0)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // inferTypeArguments: infer generic method parameters from the implicit
+            // receiver passed to the signature's leading `this` parameter. Receiver
+            // candidates are accumulated separately from contextual-return provisionals and
+            // remain mergeable with ordinary argument candidates at the same priority.
+            var receiverMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in mapping)
+            {
+                if (!contextualReturnMapping.ContainsKey(pair.Key))
+                {
+                    receiverMapping[pair.Key] = pair.Value;
+                }
+            }
+
+            InferTypeArgumentsWithPriorities(
+                declaredThisType,
+                receiverType,
+                receiverMapping,
+                typeParameters,
+                recordedPriorities: receiverInferredPriorities);
+            foreach (var pair in receiverMapping)
+            {
+                if (mapping.ContainsKey(pair.Key) && !contextualReturnMapping.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                mapping[pair.Key] = pair.Value;
+                contextualReturnMapping.Remove(pair.Key);
+                receiverInferredIdentities.Add(pair.Key);
+                if (!receiverInferredPriorities.ContainsKey(pair.Key))
+                {
+                    receiverInferredPriorities[pair.Key] = InferencePriority.None;
+                }
+            }
+        }
+
         var useTwoPassInference = false;
         var firstPassApplicable = false;
         HashSet<int>? firstPassExcludedArguments = null;
@@ -15027,7 +15072,9 @@ public sealed partial class Checker
         var inferenceIdentities = typeParameters.Count > 0
             ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
             : null;
-        var argumentInferredIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var argumentInferredIdentities = new HashSet<object>(
+            receiverInferredIdentities,
+            ReferenceEqualityComparer.Instance);
         void InferArgument(
             TsType parameterType,
             TsType argumentType,
@@ -15038,6 +15085,9 @@ public sealed partial class Checker
             bool argumentIsConstAssertion = false)
         {
             var existingKeys = new HashSet<object>(mapping.Keys, ReferenceEqualityComparer.Instance);
+            var existingContextualKeys = new HashSet<object>(
+                contextualReturnMapping.Keys,
+                ReferenceEqualityComparer.Instance);
             InferArgumentTypeArguments(
                 parameterType,
                 argumentType,
@@ -15051,10 +15101,13 @@ public sealed partial class Checker
                 argumentIsNestedCall,
                 argumentIsConstAssertion,
                 returnType,
-                fixedTargetIdentities);
+                fixedTargetIdentities,
+                receiverInferredIdentities,
+                receiverInferredPriorities);
             foreach (var key in mapping.Keys)
             {
-                if (!existingKeys.Contains(key))
+                if (!existingKeys.Contains(key) ||
+                    existingContextualKeys.Contains(key) && !contextualReturnMapping.ContainsKey(key))
                 {
                     argumentInferredIdentities.Add(key);
                 }
@@ -15175,7 +15228,22 @@ public sealed partial class Checker
                 : TypeRelations.Materialize(parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type);
             if (parameterType is not null && mapping.Count > 0)
             {
-                parameterType = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameterType, mapping)));
+                var contextualMapping = mapping;
+                if (receiverInferredIdentities.Count > 0 &&
+                    UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
+                {
+                    // Receiver candidates remain open until ordinary arguments contribute their
+                    // own candidates at the same priority. Do not contextualize an aggregate
+                    // literal with only the receiver's narrower candidate and erase the wider
+                    // value type that must participate in inference.
+                    contextualMapping = new Dictionary<object, TsType>(mapping, ReferenceEqualityComparer.Instance);
+                    foreach (var identity in receiverInferredIdentities)
+                    {
+                        contextualMapping.Remove(identity);
+                    }
+                }
+
+                parameterType = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameterType, contextualMapping)));
             }
             var replaceReturnIntersectionProvisional = parameter?.Type is TypeParameterType directParameter &&
                 directParameter.ActualConstraint is null &&
@@ -16130,17 +16198,47 @@ public sealed partial class Checker
         bool argumentIsNestedCall = false,
         bool argumentIsConstAssertion = false,
         TsType? signatureReturnType = null,
-        IReadOnlySet<object>? fixedTargetIdentities = null)
+        IReadOnlySet<object>? fixedTargetIdentities = null,
+        IReadOnlySet<object>? receiverInferredIdentities = null,
+        Dictionary<object, InferencePriority>? receiverInferredPriorities = null)
     {
         if (contextualReturnMapping.Count == 0)
         {
             // Provenance: pinned typescript-go internal/checker/checker.go inferTypeArguments
             // accumulates candidates across all arguments and combines them later with
-            // getCovariantInference. The eager mapping path used Mapping.ContainsKey to stop
-            // after the first argument; when a direct type parameter was already inferred
-            // from an earlier argument in this call, merge the next argument through the
-            // same common-supertype/nullish path instead of discarding it.
-            if (argumentInferredIdentities is not null &&
+            // getCovariantInference. Keep the general re-inference scope on identities
+            // inferred from an explicit receiver; ordinary generic calls retain their
+            // original direct-type-parameter merge behavior.
+            if (receiverInferredIdentities is { Count: > 0 } &&
+                parameterType is not NoInferType &&
+                ContainsAnyTypeParameterIdentity(parameterType, typeParameters))
+            {
+                var candidateMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in mapping)
+                {
+                    if (!receiverInferredIdentities.Contains(pair.Key))
+                    {
+                        candidateMapping[pair.Key] = pair.Value;
+                    }
+                }
+
+                var candidatePriorities = new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+                InferTypeArgumentsWithPriorities(
+                    parameterType,
+                    argumentType,
+                    candidateMapping,
+                    typeParameters,
+                    recordedPriorities: candidatePriorities);
+                MergeReceiverInferredCandidates(
+                    mapping,
+                    candidateMapping,
+                    receiverInferredIdentities,
+                    receiverInferredPriorities ?? new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance),
+                    candidatePriorities);
+                return;
+            }
+
+            if (argumentInferredIdentities is { Count: > 0 } &&
                 parameterType is not NoInferType &&
                 TypeRelations.Materialize(parameterType) is TypeParameterType directTarget &&
                 argumentInferredIdentities.Contains(directTarget.Identity) &&
@@ -16340,16 +16438,18 @@ public sealed partial class Checker
         {
             var isContextualProvisional = contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional);
-            if (!isContextualProvisional ||
-                returnOnlyCallbackProvisionals is not null &&
-                !returnOnlyCallbackProvisionals.Contains(pair.Key))
+            if ((!isContextualProvisional ||
+                 (returnOnlyCallbackProvisionals is not null &&
+                  !returnOnlyCallbackProvisionals.Contains(pair.Key))) &&
+                receiverInferredIdentities?.Contains(pair.Key) != true)
             {
                 argumentMapping[pair.Key] = pair.Value;
             }
         }
 
-        var constraintRejected = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        InferTypeArguments(
+        var constraintRejected = new HashSet<object>();
+        var argumentPriorities = new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+        InferTypeArgumentsWithPriorities(
             parameterType,
             argumentType,
             argumentMapping,
@@ -16364,12 +16464,32 @@ public sealed partial class Checker
             deferWidening: hasClosedContextIndependentArgumentProvisional ||
                 argumentIsConstAssertion,
             signatureReturnType: signatureReturnType,
-            fixedTargetIdentities: fixedTargetIdentities);
+            fixedTargetIdentities: fixedTargetIdentities,
+            recordedPriorities: argumentPriorities);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
             {
                 mapping[pair.Key] = pair.Value;
+                continue;
+            }
+
+            if (receiverInferredIdentities?.Contains(pair.Key) == true &&
+                !contextualReturnMapping.ContainsKey(pair.Key))
+            {
+                var priorities = receiverInferredPriorities ?? new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+                var previousPriority = priorities.TryGetValue(pair.Key, out var previous) ? previous : InferencePriority.None;
+                var candidatePriority = argumentPriorities.TryGetValue(pair.Key, out var candidate) ? candidate : InferencePriority.None;
+                if (candidatePriority < previousPriority)
+                {
+                    mapping[pair.Key] = pair.Value;
+                    priorities[pair.Key] = candidatePriority;
+                }
+                else if (candidatePriority == previousPriority)
+                {
+                    mapping[pair.Key] = CombineSamePriorityInferenceCandidates(previousPriority, mapping[pair.Key], pair.Value);
+                }
+
                 continue;
             }
 
@@ -16450,6 +16570,106 @@ public sealed partial class Checker
                 {
                     mapping.Remove(identity);
                     contextualReturnMapping.Remove(identity);
+                }
+            }
+        }
+    }
+
+    private static void MergeReceiverInferredCandidates(
+        Dictionary<object, TsType> mapping,
+        Dictionary<object, TsType> candidateMapping,
+        IReadOnlySet<object> receiverInferredIdentities,
+        Dictionary<object, InferencePriority> receiverInferredPriorities,
+        IReadOnlyDictionary<object, InferencePriority> candidatePriorities)
+    {
+        foreach (var pair in candidateMapping)
+        {
+            if (!mapping.ContainsKey(pair.Key))
+            {
+                mapping[pair.Key] = pair.Value;
+                continue;
+            }
+
+            if (!receiverInferredIdentities.Contains(pair.Key))
+            {
+                continue;
+            }
+
+            var previousPriority = receiverInferredPriorities.TryGetValue(pair.Key, out var previous)
+                ? previous
+                : InferencePriority.None;
+            var candidatePriority = candidatePriorities.TryGetValue(pair.Key, out var candidate)
+                ? candidate
+                : InferencePriority.None;
+            if (candidatePriority < previousPriority)
+            {
+                mapping[pair.Key] = pair.Value;
+                receiverInferredPriorities[pair.Key] = candidatePriority;
+            }
+            else if (candidatePriority == previousPriority)
+            {
+                mapping[pair.Key] = CombineSamePriorityInferenceCandidates(
+                    previousPriority,
+                    mapping[pair.Key],
+                    pair.Value);
+            }
+        }
+    }
+
+    private static TsType CombineSamePriorityInferenceCandidates(
+        InferencePriority priority,
+        TsType previousCandidate,
+        TsType candidate)
+    {
+        return InferencePriorityMasks.ImpliesCombination(priority)
+            ? CombineInferenceCandidatesAsUnion([previousCandidate, candidate])
+            : CombineInferenceCandidates([previousCandidate, candidate]);
+    }
+
+    private static void InferTypeArgumentsWithPriorities(
+        TsType parameterType,
+        TsType argumentType,
+        Dictionary<object, TsType> mapping,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        bool preserveGenericFunctionParameters = false,
+        InferencePriority priority = InferencePriority.None,
+        HashSet<object>? constraintRejected = null,
+        bool deferWidening = false,
+        TsType? signatureReturnType = null,
+        IReadOnlySet<object>? fixedTargetIdentities = null,
+        Dictionary<object, InferencePriority>? recordedPriorities = null)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return;
+        }
+
+        var state = new InferenceState(
+            mapping,
+            typeParameters,
+            1024,
+            preserveGenericFunctionParameters,
+            deferWidening: deferWidening,
+            priority: priority,
+            recordBoundPriorities: recordedPriorities is not null,
+            signatureReturnType: signatureReturnType,
+            fixedTargetIdentities: fixedTargetIdentities)
+        {
+            ConstraintRejected = constraintRejected,
+        };
+        if (state.IsComplete)
+        {
+            return;
+        }
+
+        InferTypeArgumentsCore(parameterType, argumentType, state, 0);
+        if (recordedPriorities is not null)
+        {
+            foreach (var identity in mapping.Keys)
+            {
+                if (state.TryGetBoundPriority(identity, out var inferredPriority))
+                {
+                    recordedPriorities[identity] = inferredPriority;
                 }
             }
         }
@@ -20874,6 +21094,7 @@ public sealed partial class Checker
             typePredicate: function.TypePredicate,
             aliasDisplayName: function.AliasDisplayName,
             bivariantParameters: function.BivariantParameters,
+            thisParameter: function.ThisParameter,
             contextualThisType: function.ContextualThisType);
         if (receiverType is null)
         {
@@ -21383,6 +21604,11 @@ public sealed partial class Checker
                 {
                     Mapping[identity] = argumentType;
                     _locallyBoundPriorities[identity] = effectivePriority;
+                    if (_recordBoundPriorities)
+                    {
+                        _boundPriorities ??= new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+                        _boundPriorities[identity] = effectivePriority;
+                    }
                 }
                 else if (effectivePriority == previousPriority)
                 {
@@ -27282,7 +27508,10 @@ public sealed partial class Checker
         return hadError;
     }
 
-    private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access)
+    private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access) =>
+        CheckPropertyAccess(access, out _);
+
+    private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access, out TsType receiverType)
     {
         var nodeCount = 1;
         var probe = access;
@@ -27312,20 +27541,26 @@ public sealed partial class Checker
                 nodes[^1].Expression,
                 contextualType: null,
                 inConstraintPosition: true);
+            receiverType = chainedType;
             for (var i = nodes.Count - 1; i >= 0; i--)
             {
+                if (i == 0)
+                {
+                    receiverType = chainedType;
+                }
+
                 chainedType = CheckPropertyAccessWithBase(nodes[i], chainedType);
             }
 
             return chainedType;
         }
 
-        var expressionType = access.Name.Value == "length" &&
+        receiverType = access.Name.Value == "length" &&
             TryGetIdentifierSymbol(access.Expression, out var evolvingSymbol) &&
             IsCurrentEvolvingArraySymbol(evolvingSymbol)
             ? CheckExpressionWithEvolvingArrayOperationTarget(access.Expression, evolvingSymbol)
             : CheckExpression(access.Expression, contextualType: null, inConstraintPosition: true);
-        return CheckPropertyAccessWithBase(access, expressionType);
+        return CheckPropertyAccessWithBase(access, receiverType);
     }
 
     private TsType CheckPropertyAccessWithBase(PropertyAccessExpressionSyntax access, TsType expressionType)

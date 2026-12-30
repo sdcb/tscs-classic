@@ -1392,6 +1392,33 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go instantiateType /
+        // getIndexedAccessType. Concrete indexed access in a type argument (for example the
+        // `[-1, 0, 1, ...][Depth]` depth decrement in lib FlatArray) simplifies before the
+        // alias environment is constructed; keeping the deferred wrapper here prevents the
+        // recursive alias from reaching its literal depth.
+        TsType[]? simplifiedArguments = null;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var argument = arguments[i];
+            if (argument is not (IndexedAccessType or IntersectionAwareIndexedAccess))
+            {
+                continue;
+            }
+
+            var simplified = TypeRelations.Materialize(argument);
+            if (!ReferenceEquals(simplified, argument) && simplified is not DeferredType)
+            {
+                simplifiedArguments ??= arguments.ToArray();
+                simplifiedArguments[i] = simplified;
+            }
+        }
+
+        if (simplifiedArguments is not null)
+        {
+            arguments = simplifiedArguments;
+        }
+
         if (Links.IsResolving)
         {
             return new TypeAliasReference(this, arguments);
