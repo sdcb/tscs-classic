@@ -548,6 +548,86 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public async Task DiskRefresh_ReadsChangedCreatedAndDeletedInputsAndMatchesColdEachGeneration()
+    {
+        using var workspace = new TempWorkspace("disk-refresh");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a/leaf.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/a/entry.ts",
+            "import { value } from \"./leaf\";\nexport const result: number = value;\n");
+        workspace.Write("src/isolated/one.ts", "export const one: number = 1;\n");
+        workspace.Write("src/isolated/two.ts", "export const two: string = \"two\";\n");
+
+        using var session = new SemanticIncrementalSession();
+        var current = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { current.Snapshot };
+        try
+        {
+            workspace.Write("src/a/leaf.ts", "export const value: string = \"changed on disk\";\n");
+            current = await session.UpdateForDiagnosticsAsync(current, refreshFromDisk: true)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(current.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, current.Result.Stats.Decision);
+            Assert.Equal(2, current.Result.Stats.CheckedFileCount);
+            Assert.Equal(2, current.Result.Stats.SkippedFileCount);
+            Assert.Equal(2, current.Result.Stats.SemanticCheckEntryCount);
+            Assert.True(FindFile(current.Result, "src/isolated/one.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, overlay: null, current.Result);
+
+            workspace.Write("src/isolated/one.ts", "export const one: number = \"bad\";\n");
+            current = await session.UpdateForDiagnosticsAsync(current, refreshFromDisk: true)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(current.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, current.Result.Stats.Decision);
+            Assert.Equal(1, current.Result.Stats.CheckedFileCount);
+            Assert.Equal(3, current.Result.Stats.SkippedFileCount);
+            Assert.Equal(1, current.Result.Stats.SemanticCheckEntryCount);
+            await AssertColdParityAsync(workspace.Root, overlay: null, current.Result);
+
+            var createdPath = workspace.PathOf("src/created.ts");
+            workspace.Write("src/created.ts", "export const created: number = 3;\n");
+            current = await session.UpdateForDiagnosticsAsync(current, refreshFromDisk: true)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(current.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, current.Result.Stats.Decision);
+            Assert.Equal(5, current.Result.Stats.CheckedFileCount);
+            Assert.Equal(0, current.Result.Stats.SkippedFileCount);
+            Assert.Equal(
+                1,
+                current.Result.Stats.GetFallbackCount(SemanticIncrementalFallbackReason.PlannerFullRebuild));
+            Assert.Contains(current.Result.Files, file => file.FilePath.EndsWith("created.ts", StringComparison.OrdinalIgnoreCase));
+            await AssertColdParityAsync(workspace.Root, overlay: null, current.Result);
+
+            File.Delete(createdPath);
+            current = await session.UpdateForDiagnosticsAsync(current, refreshFromDisk: true)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(current.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, current.Result.Stats.Decision);
+            Assert.Equal(4, current.Result.Stats.CheckedFileCount);
+            Assert.DoesNotContain(current.Result.Files, file => file.FilePath.EndsWith("created.ts", StringComparison.OrdinalIgnoreCase));
+            await AssertColdParityAsync(workspace.Root, overlay: null, current.Result);
+
+            workspace.Write("src/a/leaf.ts", "export const value: number = 4;\n");
+            current = await session.UpdateForDiagnosticsAsync(current, refreshFromDisk: true)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(current.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, current.Result.Stats.Decision);
+            Assert.Equal(2, current.Result.Stats.CheckedFileCount);
+            Assert.Equal(2, current.Result.Stats.SkippedFileCount);
+            Assert.Equal(2, current.Result.Stats.SemanticCheckEntryCount);
+            await AssertColdParityAsync(workspace.Root, overlay: null, current.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
     private static object ObserveStep(SemanticIncrementalCompilationResult result, string? label = null) => new
     {
         Label = label,

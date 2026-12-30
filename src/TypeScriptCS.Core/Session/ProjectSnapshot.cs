@@ -116,6 +116,7 @@ public sealed class ProjectSnapshot : IDisposable
     private readonly SnapshotObservation _observation;
     private readonly ProjectSnapshotCaptureMode _captureMode;
     private readonly bool _graphOnlyCapture;
+    private readonly bool _requiresClosedWorldQuery;
     // Preserve the directory-or-config input so deriving snapshots issues the same loader probes as Create;
     // ProjectPath itself is normalized to the resolved tsconfig.json path.
     private readonly string _projectInputPath;
@@ -136,7 +137,8 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotObservation observation,
         long generation,
         ProjectSnapshotCaptureMode captureMode,
-        bool graphOnlyCapture = false)
+        bool graphOnlyCapture = false,
+        bool requiresClosedWorldQuery = false)
     {
         ProjectPath = projectPath;
         ProjectDirectory = projectDirectory;
@@ -151,6 +153,7 @@ public sealed class ProjectSnapshot : IDisposable
         Generation = generation;
         _captureMode = captureMode;
         _graphOnlyCapture = graphOnlyCapture;
+        _requiresClosedWorldQuery = requiresClosedWorldQuery;
     }
 
     public string ProjectPath { get; }
@@ -174,6 +177,46 @@ public sealed class ProjectSnapshot : IDisposable
     internal SnapshotObservation Observation => _observation;
 
     internal bool IsGraphOnlyCapture => _graphOnlyCapture;
+
+    internal bool RequiresClosedWorldQuery => _requiresClosedWorldQuery;
+
+    /// <summary>
+    /// Projects a graph-only generation into a query-visible snapshot without re-reading disk or
+    /// advancing its identity. The projection keeps the exact captured generation, overlay, file
+    /// table and closed-world observation so a late query cannot observe a newer disk version; any
+    /// check-time read outside those observations is rejected rather than answered from disk.
+    /// </summary>
+    internal ProjectSnapshot CreateQuerySnapshot()
+    {
+        using var operationLease = RetainForOperation();
+        if (!_graphOnlyCapture)
+        {
+            throw new InvalidOperationException(
+                "Only a graph-only generation needs a query snapshot projection.");
+        }
+
+        if (!_observation.IsComplete || _baseFileSystem.GetDiagnostics().NotCapturedQueryCount != 0)
+        {
+            throw new InvalidOperationException(
+                "Graph-only snapshot observations are incomplete and cannot be projected for queries.");
+        }
+
+        return new ProjectSnapshot(
+            ProjectPath,
+            ProjectDirectory,
+            _project,
+            Overlay,
+            _effectiveFileSystem,
+            _baseFileSystem,
+            ModulePaths,
+            _files,
+            _projectInputPath,
+            _observation,
+            Generation,
+            _captureMode,
+            graphOnlyCapture: false,
+            requiresClosedWorldQuery: true);
+    }
 
     internal SnapshotDiffResult ComputeDiff(ProjectSnapshot previous)
     {
@@ -330,9 +373,16 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken)
         => UpdateCore(overlay, cancellationToken, ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation();
 
+    /// <summary>
+    /// Capture the next module graph for the semantic incremental session. The default keeps
+    /// the prior captured base for overlay-only updates; <paramref name="refreshFromDisk"/>
+    /// bypasses that cache so physical config, file creation/deletion and content changes are
+    /// observed from disk before planning.
+    /// </summary>
     internal IncrementalGraphCapture UpdateForIncrementalGraph(
         FileOverlay? overlay,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool refreshFromDisk = false)
     {
         using var operationLease = RetainForOperation();
         cancellationToken.ThrowIfCancellationRequested();
@@ -340,7 +390,7 @@ public sealed class ProjectSnapshot : IDisposable
             _projectInputPath,
             ProjectDirectory,
             overlay ?? FileOverlay.Empty,
-            _baseFileSystem,
+            refreshFromDisk ? null : _baseFileSystem,
             Generation + 1,
             cancellationToken,
             _observation);
@@ -631,7 +681,7 @@ public sealed class ProjectSnapshot : IDisposable
         string projectInputPath,
         string overlayBaseDirectory,
         FileOverlay overlay,
-        SnapshotFileSystem capturedBase,
+        SnapshotFileSystem? capturedBase,
         long generation,
         CancellationToken cancellationToken,
         SnapshotObservation previousObservation)

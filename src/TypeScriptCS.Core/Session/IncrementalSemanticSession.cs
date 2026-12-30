@@ -383,25 +383,32 @@ internal sealed class SemanticIncrementalSession : IDisposable
         SemanticIncrementalGeneration previous,
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        bool refreshFromDisk = false)
     {
         ArgumentNullException.ThrowIfNull(previous);
         using var operation = BeginOperation();
         ValidatePrevious(previous);
         cancellationToken.ThrowIfCancellationRequested();
         return _syntaxSession.ExecuteInGeneration(() =>
-            UpdateCore(previous, overlay ?? FileOverlay.Empty, cancellationToken, checkpointObserver));
+            UpdateCore(previous, overlay ?? FileOverlay.Empty, cancellationToken, checkpointObserver, refreshFromDisk));
     }
 
     internal Task<SemanticIncrementalGeneration> UpdateForDiagnosticsAsync(
         SemanticIncrementalGeneration previous,
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        bool refreshFromDisk = false)
     {
         ArgumentNullException.ThrowIfNull(previous);
         return Task.Run(
-            () => UpdateForDiagnostics(previous, overlay, cancellationToken, checkpointObserver),
+            () => UpdateForDiagnostics(
+                previous,
+                overlay,
+                cancellationToken,
+                checkpointObserver,
+                refreshFromDisk),
             cancellationToken);
     }
 
@@ -477,7 +484,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
         SemanticIncrementalGeneration previous,
         FileOverlay overlay,
         CancellationToken cancellationToken,
-        Action<CompilationCheckpoint>? checkpointObserver)
+        Action<CompilationCheckpoint>? checkpointObserver,
+        bool refreshFromDisk)
     {
         if (!previous.Eligible)
         {
@@ -488,10 +496,14 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 SemanticIncrementalFallbackReason.SessionIneligible,
                 planFallbackReasons: [],
                 graphCapture: null,
-                detail: "previous generation was outside the narrow eligible session shape");
+                detail: "previous generation was outside the narrow eligible session shape",
+                refreshFromDisk: refreshFromDisk);
         }
 
-        var graphCapture = previous.Snapshot.UpdateForIncrementalGraph(overlay, cancellationToken);
+        var graphCapture = previous.Snapshot.UpdateForIncrementalGraph(
+            overlay,
+            cancellationToken,
+            refreshFromDisk);
         if (!graphCapture.Succeeded)
         {
             return FullFallback(
@@ -501,7 +513,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 SemanticIncrementalFallbackReason.GraphCaptureUnsupported,
                 planFallbackReasons: [],
                 graphCapture: null,
-                detail: graphCapture.UnsupportedReason);
+                detail: graphCapture.UnsupportedReason,
+                refreshFromDisk: refreshFromDisk);
         }
 
         var nextSnapshot = graphCapture.Snapshot!;
@@ -526,7 +539,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     graphCapture: null,
                     detail: generationMismatch
                         ? "generation-mismatch"
-                        : string.IsNullOrEmpty(eligibilityDetail) ? "shape-mismatch" : eligibilityDetail);
+                        : string.IsNullOrEmpty(eligibilityDetail) ? "shape-mismatch" : eligibilityDetail,
+                    refreshFromDisk: refreshFromDisk);
             }
 
             var plan = IncrementalReusePlanner.Plan(previous.Snapshot, nextSnapshot, cancellationToken);
@@ -544,7 +558,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     SemanticIncrementalFallbackReason.PlannerFullRebuild,
                     planFallbackReasons,
                     graphCapture: null,
-                    detail: "planner conservatively requested a full rebuild");
+                    detail: "planner conservatively requested a full rebuild",
+                    refreshFromDisk: refreshFromDisk);
             }
 
             var components = BuildComponents(plan.Graph);
@@ -593,7 +608,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     SemanticIncrementalFallbackReason.DiagnosticCacheMismatch,
                     planFallbackReasons,
                     graphCapture: null,
-                    detail: cacheMismatch);
+                    detail: cacheMismatch,
+                    refreshFromDisk: refreshFromDisk);
             }
 
             var semanticCheckEntryCount = 0;
@@ -629,7 +645,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.QueryEscape,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active compilation queried inputs outside graph-only capture");
+                        detail: "active compilation queried inputs outside graph-only capture",
+                        refreshFromDisk: refreshFromDisk);
                 }
 
                 if (!DiagnosticSequenceEqual(activeCompilation.ProjectDiagnostics, previous.Result.ProjectDiagnostics))
@@ -642,7 +659,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.ProjectDiagnosticsChanged,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active subset project diagnostics differ from prior full diagnostics");
+                        detail: "active subset project diagnostics differ from prior full diagnostics",
+                        refreshFromDisk: refreshFromDisk);
                 }
 
                 if (!StringSequenceEqual(activeCompilation.LoadedLibraryFiles, previous.Result.LoadedLibraryFiles))
@@ -655,7 +673,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active subset loaded-library closure changed");
+                        detail: "active subset loaded-library closure changed",
+                        refreshFromDisk: refreshFromDisk);
                 }
 
                 if (!HasExactFileSet(activeCompilation.Files, activePaths) ||
@@ -669,7 +688,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active compilation file/checkpoint shape differed from the selected components");
+                        detail: "active compilation file/checkpoint shape differed from the selected components",
+                        refreshFromDisk: refreshFromDisk);
                 }
             }
 
@@ -694,7 +714,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                             SemanticIncrementalFallbackReason.ActiveProjectShapeMismatch,
                             planFallbackReasons,
                             graphCapture: null,
-                            detail: "active result was missing " + path);
+                            detail: "active result was missing " + path,
+                            refreshFromDisk: refreshFromDisk);
                     }
 
                     files[index] = new SemanticIncrementalFileResult(
@@ -720,7 +741,8 @@ internal sealed class SemanticIncrementalSession : IDisposable
                             SemanticIncrementalFallbackReason.DiagnosticCacheMismatch,
                             planFallbackReasons,
                             graphCapture: null,
-                            detail: "skipped component had no detached diagnostic cache entry");
+                            detail: "skipped component had no detached diagnostic cache entry",
+                            refreshFromDisk: refreshFromDisk);
                     }
 
                     files[index] = new SemanticIncrementalFileResult(
@@ -785,10 +807,15 @@ internal sealed class SemanticIncrementalSession : IDisposable
         SemanticIncrementalFallbackReason reason,
         IEnumerable<IncrementalFallbackReasonCount> planFallbackReasons,
         IncrementalGraphCapture? graphCapture,
-        string? detail)
+        string? detail,
+        bool refreshFromDisk)
     {
         graphCapture?.Snapshot?.Dispose();
-        var captured = previous.Snapshot.UpdateForDiagnostics(overlay, cancellationToken);
+        // A Watch disk-refresh step must also bypass the previous captured base on full
+        // fallback; reusing it would publish stale inputs after create/delete/config changes.
+        var captured = refreshFromDisk
+            ? previous.Snapshot.RefreshForDiagnosticsAsync(overlay, cancellationToken).GetAwaiter().GetResult()
+            : previous.Snapshot.UpdateForDiagnostics(overlay, cancellationToken);
         try
         {
             var parsedModules = captured.Result.Files

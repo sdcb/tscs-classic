@@ -183,6 +183,12 @@ public sealed class ProjectAnalysis : IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.IsGraphOnlyCapture)
+        {
+            throw new InvalidOperationException(
+                "Graph-only snapshots cannot be analyzed directly; project a query snapshot from the same generation.");
+        }
+
         if (cancellationToken.IsCancellationRequested)
         {
             return Task.FromCanceled<ProjectAnalysis>(cancellationToken);
@@ -468,6 +474,13 @@ public sealed class ProjectAnalysis : IDisposable
                         // Observe cancellation at the compile boundary so an OCE can never
                         // escape from halfway through a lazy checker/type-graph mutation.
                         cancellationToken.ThrowIfCancellationRequested();
+                        if (snapshot.RequiresClosedWorldQuery &&
+                            snapshot.FileSystemDiagnostics.NotCapturedQueryCount != 0)
+                        {
+                            throw new InvalidOperationException(
+                                "Query compilation read inputs that were not captured by the graph-only generation.");
+                        }
+
                         // Copy all observable facts out of this compilation before returning
                         // from the worker so neither the analysis nor its completed Task can
                         // retain the full syntax/checker graph.
