@@ -1810,9 +1810,7 @@ public sealed class ModuleResolver
              path.EndsWith(".cts", StringComparison.OrdinalIgnoreCase));
 
         private static bool IsDeclarationFileName(string path) =>
-            path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-            path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+            PathUtilities.IsDeclarationFileName(path);
 
         private static bool TryGetRelativePathWithin(string parentDirectory, string candidate, out string relativePath)
         {

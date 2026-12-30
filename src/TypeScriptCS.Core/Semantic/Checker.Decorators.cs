@@ -38,7 +38,7 @@ public sealed partial class Checker
             inAmbientContext ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
         {
             return;
         }

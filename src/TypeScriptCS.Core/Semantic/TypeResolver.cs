@@ -8031,7 +8031,7 @@ public sealed class TypeResolver
                 if (reference.TypeName is IdentifierNameSyntax identifier &&
                     SourceFile is { IsExternalModule: false } &&
                     !_source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal) &&
-                    !_source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
+                    !SourceModule.IsDeclarationPath(_source.FilePath) &&
                     _types.TryGetValue(identifier.Value, out var localType) &&
                     localType is TypeAliasSymbol &&
                     _libraries is not null &&

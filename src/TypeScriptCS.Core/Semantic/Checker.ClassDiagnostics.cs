@@ -25,7 +25,7 @@ public sealed partial class Checker
     {
         if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             _diagnostics.Count == 0 ||
             !_rewrittenClassScopeMissingMemberDeclarations.Add(declaration))
         {
@@ -1118,7 +1118,7 @@ public sealed partial class Checker
         if (inAmbientContext ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
         {
             return;
         }

@@ -4025,18 +4025,10 @@ internal sealed partial class ModuleBinder
     private static bool IsJsonDeclarationFileName(string filePath)
     {
         // Mirrors pinned tspath.GetDeclarationFileExtension(fileName) == ".d.json.ts".
-        var baseName = Path.GetFileName(filePath);
-        if (baseName.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-            baseName.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-            baseName.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase) ||
-            !baseName.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var declarationIndex = baseName.IndexOf(".d.", StringComparison.OrdinalIgnoreCase);
-        return declarationIndex >= 0 &&
-               string.Equals(baseName[declarationIndex..], ".d.json.ts", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(
+            PathUtilities.GetDeclarationFileExtension(filePath),
+            ".d.json.ts",
+            StringComparison.Ordinal);
     }
 
     private static string GetModuleKindDisplayName(string module) => module switch
@@ -7632,7 +7624,7 @@ internal sealed partial class ModuleBinder
             return;
         }
 
-        if (isTypeOnly || !isEmittable || _module.IsAmbientContext)
+        if (isTypeOnly || !isEmittable)
         {
             return;
         }
@@ -7640,14 +7632,19 @@ internal sealed partial class ModuleBinder
         var specifier = edge.Specifier;
         if (edge.Resolution is not null &&
             TryGetDeclarationImportExtension(specifier, out var declarationExtension) &&
-            edge.Resolution.FilePath.EndsWith(declarationExtension, StringComparison.OrdinalIgnoreCase))
+            edge.Resolution.FilePath.EndsWith(declarationExtension, StringComparison.Ordinal))
         {
             Report(
                 edge.SpecifierSpan,
                 2846,
                 DiagnosticMessages.Format(
                     2846,
-                    GetSuggestedDeclarationImportSource(specifier, declarationExtension)));
+                    GetSuggestedDeclarationImportSource(specifier, edge.Node)));
+            return;
+        }
+
+        if (_module.IsAmbientContext)
+        {
             return;
         }
 
@@ -7698,39 +7695,117 @@ internal sealed partial class ModuleBinder
 
     private static bool TryGetDeclarationImportExtension(string specifier, out string extension)
     {
-        foreach (var candidate in new[] { ".d.mts", ".d.cts", ".d.ts" })
+        extension = PathUtilities.GetDeclarationFileExtension(specifier);
+        return extension.Length != 0;
+    }
+
+    private static string TryExtractTypeScriptExtension(string specifier)
+    {
+        // Provenance: pinned typescript-go internal/tspath/extension.go TryExtractTSExtension.
+        foreach (var candidate in new[] { ".d.ts", ".d.cts", ".d.mts", ".ts", ".tsx", ".mts", ".cts" })
         {
-            if (specifier.EndsWith(candidate, StringComparison.OrdinalIgnoreCase))
+            if (specifier.Length > candidate.Length && specifier.EndsWith(candidate, StringComparison.Ordinal))
             {
-                extension = candidate;
-                return true;
+                return candidate;
             }
         }
 
-        extension = string.Empty;
-        return false;
+        return string.Empty;
     }
 
-    private string GetSuggestedDeclarationImportSource(string specifier, string declarationExtension)
+    private string GetSuggestedDeclarationImportSource(string specifier, SyntaxNode usage)
     {
-        // Provenance: pinned typescript-go internal/checker/checker.go getSuggestedImportSource.
-        var importSourceWithoutExtension = specifier[..^declarationExtension.Length];
-        var prefersEsmExtensions = ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module)
-            ? !IsCjsEmitFormat()
-            : IsNonNodeEsmModule(Context.Options.Module);
+        // Provenance: pinned typescript-go internal/checker/checker.go getSuggestedImportSource,
+        // internal/compiler/fileloader.go getModeForUsageLocation /
+        // getEmitSyntaxForUsageLocationWorker, and internal/ast/utilities.go
+        // ShouldTransformImportCall.
+        var tsExtension = TryExtractTypeScriptExtension(specifier);
+        if (tsExtension.Length == 0)
+        {
+            return specifier;
+        }
+
+        var importSourceWithoutExtension = specifier[..^tsExtension.Length];
+        var prefersEsmExtensions = IsNonNodeEsmModule(Context.Options.Module) ||
+            GetDeclarationImportUsageMode(usage) == ModuleFormat.EsModule;
         if (!prefersEsmExtensions)
         {
             return importSourceWithoutExtension;
         }
 
-        var preferTs = Context.Options.AllowImportingTsExtensions;
-        var extension = declarationExtension switch
+        var preferTs = Context.Options.AllowImportingTsExtensions ||
+            Context.Options.RewriteRelativeImportExtensions;
+        var extension = tsExtension switch
         {
-            ".d.mts" => preferTs ? ".mts" : ".mjs",
-            ".d.cts" => preferTs ? ".cts" : ".cjs",
+            ".mts" or ".d.mts" => preferTs ? ".mts" : ".mjs",
+            ".cts" or ".d.cts" => preferTs ? ".cts" : ".cjs",
             _ => preferTs ? ".ts" : ".js",
         };
         return importSourceWithoutExtension + extension;
+    }
+
+    private ModuleFormat GetDeclarationImportUsageMode(SyntaxNode usage)
+    {
+        if (usage is ImportEqualsDeclarationSyntax)
+        {
+            return ModuleFormat.CommonJs;
+        }
+
+        if (!ImportSyntaxAffectsModuleResolutionForSuggestion())
+        {
+            return ModuleFormat.None;
+        }
+
+        if (usage is CallExpressionSyntax)
+        {
+            return ShouldTransformImportCallForSuggestion()
+                ? ModuleFormat.CommonJs
+                : ModuleFormat.EsModule;
+        }
+
+        var emitFormat = ModuleFormatHelpers.GetEmitModuleFormatOfFile(Context.Options, _module.FilePath);
+        if (emitFormat == ModuleFormat.CommonJs)
+        {
+            return ModuleFormat.CommonJs;
+        }
+
+        if (emitFormat == ModuleFormat.EsModule ||
+            Context.Options.Module == "preserve")
+        {
+            return ModuleFormat.EsModule;
+        }
+
+        return ModuleFormat.None;
+    }
+
+    private bool ImportSyntaxAffectsModuleResolutionForSuggestion()
+    {
+        var options = Context.Options;
+        return options.EffectiveModuleResolutionKind is "node16" or "nodenext" ||
+            options.EffectiveResolvePackageJsonExports ||
+            options.EffectiveResolvePackageJsonImports;
+    }
+
+    private bool ShouldTransformImportCallForSuggestion()
+    {
+        var module = Context.Options.Module;
+        if (ModuleFormatHelpers.IsNodeModuleKind(module) || module == "preserve")
+        {
+            return false;
+        }
+
+        var emitFormat = ModuleFormatHelpers.GetEmitModuleFormatOfFile(Context.Options, _module.FilePath);
+        if (emitFormat == ModuleFormat.CommonJs)
+        {
+            return true;
+        }
+
+        if (emitFormat == ModuleFormat.EsModule)
+        {
+            return false;
+        }
+
+        return !IsNonNodeEsmModule(module);
     }
 
     private static bool IsNonNodeEsmModule(string moduleKind) =>

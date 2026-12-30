@@ -86,7 +86,7 @@ public sealed partial class Checker
         if (!NoUnusedLocals ||
             inAmbientContext ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
         {
             return;
         }
@@ -941,7 +941,7 @@ public sealed partial class Checker
     {
         if (!NoUnusedLocals ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             _checkedUnusedPrivateMemberClasses.Count == 0)
         {
             return;

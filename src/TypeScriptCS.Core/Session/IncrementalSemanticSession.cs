@@ -2448,9 +2448,7 @@ internal static class IncrementalSemanticEligibility
     }
 
     private static bool HasDeclarationExtension(string path) =>
-        path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+        PathUtilities.IsDeclarationFileName(path);
 
     private static bool IsPinnedNodeAmbientImport(string specifier, CompilerOptions options) =>
         specifier.StartsWith("node:", StringComparison.Ordinal) &&

@@ -2,6 +2,7 @@ using TypeScriptCS.Syntax;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit.SourceMap;
+using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
 using System.Text;
 
@@ -674,7 +675,7 @@ public sealed partial class JavaScriptEmitter
             return specifier;
         }
 
-        if (specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
+        if (specifier.EndsWith(".tsx", StringComparison.Ordinal))
         {
             var extension = string.Equals(_options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase)
                 ? ".jsx"
@@ -682,17 +683,17 @@ public sealed partial class JavaScriptEmitter
             return specifier[..^4] + extension;
         }
 
-        if (specifier.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        if (specifier.EndsWith(".mts", StringComparison.Ordinal))
         {
             return specifier[..^4] + ".mjs";
         }
 
-        if (specifier.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        if (specifier.EndsWith(".cts", StringComparison.Ordinal))
         {
             return specifier[..^4] + ".cjs";
         }
 
-        return specifier.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+        return specifier.EndsWith(".ts", StringComparison.Ordinal)
             ? specifier[..^3] + ".js"
             : specifier;
     }
@@ -708,17 +709,18 @@ public sealed partial class JavaScriptEmitter
             return false;
         }
 
-        if (specifier.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-            specifier.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-            specifier.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+        if (PathUtilities.IsDeclarationFileName(specifier))
         {
             return false;
         }
 
-        return specifier.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
-            specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
-            specifier.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
-            specifier.EndsWith(".cts", StringComparison.OrdinalIgnoreCase);
+        // Provenance: pinned typescript-go internal/core/core.go
+        // ShouldRewriteModuleSpecifier requires case-sensitive tspath.HasTSFileExtension
+        // after excluding declaration file names.
+        return specifier.EndsWith(".ts", StringComparison.Ordinal) ||
+            specifier.EndsWith(".tsx", StringComparison.Ordinal) ||
+            specifier.EndsWith(".mts", StringComparison.Ordinal) ||
+            specifier.EndsWith(".cts", StringComparison.Ordinal);
     }
 
     private static string CreateModulePropertyAccess(string target, string propertyName, NameSyntax originalName)

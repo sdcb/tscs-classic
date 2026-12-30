@@ -1208,7 +1208,7 @@ public sealed partial class Checker
         }
 
         return _module?.IsDeclarationFile != true &&
-            !_sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+            !SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
     }
 
     private static TsType WidenObjectPropertyType(
@@ -14014,7 +14014,7 @@ public sealed partial class Checker
     private void CheckClassAccessorBodies()
     {
         if (_module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
         {
             return;
         }

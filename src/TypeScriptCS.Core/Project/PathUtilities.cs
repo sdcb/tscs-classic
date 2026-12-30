@@ -2,6 +2,40 @@ namespace TypeScriptCS.Project;
 
 internal static class PathUtilities
 {
+    // Provenance: pinned typescript-go internal/tspath/extension.go
+    // GetDeclarationFileExtension / IsDeclarationFileName. Custom declarations such as
+    // component.d.html.ts retain the extension starting at the first ".d." segment.
+    public static string GetDeclarationFileExtension(string fileName)
+    {
+        var separator = fileName.LastIndexOfAny(['/', '\\']);
+        var baseName = separator >= 0 ? fileName[(separator + 1)..] : fileName;
+        if (baseName.EndsWith(".d.ts", StringComparison.Ordinal))
+        {
+            return ".d.ts";
+        }
+
+        if (baseName.EndsWith(".d.cts", StringComparison.Ordinal))
+        {
+            return ".d.cts";
+        }
+
+        if (baseName.EndsWith(".d.mts", StringComparison.Ordinal))
+        {
+            return ".d.mts";
+        }
+
+        if (!baseName.EndsWith(".ts", StringComparison.Ordinal))
+        {
+            return string.Empty;
+        }
+
+        var declarationIndex = baseName.IndexOf(".d.", StringComparison.Ordinal);
+        return declarationIndex >= 0 ? baseName[declarationIndex..] : string.Empty;
+    }
+
+    public static bool IsDeclarationFileName(string fileName) =>
+        GetDeclarationFileExtension(fileName).Length != 0;
+
     // Path.GetFullPath performs substantial Windows path parsing and filesystem-independent
     // normalization. Most hot compiler paths are already canonical absolute paths produced by
     // ProjectLoader or ModuleResolver, so validate that common shape cheaply before falling back.

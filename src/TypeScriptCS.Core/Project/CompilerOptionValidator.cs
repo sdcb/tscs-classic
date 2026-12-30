@@ -84,9 +84,7 @@ public static class CompilerOptionValidator
 
             bool MayBeEmitted(string file)
             {
-                if (file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-                    file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-                    file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+                if (PathUtilities.IsDeclarationFileName(file))
                 {
                     return false;
                 }

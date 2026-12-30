@@ -11,6 +11,79 @@ namespace TypeScriptCS.Tests;
 public sealed class RewriteRelativeImportExtensionsWaveTests
 {
     [Fact]
+    public void PreservesCaseSensitiveTypeScriptExtensionBoundariesAcrossEmitModes()
+    {
+        const string source = """
+            import "./upper.D.TS";
+            import "./upper-ext.d.TS";
+            import "./upper-tsx.D.TSX";
+            import "./upper-mts.d.MTS";
+            import "./upper-cts.d.CTS";
+            import "./rewrite-di.D.ts";
+            import "./rewrite-mts.D.mts";
+            import "./rewrite-cts.D.cts";
+            import "./decl.d.ts";
+            import "./decl-mts.d.mts";
+            import "./decl-cts.d.cts";
+            import "./custom.d.css.ts";
+            import "./upper-ts.TS";
+            import "./title-ts.Ts";
+            import "./rewrite-plain.ts";
+            import "./rewrite-tsx.tsx";
+            import "./rewrite-mts.mts";
+            import "./rewrite-cts.cts";
+            import "./rewrite-dotted.d.tsx";
+            """;
+
+        AssertCaseSensitiveRewrite(Emit(source, moduleKind: "esnext", jsx: "react"), ".js");
+        AssertCaseSensitiveRewrite(Emit(source, moduleKind: "commonjs", jsx: "react"), ".js");
+        AssertCaseSensitiveRewrite(Emit(source, moduleKind: "esnext", jsx: "preserve"), ".jsx");
+    }
+
+    private static void AssertCaseSensitiveRewrite(string output, string tsxOutputExtension)
+    {
+        Assert.Contains("./upper.D.TS", output);
+        Assert.DoesNotContain("./upper.D.js", output);
+        Assert.Contains("./upper-ext.d.TS", output);
+        Assert.DoesNotContain("./upper-ext.d.js", output);
+        Assert.Contains("./upper-tsx.D.TSX", output);
+        Assert.DoesNotContain("./upper-tsx.D.js", output);
+        Assert.DoesNotContain("./upper-tsx.D.jsx", output);
+        Assert.Contains("./upper-mts.d.MTS", output);
+        Assert.DoesNotContain("./upper-mts.d.mjs", output);
+        Assert.Contains("./upper-cts.d.CTS", output);
+        Assert.DoesNotContain("./upper-cts.d.cjs", output);
+        Assert.Contains("./upper-ts.TS", output);
+        Assert.DoesNotContain("./upper-ts.js", output);
+        Assert.Contains("./title-ts.Ts", output);
+        Assert.DoesNotContain("./title-ts.js", output);
+
+        Assert.Contains("./rewrite-di.D.js", output);
+        Assert.DoesNotContain("./rewrite-di.D.ts", output);
+        Assert.Contains("./rewrite-mts.D.mjs", output);
+        Assert.DoesNotContain("./rewrite-mts.D.mts", output);
+        Assert.Contains("./rewrite-cts.D.cjs", output);
+        Assert.DoesNotContain("./rewrite-cts.D.cts", output);
+        Assert.Contains("./rewrite-plain.js", output);
+        Assert.DoesNotContain("./rewrite-plain.ts", output);
+        Assert.Contains($"./rewrite-tsx{tsxOutputExtension}", output);
+        Assert.Contains($"./rewrite-dotted.d{tsxOutputExtension}", output);
+        Assert.Contains("./rewrite-mts.mjs", output);
+        Assert.DoesNotContain("./rewrite-mts.mts", output);
+        Assert.Contains("./rewrite-cts.cjs", output);
+        Assert.DoesNotContain("./rewrite-cts.cts", output);
+
+        Assert.Contains("./decl.d.ts", output);
+        Assert.DoesNotContain("./decl.d.js", output);
+        Assert.Contains("./decl-mts.d.mts", output);
+        Assert.DoesNotContain("./decl-mts.d.mjs", output);
+        Assert.Contains("./decl-cts.d.cts", output);
+        Assert.DoesNotContain("./decl-cts.d.cjs", output);
+        Assert.Contains("./custom.d.css.ts", output);
+        Assert.DoesNotContain("./custom.d.css.js", output);
+    }
+
+    [Fact]
     public void RewritesEsmStaticSpecifiersAndPreservesQuoteStyleAndDeclarations()
     {
         const string source = """

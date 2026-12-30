@@ -1029,9 +1029,7 @@ public static partial class ProjectLoader
     }
 
     private static bool IsDeclarationFilePath(string path) =>
-        path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+        PathUtilities.IsDeclarationFileName(path);
 
     private static string? CombineTypeRootCandidate(string typeRoot, string name)
     {

@@ -187,9 +187,7 @@ internal sealed class SourceModule(
     public string ModuleId { get; } = GetModuleId(filePath);
 
     public static bool IsDeclarationPath(string path) =>
-        path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-        path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+        PathUtilities.IsDeclarationFileName(path);
 
     internal static bool HasTopLevelExportDeclarations(IReadOnlyList<StatementSyntax> statements)
     {

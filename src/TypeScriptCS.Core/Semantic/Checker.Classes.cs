@@ -84,7 +84,7 @@ public sealed partial class Checker
 
         PrepareClassHeritageDeclarations();
         var isDeclarationFile = _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
         if (!isDeclarationFile)
         {
             EnsureAllClassStaticMemberCaches();
@@ -3307,7 +3307,7 @@ public sealed partial class Checker
     {
         if (!Strict ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
         {
             return;
         }
@@ -3960,7 +3960,7 @@ public sealed partial class Checker
     {
         if (_diagnosticSuppressionDepth > 0 ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             (expression.Modifiers & SyntaxModifiers.Declare) != 0 ||
             !_checkedClassExpressionMethodBodies.Add(expression))
         {
@@ -4377,7 +4377,7 @@ public sealed partial class Checker
     private void CheckStaticFieldInitializerJsx(ClassDeclarationSyntax declaration)
     {
         if (_module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
@@ -4618,7 +4618,7 @@ public sealed partial class Checker
     {
         if (!_checkedStaticFieldInitializerDiagnostics.Add(declaration) ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
@@ -4770,7 +4770,7 @@ public sealed partial class Checker
     {
         if (!_checkedInstanceFieldInitializerDiagnostics.Add(declaration) ||
             _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;

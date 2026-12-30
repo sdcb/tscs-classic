@@ -82,7 +82,7 @@ public sealed partial class Checker
 
         var collected = new List<ClassHeritageDeclarationInfo>();
         var inDeclarationFile = _module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
         CollectClassHeritageDeclarations(
             _sourceFile.Statements,
             [],

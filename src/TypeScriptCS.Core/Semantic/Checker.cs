@@ -548,7 +548,7 @@ public sealed partial class Checker
                 CheckTopLevelStatements();
                 ReportUnusedPrivateProperties();
                 if (_module?.IsDeclarationFile != true &&
-                    !_sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+                    !SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
                 {
                     _resolver.ReportUnusedRenamedBindingElements();
                 }
@@ -2113,7 +2113,7 @@ public sealed partial class Checker
                 var isAmbientVariableDeclaration =
                     (symbol.Modifiers & SyntaxModifiers.Declare) != 0 ||
                     _module?.IsAmbientContext == true ||
-                    _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+                    SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
                 if (declaration.Initializer is null && isAmbientVariableDeclaration)
                 {
                     if (Strict && !_sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal))
