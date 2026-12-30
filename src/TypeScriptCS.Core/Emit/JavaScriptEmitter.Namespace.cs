@@ -1537,12 +1537,12 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteNamespacePreservedTagIdentifier(IdentifierNameSyntax identifier)
     {
-        if (TryWriteCjsMappedIdentifier(identifier.Value))
+        if (_cjsPlan?.IsActive == true && TryWriteCjsMappedIdentifier(identifier.Value))
         {
             return;
         }
 
-        var classAlias = GetClassAliasTempName(identifier.Span.Start, identifier.Value);
+        var classAlias = GetClassAliasTempName(identifier.Span.Start);
         if (classAlias is not null)
         {
             MapSourcePosition(identifier.Span.Start);
@@ -1552,7 +1552,8 @@ public sealed partial class JavaScriptEmitter
         }
 
         MapSourcePosition(identifier.Span.Start);
-        if (TryGetNamespaceQualifiedReference(identifier.Value, out var prefix))
+        if (_namespaceScopesStorage is { Count: > 0 } &&
+            TryGetNamespaceQualifiedReference(identifier.Value, out var prefix))
         {
             _writer.Write(prefix);
             _writer.Write('.');

@@ -974,12 +974,12 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteJsxIdentifierReference(IdentifierNameSyntax identifier)
     {
-        if (TryWriteCjsMappedIdentifier(identifier.Value))
+        if (_cjsPlan?.IsActive == true && TryWriteCjsMappedIdentifier(identifier.Value))
         {
             return;
         }
 
-        if (TryWriteClassAliasReference(identifier.Span.Start, identifier.Value))
+        if (TryWriteClassAliasReference(identifier.Span.Start))
         {
             return;
         }
@@ -1801,7 +1801,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteJsxAttributeIdentifier(IdentifierNameSyntax identifier, bool preserveSourceText)
     {
-        var tempName = GetClassAliasTempName(identifier.Span.Start, identifier.Value);
+        var tempName = GetClassAliasTempName(identifier.Span.Start);
         if (tempName is null)
         {
             if (preserveSourceText)

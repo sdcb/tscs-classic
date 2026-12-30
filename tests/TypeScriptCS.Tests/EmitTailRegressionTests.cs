@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
@@ -629,6 +630,245 @@ public sealed class EmitTailRegressionTests
         using var document = JsonDocument.Parse(result.SourceMap);
         Assert.Equal(
             ";AAAA,MAAM,CAAC;IACH,MAAM;QACF,OAAO,IAAI,EAAC,EAAE,CAAC;IACnB,CAAC;CACJ;;AACD,OAAO,EAAE,CAAC,IAAI,KAAK,EAAE,CAAC",
+            document.RootElement.GetProperty("mappings").GetString());
+    }
+
+    [Fact]
+    public void EscapedIdentifierSpellingsRemainRawWhenNoClassAliasPlanIsActive()
+    {
+        const string source =
+            "const value = { \\u0063ount: 1, \\u0074ext: 'x' };\n" +
+            "export { value };\n";
+
+        Assert.Equal(
+            "const value = { \\u0063ount: 1, \\u0074ext: 'x' };\n" +
+            "export { value };\n",
+            Emit(source, "es2022"));
+    }
+
+    [Fact]
+    public void EscapedClassReferenceStillUsesAliasWhenClassPlanIsActive()
+    {
+        const string source =
+            "class C {\n" +
+            "    #m() {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "}\n" +
+            "export {};\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "class C {\n" +
+            "    #m() {\n" +
+            "        return _a;\n" +
+            "    }\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "export {};\n",
+            Emit(source, "es2022"));
+    }
+
+    [Fact]
+    public void EscapedClassDeclarationNameScopesAndSourceMapMatchPinnedGo()
+    {
+        const string source =
+            "class \\u0043 {\n" +
+            "    #make() {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #shadow(C: unknown) {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #block() {\n" +
+            "        {\n" +
+            "            let C = 1;\n" +
+            "            return \\u0043;\n" +
+            "        }\n" +
+            "    }\n" +
+            "    #field = \\u0043;\n" +
+            "    #nested = class D extends \\u0043 {\n" +
+            "        m() {\n" +
+            "            return \\u0043;\n" +
+            "        }\n" +
+            "    };\n" +
+            "}\n" +
+            "export {};\n";
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+        var result = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2022"))
+            .EmitWithSourceMap(file, "index.js", "index.ts");
+
+        Assert.Equal(
+            "var _a;\n" +
+            "class \\u0043 {\n" +
+            "    #make() {\n" +
+            "        return _a;\n" +
+            "    }\n" +
+            "    #shadow(C) {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #block() {\n" +
+            "        {\n" +
+            "            let C = 1;\n" +
+            "            return \\u0043;\n" +
+            "        }\n" +
+            "    }\n" +
+            "    #field = _a;\n" +
+            "    #nested = class D extends _a {\n" +
+            "        m() {\n" +
+            "            return _a;\n" +
+            "        }\n" +
+            "    };\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "export {};\n" +
+            "//# sourceMappingURL=index.js.map",
+            result.JavaScript);
+
+        using var document = JsonDocument.Parse(result.SourceMap);
+        Assert.Equal(
+            ";AAAA,MAAM,MAAM;IACR,KAAK;QACD,OAAO,EAAM,CAAC;IAClB,CAAC;IACD,OAAO,CAAC,CAAU;QACd,OAAO,MAAM,CAAC;IAClB,CAAC;IACD,MAAM;QACF,CAAC;YACG,IAAI,CAAC,GAAG,CAAC,CAAC;YACV,OAAO,MAAM,CAAC;QAClB,CAAC;IACL,CAAC;IACD,MAAM,GAAG,EAAM,CAAC;IAChB,OAAO,GAAG,MAAM,CAAE,SAAQ,EAAM;QAC5B,CAAC;YACG,OAAO,EAAM,CAAC;QAClB,CAAC;KACJ,CAAC;CACL",
+            document.RootElement.GetProperty("mappings").GetString());
+    }
+
+    [Fact]
+    public void EscapedClassReferenceScopesMatchPinnedGo()
+    {
+        const string source =
+            "class C {\n" +
+            "    #trigger() {\n" +
+            "        return C;\n" +
+            "    }\n" +
+            "    #param(C: unknown) {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #catch() {\n" +
+            "        try {\n" +
+            "            throw 1;\n" +
+            "        } catch (C) {\n" +
+            "            return \\u0043;\n" +
+            "        }\n" +
+            "    }\n" +
+            "    #local() {\n" +
+            "        const C = 1;\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #var() {\n" +
+            "        if (true) {\n" +
+            "            var C = 1;\n" +
+            "        }\n" +
+            "        return C;\n" +
+            "    }\n" +
+            "    #nested() {\n" +
+            "        return class C {\n" +
+            "            m() {\n" +
+            "                return C;\n" +
+            "            }\n" +
+            "        };\n" +
+            "    }\n" +
+            "    #arrow(C: unknown) {\n" +
+            "        return () => \\u0043;\n" +
+            "    }\n" +
+            "    #namedFn() {\n" +
+            "        return function C() {\n" +
+            "            return \\u0043;\n" +
+            "        };\n" +
+            "    }\n" +
+            "}\n" +
+            "export {};\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "class C {\n" +
+            "    #trigger() {\n" +
+            "        return _a;\n" +
+            "    }\n" +
+            "    #param(C) {\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #catch() {\n" +
+            "        try {\n" +
+            "            throw 1;\n" +
+            "        }\n" +
+            "        catch (C) {\n" +
+            "            return \\u0043;\n" +
+            "        }\n" +
+            "    }\n" +
+            "    #local() {\n" +
+            "        const C = 1;\n" +
+            "        return \\u0043;\n" +
+            "    }\n" +
+            "    #var() {\n" +
+            "        if (true) {\n" +
+            "            var C = 1;\n" +
+            "        }\n" +
+            "        return C;\n" +
+            "    }\n" +
+            "    #nested() {\n" +
+            "        return class C {\n" +
+            "            m() {\n" +
+            "                return C;\n" +
+            "            }\n" +
+            "        };\n" +
+            "    }\n" +
+            "    #arrow(C) {\n" +
+            "        return () => \\u0043;\n" +
+            "    }\n" +
+            "    #namedFn() {\n" +
+            "        return function C() {\n" +
+            "            return \\u0043;\n" +
+            "        };\n" +
+            "    }\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "export {};\n",
+            Emit(source, "es2022"));
+    }
+
+    [Fact]
+    public void EscapedNoClassIdentifiersRemainUndecodedWithSourceMap()
+    {
+        const string source =
+            "const \\u0076alue = 1;\n" +
+            "const result = { \\u0063ount: \\u0076alue, \\u0074ext: 'x', \\u0076alue };\n" +
+            "export { result };\n";
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var resultDeclaration = Assert.IsType<VariableStatementSyntax>(file.Statements[1])
+            .DeclarationList.Declarations[0];
+        var objectLiteral = Assert.IsType<ObjectLiteralExpressionSyntax>(resultDeclaration.Initializer);
+        var countProperty = Assert.IsType<PropertyAssignmentSyntax>(objectLiteral.Properties[0]);
+        var countName = Assert.IsType<IdentifierNameSyntax>(countProperty.Name);
+        var valueExpression = Assert.IsType<IdentifierExpressionSyntax>(countProperty.Initializer);
+        var shorthand = Assert.IsType<ShorthandPropertyAssignmentSyntax>(objectLiteral.Properties[2]);
+
+        var result = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2022"))
+            .EmitWithSourceMap(file, "index.js", "index.ts");
+
+        var nameField = typeof(IdentifierNameSyntax).GetField(
+            "_decodedText", BindingFlags.Instance | BindingFlags.NonPublic);
+        var expressionField = typeof(IdentifierExpressionSyntax).GetField(
+            "_decodedText", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(nameField);
+        Assert.NotNull(expressionField);
+        Assert.Null(nameField.GetValue(countName));
+        Assert.Null(nameField.GetValue(shorthand.Name));
+        Assert.Null(expressionField.GetValue(valueExpression));
+
+        Assert.Equal(
+            "const \\u0076alue = 1;\n" +
+            "const result = { \\u0063ount: \\u0076alue, \\u0074ext: 'x', \\u0076alue };\n" +
+            "export { result };\n" +
+            "//# sourceMappingURL=index.js.map",
+            result.JavaScript);
+        using var document = JsonDocument.Parse(result.SourceMap);
+        Assert.Equal(
+            "AAAA,MAAM,UAAU,GAAG,CAAC,CAAC;AACrB,MAAM,MAAM,GAAG,EAAE,UAAU,EAAE,UAAU,EAAE,SAAS,EAAE,GAAG,EAAE,UAAU,EAAE,CAAC;AACtE,OAAO,EAAE,MAAM,EAAE,CAAC",
             document.RootElement.GetProperty("mappings").GetString());
     }
 

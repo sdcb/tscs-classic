@@ -3232,8 +3232,9 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(" = ");
             // Provenance: pinned typescript-go classfields.go emits the pending
             // `_temp = ClassName` assignment as a synthesized node with no source
-            // map range.
-            _writer.WriteUtf8(className.Source.Slice(className.Span));
+            // map range. GetLocalName supplies decoded identifier text, so an
+            // escaped declaration header remains raw while this reference is canonical.
+            _writer.Write(className.Value);
             wrotePendingExpression = true;
         }
 
@@ -3659,7 +3660,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (TryGetNamespaceQualifiedReference(identifier.Value, out var namespacePrefix))
+        if (_namespaceScopesStorage is { Count: > 0 } &&
+            TryGetNamespaceQualifiedReference(identifier.Value, out var namespacePrefix))
         {
             _writer.Write(namespacePrefix);
             _writer.Write('.');
@@ -3667,12 +3669,12 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (TryWriteCjsMappedIdentifier(identifier.Value))
+        if (_cjsPlan?.IsActive == true && TryWriteCjsMappedIdentifier(identifier.Value))
         {
             return;
         }
 
-        if (TryWriteClassAliasReference(identifier.Span.Start, identifier.Value))
+        if (TryWriteClassAliasReference(identifier.Span.Start))
         {
             return;
         }

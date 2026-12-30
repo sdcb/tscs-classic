@@ -68,23 +68,23 @@ public sealed partial class JavaScriptEmitter
         return collector.Starts;
     }
 
-    private bool TryWriteClassAliasReference(int spanStart, string identifierValue)
+    private bool TryWriteClassAliasReference(int spanStart)
     {
-        var tempName = GetClassAliasTempName(spanStart, identifierValue);
+        var tempName = GetClassAliasTempName(spanStart);
         if (tempName is null) return false;
 
         _writer.Write(tempName);
         return true;
     }
 
-    private string? GetClassAliasTempName(int spanStart, string identifierValue)
+    private string? GetClassAliasTempName(int spanStart)
     {
         if (_suppressClassAliasSubstitution)
         {
             return null;
         }
 
-        if (TryGetClassAliasTempName(_currentClassPlan, spanStart, identifierValue, out var tempName))
+        if (TryGetClassAliasTempName(_currentClassPlan, spanStart, out var tempName))
         {
             return tempName;
         }
@@ -93,7 +93,7 @@ public sealed partial class JavaScriptEmitter
         {
             var plan = _activeClassReferencePlans[index];
             if (!ReferenceEquals(plan, _currentClassPlan) &&
-                TryGetClassAliasTempName(plan, spanStart, identifierValue, out tempName))
+                TryGetClassAliasTempName(plan, spanStart, out tempName))
             {
                 return tempName;
             }
@@ -105,7 +105,6 @@ public sealed partial class JavaScriptEmitter
     private static bool TryGetClassAliasTempName(
         ClassFieldPlan? plan,
         int spanStart,
-        string identifierValue,
         out string? tempName)
     {
         tempName = null;
@@ -113,19 +112,13 @@ public sealed partial class JavaScriptEmitter
             {
                 SubstituteClassReferences: true,
                 ConstructorTempName: not null,
+                SubstitutedClassReferenceStarts: { } starts,
             })
         {
             return false;
         }
 
-        if (plan.SubstitutedClassReferenceStarts is { } starts)
-        {
-            if (!starts.Contains(spanStart)) return false;
-        }
-        else if (identifierValue != plan.ClassName)
-        {
-            return false;
-        }
+        if (!starts.Contains(spanStart)) return false;
 
         tempName = plan.ConstructorTempName;
         return true;
@@ -139,7 +132,7 @@ public sealed partial class JavaScriptEmitter
             EnterNode(identifier);
         }
 
-        if (!TryWriteClassAliasReference(identifier.Span.Start, identifier.Value))
+        if (!TryWriteClassAliasReference(identifier.Span.Start))
         {
             _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
         }

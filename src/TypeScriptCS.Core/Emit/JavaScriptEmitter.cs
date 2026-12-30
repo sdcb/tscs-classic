@@ -5375,7 +5375,8 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(": ");
                         _writer.Write(replacement);
                     }
-                    else if (TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
+                    else if (_namespaceScopesStorage is { Count: > 0 } &&
+                             TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
                     {
                         _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
                         _writer.Write(": ");
@@ -5528,7 +5529,8 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(": ");
                     _writer.Write(replacement);
                 }
-                else if (TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
+                else if (_namespaceScopesStorage is { Count: > 0 } &&
+                         TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
                 {
                     _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
                     _writer.Write(": ");
@@ -5654,7 +5656,8 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(": ");
                         _writer.Write(replacement);
                     }
-                    else if (TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
+                    else if (_namespaceScopesStorage is { Count: > 0 } &&
+                             TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
                     {
                         _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
                         _writer.Write(": ");
@@ -7100,7 +7103,7 @@ public sealed partial class JavaScriptEmitter
             replacement = mappedReplacement;
         }
 
-        if (replacement != "exports." + identifier.Value)
+        if (replacement.Length == 0 || replacement != "exports." + identifier.Value)
         {
             WriteIdentifierExpression(identifier);
             return;
