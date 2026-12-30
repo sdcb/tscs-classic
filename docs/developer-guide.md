@@ -261,12 +261,19 @@ LSP capabilities and boundaries:
 | Classic semantic diagnostics reuse | Watch/LSP `--incremental`, observer `--driver semantic` or `semantic-suite` | In-memory detached diagnostics for unchanged closed acyclic components | Diagnostics only; narrow eligibility; fallback to full diagnostics. LSP also switches to range text sync. |
 | Experimental local semantic reuse | Watch/LSP `--incremental-local`, observer `--driver semantic-local` or `semantic-local-suite` | Same session plus selective checking of one changed acyclic module with safe imports/stable exports | Explicitly experimental and fail-closed; diagnostics only; no binder/checker/symbol reuse. LSP also switches to range text sync. |
 
-Classic semantic reuse is deliberately fail-closed. Eligibility rejects global surfaces,
+Classic semantic reuse is deliberately fail-closed. Ordinary projects reject global surfaces,
 declarations, `/// <reference>` directives, type directives, unresolved or dynamic edges, JSON,
 JS/JSX input, automatic JSX runtime, emit-coupled options, config diagnostics and parse errors.
-Changed or dependent components and cyclic weak components are checked as a unit; unchanged
-components reuse detached immutable diagnostics only. No binder, checker, symbol or semantic
-model is reused across generations.
+The explicit exception is a session admitted at baseline with a finite, non-wildcard compiler
+`types` list, no explicit `typeRoots`, and `skipLibCheck`: its resolved declaration closure is
+pinned, always compiled as active support, and permitted to reuse detached diagnostics only
+while every closure path, directive, reference library, ambient/global module and guarded
+project dependency stays stationary. Pinned ambient re-exports and source augmenters reachable
+from the pinned surface keep their project components active; any closure/config/type-root/
+parse/ambient/augmentation/loaded-library change falls back to a full rebuild. Changed or
+dependent components and cyclic weak components are checked as a unit; unchanged components
+reuse detached immutable diagnostics only. No binder, checker, symbol or semantic model is
+reused across generations.
 
 `--incremental-local` starts from the same eligibility rules and then admits only one directly
 changed module in an acyclic external-module component. A changed leaf consumer can be checked
@@ -278,6 +285,12 @@ checker entries fall back conservatively. A fresh selective compilation still ru
 unselected diagnostic mutation, project checker-entry mismatch, or unaccounted checker callback
 triggers `LocalReuseGuardFailed` fallback. Bundled-library check callbacks are observed and
 classified separately from project entries and remain part of exact total accounting.
+Loaded-library reuse uses current-generation per-module/query attribution to reconstruct the
+full program's library sequence; a dropped library while skipped modules still query bundled
+libraries falls back as `LoadedLibraryClosureChanged` instead of forcing a previous list. Any
+change to that reconstructed sequence—including same-set first-load reordering—also falls back
+when skipped modules still carry bundled-library queries, because merged-interface declaration
+order can change cached skipped diagnostics; no-query library shrink remains admissible.
 
 These sessions provide no public persistent cache and no semantic incremental emit path. In
 Watch, `--emit` uses syntax reuse, not semantic reuse; in LSP, all modes are diagnostics-only.
@@ -287,10 +300,18 @@ Watch, `--emit` uses syntax reuse, not semantic reuse; in LSP, all modes are dia
 The 2026-12-30 r6 observations (historical `stress1` plus the classified `stressPort` rerun under
 `../tscs-day-stressport-1230/artifacts/day/stressPort`) show why these modes are not a speed claim:
 
-- Hono, the Vue subset and routing-controllers remain ineligible at baseline and on every update
-  because `types: ["node"]` hits the `type-directives` boundary; they skip no modules. The
-  classified Hono run measured cold/warm totals 612 (471 project + 141 bundled-library) and
-  checked/skipped 798/0 with two `SessionIneligible/type-directives` fallbacks.
+- Historically, Hono, the Vue subset and routing-controllers were ineligible at baseline and on
+  every update because `types: ["node"]` hit the `type-directives` boundary; the classified
+  Hono run measured cold/warm totals 612 (471 project + 141 bundled-library) and checked/skipped
+  798/0 with two `SessionIneligible/type-directives` fallbacks. Experiment 0098 now admits
+  Hono's fixed explicit type closure at clean session baseline: real r6 sequences record
+  incremental generations with 156 active project files and 110 reused files (109 declarations
+  compiled as active support plus one independent source module skipped), while pinned
+  declaration/parse changes still force full rebuilds. The local-reuse Hono sequence further
+  records 21/1/1 checked files with active bundled entries 42/31/11 and exact reconstructed
+  loaded-library closure 47; the 156-module Hono source component remains cyclic, so this is
+  functional skip evidence rather than a speed claim. Vue remains conservatively ineligible at
+  `unresolved-or-dynamic-edge`; routing-controllers remains at its prior boundary.
 - Full `ts-essentials` still checks its 73-module connected component as one unit. The
   classified run recorded cold/warm totals 400 (365 project + 35 bundled-library),
   checked/skipped **366/0**, and two explicit-declaration boundary fallbacks. Extra bundled-library
