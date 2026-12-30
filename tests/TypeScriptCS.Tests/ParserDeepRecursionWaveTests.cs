@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
@@ -188,6 +189,101 @@ public sealed class ParserDeepRecursionWaveTests
     }
 
     [Fact]
+    public void GuardsDeepBindingPatternsOnLargeStack()
+    {
+        var arraySource = "const " + new string('[', 50_000) + "x" + new string(']', 50_000) + " = y;";
+        var objectSource = "const " + Repeat("{a:", 50_000) + "x" + new string('}', 50_000) + " = y;";
+        AssertDepthGuardedOnStack(arraySource, 64 * 1024 * 1024);
+        AssertDepthGuardedOnStack(objectSource, 64 * 1024 * 1024);
+    }
+
+    [Fact]
+    public void PreservesBindingPatternsUpToLogicalDepthLimit()
+    {
+        const int depth = 512;
+
+        var arraySource = "const " + new string('[', depth) + "x" + new string(']', depth) + " = y;";
+        var (arrayFile, arrayDiagnostics) = Parse(arraySource);
+        Assert.Empty(arrayDiagnostics);
+        var arrayDeclaration = Assert.IsType<VariableStatementSyntax>(Assert.Single(arrayFile.Statements)).DeclarationList.Declarations[0];
+        NameSyntax arrayName = arrayDeclaration.Name;
+        var arrayDepth = 0;
+        while (arrayName is ArrayBindingPatternSyntax arrayPattern)
+        {
+            arrayDepth++;
+            arrayName = Assert.Single(arrayPattern.Elements).Name;
+        }
+
+        Assert.Equal(depth, arrayDepth);
+        Assert.Equal("x", Assert.IsType<IdentifierNameSyntax>(arrayName).Value);
+
+        var objectSource = "const " + Repeat("{a:", depth) + "x" + new string('}', depth) + " = y;";
+        var (objectFile, objectDiagnostics) = Parse(objectSource);
+        Assert.Empty(objectDiagnostics);
+        var objectDeclaration = Assert.IsType<VariableStatementSyntax>(Assert.Single(objectFile.Statements)).DeclarationList.Declarations[0];
+        NameSyntax objectName = objectDeclaration.Name;
+        var objectDepth = 0;
+        while (objectName is ObjectBindingPatternSyntax objectPattern)
+        {
+            objectDepth++;
+            var element = Assert.Single(objectPattern.Elements);
+            Assert.Equal("a", Assert.IsType<IdentifierNameSyntax>(element.PropertyName).Value);
+            objectName = element.Name;
+        }
+
+        Assert.Equal(depth, objectDepth);
+        Assert.Equal("x", Assert.IsType<IdentifierNameSyntax>(objectName).Value);
+    }
+
+    [Fact]
+    public void GuardsBindingPatternsBeyondLogicalDepthLimitAcrossStackSizes()
+    {
+        const int depth = 513;
+        var arraySource = "const " + new string('[', depth) + "x" + new string(']', depth) + " = y;";
+        var objectSource = "const " + Repeat("{a:", depth) + "x" + new string('}', depth) + " = y;";
+        var expectedArrayStart = "const ".Length + depth - 1;
+        var expectedObjectStart = "const ".Length + (depth - 1) * "{a:".Length;
+
+        foreach (var stackBytes in new[] { 1024 * 1024, 64 * 1024 * 1024 })
+        {
+            var arrayDiagnostic = AssertDepthGuardedOnStack(arraySource, stackBytes);
+            Assert.Equal(expectedArrayStart, arrayDiagnostic.Span.Start);
+            var objectDiagnostic = AssertDepthGuardedOnStack(objectSource, stackBytes);
+            Assert.Equal(expectedObjectStart, objectDiagnostic.Span.Start);
+        }
+    }
+
+    [Fact]
+    public void PreservesBindingPatternsInParametersAndFunctionTypesUpToLogicalDepthLimit()
+    {
+        const int depth = 512;
+        var arrayPattern = new string('[', depth) + "x" + new string(']', depth);
+        var objectPattern = Repeat("{a:", depth) + "x" + new string('}', depth);
+
+        foreach (var pattern in new[] { arrayPattern, objectPattern })
+        {
+            var (_, parameterDiagnostics) = Parse("function f(" + pattern + ": any) {}");
+            Assert.Empty(parameterDiagnostics);
+            var (_, functionTypeDiagnostics) = Parse("type T = (" + pattern + ": any) => void;");
+            Assert.Empty(functionTypeDiagnostics);
+        }
+    }
+
+    [Fact]
+    public void GuardsDeepBindingPatternsInParametersAndFunctionTypes()
+    {
+        const int depth = 513;
+        var arrayPattern = new string('[', depth) + "x" + new string(']', depth);
+        var objectPattern = Repeat("{a:", depth) + "x" + new string('}', depth);
+
+        foreach (var pattern in new[] { arrayPattern, objectPattern })
+        {
+            AssertDepthGuardedOnStack("function f(" + pattern + ": any) {}", 64 * 1024 * 1024);
+            AssertDepthGuardedOnStack("type T = (" + pattern + ": any) => void;", 64 * 1024 * 1024);
+        }
+    }
+
+    [Fact]
     public void GuardsDeepClassHeritageExpressions()
     {
         var source = "class C extends " + Repeat("class extends ", 50_000) + "Base" +
@@ -206,6 +302,37 @@ public sealed class ParserDeepRecursionWaveTests
     {
         var (_, diagnostics) = Parse(source);
         Assert.Contains(diagnostics, static diagnostic => diagnostic.Code == 1109 && diagnostic.Message == "Expression expected.");
+    }
+
+    private static Diagnostic AssertDepthGuardedOnStack(string source, int stackBytes)
+    {
+        IReadOnlyList<Diagnostic>? diagnostics = null;
+        Exception? failure = null;
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    (_, diagnostics) = Parse(source);
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+            },
+            stackBytes);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(30)), $"Parsing did not finish on a {stackBytes}-byte stack.");
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+
+        var captured = Assert.IsAssignableFrom<IReadOnlyList<Diagnostic>>(diagnostics);
+        var diagnostic = Assert.Single(captured);
+        Assert.Equal(1109, diagnostic.Code);
+        Assert.Equal("Expression expected.", diagnostic.Message);
+        return diagnostic;
     }
 
     private static string Repeat(string value, int count)

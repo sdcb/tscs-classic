@@ -9,6 +9,10 @@ namespace TypeScriptCS.Syntax;
 public sealed class Parser
 {
     private const int CancellationCheckStride = 64;
+    // Binding patterns recurse through ParseBindingNameOrPattern and Parse*BindingPattern.
+    // Physical stack headroom varies by OS, thread reservation, and JIT frame layout, so cap
+    // logical nesting before a larger stack can turn the safety guard into a successful parse.
+    private const int MaxBindingPatternNestingDepth = 512;
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnosticBag;
     private readonly DiagnosticSink _diagnostics;
@@ -27,6 +31,7 @@ public sealed class Parser
     private bool _currentClassIsDeclaration;
     private int _classMemberListDepth;
     private int _moduleBlockNestingDepth;
+    private int _bindingPatternNestingDepth;
     private int _diagnosticCountAtStart;
     private int _statementCancellationCounter;
     private ParsingContext _parsingContexts;
@@ -2083,14 +2088,9 @@ public sealed class Parser
 
     private NameSyntax ParseParameterName()
     {
-        if (At(SyntaxKind.OpenBraceToken))
+        if (At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.OpenBracketToken))
         {
-            return ParseObjectBindingPattern();
-        }
-
-        if (At(SyntaxKind.OpenBracketToken))
-        {
-            return ParseArrayBindingPattern();
+            return ParseBindingPattern();
         }
 
         if (IsIdentifierToken(_current.Kind))
@@ -4811,14 +4811,7 @@ public sealed class Parser
             var pendingAwaitCount = _pendingReservedWordDiagnostics?.Count ?? 0;
             try
             {
-                if (At(SyntaxKind.OpenBraceToken))
-                {
-                    _ = ParseObjectBindingPattern();
-                }
-                else
-                {
-                    _ = ParseArrayBindingPattern();
-                }
+                _ = ParseBindingPattern();
             }
             finally
             {
@@ -7519,7 +7512,6 @@ public sealed class Parser
 
     private NameSyntax ParseBindingNameOrPattern(string expected)
     {
-        RuntimeHelpers.EnsureSufficientExecutionStack();
         if (At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.OpenBracketToken))
         {
             // Provenance: internal/parser/parser.go parseArrayBindingPattern and
@@ -7529,9 +7521,7 @@ public sealed class Parser
             _disallowIn = false;
             try
             {
-                return At(SyntaxKind.OpenBraceToken)
-                    ? ParseObjectBindingPattern()
-                    : ParseArrayBindingPattern();
+                return ParseBindingPattern();
             }
             finally
             {
@@ -7539,7 +7529,29 @@ public sealed class Parser
             }
         }
 
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         return ParseBindingIdentifier(expected, recordReservedAwait: true);
+    }
+
+    private NameSyntax ParseBindingPattern()
+    {
+        if (_bindingPatternNestingDepth >= MaxBindingPatternNestingDepth)
+        {
+            throw new InsufficientExecutionStackException();
+        }
+
+        _bindingPatternNestingDepth++;
+        try
+        {
+            RuntimeHelpers.EnsureSufficientExecutionStack();
+            return At(SyntaxKind.OpenBraceToken)
+                ? ParseObjectBindingPattern()
+                : ParseArrayBindingPattern();
+        }
+        finally
+        {
+            _bindingPatternNestingDepth--;
+        }
     }
 
     private ParsingContext PushParsingContext(ParsingContext context)
