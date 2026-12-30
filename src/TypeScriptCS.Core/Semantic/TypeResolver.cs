@@ -21533,7 +21533,7 @@ public sealed class TypeResolver
             substituter.Apply(Materialize());
     }
 
-    private static string UnquotePropertyName(string name)
+    internal static string UnquotePropertyName(string name)
     {
         if (name.Length < 2 || name[^1] != name[0] || name[0] is not ('\'' or '"' or '`'))
         {

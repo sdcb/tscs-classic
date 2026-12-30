@@ -141,6 +141,7 @@ public sealed partial class Checker
     private readonly BundledLibraryLoader? _libraries;
     private readonly SemanticQueryRecorder? _queryRecorder;
     private bool _allowQueryIndexRecoveryCheck;
+    private bool? _hasPotentialCustomEmptyPrototypeMember;
     private readonly HashSet<ValueSymbol> _jsDocTypedQueryParameters =
         new(ReferenceEqualityComparer.Instance);
     private TsType _currentReturnType = PrimitiveType.Any;
@@ -27971,7 +27972,20 @@ public sealed partial class Checker
             }
         }
 
-        if (TryGetPropertyType(type, propertyName, out var propertyType, out var fromIndexSignature))
+        // Parser recovery represents an unfinished member access (`account.;`) as an empty
+        // name. Query-only recovery still needs own properties and index signatures. Skip the
+        // lazy Object/Function prototype resolution only when no user declaration can supply
+        // an empty-string member name (including getters and computed keys).
+        var skipEmptyNamePrototypeLookup =
+            _allowQueryIndexRecoveryCheck &&
+            propertyName.Length == 0 &&
+            !HasPotentialCustomEmptyPrototypeMember();
+        if (TryGetPropertyType(
+                type,
+                propertyName,
+                out var propertyType,
+                out var fromIndexSignature,
+                skipEmptyNamePrototypeLookup: skipEmptyNamePrototypeLookup))
         {
             propertyType = WithResolvedDeclaredDefaults(BindContextualPropertyThis(propertyType, type), type);
             return fromIndexSignature && includeIndexSignatureUndefined
@@ -28474,7 +28488,8 @@ public sealed partial class Checker
         string propertyName,
         out TsType propertyType,
         out bool fromIndexSignature,
-        bool skipObjectFunctionPropertyAugment = false)
+        bool skipObjectFunctionPropertyAugment = false,
+        bool skipEmptyNamePrototypeLookup = false)
     {
         fromIndexSignature = false;
         var type = TypeRelations.Materialize(rawType);
@@ -28497,14 +28512,23 @@ public sealed partial class Checker
                     return true;
                 }
 
-                if (!skipObjectFunctionPropertyAugment &&
-                    (objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
-                    TryGetFunctionLikePropertyType(propertyName, out propertyType))
+                var hasCallSignatures = objectType.CallSignatures.Count > 0;
+                var hasConstructSignatures = objectType.ConstructSignatures.Count > 0;
+                if (!skipEmptyNamePrototypeLookup &&
+                    !skipObjectFunctionPropertyAugment &&
+                    (hasCallSignatures || hasConstructSignatures) &&
+                    TryGetFunctionLikePropertyType(
+                        propertyName,
+                        out propertyType,
+                        hasCallSignatures,
+                        hasConstructSignatures,
+                        includeCallableFunctionOverride: _allowQueryIndexRecoveryCheck && propertyName.Length == 0))
                 {
                     return true;
                 }
 
-                if (!skipObjectFunctionPropertyAugment &&
+                if (!skipEmptyNamePrototypeLookup &&
+                    !skipObjectFunctionPropertyAugment &&
                     TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
@@ -28583,13 +28607,22 @@ public sealed partial class Checker
                 return TryGetPrimitiveWrapperPropertyType("Object", PrimitiveType.Object, propertyName, out propertyType);
             case FunctionType:
             case ConstructorType:
-                if (!skipObjectFunctionPropertyAugment &&
-                    TryGetFunctionLikePropertyType(propertyName, out propertyType))
+                var functionHasCallSignatures = type is FunctionType;
+                var functionHasConstructSignatures = type is ConstructorType;
+                if (!skipEmptyNamePrototypeLookup &&
+                    !skipObjectFunctionPropertyAugment &&
+                    TryGetFunctionLikePropertyType(
+                        propertyName,
+                        out propertyType,
+                        functionHasCallSignatures,
+                        functionHasConstructSignatures,
+                        includeCallableFunctionOverride: _allowQueryIndexRecoveryCheck && propertyName.Length == 0))
                 {
                     return true;
                 }
 
-                if (!skipObjectFunctionPropertyAugment &&
+                if (!skipEmptyNamePrototypeLookup &&
+                    !skipObjectFunctionPropertyAugment &&
                     TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
@@ -29353,12 +29386,176 @@ public sealed partial class Checker
         return false;
     }
 
-    private bool TryGetFunctionLikePropertyType(string propertyName, out TsType propertyType)
+    private bool HasPotentialCustomEmptyPrototypeMember()
+    {
+        if (_hasPotentialCustomEmptyPrototypeMember is { } cached)
+        {
+            return cached;
+        }
+
+        // Inspect the already-bound program syntax instead of calling _libraries.TryGetType:
+        // merging the global interface symbol here would recreate the lazy library work that
+        // the empty-name query-recovery fast path is avoiding.
+        var found = false;
+        if (_linkContext is not null)
+        {
+            foreach (var module in _linkContext.Modules)
+            {
+                if (SourceMayDeclareCustomEmptyPrototypeMember(module.Syntax))
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                foreach (var module in _linkContext.AmbientModules)
+                {
+                    if (SourceMayDeclareCustomEmptyPrototypeMember(module.Syntax))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        found |= SourceMayDeclareCustomEmptyPrototypeMember(_sourceFile);
+        _hasPotentialCustomEmptyPrototypeMember = found;
+        return found;
+    }
+
+    private static bool SourceMayDeclareCustomEmptyPrototypeMember(SourceFileSyntax sourceFile)
+    {
+        if (sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var isExternalModule = sourceFile.IsExternalModule;
+        foreach (var statement in sourceFile.Statements)
+        {
+            if (!isExternalModule &&
+                statement is InterfaceDeclarationSyntax topLevelInterface &&
+                MayDeclareEmptyPrototypeMember(topLevelInterface))
+            {
+                return true;
+            }
+
+            if (statement is ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword, ModuleBlock: { } block })
+            {
+                foreach (var globalStatement in block.Statements)
+                {
+                    if (globalStatement is InterfaceDeclarationSyntax globalInterface &&
+                        MayDeclareEmptyPrototypeMember(globalInterface))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MayDeclareEmptyPrototypeMember(InterfaceDeclarationSyntax declaration)
+    {
+        var name = declaration.Name.Value;
+        if (name is not ("Object" or "Function" or "CallableFunction" or "NewableFunction"))
+        {
+            return false;
+        }
+
+        // A user heritage clause may bring an empty key in through another interface.
+        if (declaration.Extends.Count > 0)
+        {
+            return true;
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            var memberName = member switch
+            {
+                PropertySignatureSyntax property => property.Name,
+                MethodSignatureSyntax method => method.Name,
+                _ => null,
+            };
+            if (memberName is null or IdentifierNameSyntax)
+            {
+                continue;
+            }
+
+            if (memberName is LiteralNameSyntax literal)
+            {
+                if (literal.Kind is SyntaxKind.StringLiteral or SyntaxKind.NoSubstitutionTemplateLiteral &&
+                    TypeResolver.UnquotePropertyName(literal.Value).Length == 0)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (memberName is ComputedPropertyNameSyntax computed)
+            {
+                if (computed.Expression is LiteralExpressionSyntax literalExpression)
+                {
+                    if (literalExpression.Kind is SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral)
+                    {
+                        if (literalExpression.CookedValue.Length == 0)
+                        {
+                            return true;
+                        }
+
+                        continue;
+                    }
+
+                    if (literalExpression.Kind == SyntaxKind.NumericLiteralExpression)
+                    {
+                        continue;
+                    }
+                }
+
+                // A computed key may resolve to an empty string through an alias or enum.
+                return true;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryGetFunctionLikePropertyType(
+        string propertyName,
+        out TsType propertyType,
+        bool hasCallSignatures = false,
+        bool hasConstructSignatures = false,
+        bool includeCallableFunctionOverride = false)
     {
         if (propertyName == "length")
         {
             propertyType = PrimitiveType.Number;
             return true;
+        }
+
+        if (includeCallableFunctionOverride)
+        {
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // getPropertyOfTypeEx consults CallableFunction/NewableFunction (then Object)
+            // before the caller suppresses a missing-property report for an empty right text.
+            if (hasCallSignatures &&
+                TryGetGlobalInterfaceProperty("CallableFunction", propertyName, out propertyType))
+            {
+                return true;
+            }
+
+            if (!hasCallSignatures && hasConstructSignatures &&
+                TryGetGlobalInterfaceProperty("NewableFunction", propertyName, out propertyType))
+            {
+                return true;
+            }
         }
 
         return TryGetPrimitiveWrapperPropertyType("Function", PrimitiveType.Object, propertyName, out propertyType);

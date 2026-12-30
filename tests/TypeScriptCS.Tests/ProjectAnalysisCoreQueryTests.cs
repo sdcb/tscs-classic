@@ -669,6 +669,244 @@ public sealed class ProjectAnalysisCoreQueryTests
     }
 
     [Fact]
+    public async Task CompletionRecoveryPreservesEmptyMemberObjectAndArrayReceivers()
+    {
+        const string source = """
+            interface Shape {
+                alpha: number;
+                beta(): string;
+            }
+            function inspect(shape: Shape, items: number[]) {
+                shape.;
+                items.;
+            }
+            """;
+        using var workspace = new TemporaryWorkspace("core-completion-empty-member-receivers");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        var lines = source.Split('\n');
+        var shapeLine = Array.FindIndex(lines, static line => line.Trim() == "shape.;");
+        var itemsLine = Array.FindIndex(lines, static line => line.Trim() == "items.;");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        Assert.Contains(analysis.Diagnostics, static diagnostic => diagnostic.Code == 1003);
+        Assert.DoesNotContain(analysis.Diagnostics, static diagnostic => diagnostic.Code is 2304 or 2339);
+
+        var shape = await lease.CompletionAsync(new CompletionRequest(
+            path, shapeLine, lines[shapeLine].IndexOf('.') + 1));
+        Assert.Equal(new[] { "alpha", "beta" }, shape.Items.Select(static item => item.Label).ToArray());
+
+        var items = await lease.CompletionAsync(new CompletionRequest(
+            path, itemsLine, lines[itemsLine].IndexOf('.') + 1));
+        Assert.Equal(new[] { "length" }, items.Items.Select(static item => item.Label).ToArray());
+    }
+
+    [Fact]
+    public async Task CompletionRecoveryIsGenerationLocalConcurrentAndMatchesAdjacentColdSnapshot()
+    {
+        const string modelV1 = """
+            export interface Account {
+                id: number;
+                name: string;
+                active: boolean;
+            }
+            """;
+        const string modelV2 = """
+            export interface Account {
+                id: number;
+                name: string;
+                active: boolean;
+                nickname: string;
+            }
+            """;
+        const string mainSource = """
+            import { Account } from "./model";
+            function inspect(account: Account) {
+                account.;
+            }
+            """;
+        using var workspace = new TemporaryWorkspace("core-completion-recovery-generations");
+        workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
+        workspace.Write("src/model.ts", modelV1);
+        workspace.Write("src/main.ts", mainSource);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var completionLine = Array.FindIndex(mainSource.Split('\n'), static line => line.Trim() == "account.;");
+        var request = new CompletionRequest(
+            mainPath,
+            completionLine,
+            mainSource.Split('\n')[completionLine].IndexOf('.') + 1);
+
+        using var oldSnapshot = ProjectSnapshot.Create(workspace.Root);
+        using var oldAnalysis = await ProjectAnalysis.CreateAsync(oldSnapshot);
+        using var oldLease = oldAnalysis.AcquireLease();
+
+        workspace.Write("src/model.ts", modelV2);
+        var overlay = FileOverlay.Create(workspace.Root).WithFile("src/model.ts", modelV2);
+        using var newSnapshot = oldSnapshot.Update(overlay);
+        using var newAnalysis = await ProjectAnalysis.CreateAsync(newSnapshot);
+        using var newLease = newAnalysis.AcquireLease();
+        using var coldSnapshot = ProjectSnapshot.Create(workspace.Root);
+        using var coldAnalysis = await ProjectAnalysis.CreateAsync(coldSnapshot);
+        using var coldLease = coldAnalysis.AcquireLease();
+
+        oldAnalysis.Dispose();
+        var oldCompletion = await oldLease.CompletionAsync(request);
+        Assert.Equal(
+            new[] { "active", "id", "name" },
+            oldCompletion.Items.Select(static item => item.Label).ToArray());
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            newLease.CompletionAsync(request, cancelled.Token));
+
+        var adjacentResults = await Task.WhenAll(
+            newLease.CompletionAsync(request),
+            newLease.CompletionAsync(request),
+            coldLease.CompletionAsync(request));
+        var expected = new[] { "active", "id", "name", "nickname" };
+        Assert.All(
+            adjacentResults,
+            result => Assert.Equal(expected, result.Items.Select(static item => item.Label).ToArray()));
+    }
+
+    [Fact]
+    public async Task CompletionRecoveryHonorsUserDeclaredEmptyObjectPrototypeKeys()
+    {
+        await AssertRecoveredEmptyMemberCompletesZedAsync("object-property", """
+            interface Object {
+                "": { zed: number };
+            }
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("object-getter", """
+            interface Object {
+                get "": { zed: number };
+            }
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("object-computed", """
+            const EMPTY = "";
+            interface Object {
+                [EMPTY]: { zed: number };
+            }
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("object-inherited", """
+            interface EmptyBase {
+                "": { zed: number };
+            }
+            interface Object extends EmptyBase {}
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("shape-own-getter", """
+            interface Shape {
+                get "": { zed: number };
+            }
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("mapped-own", """
+            type Empty = { "": { zed: number } };
+            type Copy<T> = { [K in keyof T]: T[K] };
+            declare const shape: Copy<Empty>;
+            const recovered = shape.;
+            recovered.;
+            """);
+    }
+
+    [Fact]
+    public async Task CompletionRecoveryHonorsFunctionCallableAndNewableEmptyPrototypeKeys()
+    {
+        await AssertRecoveredEmptyMemberCompletesZedAsync("function-callable-object", """
+            interface Function {
+                "": { zed: number };
+            }
+            interface Callable { (): void; }
+            declare const shape: Callable;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("callable-function", """
+            interface CallableFunction {
+                "": { zed: number };
+            }
+            interface Callable { (): void; }
+            declare const shape: Callable;
+            const recovered = shape.;
+            recovered.;
+            """);
+        await AssertRecoveredEmptyMemberCompletesZedAsync("newable-function", """
+            interface NewableFunction {
+                "": { zed: number };
+            }
+            interface Newable { new (): object; }
+            declare const shape: Newable;
+            const recovered = shape.;
+            recovered.;
+            """);
+    }
+
+    [Fact]
+    public async Task CompletionRecoveryHonorsEmptyPrototypeKeysAcrossFilesAndGlobalAugmentation()
+    {
+        await AssertRecoveredEmptyMemberCompletesZedAsync("other-script", """
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """, ("src/globals.d.ts", """
+            interface Object {
+                "": { zed: number };
+            }
+            """));
+        await AssertRecoveredEmptyMemberCompletesZedAsync("declare-global", """
+            export {};
+            declare global {
+                interface Object {
+                    get "": { zed: number };
+                }
+            }
+            interface Shape {}
+            declare const shape: Shape;
+            const recovered = shape.;
+            recovered.;
+            """);
+    }
+
+    [Fact]
+    public async Task CompletionRecoveryHonorsLineContinuationDecodedEmptyPrototypeKeys()
+    {
+        const string prefix = "interface Object {\n    \"\\\n\": { zed: number };\n}\n";
+        const string suffix = "interface Shape {}\ndeclare const shape: Shape;\nconst recovered = shape.;\nrecovered.;\n";
+        await AssertRecoveredEmptyMemberCompletesZedAsync("line-continuation-lf", prefix + suffix);
+
+        const string crlfPrefix = "interface Object {\r\n    \"\\\r\n\": { zed: number };\r\n}\r\n";
+        const string crlfSuffix = "interface Shape {}\r\ndeclare const shape: Shape;\r\nconst recovered = shape.;\r\nrecovered.;\r\n";
+        await AssertRecoveredEmptyMemberCompletesZedAsync("line-continuation-crlf", crlfPrefix + crlfSuffix);
+
+        const string getter = "interface Object {\n    get \"\\\n\": { zed: number };\n}\ninterface Shape {}\ndeclare const shape: Shape;\nconst recovered = shape.;\nrecovered.;\n";
+        await AssertRecoveredEmptyMemberCompletesZedAsync("line-continuation-getter", getter);
+    }
+
+    [Fact]
     public async Task QueryIndexRecoveryDoesNotLeakBinderDiagnosticsFromCleanModules()
     {
         using var workspace = new TemporaryWorkspace("core-completion-recovery-diagnostics");
@@ -1471,6 +1709,38 @@ public sealed class ProjectAnalysisCoreQueryTests
             Assert.Equal(new HoverRange(aliasUse.Line, aliasUse.Character, aliasUse.Line, aliasUse.Character + 7), hover.Range);
             Assert.DoesNotContain(workspace.Root, hover.PlainText, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    private static async Task AssertRecoveredEmptyMemberCompletesZedAsync(
+        string label,
+        string mainSource,
+        params (string Path, string Source)[] extraFiles)
+    {
+        using var workspace = new TemporaryWorkspace($"core-completion-recovery-{label}");
+        var paths = extraFiles.Select(static file => file.Path).Append("src/main.ts").ToArray();
+        workspace.Write("tsconfig.json", CreateConfig(paths));
+        foreach (var file in extraFiles)
+        {
+            workspace.Write(file.Path, file.Source);
+        }
+
+        workspace.Write("src/main.ts", mainSource);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var lines = mainSource.Split('\n');
+        var completionLine = Array.FindLastIndex(lines, static line => line.Trim() == "recovered.;");
+        var request = new CompletionRequest(
+            mainPath,
+            completionLine,
+            lines[completionLine].IndexOf('.') + 1);
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        var completion = await lease.CompletionAsync(request);
+        var labels = completion.Items.Select(static item => item.Label).ToArray();
+        Assert.True(
+            labels.SequenceEqual(["zed"]),
+            $"{label}: expected completion 'zed', got [{string.Join(", ", labels)}].");
     }
 
     private static TemporaryWorkspace CreateWorkspace(string label, string model, string main)
