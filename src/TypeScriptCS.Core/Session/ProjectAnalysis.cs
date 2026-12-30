@@ -463,7 +463,7 @@ public sealed class ProjectAnalysis : IDisposable
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var snapshot = snapshotLease.Snapshot;
-                    using (CompilationFileSystem.Use(snapshot.FileSystem))
+                    using (CompilationFileSystem.Use(snapshot.FileSystem, cancellationToken))
                     {
                         var recorder = new SemanticQueryRecorder();
                         var result = Compiler.CompileProject(
@@ -485,9 +485,9 @@ public sealed class ProjectAnalysis : IDisposable
                         // from the worker so neither the analysis nor its completed Task can
                         // retain the full syntax/checker graph.
                         var diagnostics = Array.AsReadOnly(result.Diagnostics.ToArray());
-                        return (result.Files.Count, (IReadOnlyList<Diagnostic>)diagnostics, recorder.BuildIndex(), snapshot.Generation);
+                        return (result.Files.Count, (IReadOnlyList<Diagnostic>)diagnostics, recorder.BuildIndex(cancellationToken), snapshot.Generation);
                     }
-                }).ConfigureAwait(false);
+                }, cancellationToken).ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
             return new ProjectAnalysis(snapshotLease, generation, fileCount, diagnostics, index);

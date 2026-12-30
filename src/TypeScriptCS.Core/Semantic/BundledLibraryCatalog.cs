@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Text;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Bundled;
+using TypeScriptCS.Session;
 
 namespace TypeScriptCS.Semantic;
 
@@ -97,6 +98,7 @@ internal sealed class BundledLibraryCatalog
     internal LibraryFile GetFile(string fileName)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileName);
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         while (true)
         {
             if (_files.TryGetValue(fileName, out var existing))
@@ -129,6 +131,7 @@ internal sealed class BundledLibraryCatalog
     internal LibraryPlan GetPlan(IReadOnlyList<string> roots)
     {
         ArgumentNullException.ThrowIfNull(roots);
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         if (roots.Count == 0)
         {
             return LibraryPlan.Empty;
@@ -174,9 +177,11 @@ internal sealed class BundledLibraryCatalog
 
     private LibraryFile BuildFile(string fileName)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         var bytes = _readBytes(fileName);
         ArgumentNullException.ThrowIfNull(bytes);
         var text = Encoding.UTF8.GetString(bytes);
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
 
         var referenceLibraries = new List<string>();
         foreach (Match match in BundledLibraryLoader.ReferenceLibPattern.Matches(text))
@@ -189,8 +194,14 @@ internal sealed class BundledLibraryCatalog
 
         var declarationNames = new List<string>();
         var seenDeclarations = new HashSet<string>(StringComparer.Ordinal);
+        var matchCount = 0;
         foreach (Match match in BundledLibraryLoader.DeclarationPattern.Matches(text))
         {
+            if ((++matchCount & 63) == 0)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
+            }
+
             var name = match.Groups["name"].Value;
             if (seenDeclarations.Add(name))
             {
@@ -207,11 +218,13 @@ internal sealed class BundledLibraryCatalog
 
     private LibraryPlan BuildPlan(IReadOnlyList<string> roots)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         var files = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>(roots);
         while (queue.Count > 0)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             var fileName = queue.Dequeue();
             if (!_contains(fileName) || !seen.Add(fileName))
             {
@@ -230,6 +243,7 @@ internal sealed class BundledLibraryCatalog
         var declarations = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var fileName in files)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             var file = GetFile(fileName);
             texts[fileName] = file.Text;
             foreach (var name in file.DeclarationNames)

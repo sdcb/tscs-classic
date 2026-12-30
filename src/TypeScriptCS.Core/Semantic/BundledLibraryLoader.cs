@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using TypeScriptCS.Bundled;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
+using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -1401,6 +1402,7 @@ internal sealed class BundledLibraryLoader(
 
     private void EnsureCandidatesLoaded(string name)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         if (_searchedNames.Contains(name))
         {
             return;
@@ -1415,6 +1417,7 @@ internal sealed class BundledLibraryLoader(
 
         foreach (var fileName in candidates)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             if (_loaded.ContainsKey(fileName))
             {
                 continue;
@@ -1424,6 +1427,7 @@ internal sealed class BundledLibraryLoader(
             var source = SourceText.FromString(text, $"<bundled>/{fileName}");
             var diagnostics = new DiagnosticBag();
             var syntax = Parser.ParseSourceFile(source, diagnostics);
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             if (diagnostics.HasErrors)
             {
                 continue;
@@ -1431,6 +1435,7 @@ internal sealed class BundledLibraryLoader(
 
             var checker = new Checker(syntax, diagnostics, this);
             var model = checker.Check();
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             _loaded[fileName] = new ParsedLibrary(checker, model);
             _loadedFileNames.Add(fileName);
             InvalidateLoadedCaches(model);
@@ -1473,6 +1478,7 @@ internal sealed class BundledLibraryLoader(
 
     private BundledLibraryCatalog.LibraryPlan GetPlan()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
         if (_plan is not null)
         {
             return _plan;

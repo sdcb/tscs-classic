@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Text;
 
@@ -7,6 +8,7 @@ namespace TypeScriptCS.Syntax;
 
 public sealed class Parser
 {
+    private const int CancellationCheckStride = 64;
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnosticBag;
     private readonly DiagnosticSink _diagnostics;
@@ -26,6 +28,7 @@ public sealed class Parser
     private int _classMemberListDepth;
     private int _moduleBlockNestingDepth;
     private int _diagnosticCountAtStart;
+    private int _statementCancellationCounter;
     private ParsingContext _parsingContexts;
     private List<PendingReservedAwaitIdentifier>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
@@ -421,6 +424,11 @@ public sealed class Parser
 
     private StatementSyntax ParseStatement()
     {
+        if ((++_statementCancellationCounter & (CancellationCheckStride - 1)) == 0)
+        {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleParse);
+        }
+
         RuntimeHelpers.EnsureSufficientExecutionStack();
         if (LooksLikeDeclarationStart())
         {

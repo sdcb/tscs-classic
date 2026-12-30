@@ -416,13 +416,15 @@ internal sealed class SemanticQueryRecorder
         }
     }
 
-    internal SemanticQueryIndex BuildIndex()
+    internal SemanticQueryIndex BuildIndex(CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var files = new Dictionary<string, SemanticQueryFile>(PathComparer);
             foreach (var pair in _files)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var facts = pair.Value.Facts.Values
                     .OrderBy(static fact => fact.Span.Start)
                     .ThenBy(static fact => fact.Span.Length)
@@ -469,6 +471,7 @@ internal sealed class SemanticQueryRecorder
                         parameterScopes));
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             var index = new SemanticQueryIndex(
                 files,
                 _hasUnsupportedAliasSyntax,

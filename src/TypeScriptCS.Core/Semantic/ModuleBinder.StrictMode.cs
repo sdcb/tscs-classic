@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Session;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -48,6 +49,7 @@ internal sealed partial class ModuleBinder
 
     internal void ValidateStrictModeBindingGrammar()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         if (_module.IsJsonFile)
         {
             return;
@@ -58,8 +60,14 @@ internal sealed partial class ModuleBinder
         var initialContext = new StrictModeBindingContext(strict, _module.IsAmbientContext, InClass: false);
         var stack = new Stack<StrictModeWorkItem>();
         PushStatements(stack, statements, initialContext);
+        var workItemCount = 0;
         while (stack.Count > 0)
         {
+            if ((++workItemCount & 255) == 0)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+            }
+
             var item = stack.Pop();
             switch (item.Kind)
             {

@@ -471,6 +471,7 @@ public sealed partial class Checker
 
 internal sealed class ModuleLinkContext
 {
+    private const int CancellationCheckStride = 64;
     private readonly Dictionary<string, SourceModule> _modules;
     private readonly List<SourceModule> _orderedModuleList;
     private readonly ReadOnlyCollection<SourceModule> _orderedModules;
@@ -586,6 +587,7 @@ internal sealed class ModuleLinkContext
 
     public void BindModules(BundledLibraryLoader? libraries)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         using var programContextScope = SemanticProgramContext.Enter(ProgramContext);
         ProgramContext.SetProgramFileOrder(BuildDiagnosticFileOrder());
         libraries?.AdoptProgramContext(ProgramContext);
@@ -594,6 +596,7 @@ internal sealed class ModuleLinkContext
         var binders = new List<ModuleBinder>(_orderedModules.Count);
         for (var i = 0; i < _orderedModules.Count; i++)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             var module = _orderedModules[i];
             var checker = new Checker(module, this, libraries);
             module.Checker = checker;
@@ -605,12 +608,19 @@ internal sealed class ModuleLinkContext
 
         Dictionary<string, AmbientModuleBuilder>? ambientBuilders = null;
         List<ModuleAugmentation>? moduleAugmentations = null;
+        var statementCancellationCounter = 0;
         for (var moduleIndex = 0; moduleIndex < _orderedModules.Count; moduleIndex++)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             var module = _orderedModules[moduleIndex];
             var statements = module.Syntax.Statements;
             for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
             {
+                if ((++statementCancellationCounter & (CancellationCheckStride - 1)) == 0)
+                {
+                    CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+                }
+
                 var statement = statements[statementIndex];
                 if (statement is not ModuleDeclarationSyntax
                     {
@@ -664,6 +674,7 @@ internal sealed class ModuleLinkContext
             var ambientBinders = new List<ModuleBinder>(ambientBuilders.Count);
             foreach (var builder in ambientBuilders.Values)
             {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
                 var syntax = new SourceFileSyntax(
                     builder.Source,
                     builder.Statements,
@@ -702,6 +713,7 @@ internal sealed class ModuleLinkContext
 
             foreach (var binder in ambientBinders)
             {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
                 PopulateAmbientEdges(binder.Module, ambientOrigins[binder.Module.FilePath], resolver);
             }
 
@@ -712,6 +724,7 @@ internal sealed class ModuleLinkContext
         // visited yet, so every module receives its binding pass before any edge is validated.
         foreach (var binder in binders)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binder.RegisterDeclarations();
         }
 
@@ -719,6 +732,7 @@ internal sealed class ModuleLinkContext
 
         foreach (var binder in binders)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binder.BindImports();
         }
 
@@ -728,6 +742,7 @@ internal sealed class ModuleLinkContext
         // `declare global { var x: Local; }` can resolve module-local types.
         foreach (var binder in binders)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binder.PropagateOuterScopeToNestedNamespaces();
         }
 
@@ -736,11 +751,13 @@ internal sealed class ModuleLinkContext
         // declaration annotations are resolved in a synthetic ambient module binder.
         if (binders.Count > 0)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binders[0].Module.Checker?.EnsureProgramGlobalScope();
         }
 
         foreach (var binder in binders)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binder.BindExports();
         }
 
@@ -748,6 +765,7 @@ internal sealed class ModuleLinkContext
         {
             foreach (var augmentation in moduleAugmentations)
             {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
                 augmentation.Target.Binder.MergeAugmentedModule(
                     augmentation.Statements,
                     augmentation.Origin.Binder);
@@ -759,6 +777,7 @@ internal sealed class ModuleLinkContext
         ModuleBinder.ValidateModuleAliasCycles(binders);
         foreach (var binder in binders)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binder.ValidateBindings();
         }
 
@@ -768,6 +787,7 @@ internal sealed class ModuleLinkContext
         // the per-file walk already visits, and walking them would duplicate diagnostics.
         for (var binderIndex = 0; binderIndex < _orderedModules.Count; binderIndex++)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
             binders[binderIndex].ValidateStrictModeBindingGrammar();
         }
 
@@ -784,6 +804,7 @@ internal sealed class ModuleLinkContext
             var declarationResolver = new ModuleResolver(Options);
             for (var moduleIndex = 0; moduleIndex < _orderedModules.Count; moduleIndex++)
             {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
                 var module = _orderedModules[moduleIndex];
                 if (module.IsDeclarationFile ||
                     module.IsJsonFile ||
@@ -1413,6 +1434,7 @@ internal sealed class ModuleLinkContext
 
 internal sealed partial class ModuleBinder
 {
+    private const int CancellationCheckStride = 64;
     private readonly SourceModule _module;
     private readonly TypeResolver _resolver;
     private readonly ModuleBinder? _parentNamespaceBinder;
@@ -1901,6 +1923,7 @@ internal sealed partial class ModuleBinder
 
     public void RegisterDeclarations()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         if (_module.IsJsonFile)
         {
             RegisterJsonDeclarations();
@@ -1916,6 +1939,11 @@ internal sealed partial class ModuleBinder
 
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            if ((statementIndex & (CancellationCheckStride - 1)) == (CancellationCheckStride - 1))
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+            }
+
             var statement = statements[statementIndex];
             switch (statement)
             {
@@ -1973,6 +2001,11 @@ internal sealed partial class ModuleBinder
         List<ModuleScopedVarDeclaration>? hoistedVars = null;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            if ((statementIndex & (CancellationCheckStride - 1)) == (CancellationCheckStride - 1))
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+            }
+
             var statement = statements[statementIndex];
             switch (statement)
             {
@@ -3016,10 +3049,16 @@ internal sealed partial class ModuleBinder
 
     public void BindImports()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         List<ImportEqualsDeclarationSyntax>? deferredEntityImports = null;
         var statements = _module.Syntax.Statements;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            if ((statementIndex & (CancellationCheckStride - 1)) == (CancellationCheckStride - 1))
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+            }
+
             var statement = statements[statementIndex];
             if (statement is ImportEqualsDeclarationSyntax importEquals)
             {
@@ -4504,9 +4543,15 @@ internal sealed partial class ModuleBinder
 
     public void BindExports()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         var statements = _module.Syntax.Statements;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            if ((statementIndex & (CancellationCheckStride - 1)) == (CancellationCheckStride - 1))
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+            }
+
             var statement = statements[statementIndex];
             if (statement is ExportAssignmentSyntax assignment)
             {
@@ -5156,6 +5201,7 @@ internal sealed partial class ModuleBinder
 
     public void ValidateBindings()
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
         ValidateNamespaceAliasConflicts();
         ValidateMergedNamespaceStaticMemberConflicts();
 

@@ -14,6 +14,7 @@ namespace TypeScriptCS.Compilation;
 
 internal sealed class ModuleGraph
 {
+    private const int CancellationCheckStride = 64;
     private static readonly string[] TypeScriptReferenceExtensions =
         [".ts", ".tsx", ".d.ts", ".cts", ".d.cts", ".mts", ".d.mts"];
     private static readonly string[] JavaScriptReferenceExtensions =
@@ -50,6 +51,7 @@ internal sealed class ModuleGraph
         ModuleResolver resolver,
         SemanticQueryRecorder? queryRecorder)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var expectedModuleCount = Math.Max(16, project.SourceFiles.Count * 2);
         var modules = new Dictionary<string, SourceModule>(expectedModuleCount, comparer);
@@ -79,7 +81,11 @@ internal sealed class ModuleGraph
             Parallel.For(
                 0,
                 initialPaths.Count,
-                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, initialPaths.Count) },
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, initialPaths.Count),
+                    CancellationToken = CompilationFileSystem.CancellationToken,
+                },
                 index =>
                 {
                     try
@@ -89,6 +95,10 @@ internal sealed class ModuleGraph
                             resolver,
                             project.TypeDirectiveFiles.Contains(initialPaths[index]),
                             experimentalDecorators);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
                     }
                     catch (Exception exception)
                     {
@@ -117,6 +127,7 @@ internal sealed class ModuleGraph
 
         foreach (var initialModule in initialModules)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
             var module = initialModule!;
             modules[module.FilePath] = module;
             orderedModules.Add(module);
@@ -125,6 +136,7 @@ internal sealed class ModuleGraph
 
         while (queue.Count > 0)
         {
+            CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
             var filePath = queue.Dequeue();
             if (modules.ContainsKey(filePath))
             {
@@ -175,6 +187,7 @@ internal sealed class ModuleGraph
         bool isTypeDirectiveFile = false,
         bool experimentalDecorators = false)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
         var diagnostics = new DiagnosticBag();
         SourceText source;
@@ -196,6 +209,7 @@ internal sealed class ModuleGraph
             syntax = Compiler.ParseSourceFileRobust(source, diagnostics, experimentalDecorators);
         }
 
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         return new SourceModule(filePath, source, syntax, diagnostics)
         {
             ImpliedNodeFormat = resolver.GetFileModuleFormat(filePath),
@@ -214,6 +228,7 @@ internal sealed class ModuleGraph
         bool globalNoCheck,
         ref DiagnosticBag? referencePathDiagnostics)
     {
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         if (module.IsJsonFile)
         {
             ReferencedLibraries.AddOrUpdate(module, Array.Empty<LibraryReferenceDirective>());
@@ -284,13 +299,20 @@ internal sealed class ModuleGraph
         ReferencedLibraries.AddOrUpdate(
             module,
             ExtractReferencedLibraries(source));
+        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
 
         var mayContainImportReferences = source.Bytes.IndexOf("import"u8) >= 0;
         // Provenance: pinned typescript-go internal/parser/references.go and
         // internal/compiler/filesparser.go schedule all top-level static module references
         // before dynamic import()/require() references, independent of source statement order.
+        var statementCancellationCounter = 0;
         foreach (var statement in syntax.Statements)
         {
+            if ((++statementCancellationCounter & (CancellationCheckStride - 1)) == 0)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
+            }
+
             var rawSpecifier = statement switch
             {
                 ImportDeclarationSyntax { HasParseError: false } import => import.ModuleSpecifier,
@@ -327,8 +349,14 @@ internal sealed class ModuleGraph
         // internal/ast/utilities.go ForEachDynamicImportOrRequireCall collect literal
         // import-type specifiers and runtime import() calls from AST nodes in source order.
         var dynamicImports = new List<(CallExpressionSyntax Call, LiteralExpressionSyntax Literal)>();
+        statementCancellationCounter = 0;
         foreach (var statement in syntax.Statements)
         {
+            if ((++statementCancellationCounter & (CancellationCheckStride - 1)) == 0)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
+            }
+
             // Dynamic imports may appear in any expression position, including nested
             // functions, classes, JSX, and initializers.
             foreach (var call in EnumerateDynamicImportCalls(statement))
@@ -343,8 +371,14 @@ internal sealed class ModuleGraph
         var importTypes = syntax.ImportTypes;
         var importTypeIndex = 0;
         var dynamicIndex = 0;
+        var linkCancellationCounter = 0;
         while (importTypeIndex < importTypes.Count || dynamicIndex < dynamicImports.Count)
         {
+            if ((++linkCancellationCounter & (CancellationCheckStride - 1)) == 0)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
+            }
+
             var nextDynamicPosition = dynamicIndex < dynamicImports.Count
                 ? dynamicImports[dynamicIndex].Literal.Span.Start
                 : int.MaxValue;

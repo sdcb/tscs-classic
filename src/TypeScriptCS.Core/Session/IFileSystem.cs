@@ -78,6 +78,10 @@ internal enum CompilationCheckpoint
 {
     SemanticCheckEntry,
     TopLevelStatements,
+    ModuleParse,
+    ModuleGraph,
+    ModuleBind,
+    BundledLibraryLoad,
 }
 
 /// <summary>
