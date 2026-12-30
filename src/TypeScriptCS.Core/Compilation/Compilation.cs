@@ -33,6 +33,10 @@ public sealed class CompilationResult
     public IReadOnlyList<string> LoadedLibraryFiles { get; init; } = [];
     public bool EmitSkipped { get; init; }
 
+    internal IReadOnlySet<string>? CheckedModulePaths { get; init; }
+
+    internal bool UnselectedModuleDiagnosticsChanged { get; init; }
+
     public IReadOnlyList<Diagnostic> ProjectDiagnostics { get; init; } = [];
 
     public IEnumerable<Diagnostic> Diagnostics => ProjectDiagnostics.Concat(Files.SelectMany(static file => file.Diagnostics.Diagnostics));
@@ -193,6 +197,22 @@ public sealed partial class Compiler
         return CompileProject(project, emit, writeEmit, out _, recorder);
     }
 
+    internal static CompilationResult CompileProjectSelective(
+        CompilerProject project,
+        IReadOnlySet<string> initialCheckPaths)
+    {
+        ArgumentNullException.ThrowIfNull(initialCheckPaths);
+        return CompileProjectCore(
+            project,
+            emit: false,
+            writeEmit: false,
+            out _,
+            out _,
+            queryRecorder: null,
+            graphObserver: null,
+            selectiveCheckPaths: initialCheckPaths);
+    }
+
     public static CompilationResult CompileProject(
         CompilerProject project,
         bool emit,
@@ -225,7 +245,8 @@ public sealed partial class Compiler
         out CompilationPhaseTimings timings,
         out ModuleGraph moduleGraph,
         SemanticQueryRecorder? queryRecorder,
-        CompilationGraphObserver? graphObserver = null)
+        CompilationGraphObserver? graphObserver = null,
+        IReadOnlySet<string>? selectiveCheckPaths = null)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -338,6 +359,25 @@ public sealed partial class Compiler
             options.NoLib || (options.HasExplicitLib && options.Lib.Count == 0);
         var bindModules =
             !hasBlockingProgramErrors || (checksMissingCoreGlobals && !hasBlockingSyntaxErrors);
+        var selectivePathComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var selectiveSet = selectiveCheckPaths is null
+            ? null
+            : new HashSet<string>(selectiveCheckPaths, selectivePathComparer);
+        Dictionary<SourceModule, Diagnostic[]>? unselectedDiagnosticsBefore = null;
+        if (selectiveSet is not null)
+        {
+            unselectedDiagnosticsBefore = new Dictionary<SourceModule, Diagnostic[]>(
+                ReferenceEqualityComparer.Instance);
+            foreach (var module in graph.Modules)
+            {
+                if (!selectiveSet.Contains(module.FilePath))
+                {
+                    unselectedDiagnosticsBefore[module] = module.Diagnostics.Diagnostics.ToArray();
+                }
+            }
+        }
         if (bindModules)
         {
             graph.Context.BindModules(libraries);
@@ -441,10 +481,17 @@ public sealed partial class Compiler
             hasBlockingSyntaxErrors,
             allProjectDiagnostics.Count,
             deferredParseGrammarDiagnostics.Count > 0,
-            allowsParallelChecking: queryRecorder is null);
+            allowsParallelChecking: queryRecorder is null && selectiveSet is null);
         var requiresTypedPropertyDescriptor = false;
         foreach (var module in graph.Modules)
         {
+            if (selectiveSet is not null && !selectiveSet.Contains(module.FilePath))
+            {
+                // Keep unselected modules bound so selected importers can resolve their symbols,
+                // but let the real checker entry guard detect any on-demand check of them.
+                continue;
+            }
+
             deferredParseGrammarDiagnostics.TryGetValue(module, out var deferredGrammarDiagnostics);
             var grammarChecksRunForModule =
                 !(options.NoCheck || module.Syntax.IsNoCheck) &&
@@ -610,6 +657,28 @@ public sealed partial class Compiler
             entry.Diagnostics.SortAndDeduplicate();
         }
 
+        IReadOnlySet<string>? checkedModulePaths = null;
+        var unselectedModuleDiagnosticsChanged = false;
+        if (selectiveSet is not null)
+        {
+            var checkedPaths = new HashSet<string>(selectivePathComparer);
+            foreach (var module in graph.Modules)
+            {
+                if (module.Checker?.CheckEntered == true)
+                {
+                    checkedPaths.Add(module.FilePath);
+                }
+
+                if (unselectedDiagnosticsBefore!.TryGetValue(module, out var before) &&
+                    !DiagnosticSequenceEqual(before, module.Diagnostics.Diagnostics))
+                {
+                    unselectedModuleDiagnosticsChanged = true;
+                }
+            }
+
+            checkedModulePaths = checkedPaths;
+        }
+
         if (!hasBlockingProgramErrors &&
             checksMissingCoreGlobals &&
             options.EffectiveExperimentalDecorators &&
@@ -676,6 +745,8 @@ public sealed partial class Compiler
             EmittedFiles = emitted,
             LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
             EmitSkipped = emitSkipped,
+            CheckedModulePaths = checkedModulePaths,
+            UnselectedModuleDiagnosticsChanged = unselectedModuleDiagnosticsChanged,
         };
         timings = new CompilationPhaseTimings(
             validateOptionsElapsed,
@@ -689,6 +760,26 @@ public sealed partial class Compiler
             result.LoadedLibraryFiles.Count,
             result.EmittedFiles.Count);
         return result;
+    }
+
+    private static bool DiagnosticSequenceEqual(
+        IReadOnlyList<Diagnostic> left,
+        IReadOnlyList<Diagnostic> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < left.Count; index++)
+        {
+            if (!left[index].Equals(right[index]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private readonly record struct TripleSlashTypeReferenceDirective(

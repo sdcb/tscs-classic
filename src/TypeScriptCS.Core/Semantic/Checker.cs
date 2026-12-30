@@ -401,6 +401,8 @@ public sealed partial class Checker
     /// </summary>
     internal bool OnDemandCheckAllowed { get; set; }
 
+    internal bool CheckEntered { get; private set; }
+
     internal bool IsChecking => _isChecking;
 
     internal void EnsureCheckedForImport()
@@ -470,6 +472,7 @@ public sealed partial class Checker
 
     public SemanticModel Check()
     {
+        CheckEntered = true;
         CompilationFileSystem.CheckCancellation(CompilationCheckpoint.SemanticCheckEntry);
         if (_checkedSemanticModel is not null)
         {

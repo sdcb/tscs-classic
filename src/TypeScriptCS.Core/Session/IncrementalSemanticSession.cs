@@ -62,6 +62,7 @@ internal enum SemanticIncrementalFallbackReason
     ActiveProjectShapeMismatch,
     SemanticCheckEntryMismatch,
     DiagnosticCacheMismatch,
+    LocalReuseGuardFailed,
 }
 
 internal sealed record SemanticIncrementalFallbackReasonCount(
@@ -83,6 +84,7 @@ internal sealed class SemanticIncrementalStats
         int activeComponentCount,
         int skippedComponentCount,
         int cyclicActiveComponentCount,
+        bool localReuseApplied,
         IEnumerable<IncrementalFallbackReasonCount> planFallbackReasons,
         IEnumerable<SemanticIncrementalFallbackReasonCount> fallbackReasons,
         string? fallbackDetail)
@@ -99,6 +101,7 @@ internal sealed class SemanticIncrementalStats
         ActiveComponentCount = activeComponentCount;
         SkippedComponentCount = skippedComponentCount;
         CyclicActiveComponentCount = cyclicActiveComponentCount;
+        LocalReuseApplied = localReuseApplied;
         PlanFallbackReasons = Array.AsReadOnly(planFallbackReasons.ToArray());
         FallbackReasons = Array.AsReadOnly(fallbackReasons.ToArray());
         FallbackDetail = fallbackDetail;
@@ -127,6 +130,8 @@ internal sealed class SemanticIncrementalStats
     internal int SkippedComponentCount { get; }
 
     internal int CyclicActiveComponentCount { get; }
+
+    internal bool LocalReuseApplied { get; }
 
     internal IReadOnlyList<IncrementalFallbackReasonCount> PlanFallbackReasons { get; }
 
@@ -328,9 +333,15 @@ internal sealed class SemanticIncrementalSession : IDisposable
     private readonly object _lifecycleGate = new();
     private readonly SyntaxReuseSession _syntaxSession = new();
     private readonly int _sessionId = Interlocked.Increment(ref s_nextSessionId);
+    private readonly bool _enableExperimentalLocalReuse;
     private int _activeOperations;
     private bool _disposeRequested;
     private int _disposed;
+
+    internal SemanticIncrementalSession(bool enableExperimentalLocalReuse = false)
+    {
+        _enableExperimentalLocalReuse = enableExperimentalLocalReuse;
+    }
 
     internal int CacheEntryCount => _syntaxSession.Cache.EntryCount;
 
@@ -464,6 +475,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
             activeComponentCount: 0,
             skippedComponentCount: 0,
             cyclicActiveComponentCount: 0,
+            localReuseApplied: false,
             planFallbackReasons: [],
             fallbackReasons: [],
             fallbackDetail: null);
@@ -593,6 +605,28 @@ internal sealed class SemanticIncrementalSession : IDisposable
             var skippedPaths = new HashSet<string>(
                 skippedComponents.SelectMany(static component => component.Modules),
                 PathComparer);
+            IncrementalLocalReuseCandidate? localReuse = null;
+            if (_enableExperimentalLocalReuse &&
+                !cycleOnlyFallback &&
+                plan.Decision == IncrementalReuseDecision.Incremental)
+            {
+                localReuse = IncrementalLocalReusePlanner.TryCreate(
+                    previous.Result,
+                    graphCapture.ParsedModules,
+                    nextSnapshot,
+                    plan);
+                if (localReuse is not null)
+                {
+                    activePaths = new HashSet<string>(localReuse.CheckedPaths, PathComparer);
+                    skippedPaths = new HashSet<string>(
+                        nextSnapshot.ModulePaths.Where(path => !activePaths.Contains(path)),
+                        PathComparer);
+                }
+            }
+
+            var compilationPaths = localReuse is null
+                ? activePaths
+                : new HashSet<string>(localReuse.CompilationPaths, PathComparer);
             var cacheMismatch = ValidateSkippedComponents(
                 previous,
                 nextSnapshot,
@@ -618,7 +652,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
             {
                 var activeProject = SnapshotProjectCloner.CloneSubset(
                     nextSnapshot.Project,
-                    activePaths,
+                    compilationPaths,
                     PathComparer);
                 Action<CompilationCheckpoint> observer = checkpoint =>
                 {
@@ -631,7 +665,9 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 };
                 using (CompilationFileSystem.Use(nextSnapshot.FileSystem, cancellationToken, observer))
                 {
-                    activeCompilation = Compiler.CompileProject(activeProject, emit: false, writeEmit: false);
+                    activeCompilation = localReuse is null
+                        ? Compiler.CompileProject(activeProject, emit: false, writeEmit: false)
+                        : Compiler.CompileProjectSelective(activeProject, activePaths);
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
@@ -677,6 +713,25 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         refreshFromDisk: refreshFromDisk);
                 }
 
+                var selectiveShapeMismatch = localReuse is not null &&
+                    (activeCompilation.UnselectedModuleDiagnosticsChanged ||
+                     !SetEquals(activeCompilation.CheckedModulePaths, activePaths));
+                if (selectiveShapeMismatch)
+                {
+                    nextSnapshot.Dispose();
+                    return FullFallback(
+                        previous,
+                        overlay,
+                        cancellationToken,
+                        SemanticIncrementalFallbackReason.LocalReuseGuardFailed,
+                        planFallbackReasons,
+                        graphCapture: null,
+                        detail: activeCompilation.UnselectedModuleDiagnosticsChanged
+                            ? "selective compilation mutated an unselected module's diagnostic bag"
+                            : "selective compilation observed an on-demand checker entry",
+                        refreshFromDisk: refreshFromDisk);
+                }
+
                 if (!HasExactFileSet(activeCompilation.Files, activePaths) ||
                     semanticCheckEntryCount != activePaths.Count)
                 {
@@ -688,7 +743,10 @@ internal sealed class SemanticIncrementalSession : IDisposable
                         SemanticIncrementalFallbackReason.SemanticCheckEntryMismatch,
                         planFallbackReasons,
                         graphCapture: null,
-                        detail: "active compilation file/checkpoint shape differed from the selected components",
+                        detail: "active compilation file/checkpoint shape differed from the selected components " +
+                            "(files=" + activeCompilation.Files.Count +
+                            ",expectedFiles=" + activePaths.Count +
+                            ",checkEntries=" + semanticCheckEntryCount + ")",
                         refreshFromDisk: refreshFromDisk);
                 }
             }
@@ -775,6 +833,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 activeComponentCount: activeComponents.Count,
                 skippedComponentCount: skippedComponents.Count,
                 cyclicActiveComponentCount: activeComponents.Count(static component => component.IsCyclic),
+                localReuseApplied: localReuse is not null,
                 planFallbackReasons,
                 fallbackReasons: [],
                 fallbackDetail: null);
@@ -844,6 +903,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 activeComponentCount: 0,
                 skippedComponentCount: 0,
                 cyclicActiveComponentCount: 0,
+                localReuseApplied: false,
                 planFallbackReasons,
                 fallbackReasons: [new SemanticIncrementalFallbackReasonCount(reason, 1)],
                 fallbackDetail: detail);
@@ -1011,6 +1071,24 @@ internal sealed class SemanticIncrementalSession : IDisposable
         for (var index = 0; index < left.Count; index++)
         {
             if (!string.Equals(left[index], right[index], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SetEquals(IReadOnlySet<string>? left, IReadOnlySet<string> right)
+    {
+        if (left is null || left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach (var path in right)
+        {
+            if (!left.Contains(path))
             {
                 return false;
             }
