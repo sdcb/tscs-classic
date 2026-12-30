@@ -8,5 +8,6 @@
   <Project Path="tools/Generators/Diagnostics/TypeScriptCS.Generators.Diagnostics.csproj" />
   <Project Path="tools/Conformance/TypeScriptCS.Conformance.csproj" />
   <Project Path="tools/Lsp/TypeScriptCS.Lsp.csproj" />
+  <Project Path="tools/Watch/Core/TypeScriptCS.Watch.Core.csproj" />
   <Project Path="tools/Watch/TypeScriptCS.Watch.csproj" />
 </Solution>
