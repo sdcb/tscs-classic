@@ -3380,6 +3380,10 @@ public sealed class TypeResolver
     private readonly Dictionary<InterfaceDeclarationSyntax, Dictionary<string, ActiveInterfaceResolution>> _activeInterfaceResolutions =
         new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
+
+    [ThreadStatic]
+    private static HashSet<InterfaceDeclarationSyntax>? t_resolvingProvisionalIndexSignatures;
+
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressions = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressionStaticProperties = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
@@ -8232,6 +8236,183 @@ public sealed class TypeResolver
         return includeInherited
             ? TryGetProvisionalInheritedInterfacePropertyByKey(declaration, key, environment)
             : null;
+    }
+
+    internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalInterfaceOwnIndexSignatures(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null)
+    {
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        var resolving = t_resolvingProvisionalIndexSignatures ??=
+            new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+        if (!resolving.Add(declaration))
+        {
+            return null;
+        }
+
+        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        try
+        {
+            var binding = sharedThisBinding;
+            var memberEnvironment = activeResolution?.MemberEnvironment ??
+                CreateInterfaceMemberEnvironment(
+                    declaration,
+                    effectiveEnvironment,
+                    displayName: null,
+                    owner,
+                    ref binding,
+                    out _);
+            List<IndexSignatureType>? indexSignatures = null;
+            for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+            {
+                if (declaration.Members[memberIndex] is not IndexSignatureSyntax indexSignature)
+                {
+                    continue;
+                }
+
+                var indexKeyType = ResolveType(indexSignature.KeyType, memberEnvironment);
+                var indexValueType = ResolveType(indexSignature.ValueType, memberEnvironment);
+                new IndexSignatureType(
+                    indexKeyType,
+                    indexValueType,
+                    (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
+                    indexSignature.ParameterName.Value)
+                    .AddExpandedIndexSignatures(indexSignatures ??= []);
+            }
+
+            return indexSignatures is null
+                ? Array.Empty<IndexSignatureType>()
+                : indexSignatures;
+        }
+        finally
+        {
+            if (pushedNamespace)
+            {
+                _namespaceScopes.Pop();
+            }
+
+            resolving.Remove(declaration);
+        }
+    }
+
+    internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalInheritedInterfaceIndexSignatures(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null)
+    {
+        if (declaration.Extends.Count == 0)
+        {
+            return Array.Empty<IndexSignatureType>();
+        }
+
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        var resolving = t_resolvingProvisionalIndexSignatures ??=
+            new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+        if (!resolving.Add(declaration))
+        {
+            return null;
+        }
+
+        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        try
+        {
+            var binding = sharedThisBinding;
+            var memberEnvironment = activeResolution?.MemberEnvironment ??
+                CreateInterfaceMemberEnvironment(
+                    declaration,
+                    effectiveEnvironment,
+                    displayName: null,
+                    owner,
+                    ref binding,
+                    out _);
+            var derivedThisType = memberEnvironment.TryGetValue("this", out var memberThisType)
+                ? memberThisType
+                : null;
+            List<IndexSignatureType>? inherited = null;
+            for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
+            {
+                var extended = declaration.Extends[extendIndex];
+                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax)
+                {
+                    continue;
+                }
+
+                using var speculativeSuppression = DiagnosticBag.SuppressOnCurrentThread();
+                var resolvedBase = MaterializeHeritageBase(
+                    ResolveTypeForGrammarCheck(extended, effectiveEnvironment));
+                var signatures = TryGetProvisionalHeritageIndexSignatures(resolvedBase);
+                if (signatures is null)
+                {
+                    return null;
+                }
+
+                for (var signatureIndex = 0; signatureIndex < signatures.Count; signatureIndex++)
+                {
+                    var signature = signatures[signatureIndex];
+                    var valueType = signature.ValueType;
+                    if (derivedThisType is not null && ContainsPolymorphicThis(valueType))
+                    {
+                        valueType = TypeRelations.SubstituteThis(valueType, derivedThisType);
+                    }
+
+                    (inherited ??= []).Add(signature with { ValueType = valueType });
+                }
+            }
+
+            return inherited is null ? Array.Empty<IndexSignatureType>() : inherited;
+        }
+        finally
+        {
+            if (pushedNamespace)
+            {
+                _namespaceScopes.Pop();
+            }
+
+            resolving.Remove(declaration);
+        }
+    }
+
+    private IReadOnlyList<IndexSignatureType>? TryGetProvisionalHeritageIndexSignatures(TsType resolvedBase)
+    {
+        if (resolvedBase is ObjectType baseType)
+        {
+            return baseType.GetProvisionalIndexSignatures();
+        }
+
+        if (resolvedBase is not IntersectionType baseIntersection)
+        {
+            return Array.Empty<IndexSignatureType>();
+        }
+
+        List<IndexSignatureType>? combined = null;
+        for (var i = 0; i < baseIntersection.Types.Count; i++)
+        {
+            var basePart = MaterializeHeritageBase(TypeRelations.Materialize(baseIntersection.Types[i]));
+            if (basePart is not ObjectType partObject)
+            {
+                continue;
+            }
+
+            var signatures = partObject.GetProvisionalIndexSignatures();
+            if (signatures is null)
+            {
+                return null;
+            }
+
+            if (signatures.Count > 0)
+            {
+                (combined ??= []).AddRange(signatures);
+            }
+        }
+
+        return combined is null ? Array.Empty<IndexSignatureType>() : combined;
     }
 
     private List<TypeElementSyntax>? FindDeclaredMembersByKey(

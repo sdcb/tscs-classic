@@ -465,6 +465,112 @@ public sealed class InterfaceSymbol : TypeSymbol
         return null;
     }
 
+    internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalIndexSignatures(
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
+        var sharedThisBinding = TryGetActiveThisBinding(environment);
+        var ownLists = new List<IReadOnlyList<IndexSignatureType>>();
+        var own = _resolver.TryGetProvisionalInterfaceOwnIndexSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        if (own is null)
+        {
+            return null;
+        }
+
+        ownLists.Add(own);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var additional = merged.Resolver.TryGetProvisionalInterfaceOwnIndexSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (additional is null)
+                {
+                    return null;
+                }
+
+                ownLists.Add(additional);
+            }
+        }
+
+        var inheritedLists = new List<IReadOnlyList<IndexSignatureType>>();
+        var inherited = _resolver.TryGetProvisionalInheritedInterfaceIndexSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding);
+        if (inherited is null)
+        {
+            return null;
+        }
+
+        inheritedLists.Add(inherited);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var additional = merged.Resolver.TryGetProvisionalInheritedInterfaceIndexSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding);
+                if (additional is null)
+                {
+                    return null;
+                }
+
+                inheritedLists.Add(additional);
+            }
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveObjectTypeMembers places declared index infos before inherited ones and
+        // skips an inherited key that an earlier declaration already supplied.
+        var mergedIndexSignatures = new List<IndexSignatureType>(
+            ownLists.Sum(static list => list.Count) + inheritedLists.Sum(static list => list.Count));
+        void AppendDistinct(IReadOnlyList<IndexSignatureType> signatures)
+        {
+            for (var i = 0; i < signatures.Count; i++)
+            {
+                var signature = signatures[i];
+                var hasIdenticalKey = false;
+                for (var existingIndex = 0; existingIndex < mergedIndexSignatures.Count; existingIndex++)
+                {
+                    if (TypeRelations.AreIdentical(
+                            mergedIndexSignatures[existingIndex].KeyType,
+                            signature.KeyType))
+                    {
+                        hasIdenticalKey = true;
+                        break;
+                    }
+                }
+
+                if (!hasIdenticalKey)
+                {
+                    mergedIndexSignatures.Add(signature);
+                }
+            }
+        }
+
+        foreach (var list in ownLists)
+        {
+            AppendDistinct(list);
+        }
+
+        foreach (var list in inheritedLists)
+        {
+            AppendDistinct(list);
+        }
+
+        return mergedIndexSignatures;
+    }
+
     private static TsProperty MergeProvisionalDeclaredProperties(TsProperty primary, TsProperty additional)
     {
         var primaryMembers = new ResolvedObjectMembers([primary], [], [], []);

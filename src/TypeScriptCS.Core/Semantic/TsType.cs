@@ -1936,6 +1936,25 @@ public sealed class ObjectType : TsType
         }
     }
 
+    /// <summary>
+    /// Returns the resolved index-signature table, or asks an interface symbol to resolve
+    /// its declared index signatures when a recursive member query returned the provisional
+    /// sentinel. A null result means the table is still genuinely unavailable and callers
+    /// must defer the relation instead of treating it as an empty table.
+    /// </summary>
+    internal IReadOnlyList<IndexSignatureType>? GetProvisionalIndexSignatures()
+    {
+        var signatures = IndexSignatures;
+        if (!ReferenceEquals(signatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+        {
+            return signatures;
+        }
+
+        return GenericSymbol is InterfaceSymbol interfaceSymbol
+            ? interfaceSymbol.TryGetProvisionalIndexSignatures(TypeArguments)
+            : null;
+    }
+
     private static IReadOnlyList<IndexSignatureType> NormalizeIndexSignatures(
         IReadOnlyList<IndexSignatureType> signatures)
     {
@@ -6709,7 +6728,13 @@ public static class TypeRelations
                 continue;
             }
 
-            if (FindApplicableIndexSignature(sourceObject.IndexSignatures, targetSignature.KeyType) is null)
+            var sourceSignatures = sourceObject.GetProvisionalIndexSignatures();
+            if (sourceSignatures is null)
+            {
+                return true;
+            }
+
+            if (FindApplicableIndexSignature(sourceSignatures, targetSignature.KeyType) is null)
             {
                 return false;
             }
@@ -6751,7 +6776,8 @@ public static class TypeRelations
                 continue;
             }
 
-            var indexSignatures = sourceObject.IndexSignatures;
+            var indexSignatures = sourceObject.GetProvisionalIndexSignatures() ??
+                Array.Empty<IndexSignatureType>();
             for (var signatureIndex = 0; signatureIndex < indexSignatures.Count; signatureIndex++)
             {
                 var signature = indexSignatures[signatureIndex];
@@ -10927,6 +10953,42 @@ public static class TypeRelations
             }
 
             var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
+            var sourceIndexSignatures = source.GetProvisionalIndexSignatures();
+            if (sourceIndexSignatures is null)
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // typeRelatedToIndexInfo queries the source's resolved index infos first.
+                // Our recursive interface/class member resolver returns a provisional sentinel
+                // while the same object is still being resolved. Declared interface indexes
+                // are recovered above through the provisional member path; only genuinely
+                // unavailable tables are deferred instead of being treated as empty.
+                continue;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // indexSignaturesRelatedTo/typeRelatedToIndexInfo. When the source has an
+            // applicable declared index signature, relation is decided by that index type;
+            // source properties are already constrained by the source index signature.
+            var sourceSignature = FindApplicableIndexSignature(
+                sourceIndexSignatures,
+                targetSignature.KeyType);
+            if (sourceSignature is not null)
+            {
+                if (!IsAssignableTo(BindMemberThis(sourceSignature.ValueType, source, bindSourceThis), targetIndexType, active, out var sourceIndexFailure))
+                {
+                    failure = sourceIndexFailure is null
+                        ? Mismatch(source, target)
+                        : new RelationFailure(
+                            Mismatch(source, target).Message,
+                            new[] { $"  Index signature for type '{targetSignature.KeyType.DisplayName}' is incompatible." }
+                                .Concat(sourceIndexFailure.Chain.Select(static line => "  " + line)).ToArray(),
+                            2322);
+                    return false;
+                }
+
+                continue;
+            }
+
             var currentSourceProperties = sourceProperties ??= source.Properties;
             for (var propertyIndex = 0; propertyIndex < currentSourceProperties.Count; propertyIndex++)
             {
@@ -10971,31 +11033,11 @@ public static class TypeRelations
                 }
             }
 
-            // Provenance: pinned typescript-go internal/checker/checker.go findApplicableIndexInfo.
-            // A source string index applies to number keys, while a source number index does
-            // not apply to arbitrary string keys; string is the fallback when no narrower source
-            // index applies.
-            var sourceSignature = FindApplicableIndexSignature(
-                source.IndexSignatures,
-                targetSignature.KeyType);
-            if (sourceSignature is not null &&
-                !IsAssignableTo(BindMemberThis(sourceSignature.ValueType, source, bindSourceThis), targetIndexType, active, out var sourceIndexFailure))
-            {
-                failure = sourceIndexFailure is null
-                    ? Mismatch(source, target)
-                    : new RelationFailure(
-                        Mismatch(source, target).Message,
-                        new[] { $"  Index signature for type '{targetSignature.KeyType.DisplayName}' is incompatible." }
-                            .Concat(sourceIndexFailure.Chain.Select(static line => "  " + line)).ToArray(),
-                        2322);
-                return false;
-            }
-
             // Provenance: pinned typescript-go internal/checker/relater.go
             // typeRelatedToIndexInfo. Interfaces and classes are non-inferable: without an
             // applicable declared index signature they cannot manufacture one from members.
             // Inferable object/type literals retain the property checks above and below.
-            if (sourceSignature is null && IsNonInferableIndexSource(source))
+            if (IsNonInferableIndexSource(source))
             {
                 failure = MissingIndexSignatureFailure(source, target, targetSignature);
                 return false;
