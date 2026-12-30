@@ -7057,7 +7057,11 @@ public sealed partial class Checker
                     valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                     ? (ShouldPreserveLiteral(targetType)
                         ? GetRegularTypeOfLiteralType(valueResult.Type)
-                        : WidenType(valueResult.Type))
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // checkExpressionForMutableLocation / getWidenedLiteralLikeTypeForContextualType.
+                        // Mutable-property widening applies to a fresh literal at this expression only;
+                        // contextually checked conditional array/tuple branches retain their elements.
+                        : WidenMutableLiteralType(valueResult.Type))
                     : valueResult.Type;
             if (!inConstContext && targetType is null && resolvedKey.IsComputed)
             {
