@@ -7372,7 +7372,7 @@ public sealed class TypeResolver
         return declaredType is KeywordTypeSyntax { Kind: SyntaxKind.IntrinsicKeyword };
     }
 
-    private enum StringMappingKind
+    internal enum StringMappingKind
     {
         Uppercase,
         Lowercase,
@@ -7501,7 +7501,7 @@ public sealed class TypeResolver
     private static string Uncapitalize(string text) =>
         text.Length == 0 ? text : char.ToLowerInvariant(text[0]) + text[1..];
 
-    private sealed class DeferredStringMappingType(StringMappingKind kind, TsType argument) : DeferredType
+    internal sealed class DeferredStringMappingType(StringMappingKind kind, TsType argument) : DeferredType
     {
         public override string DisplayName => kind switch
         {
@@ -21561,6 +21561,9 @@ internal static class EnumLiteralWidening
 
     internal static void Register(LiteralType literal, TsType parentType) =>
         t_parentTypes.AddOrUpdate(literal, parentType);
+
+    internal static bool TryGetParent(LiteralType literal, out TsType parentType) =>
+        t_parentTypes.TryGetValue(literal, out parentType!);
 
     internal static TsType Widen(TsType rawType) => Widen(rawType, active: null, depth: 0);
 

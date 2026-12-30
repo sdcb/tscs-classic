@@ -13497,7 +13497,6 @@ public sealed partial class Checker
         var afterLeft = _flow.Clone();
         var definitelyTruthy = IsDefinitelyTruthyLogicalOperand(left);
         var truthyLeft = definitelyTruthy ? left : NarrowTypeForTruthy(left, true);
-        var falsyLeft = definitelyTruthy ? PrimitiveType.Never : NarrowTypeForTruthy(left, false);
         var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
         var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = truthyState;
@@ -13514,10 +13513,13 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        var falsyLeft = definitelyTruthy
+            ? PrimitiveType.Never
+            : ExtractLogicalAndFalsyTypes(left, right);
         if (truthyLeft is PrimitiveType { IsNever: true })
         {
             _flow = falsyState;
-            return falsyLeft;
+            return left;
         }
 
         if (falsyLeft is PrimitiveType { IsNever: true })
@@ -13527,7 +13529,7 @@ public sealed partial class Checker
         }
 
         _flow = MergeStates([falsyState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return CollapseSingleMemberUnion(new UnionType([falsyLeft, right]));
+        return CreateLogicalAndUnion(falsyLeft, right);
     }
 
     private TsType CheckLogicalOr(BinaryExpressionSyntax expression, TsType? contextualType = null)
@@ -13677,18 +13679,18 @@ public sealed partial class Checker
         }
 
         var truthyLeft = NarrowTypeForTruthy(left, true);
-        var falsyLeft = NarrowTypeForTruthy(left, false);
         if (truthyLeft is PrimitiveType { IsNever: true })
         {
-            return falsyLeft;
+            return left;
         }
 
+        var falsyLeft = ExtractLogicalAndFalsyTypes(left, right);
         if (falsyLeft is PrimitiveType { IsNever: true })
         {
             return right;
         }
 
-        return new UnionType([falsyLeft, right]);
+        return CreateLogicalAndUnion(falsyLeft, right);
     }
 
     private TsType CombineLogicalOrTypes(TsType left, TsType right)

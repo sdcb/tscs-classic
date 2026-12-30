@@ -8522,6 +8522,152 @@ public sealed partial class Checker
     private static readonly TsType EmptyStringLiteral =
         new LiteralType(new ExpressionSyntaxValue("\"\""), PrimitiveType.String);
 
+    private static readonly TsType ZeroNumberLiteral =
+        new LiteralType(new ExpressionSyntaxValue("0"), PrimitiveType.Number);
+
+    private static readonly TsType ZeroBigIntLiteral =
+        TemplateLiteralFormatting.CreateBigIntLiteralType("0n");
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkBinaryLikeExpression AmpersandAmpersandToken,
+    // extractDefinitelyFalsyTypes, getDefinitelyFalsyPartOfType, getBaseTypeOfLiteralType
+    // and getBaseTypeOfEnumLikeType.
+    private TsType ExtractLogicalAndFalsyTypes(TsType left, TsType right) =>
+        ExtractDefinitelyFalsyTypes(
+            StrictNullChecks ? left : GetBaseTypeOfLiteralType(right));
+
+    private static TsType ExtractDefinitelyFalsyTypes(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsNever)
+        {
+            return type;
+        }
+
+        if (type is not UnionType union)
+        {
+            return GetDefinitelyFalsyPartOfType(type);
+        }
+
+        var mapped = new List<TsType>(union.Types.Count);
+        var changed = false;
+        foreach (var member in union.Types)
+        {
+            var part = ExtractDefinitelyFalsyTypes(member);
+            if (!ReferenceEquals(part, member))
+            {
+                changed = true;
+            }
+
+            if (!part.IsNever)
+            {
+                mapped.Add(part);
+            }
+        }
+
+        if (mapped.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return changed ? CreateCollapsedUnion(mapped) : type;
+    }
+
+    private static TsType GetDefinitelyFalsyPartOfType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" } => EmptyStringLiteral,
+            PrimitiveType { DisplayName: "number" } => ZeroNumberLiteral,
+            PrimitiveType { DisplayName: "bigint" } => ZeroBigIntLiteral,
+            PrimitiveType { DisplayName: "boolean" } => BooleanFalseLiteral,
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" or "any" or "unknown" } => type,
+            ErrorType => type,
+            LiteralType { BaseType.DisplayName: "string" } literal =>
+                TemplateLiteralFormatting.GetStringLiteralValue(literal).Length == 0
+                    ? literal
+                    : PrimitiveType.Never,
+            LiteralType { BaseType.DisplayName: "number" } literal =>
+                IsZeroNumberLiteral(literal) ? literal : PrimitiveType.Never,
+            LiteralType { BaseType.DisplayName: "bigint" } literal =>
+                literal.Value is "0n" or "0" ? literal : PrimitiveType.Never,
+            LiteralType { BaseType.DisplayName: "boolean" } literal =>
+                literal.Value == "false" ? literal : PrimitiveType.Never,
+            _ => PrimitiveType.Never,
+        };
+    }
+
+    private static TsType GetBaseTypeOfLiteralType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is LiteralType enumLiteral &&
+            EnumLiteralWidening.TryGetParent(enumLiteral, out var enumParent))
+        {
+            return enumParent;
+        }
+
+        return type switch
+        {
+            TypeResolver.DeferredStringMappingType => PrimitiveType.String,
+            TemplateLiteralType => PrimitiveType.String,
+            LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
+            LiteralType { BaseType.DisplayName: "number" } => PrimitiveType.Number,
+            LiteralType { BaseType.DisplayName: "bigint" } => PrimitiveType.BigInt,
+            LiteralType { BaseType.DisplayName: "boolean" } => PrimitiveType.Boolean,
+            UnionType union => CreateCollapsedUnion(union.Types.Select(GetBaseTypeOfLiteralType)),
+            _ => type,
+        };
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getUnionType default UnionReductionSubtype.
+    // Logical-AND results pair definite falsy literals with the right operand; remove a
+    // falsy literal when the right side already contains its primitive base type.
+    private static TsType CreateLogicalAndUnion(TsType falsyLeft, TsType right)
+    {
+        var falsyParts = falsyLeft is UnionType union ? union.Types : [falsyLeft];
+        var kept = new List<TsType>(falsyParts.Count + 1);
+        foreach (var part in falsyParts)
+        {
+            if (!IsFalsyLiteralSubsumedByRight(part, right))
+            {
+                kept.Add(part);
+            }
+        }
+
+        if (kept.Count == 0)
+        {
+            return right;
+        }
+
+        kept.Add(right);
+        return CollapseSingleMemberUnion(new UnionType(kept.ToArray()));
+    }
+
+    private static bool IsFalsyLiteralSubsumedByRight(TsType rawFalsy, TsType rawRight)
+    {
+        var falsy = TypeRelations.Materialize(rawFalsy);
+        var right = TypeRelations.Materialize(rawRight);
+        if (right is UnionType union)
+        {
+            return union.Types.Any(member => IsFalsyLiteralSubsumedByRight(falsy, member));
+        }
+
+        return (falsy, right) switch
+        {
+            (LiteralType { BaseType.DisplayName: "string" } literal, PrimitiveType { DisplayName: "string" }) =>
+                TemplateLiteralFormatting.GetStringLiteralValue(literal).Length == 0,
+            (LiteralType { BaseType.DisplayName: "number" } literal, PrimitiveType { DisplayName: "number" }) =>
+                IsZeroNumberLiteral(literal),
+            (LiteralType { BaseType.DisplayName: "bigint" } literal, PrimitiveType { DisplayName: "bigint" }) =>
+                literal.Value is "0n" or "0",
+            (LiteralType { BaseType.DisplayName: "boolean" } literal, PrimitiveType { DisplayName: "boolean" }) =>
+                literal.Value == "false",
+            _ => false,
+        };
+    }
+
     private TsType NarrowTypeAgainstOtherType(TsType target, TsType other, bool loose)
     {
         other = TypeRelations.Materialize(other);
