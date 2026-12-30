@@ -27,6 +27,10 @@ Date: 2026-12-30 (Asia/Shanghai)
     (6 files, +3482/-55).
 - Status: **Accepted**. No new regression found; no fix/revert required. No push, release,
   version, deployment, cleanup, network or performance claim is part of this record.
+- Follow-up: the sibling added the external watched-input fix during integration; commit
+  `782154d` and final round `round-int6-r2` are recorded in [Experiment 0063](0063-lsp-external-watched-input-fix.md).
+  The 58/58 LSP, 4,250 xUnit and `43FCD5FB…334BD2F` AOT results below remain the retained
+  pre-fix hostPack checkpoint.
 
 ## Real opt-in usage
 
