@@ -372,9 +372,11 @@ public sealed partial class Checker
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
+        var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
+        TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -385,6 +387,7 @@ public sealed partial class Checker
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
+            TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -507,9 +510,11 @@ public sealed partial class Checker
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
+        var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
+        TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -575,6 +580,7 @@ public sealed partial class Checker
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
+            TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -29150,6 +29156,15 @@ public sealed partial class Checker
             ? objectPropertyType
             : null;
     }
+
+    private TsType? ResolveArrayLikePropertyTypeForRelation(
+        TsType elementType,
+        bool isReadonly,
+        TsType receiverType,
+        string propertyName) =>
+        TryGetArrayLikePropertyType(elementType, isReadonly, receiverType, propertyName, out var propertyType)
+            ? propertyType
+            : null;
 
     private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
     {

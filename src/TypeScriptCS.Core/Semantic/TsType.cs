@@ -3692,6 +3692,15 @@ public static class TypeRelations
     }
 
     [ThreadStatic]
+    private static Func<TsType, bool, TsType, string, TsType?>? t_arrayLikePropertyResolver;
+
+    internal static Func<TsType, bool, TsType, string, TsType?>? ArrayLikePropertyResolver
+    {
+        get => t_arrayLikePropertyResolver;
+        set => t_arrayLikePropertyResolver = value;
+    }
+
+    [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
     internal sealed class GenericVarianceCacheEntry
@@ -6370,11 +6379,12 @@ public static class TypeRelations
             }
         }
 
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // propertiesRelatedTo resolves target members from every intersection constituent.
-        // An array or tuple constituent contributes its Array/ReadonlyArray interface members
-        // (including [Symbol.iterator]); when that constituent already satisfies the target,
-        // the intersection satisfies it as well.
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/relater.go unionOrIntersectionRelatedTo/someTypeRelatedToType.
+        // Array/Tuple constituents contribute apparent members such as length and
+        // [Symbol.iterator], but are not represented as ObjectType for the combined
+        // property pass below. Other constituents remain checked after that pass so
+        // explicit and optional property conflicts are still surfaced before acceptance.
         foreach (var member in sources)
         {
             if (member is ArrayType or TupleType &&
@@ -6408,8 +6418,27 @@ public static class TypeRelations
                 }
             }
 
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // propertiesRelatedTo resolves getPropertyOfType on the intersection. Arrays and
+            // tuples contribute their apparent members (length, tuple elements, array methods)
+            // even though this model does not represent them as ObjectType constituents.
+            List<TsType>? apparentPropertyTypes = null;
+            var apparentPropertyIsOptional = true;
+            foreach (var member in sources)
+            {
+                if (TryGetArrayOrTuplePropertyTypeForRelation(
+                        member,
+                        targetProperty,
+                        out var apparentType,
+                        out var apparentIsOptional))
+                {
+                    (apparentPropertyTypes ??= []).Add(apparentType);
+                    apparentPropertyIsOptional &= apparentIsOptional;
+                }
+            }
+
             List<TsType>? syntheticPropertyTypes = null;
-            if (matchingProperties.Count == 0)
+            if (matchingProperties.Count == 0 && apparentPropertyTypes is null)
             {
                 foreach (var member in sources)
                 {
@@ -6420,7 +6449,7 @@ public static class TypeRelations
                 }
             }
 
-            if (matchingProperties.Count == 0 && syntheticPropertyTypes is null)
+            if (matchingProperties.Count == 0 && apparentPropertyTypes is null && syntheticPropertyTypes is null)
             {
                 if (!targetProperty.IsOptional)
                 {
@@ -6436,15 +6465,28 @@ public static class TypeRelations
 
             TsType sourcePropertyType;
             var sourcePropertyIsOptional = false;
-            if (matchingProperties.Count > 0)
+            if (matchingProperties.Count > 0 || apparentPropertyTypes is not null)
             {
-                var boundSourcePropertyTypes = matchingProperties
-                    .Select(static item => GetRelationPropertyType(item.Owner, item.Property, CanBindReceiverThis(item.Owner)))
-                    .ToArray();
-                sourcePropertyType = boundSourcePropertyTypes.Length == 1
+                var boundSourcePropertyTypes = new List<TsType>(
+                    matchingProperties.Count + (apparentPropertyTypes?.Count ?? 0));
+                foreach (var item in matchingProperties)
+                {
+                    boundSourcePropertyTypes.Add(GetRelationPropertyType(
+                        item.Owner,
+                        item.Property,
+                        CanBindReceiverThis(item.Owner)));
+                }
+
+                if (apparentPropertyTypes is not null)
+                {
+                    boundSourcePropertyTypes.AddRange(apparentPropertyTypes);
+                }
+
+                sourcePropertyType = boundSourcePropertyTypes.Count == 1
                     ? boundSourcePropertyTypes[0]
                     : new IntersectionType(boundSourcePropertyTypes);
-                sourcePropertyIsOptional = matchingProperties.All(static item => item.Property.IsOptional);
+                sourcePropertyIsOptional = matchingProperties.All(static item => item.Property.IsOptional) &&
+                    (apparentPropertyTypes is null || apparentPropertyIsOptional);
             }
             else
             {
@@ -6497,60 +6539,95 @@ public static class TypeRelations
             }
         }
 
-        // Provenance: pinned typescript-go internal/checker/relater.go
-        // indexSignaturesRelatedTo. In the assignable relation a target string index signature
-        // whose value type is any accepts any non-primitive source, including an intersection
-        // of interfaces that has no explicit index signature.
-        var targetHasStringIndex = target.IndexSignatures.Any(
-            static signature => signature.KeyType.DisplayName == "string");
-        foreach (var targetSignature in target.IndexSignatures)
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/relater.go unionOrIntersectionRelatedTo and structuredTypeRelatedTo.
+        // A & B is assignable to T when either constituent is assignable to T, but the
+        // source-intersection property pass above must surface explicit/optional property
+        // conflicts across the combined constituents before the constituent fast path.
+        foreach (var member in sources)
         {
+            if (CanRelateIntersectionConstituentWithInferredIndexes(member, target) &&
+                IsAssignableTo(member, target, active, out _))
+            {
+                return true;
+            }
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go resolveIntersectionTypeMembers/appendIndexInfo and
+        // internal/checker/relater.go indexSignaturesRelatedTo/typeRelatedToIndexInfo.
+        // An intersection aggregates index signatures by intersecting values for equal key
+        // types; distinct key types remain separate. The aggregate participates in the
+        // relation as one source surface, matching the checker's resolved intersection members.
+        var targetIndexSignatures = target.IndexSignatures;
+        var targetHasStringIndex = targetIndexSignatures.Any(static signature =>
+            Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
+        var aggregateSourceSignatures = GetIntersectionIndexSignatures(sources);
+        var allSourcesAllowInferredIndex = sources.Count > 0 && sources.All(static member =>
+            member is ObjectType sourceObject && !IsNonInferableIndexSource(sourceObject));
+        for (var targetSignatureIndex = 0; targetSignatureIndex < targetIndexSignatures.Count; targetSignatureIndex++)
+        {
+            var targetSignature = targetIndexSignatures[targetSignatureIndex];
+            var duplicateTargetSignature = false;
+            for (var previousIndex = 0; previousIndex < targetSignatureIndex; previousIndex++)
+            {
+                if (Materialize(targetIndexSignatures[previousIndex].KeyType).DisplayName ==
+                    Materialize(targetSignature.KeyType).DisplayName)
+                {
+                    duplicateTargetSignature = true;
+                    break;
+                }
+            }
+
+            if (duplicateTargetSignature)
+            {
+                continue;
+            }
+
             if (targetHasStringIndex && Materialize(targetSignature.ValueType).IsAny)
             {
                 continue;
             }
 
             var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
-
-            // Provenance: pinned typescript-go internal/checker/relater.go
-            // typeRelatedToIndexInfo/membersRelatedToIndexInfo. Intersection
-            // constituents have no single inferred index signature: every
-            // applicable constituent index signature and every applicable
-            // property in the combined intersection must relate to the target
-            // index value type.
-            foreach (var sourceObject in sources.OfType<ObjectType>())
+            var sourceSignature = FindApplicableIndexSignature(
+                aggregateSourceSignatures,
+                targetSignature.KeyType);
+            if (sourceSignature is not null)
             {
-                var nonInferable = sourceObject.GenericSymbol is InterfaceSymbol or ClassSymbol &&
-                    !sourceObject.IndexSignatures.Any(signature =>
-                        IsApplicableIndexKey(signature.KeyType, targetSignature.KeyType, active));
-                if (nonInferable)
+                if (!IsAssignableTo(sourceSignature.ValueType, targetIndexType, active, out var indexFailure))
                 {
-                    failure = new RelationFailure(
-                        Mismatch(source, target).Message,
-                        [$"  Index signature for type '{targetSignature.KeyType.DisplayName}' is missing in type '{source.DisplayName}'."]);
+                    var sourceKeyName = Materialize(sourceSignature.KeyType).DisplayName;
+                    var targetKeyName = Materialize(targetSignature.KeyType).DisplayName;
+                    var lines = new List<string>
+                    {
+                        sourceKeyName == targetKeyName
+                            ? $"  '{targetKeyName}' index signatures are incompatible."
+                            : $"  '{sourceKeyName}' and '{targetKeyName}' index signatures are incompatible.",
+                    };
+                    if (indexFailure is not null)
+                    {
+                        lines.Add("    " + indexFailure.Message);
+                        lines.AddRange(indexFailure.Chain.Select(static line => "    " + line));
+                    }
+
+                    failure = new RelationFailure(Mismatch(source, target).Message, lines);
                     return false;
                 }
 
-                foreach (var sourceSignature in sourceObject.IndexSignatures)
-                {
-                    if (!IsApplicableIndexKey(sourceSignature.KeyType, targetSignature.KeyType, active))
-                    {
-                        continue;
-                    }
+                continue;
+            }
 
-                    var sourceIndexType = BindMemberThis(
-                        sourceSignature.ValueType,
-                        sourceObject,
-                        CanBindReceiverThis(sourceObject));
-                    if (!IsAssignableTo(sourceIndexType, targetIndexType, active, out var indexFailure))
-                    {
-                        failure = indexFailure is null
-                            ? Mismatch(source, target)
-                            : NestFailure(Mismatch(source, target), indexFailure);
-                        return false;
-                    }
-                }
+            if (!allSourcesAllowInferredIndex)
+            {
+                failure = MissingIndexSignatureFailure(source, target, targetSignature);
+                return false;
+            }
 
+            // When no constituent index applies, an inferable intersection is checked through
+            // all combined applicable properties, just like membersRelatedToIndexInfo.
+            foreach (var sourceObject in sources.OfType<ObjectType>())
+            {
                 foreach (var sourceProperty in sourceObject.Properties)
                 {
                     if (!IsApplicablePropertyName(sourceProperty.Name, targetSignature.KeyType))
@@ -6603,6 +6680,148 @@ public static class TypeRelations
         }
 
         return IsAssignableTo(sourceKey, targetKey, active, out _);
+    }
+
+    private static bool IsNonInferableIndexSource(ObjectType source) =>
+        source.GenericSymbol is InterfaceSymbol or ClassSymbol ||
+        source.CallSignatures.Count > 0 ||
+        source.ConstructSignatures.Count > 0;
+
+    // Provenance: pinned typescript-go internal/checker/relater.go
+    // unionOrIntersectionRelatedTo evaluates constituents with IntersectionStateSource, and
+    // typeRelatedToIndexInfo disables inferred index signatures in that state. Explicit or
+    // applicable declared source index signatures remain valid.
+    private static bool CanRelateIntersectionConstituentWithInferredIndexes(
+        TsType member,
+        ObjectType target)
+    {
+        if (member is not ObjectType sourceObject || target.IndexSignatures.Count == 0)
+        {
+            return true;
+        }
+
+        var targetHasStringIndex = target.IndexSignatures.Any(static signature =>
+            Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
+        foreach (var targetSignature in target.IndexSignatures)
+        {
+            if (targetHasStringIndex && Materialize(targetSignature.ValueType).IsAny)
+            {
+                continue;
+            }
+
+            if (FindApplicableIndexSignature(sourceObject.IndexSignatures, targetSignature.KeyType) is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static RelationFailure MissingIndexSignatureFailure(
+        TsType source,
+        ObjectType target,
+        IndexSignatureType targetSignature)
+    {
+        var targetKeyName = Materialize(targetSignature.KeyType).DisplayName;
+        return new RelationFailure(
+            Mismatch(source, target).Message,
+            [$"  Index signature for type '{targetKeyName}' is missing in type '{source.DisplayName}'."]);
+    }
+
+    private static IReadOnlyList<IndexSignatureType> GetIntersectionIndexSignatures(IReadOnlyList<TsType> sources)
+    {
+        List<IndexSignatureType>? combined = null;
+        for (var sourceIndex = 0; sourceIndex < sources.Count; sourceIndex++)
+        {
+            var source = sources[sourceIndex];
+            if (source is ArrayType or TupleType)
+            {
+                if (TryGetArrayOrTupleIndexSignature(source, out var arrayOrTupleSignature))
+                {
+                    combined ??= new List<IndexSignatureType>(1);
+                    AddIntersectionIndexSignature(combined, arrayOrTupleSignature);
+                }
+
+                continue;
+            }
+
+            if (source is not ObjectType sourceObject)
+            {
+                continue;
+            }
+
+            var indexSignatures = sourceObject.IndexSignatures;
+            for (var signatureIndex = 0; signatureIndex < indexSignatures.Count; signatureIndex++)
+            {
+                var signature = indexSignatures[signatureIndex];
+                var boundSignature = signature with
+                {
+                    ValueType = BindMemberThis(
+                        signature.ValueType,
+                        sourceObject,
+                        CanBindReceiverThis(sourceObject)),
+                };
+                combined ??= new List<IndexSignatureType>(indexSignatures.Count);
+                AddIntersectionIndexSignature(combined, boundSignature);
+            }
+        }
+
+        return combined is null ? Array.Empty<IndexSignatureType>() : combined;
+    }
+
+    private static bool TryGetArrayOrTupleIndexSignature(
+        TsType source,
+        out IndexSignatureType signature)
+    {
+        switch (source)
+        {
+            case ArrayType array:
+                signature = new IndexSignatureType(
+                    PrimitiveType.Number,
+                    array.ElementType,
+                    array.IsReadonly,
+                    "n");
+                return true;
+            case TupleType tuple:
+                signature = new IndexSignatureType(
+                    PrimitiveType.Number,
+                    GetArrayOrTupleElementType(tuple),
+                    tuple.IsReadonly,
+                    "n");
+                return true;
+            default:
+                signature = null!;
+                return false;
+        }
+    }
+
+    private static void AddIntersectionIndexSignature(
+        List<IndexSignatureType> combined,
+        IndexSignatureType signature)
+    {
+        var existingIndex = -1;
+        for (var candidate = 0; candidate < combined.Count; candidate++)
+        {
+            if (AreIdentical(combined[candidate].KeyType, signature.KeyType))
+            {
+                existingIndex = candidate;
+                break;
+            }
+        }
+
+        if (existingIndex < 0)
+        {
+            combined.Add(signature);
+            return;
+        }
+
+        var existing = combined[existingIndex];
+        combined[existingIndex] = existing with
+        {
+            ValueType = IntersectionType.CreateNormalized([existing.ValueType, signature.ValueType]),
+            IsReadonly = existing.IsReadonly && signature.IsReadonly,
+        };
     }
 
     private static bool IsApplicablePropertyName(string propertyName, TsType targetKey)
@@ -10679,6 +10898,8 @@ public static class TypeRelations
         }
 
         var targetIndexSignatures = target.IndexSignatures;
+        var targetHasStringIndex = targetIndexSignatures.Any(static signature =>
+            Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
         for (var targetSignatureIndex = 0; targetSignatureIndex < targetIndexSignatures.Count; targetSignatureIndex++)
         {
             var targetSignature = targetIndexSignatures[targetSignatureIndex];
@@ -10693,6 +10914,14 @@ public static class TypeRelations
             }
 
             if (duplicateTargetSignature)
+            {
+                continue;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // indexSignaturesRelatedTo. A non-primitive source is related to every target
+            // index whose value is any whenever the target also has a string index.
+            if (targetHasStringIndex && Materialize(targetSignature.ValueType).IsAny)
             {
                 continue;
             }
@@ -10742,10 +10971,13 @@ public static class TypeRelations
                 }
             }
 
-            var sourceSignature = FindIndexSignature(
+            // Provenance: pinned typescript-go internal/checker/checker.go findApplicableIndexInfo.
+            // A source string index applies to number keys, while a source number index does
+            // not apply to arbitrary string keys; string is the fallback when no narrower source
+            // index applies.
+            var sourceSignature = FindApplicableIndexSignature(
                 source.IndexSignatures,
-                targetSignature.KeyType.DisplayName,
-                allowNumericSourceForString: true);
+                targetSignature.KeyType);
             if (sourceSignature is not null &&
                 !IsAssignableTo(BindMemberThis(sourceSignature.ValueType, source, bindSourceThis), targetIndexType, active, out var sourceIndexFailure))
             {
@@ -10757,6 +10989,61 @@ public static class TypeRelations
                             .Concat(sourceIndexFailure.Chain.Select(static line => "  " + line)).ToArray(),
                         2322);
                 return false;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // typeRelatedToIndexInfo. Interfaces and classes are non-inferable: without an
+            // applicable declared index signature they cannot manufacture one from members.
+            // Inferable object/type literals retain the property checks above and below.
+            if (sourceSignature is null && IsNonInferableIndexSource(source))
+            {
+                failure = MissingIndexSignatureFailure(source, target, targetSignature);
+                return false;
+            }
+
+            if (sourceSignature is null)
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // membersRelatedToIndexInfo. An inferable object still checks every source
+                // index applicable in member direction; numeric source indexes apply to a
+                // string target key and can reject an incompatible value or value type.
+                foreach (var memberSignature in source.IndexSignatures)
+                {
+                    if (!IsApplicableIndexKey(memberSignature.KeyType, targetSignature.KeyType, active))
+                    {
+                        continue;
+                    }
+
+                    var memberIndexType = BindMemberThis(
+                        memberSignature.ValueType,
+                        source,
+                        bindSourceThis);
+                    if (IsAssignableTo(memberIndexType, targetIndexType, active, out var memberIndexFailure))
+                    {
+                        continue;
+                    }
+
+                    var sourceKeyName = Materialize(memberSignature.KeyType).DisplayName;
+                    var targetKeyName = Materialize(targetSignature.KeyType).DisplayName;
+                    var lines = new List<string>();
+                    if (sourceKeyName == targetKeyName)
+                    {
+                        lines.Add($"  '{targetKeyName}' index signatures are incompatible.");
+                    }
+                    else
+                    {
+                        lines.Add($"  '{sourceKeyName}' and '{targetKeyName}' index signatures are incompatible.");
+                    }
+
+                    if (memberIndexFailure is not null)
+                    {
+                        lines.Add("    " + memberIndexFailure.Message);
+                        lines.AddRange(memberIndexFailure.Chain.Select(static line => "    " + line));
+                    }
+
+                    failure = new RelationFailure(Mismatch(source, target).Message, lines);
+                    return false;
+                }
             }
         }
 
@@ -19445,6 +19732,192 @@ public static class TypeRelations
         }
 
         return elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go propertiesRelatedTo
+    // resolves intersection members through getPropertyOfType. Array and tuple constituents
+    // therefore contribute their apparent members when an object constituent supplies the
+    // remaining target properties.
+    private static bool TryGetArrayOrTuplePropertyTypeForRelation(
+        TsType source,
+        TsProperty targetProperty,
+        out TsType propertyType,
+        out bool isOptional)
+    {
+        isOptional = false;
+        switch (source)
+        {
+            case ArrayType array:
+                if (targetProperty.Name == "length")
+                {
+                    propertyType = PrimitiveType.Number;
+                    return true;
+                }
+
+                if (TryGetResolvedArrayLikeProperty(
+                        array,
+                        array.ElementType,
+                        array.IsReadonly,
+                        targetProperty.Name,
+                        out propertyType))
+                {
+                    return true;
+                }
+
+                if (IsArrayComparableMemberName(targetProperty.Name))
+                {
+                    return TryGetCreatedArrayProperty(
+                        array.ElementType,
+                        array.IsReadonly,
+                        targetProperty,
+                        out propertyType,
+                        out isOptional);
+                }
+
+                break;
+            case TupleType tuple:
+                if (targetProperty.Name == "length")
+                {
+                    propertyType = Checker.GetTupleLengthType(tuple);
+                    return true;
+                }
+
+                if (TryGetTupleElementType(tuple, targetProperty.Name, out propertyType))
+                {
+                    if (TryGetNumericPropertyIndex(targetProperty.Name, out var elementIndex) &&
+                        elementIndex < tuple.ElementTypes.Count)
+                    {
+                        isOptional = tuple.IsOptionalElement(elementIndex);
+                    }
+
+                    return true;
+                }
+
+                var tupleElementType = GetArrayOrTupleElementType(tuple);
+                if (TryGetResolvedArrayLikeProperty(
+                        tuple,
+                        tupleElementType,
+                        tuple.IsReadonly,
+                        targetProperty.Name,
+                        out propertyType))
+                {
+                    return true;
+                }
+
+                if (IsArrayComparableMemberName(targetProperty.Name))
+                {
+                    return TryGetCreatedArrayProperty(
+                        tupleElementType,
+                        tuple.IsReadonly,
+                        targetProperty,
+                        out propertyType,
+                        out isOptional);
+                }
+
+                break;
+        }
+
+        propertyType = null!;
+        return false;
+    }
+
+    private static bool TryGetResolvedArrayLikeProperty(
+        TsType receiverType,
+        TsType elementType,
+        bool isReadonly,
+        string propertyName,
+        out TsType propertyType)
+    {
+        if (t_arrayLikePropertyResolver?.Invoke(
+                elementType,
+                isReadonly,
+                receiverType,
+                propertyName) is { } resolvedPropertyType)
+        {
+            propertyType = resolvedPropertyType;
+            return true;
+        }
+
+        propertyType = null!;
+        return false;
+    }
+
+    private static bool TryGetCreatedArrayProperty(
+        TsType elementType,
+        bool isReadonly,
+        TsProperty targetProperty,
+        out TsType propertyType,
+        out bool isOptional)
+    {
+        if (targetProperty.Name == "concat")
+        {
+            propertyType = CreateArrayConcatRelationType(elementType);
+            isOptional = false;
+            return true;
+        }
+
+        var properties = ObjectType.CreateArrayComparableProperties(elementType, isReadonly);
+        for (var i = 0; i < properties.Count; i++)
+        {
+            var property = properties[i];
+            if (property.Key == targetProperty.Key)
+            {
+                propertyType = property.Type;
+                isOptional = property.IsOptional;
+                return true;
+            }
+        }
+
+        propertyType = null!;
+        isOptional = false;
+        return false;
+    }
+
+    private static TsType CreateArrayConcatRelationType(TsType elementType)
+    {
+        // Fallback when no checker context is active. The checker path resolves the real
+        // bundled Array/ReadonlyArray interface property before reaching this model.
+        var elementArray = new ArrayType(elementType);
+        var concatArray = new ObjectType(
+            "ConcatArray",
+            () =>
+            [
+                new TsProperty("length", PrimitiveType.Number, false, true),
+                new TsProperty(
+                    "join",
+                    new FunctionType(
+                        [new ParameterType("separator", PrimitiveType.String, true, false)],
+                        PrimitiveType.String),
+                    false,
+                    false),
+                new TsProperty(
+                    "slice",
+                    new FunctionType(
+                        [
+                            new ParameterType("start", PrimitiveType.Number, true, false),
+                            new ParameterType("end", PrimitiveType.Number, true, false),
+                        ],
+                        elementArray),
+                    false,
+                    false),
+            ],
+            indexSignatures: [new IndexSignatureType(PrimitiveType.Number, elementType, IsReadonly: true)]);
+        var concatArrayRest = new ParameterType("items", new ArrayType(concatArray), false, true);
+        var mixedRest = new ParameterType(
+            "items",
+            new ArrayType(new UnionType([elementType, concatArray])),
+            false,
+            true);
+        return new ObjectType(
+            "concat",
+            callSignatures:
+            [
+                new FunctionType([concatArrayRest], elementArray, "concat"),
+                new FunctionType([mixedRest], elementArray, "concat"),
+            ])
+        {
+            IsSyntheticOverloadHolder = true,
+        };
     }
 
     private static bool AreFunctionsComparable(

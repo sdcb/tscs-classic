@@ -4906,7 +4906,7 @@ public sealed partial class Checker
     private static LiteralType NumericLiteralType(int value) =>
         new(new ExpressionSyntaxValue(value.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
 
-    private static TsType GetTupleLengthType(TupleType tuple)
+    internal static TsType GetTupleLengthType(TupleType tuple)
     {
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/checker/checker.go createTupleTargetType length symbol. A variable rest
