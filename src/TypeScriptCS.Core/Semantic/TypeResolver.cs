@@ -18566,6 +18566,7 @@ public sealed class TypeResolver
             {
                 Type = new ObjectType(
                     property.Name,
+                    // Method signatures keep their source/declaration-group order.
                     callSignatures: OrderMergedOverloads([.. existingOverloads, .. incomingOverloads]))
                 {
                     IsSyntheticOverloadHolder = true,
@@ -18604,7 +18605,9 @@ public sealed class TypeResolver
         return true;
     }
 
-    internal static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
+    internal static IReadOnlyList<FunctionType> OrderMergedOverloads(
+        IReadOnlyList<FunctionType> signatures,
+        bool promoteLibraryCollectionSlots = false)
     {
         var hasGeneric = signatures.Any(static signature => signature.TypeParameters.Count > 0);
         var hasNonGeneric = signatures.Any(static signature => signature.TypeParameters.Count == 0);
@@ -18636,8 +18639,8 @@ public sealed class TypeResolver
         // The checker's contextual callback inference recognizes Iterable<T> directly, while
         // ArrayLike<T> is matched through its index signature. When declaration merging supplies
         // both forms (Array.from), place the union form first so an array/tuple argument still
-        // infers its element type during contextual argument checking. Preserve declaration
-        // order for every other overload family.
+        // infers its element type during contextual argument checking. Other families retain
+        // their declaration order except for the local collection-family slot promotion below.
         static bool HasIterableUnionParameter(FunctionType signature) =>
             signature.Parameters.Any(static parameter =>
                 TypeRelations.Materialize(parameter.Type) is UnionType union &&
@@ -18647,7 +18650,80 @@ public sealed class TypeResolver
 
         if (!signatures.Any(HasIterableUnionParameter))
         {
-            return signatures;
+            if (!promoteLibraryCollectionSlots)
+            {
+                return signatures;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go resolveCall tries the
+            // subtype relation before assignability. For merged collection overload families
+            // (for example Promise.all/race/allSettled/any), an array/tuple argument selects the
+            // array/tuple-constrained generic in bundled library declarations. Promote only
+            // within slots already occupied by array-constrained or Iterable-parameter
+            // signatures, and only when the caller proves this is a bundled-library merge;
+            // user declarations and same-declaration methods stay in their original order.
+            static bool IsArrayOrTupleConstraint(TsType? rawType)
+            {
+                if (rawType is null)
+                {
+                    return false;
+                }
+
+                return TypeRelations.Materialize(rawType) switch
+                {
+                    ArrayType or TupleType => true,
+                    UnionType union => union.Types.Any(IsArrayOrTupleConstraint),
+                    _ => false,
+                };
+            }
+
+            static bool HasArrayOrTupleTypeParameterConstraint(FunctionType signature) =>
+                signature.TypeParameters.Any(static parameter =>
+                    IsArrayOrTupleConstraint(parameter.ActualConstraint ?? parameter.Constraint));
+
+            static bool IsIterableParameterType(TsType rawType) =>
+                TypeRelations.Materialize(rawType) switch
+                {
+                    ObjectType { Name: { } name } => name.StartsWith("Iterable<", StringComparison.Ordinal),
+                    UnionType union => union.Types.Any(IsIterableParameterType),
+                    _ => false,
+                };
+
+            static bool HasIterableParameter(FunctionType signature) =>
+                signature.Parameters.Any(static parameter => IsIterableParameterType(parameter.Type));
+
+            var arrayConstrained = new bool[signatures.Count];
+            var iterableFamily = new bool[signatures.Count];
+            var collectionSlots = new List<int>();
+            for (var index = 0; index < signatures.Count; index++)
+            {
+                arrayConstrained[index] = HasArrayOrTupleTypeParameterConstraint(signatures[index]);
+                iterableFamily[index] = HasIterableParameter(signatures[index]);
+                if (arrayConstrained[index] || iterableFamily[index])
+                {
+                    collectionSlots.Add(index);
+                }
+            }
+
+            if (!arrayConstrained.Contains(true) || !iterableFamily.Contains(true))
+            {
+                return signatures;
+            }
+
+            var promoted = collectionSlots
+                .Where(index => arrayConstrained[index])
+                .Select(index => signatures[index])
+                .Concat(collectionSlots
+                    .Where(index => !arrayConstrained[index] && iterableFamily[index])
+                    .Select(index => signatures[index]))
+                .ToArray();
+            var reordered = signatures.ToArray();
+            for (var index = 0; index < collectionSlots.Count; index++)
+            {
+                reordered[collectionSlots[index]] = promoted[index];
+            }
+
+            return reordered;
         }
 
         return signatures

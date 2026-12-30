@@ -31,7 +31,9 @@ public sealed class SemanticIncrementalJoinedBRegressionTests
             var baselineDiagnostic = Assert.Single(
                 baseline.Result.FullDiagnostics,
                 static diagnostic => diagnostic.Code == 2740);
-            Assert.Contains("[Symbol.iterator], entries, keys, values", baselineDiagnostic.Message);
+            // Canonical plan-rank merging matches the pinned Go checker: collection members
+            // precede iterable augmentation members regardless of which module queries first.
+            Assert.Contains("forEach, get, has, size", baselineDiagnostic.Message);
 
             var removedFirstConsumer = FileOverlay.Create(workspace.Root)
                 .WithFile("src/a.ts", "export type A = number;\n");
@@ -49,7 +51,7 @@ public sealed class SemanticIncrementalJoinedBRegressionTests
             var coldDiagnostic = Assert.Single(
                 fallback.Result.FullDiagnostics,
                 static diagnostic => diagnostic.Code == 2740);
-            Assert.Contains("forEach, get, has, size", coldDiagnostic.Message);
+            Assert.Equal(baselineDiagnostic.Message, coldDiagnostic.Message);
             await AssertColdParityAsync(workspace.Root, removedFirstConsumer, fallback.Result);
 
             var nextEdit = removedFirstConsumer

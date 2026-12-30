@@ -1044,8 +1044,11 @@ public sealed class InterfaceSymbol : TypeSymbol
                 {
                     Type = new ObjectType(
                         property.Name,
+                        // Preserve declaration groups; OrderMergedOverloads only promotes
+                        // collection-family signatures within bundled library merges.
                         callSignatures: TypeResolver.OrderMergedOverloads(
-                            [.. existingOverloads, .. incomingOverloads]))
+                            [.. existingOverloads, .. incomingOverloads],
+                            promoteLibraryCollectionSlots: preferLibraryTypes))
                     {
                         IsSyntheticOverloadHolder = true,
                     },
@@ -1145,8 +1148,16 @@ public sealed class InterfaceSymbol : TypeSymbol
         return new ResolvedObjectMembers(
             properties,
             mergedIndexSignatures,
-            [.. primary.CallSignatures, .. additional.CallSignatures],
-            [.. primary.ConstructSignatures, .. additional.ConstructSignatures],
+            // Provenance: pinned typescript-go internal/checker/checker.go reorderCandidates
+            // inserts each later declaration parent group before earlier groups for top-level
+            // call/construct signatures. Limit this to bundled-library merges until the full
+            // subtype-first candidate selection exists; user declarations keep source order.
+            preferLibraryTypes
+                ? [.. additional.CallSignatures, .. primary.CallSignatures]
+                : [.. primary.CallSignatures, .. additional.CallSignatures],
+            preferLibraryTypes
+                ? [.. additional.ConstructSignatures, .. primary.ConstructSignatures]
+                : [.. primary.ConstructSignatures, .. additional.ConstructSignatures],
             OwnPropertyKeys: ownPropertyKeys,
             OwnIndexSignatures: [.. primaryOwnIndexSignatures, .. additionalOwnIndexSignatures],
             HasDeclaredMembers: primary.HasDeclaredMembers || additional.HasDeclaredMembers,

@@ -50,6 +50,37 @@ internal sealed class BundledLibraryLoader(
     private static readonly string[] ReferenceLibraryKeys =
         ReferenceLibraryMap.Keys.Order(StringComparer.Ordinal).ToArray();
 
+    // Provenance: pinned typescript-go internal/tsoptions/enummaps.go LibMap key order and
+    // internal/compiler/fileloader.go getDefaultLibFilePriority. lib.d.ts/lib.es6.d.ts sort
+    // first, known lib names sort by their first key position, and unknown/full libs sort last.
+    private static readonly string[] GoLibraryPriorityKeys =
+    [
+        "es5", "es6", "es2015", "es7", "es2016", "es2017", "es2018", "es2019",
+        "es2020", "es2021", "es2022", "es2023", "es2024", "es2025", "esnext", "dom",
+        "dom.iterable", "dom.asynciterable", "webworker", "webworker.importscripts", "webworker.iterable",
+        "webworker.asynciterable", "scripthost", "es2015.core", "es2015.collection", "es2015.generator",
+        "es2015.iterable", "es2015.promise", "es2015.proxy", "es2015.reflect", "es2015.symbol",
+        "es2015.symbol.wellknown", "es2016.array.include", "es2016.intl", "es2017.arraybuffer", "es2017.date",
+        "es2017.object", "es2017.sharedmemory", "es2017.string", "es2017.intl", "es2017.typedarrays",
+        "es2018.asyncgenerator", "es2018.asynciterable", "es2018.intl", "es2018.promise", "es2018.regexp",
+        "es2019.array", "es2019.object", "es2019.string", "es2019.symbol", "es2019.intl", "es2020.bigint",
+        "es2020.date", "es2020.promise", "es2020.sharedmemory", "es2020.string", "es2020.symbol.wellknown",
+        "es2020.intl", "es2020.number", "es2021.promise", "es2021.string", "es2021.weakref", "es2021.intl",
+        "es2022.array", "es2022.error", "es2022.intl", "es2022.object", "es2022.string", "es2022.regexp",
+        "es2023.array", "es2023.collection", "es2023.intl", "es2024.arraybuffer", "es2024.collection",
+        "es2024.object", "es2024.promise", "es2024.regexp", "es2024.sharedmemory", "es2024.string",
+        "es2025.collection", "es2025.float16", "es2025.intl", "es2025.iterator", "es2025.promise",
+        "es2025.regexp", "esnext.asynciterable", "esnext.symbol", "esnext.bigint", "esnext.weakref",
+        "esnext.object", "esnext.regexp", "esnext.string", "esnext.float16", "esnext.iterator", "esnext.promise",
+        "esnext.array", "esnext.collection", "esnext.date", "esnext.decorators", "esnext.disposable",
+        "esnext.error", "esnext.intl", "esnext.sharedmemory", "esnext.temporal", "esnext.typedarrays",
+        "decorators", "decorators.legacy",
+    ];
+
+    private static readonly FrozenDictionary<string, int> GoLibraryPriorityRanks =
+        GoLibraryPriorityKeys.Select(static (key, index) => (Key: key, Index: index))
+            .ToFrozenDictionary(static pair => pair.Key, static pair => pair.Index, StringComparer.Ordinal);
+
     // Parallel checker workers are only admitted for modules that cannot resolve any
     // bundled-library symbol. Keep that invariant explicit so an eligibility regression
     // fails deterministically instead of racing the loader's lazy declaration caches.
@@ -94,6 +125,7 @@ internal sealed class BundledLibraryLoader(
     private readonly Dictionary<ValueSymbol, ModuleBinder> _programNamespaceValueOwners =
         new(ReferenceEqualityComparer.Instance);
     private BundledLibraryCatalog.LibraryPlan? _plan;
+    private ParsedLibrary[]? _goPriorityOrderedLoaded;
     private readonly Dictionary<string, List<LibraryQueryEvent>> _moduleQueryEvents = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _libraryFileDependencies = new(StringComparer.OrdinalIgnoreCase);
@@ -1152,7 +1184,7 @@ internal sealed class BundledLibraryLoader(
                 found = true;
             }
 
-            foreach (var library in _loaded.Values.ToArray())
+            foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
             {
                 if (library.Checker.Resolver.FindNamespaceScope([name]) is not { } libraryScope)
                 {
@@ -1191,7 +1223,7 @@ internal sealed class BundledLibraryLoader(
                 return true;
             }
 
-            foreach (var library in _loaded.Values)
+            foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
             {
                 if (library.Model.Types.TryGetValue(name, out symbol!))
                 {
@@ -1231,7 +1263,7 @@ internal sealed class BundledLibraryLoader(
 
             ValueSymbol? firstValue = null;
             List<ValueSymbol>? namespaceValues = null;
-            foreach (var library in _loaded.Values.ToArray())
+            foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
             {
                 if (!library.Model.Values.TryGetValue(name, out var candidate))
                 {
@@ -1335,7 +1367,7 @@ internal sealed class BundledLibraryLoader(
         }
 
         var matches = new List<(InterfaceSymbol Symbol, TypeResolver Resolver)>();
-        foreach (var library in _loaded.Values)
+        foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
         {
             if (library.Model.Types.TryGetValue(name, out var candidate) && candidate is InterfaceSymbol interfaceSymbol)
             {
@@ -1606,6 +1638,7 @@ internal sealed class BundledLibraryLoader(
             CompilationFileSystem.CheckCancellation(CompilationCheckpoint.BundledLibraryLoad);
             _loaded[fileName] = new ParsedLibrary(checker, model);
             _loadedFileNames.Add(fileName);
+            _goPriorityOrderedLoaded = null;
             if (previousLibraryFile is not null)
             {
                 if (!_libraryFileDependencies.TryGetValue(previousLibraryFile, out var dependencies))
@@ -1699,6 +1732,54 @@ internal sealed class BundledLibraryLoader(
         var plan = _catalog.GetPlan(roots);
         var existing = Interlocked.CompareExchange(ref _plan, plan, comparand: null);
         return existing ?? plan;
+    }
+
+    private ParsedLibrary[] GetLoadedLibrariesInGoPriorityOrder()
+    {
+        if (_loaded.Count == 0)
+        {
+            return [];
+        }
+
+        if (_goPriorityOrderedLoaded is not null)
+        {
+            return _goPriorityOrderedLoaded;
+        }
+
+        // Semantic interface/namespace/value merging follows the pinned Go global lib priority,
+        // not the module-triggered lazy load order or the reference-closure BFS. LoadedFileNames
+        // still reports the real physical load order.
+        _goPriorityOrderedLoaded = _loaded
+            .OrderBy(pair => GetGoLibraryPriority(pair.Key))
+            .ThenBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => pair.Value)
+            .ToArray();
+        return _goPriorityOrderedLoaded;
+    }
+
+    private static int GetGoLibraryPriority(string fileName)
+    {
+        var normalized = fileName.Replace('\\', '/').ToLowerInvariant();
+        var slash = normalized.LastIndexOf('/');
+        var baseName = slash >= 0 ? normalized[(slash + 1)..] : normalized;
+        if (baseName is "lib.d.ts" or "lib.es6.d.ts")
+        {
+            return 0;
+        }
+
+        const string prefix = "lib.";
+        const string suffix = ".d.ts";
+        if (baseName.StartsWith(prefix, StringComparison.Ordinal) &&
+            baseName.EndsWith(suffix, StringComparison.Ordinal))
+        {
+            var key = baseName[prefix.Length..^suffix.Length];
+            if (GoLibraryPriorityRanks.TryGetValue(key, out var rank))
+            {
+                return rank + 1;
+            }
+        }
+
+        return GoLibraryPriorityKeys.Length + 2;
     }
 
     private string GetText(string fileName)
