@@ -276,6 +276,22 @@ internal sealed class LspServer
 
                 return MessageDisposition.Continue;
 
+            case "textDocument/completion":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.Completion);
+                }
+
+                return MessageDisposition.Continue;
+
+            case "textDocument/signatureHelp":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.SignatureHelp);
+                }
+
+                return MessageDisposition.Continue;
+
             case "textDocument/didOpen":
                 HandleDidOpen(message["params"]);
                 return MessageDisposition.Continue;
@@ -345,6 +361,16 @@ internal sealed class LspServer
                 ["typeDefinitionProvider"] = true,
                 ["referencesProvider"] = true,
                 ["renameProvider"] = true,
+                ["completionProvider"] = new JsonObject
+                {
+                    ["resolveProvider"] = false,
+                    ["triggerCharacters"] = new JsonArray("."),
+                },
+                ["signatureHelpProvider"] = new JsonObject
+                {
+                    ["triggerCharacters"] = new JsonArray("(", ",", "<"),
+                    ["retriggerCharacters"] = new JsonArray(")"),
+                },
                 ["workspace"] = new JsonObject
                 {
                     ["workspaceFolders"] = new JsonObject
@@ -947,6 +973,21 @@ internal sealed class LspServer
                             request.Character,
                             request.NewName ?? string.Empty),
                         state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.Completion => ToCompletionResponse(await lease.CompletionAsync(
+                        new CompletionRequest(
+                            request.FilePath,
+                            request.Line,
+                            request.Character),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.SignatureHelp => ToSignatureHelpResponse(await lease.SignatureHelpAsync(
+                        new SignatureHelpRequest(
+                            request.FilePath,
+                            request.Line,
+                            request.Character,
+                            request.TriggerCharacter,
+                            request.IsRetrigger,
+                            request.RestrictToSyntacticOwners),
+                        state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
                     _ => null,
                 };
                 state.Cancellation.Token.ThrowIfCancellationRequested();
@@ -1098,7 +1139,53 @@ internal sealed class LspServer
             }
         }
 
-        request = new ParsedQuery(filePath, line, character, includeDeclaration, newName);
+        string? triggerCharacter = null;
+        var isRetrigger = false;
+        var triggerKind = 0;
+        var restrictToSyntacticOwners = false;
+        if (kind == QueryRequestKind.SignatureHelp &&
+            parameters["context"] is { } contextNode)
+        {
+            if (contextNode is not JsonObject context)
+            {
+                return false;
+            }
+
+            if (context.TryGetPropertyValue("triggerCharacter", out var triggerNode) &&
+                triggerNode is not null &&
+                !TryGetString(triggerNode, out triggerCharacter))
+            {
+                return false;
+            }
+
+            if (context.TryGetPropertyValue("isRetrigger", out var retriggerNode) &&
+                retriggerNode is not null &&
+                (retriggerNode is not JsonValue retriggerValue ||
+                 !retriggerValue.TryGetValue<bool>(out isRetrigger)))
+            {
+                return false;
+            }
+
+            if (context.TryGetPropertyValue("triggerKind", out var triggerKindNode) &&
+                triggerKindNode is not null &&
+                !TryGetInt(triggerKindNode, out triggerKind))
+            {
+                return false;
+            }
+
+            restrictToSyntacticOwners = !isRetrigger &&
+                (triggerKind == 3 || triggerKind == 2 && !string.IsNullOrEmpty(triggerCharacter));
+        }
+
+        request = new ParsedQuery(
+            filePath,
+            line,
+            character,
+            includeDeclaration,
+            newName,
+            triggerCharacter,
+            isRetrigger,
+            restrictToSyntacticOwners);
         return true;
     }
 
@@ -1148,6 +1235,128 @@ internal sealed class LspServer
 
         return new JsonObject { ["changes"] = changes };
     }
+
+    private static JsonObject ToCompletionResponse(
+        CompletionResult result,
+        CancellationToken cancellationToken)
+    {
+        var items = new JsonArray();
+        for (var index = 0; index < result.Items.Count; index++)
+        {
+            if ((index & 255) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var item = result.Items[index];
+            var json = new JsonObject
+            {
+                ["label"] = item.Label,
+                ["kind"] = ToCompletionItemKind(item.Kind),
+                ["insertText"] = item.NewText,
+                ["textEdit"] = new JsonObject
+                {
+                    ["range"] = ToRange(item.Range),
+                    ["newText"] = item.NewText,
+                },
+            };
+            if (!string.IsNullOrWhiteSpace(item.Detail))
+            {
+                json["detail"] = item.Detail;
+            }
+
+            items.Add(json);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return new JsonObject
+        {
+            ["isIncomplete"] = false,
+            ["items"] = items,
+        };
+    }
+
+    private static JsonNode? ToSignatureHelpResponse(
+        SignatureHelpResult result,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.Signatures.Count == 0)
+        {
+            return null;
+        }
+
+        var signatures = new JsonArray();
+        for (var index = 0; index < result.Signatures.Count; index++)
+        {
+            if ((index & 255) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var signature = result.Signatures[index];
+            var parameters = new JsonArray();
+            for (var parameterIndex = 0; parameterIndex < signature.Parameters.Count; parameterIndex++)
+            {
+                var parameter = signature.Parameters[parameterIndex];
+                var parameterJson = new JsonObject
+                {
+                    ["label"] = parameter.Label,
+                };
+                if (!string.IsNullOrWhiteSpace(parameter.Documentation))
+                {
+                    parameterJson["documentation"] = parameter.Documentation;
+                }
+
+                parameters.Add(parameterJson);
+            }
+
+            var signatureJson = new JsonObject
+            {
+                ["label"] = signature.Label,
+                ["parameters"] = parameters,
+            };
+            if (!string.IsNullOrWhiteSpace(signature.Documentation))
+            {
+                signatureJson["documentation"] = signature.Documentation;
+            }
+
+            if (signature.ActiveParameter is { } activeParameter && activeParameter >= 0)
+            {
+                signatureJson["activeParameter"] = activeParameter;
+            }
+
+            signatures.Add(signatureJson);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var response = new JsonObject
+        {
+            ["signatures"] = signatures,
+            ["activeSignature"] = Math.Max(0, result.ActiveSignature),
+        };
+        if (result.ActiveParameter >= 0)
+        {
+            response["activeParameter"] = result.ActiveParameter;
+        }
+
+        return response;
+    }
+
+    private static int ToCompletionItemKind(CompletionItemKind kind) => kind switch
+    {
+        CompletionItemKind.Method => 2,
+        CompletionItemKind.Function => 3,
+        CompletionItemKind.Property => 10,
+        CompletionItemKind.Variable or CompletionItemKind.Parameter => 6,
+        CompletionItemKind.Class => 7,
+        CompletionItemKind.Interface or CompletionItemKind.TypeAlias => 8,
+        CompletionItemKind.Namespace => 9,
+        CompletionItemKind.Enum => 13,
+        CompletionItemKind.Constant => 21,
+        CompletionItemKind.TypeParameter => 25,
+        _ => 1,
+    };
 
     private JsonArray ToLocationArray(
         IReadOnlyList<QueryLocation> locations,
@@ -1421,6 +1630,8 @@ internal sealed class LspServer
         TypeDefinition,
         References,
         Rename,
+        Completion,
+        SignatureHelp,
     }
 
     private sealed class OpenDocument
@@ -1437,7 +1648,10 @@ internal sealed class LspServer
         int Line,
         int Character,
         bool IncludeDeclaration,
-        string? NewName);
+        string? NewName,
+        string? TriggerCharacter,
+        bool IsRetrigger,
+        bool RestrictToSyntacticOwners);
 
     private sealed record QueryFaultObserverState(
         QueryRequestKind Kind,

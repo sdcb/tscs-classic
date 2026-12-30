@@ -8480,8 +8480,9 @@ public sealed partial class Checker
         var previousNewTargetType = _currentNewTargetType;
 
         var body = method.Body;
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
-        var methodScope = _localScopes.Peek();
+        var methodScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(methodScope);
+        RegisterCompletionScope(methodScope, body.Span, isVarScope: true);
         var methodFlow = new FlowState();
         var previousParameterInitializerThisType = _parameterInitializerThisType;
         var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
@@ -8552,6 +8553,7 @@ public sealed partial class Checker
         catch
         {
             PopBlockScopes();
+            _completionScopes.Remove(methodScope);
             _localScopes.Pop();
             throw;
         }
@@ -8691,6 +8693,7 @@ public sealed partial class Checker
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();
             PopBlockScopes();
+            _completionScopes.Remove(methodScope);
             _localScopes.Pop();
         }
     }

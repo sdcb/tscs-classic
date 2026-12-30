@@ -2955,7 +2955,9 @@ public sealed partial class Checker
         var previousParameterInitializerThisType = _parameterInitializerThisType;
         var previousParameterInitializerThisPolicyDepth = _parameterInitializerThisPolicyDepth;
         _typeEnvironments.Push(declarationEnvironment);
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var propertyScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(propertyScope);
+        RegisterCompletionScope(propertyScope, property.Initializer?.Span ?? property.Span);
         _flow = new FlowState();
         var receiverThisType = isStaticProperty
             ? thisType
@@ -3018,6 +3020,7 @@ public sealed partial class Checker
             _parameterInitializerThisType = previousParameterInitializerThisType;
             _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
             _flow = previousFlow;
+            _completionScopes.Remove(propertyScope);
             _localScopes.Pop();
             _typeEnvironments.Pop();
         }

@@ -1579,7 +1579,9 @@ public sealed partial class Checker
                     .. tryResult.Breaks,
                     .. tryResult.Continues,
                 ]) ?? tryEntry.Clone();
-            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+            var catchScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+            _localScopes.Push(catchScope);
+            RegisterCompletionScope(catchScope, catchClause.Span);
             try
             {
                 if (catchClause.VariableDeclaration is { } catchVariable)
@@ -1609,6 +1611,7 @@ public sealed partial class Checker
             }
             finally
             {
+                _completionScopes.Remove(catchScope);
                 _localScopes.Pop();
             }
         }

@@ -314,6 +314,15 @@ public sealed class ProjectAnalysis : IDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    internal async Task<SignatureHelpResult> SignatureHelpForLeaseAsync(
+        SignatureHelpRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QuerySignatureHelp(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
     internal void ReleaseLease()
     {
         lock (_lifecycleGate)
@@ -400,6 +409,7 @@ public sealed class ProjectAnalysis : IDisposable
             ReferencesResult references => references.Gaps,
             RenameResult rename => rename.Gaps,
             CompletionResult completion => completion.Gaps,
+            SignatureHelpResult signatureHelp => signatureHelp.Gaps,
             _ => null,
         };
         if (gaps is null)
@@ -556,6 +566,15 @@ public sealed class ProjectAnalysisLease : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         var analysis = BeginOperation();
         return analysis.CompletionForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<SignatureHelpResult> SignatureHelpAsync(
+        SignatureHelpRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.SignatureHelpForLeaseAsync(request, cancellationToken);
     }
 
     private ProjectAnalysis BeginOperation()

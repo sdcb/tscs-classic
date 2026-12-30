@@ -412,6 +412,20 @@ public sealed partial class Compiler
             }
         }
 
+        if (queryRecorder is not null &&
+            hasBlockingSyntaxErrors &&
+            !hasBlockingProgramErrors &&
+            !hasMissingCoreGlobals)
+        {
+            // Completion sits on incomplete syntax by design. The normal program deliberately
+            // skips checking when a module has parser errors, which would otherwise discard all
+            // generation-local query facts. Run the already-bound checkers only to populate the
+            // private recorder, then restore every diagnostic bag to its pre-bind length so
+            // binder diagnostics cannot leak into query analysis (matching the pinned Go
+            // GetDiagnosticsOfAnyProgram contract when syntactic diagnostics are present).
+            PopulateQueryIndexForSyntaxErrorModules(graph, preBindDiagnosticCounts);
+        }
+
         var checkedModules = new List<(SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(graph.Modules.Count);
         var externalHelperModuleCache = options.ImportHelpers
             ? new Dictionary<string, SourceModule?>(StringComparer.Ordinal)
@@ -1429,6 +1443,44 @@ public sealed partial class Compiler
         thread.Join();
         failure?.Throw();
         return result!;
+    }
+
+    private static void PopulateQueryIndexForSyntaxErrorModules(
+        ModuleGraph graph,
+        IReadOnlyDictionary<SourceModule, int> preBindDiagnosticCounts)
+    {
+        try
+        {
+            for (var index = 0; index < graph.Modules.Count; index++)
+            {
+                CompilationFileSystem.CheckCancellation(CompilationCheckpoint.TopLevelStatements);
+                var module = graph.Modules[index];
+                if (module.IsJsonFile || module.IsDeclarationFile || module.Syntax.IsNoCheck)
+                {
+                    continue;
+                }
+
+                if (HasDeepStructuredStatements(module.Syntax.Statements))
+                {
+                    _ = RunOnLargeStack(() =>
+                    {
+                        module.Checker.CheckForQueryIndexRecovery();
+                        return 0;
+                    });
+                }
+                else
+                {
+                    module.Checker.CheckForQueryIndexRecovery();
+                }
+            }
+        }
+        finally
+        {
+            foreach (var module in graph.Modules)
+            {
+                module.Diagnostics.Truncate(preBindDiagnosticCounts[module]);
+            }
+        }
     }
 
     internal static SourceFileSyntax ParseSourceFileRobust(

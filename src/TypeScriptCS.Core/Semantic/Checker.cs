@@ -128,6 +128,10 @@ public sealed partial class Checker
     private readonly Dictionary<string, ValueSymbol> _values;
     private readonly Stack<Dictionary<string, ValueSymbol>> _localScopes = new();
     private readonly Stack<Dictionary<string, TypeSymbol>> _localTypeScopes = new();
+    private readonly Dictionary<Dictionary<string, ValueSymbol>, CompletionScopeInfo> _completionScopes =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<TsType, SemanticQueryMemberCompletionItem[]> _queryMemberCompletions =
+        new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<Dictionary<string, ValueSymbol>> _functionBodyValueScopes =
         new(ReferenceEqualityComparer.Instance);
     private readonly TypeResolver _resolver;
@@ -136,6 +140,7 @@ public sealed partial class Checker
     private readonly ModuleLinkContext? _linkContext;
     private readonly BundledLibraryLoader? _libraries;
     private readonly SemanticQueryRecorder? _queryRecorder;
+    private bool _allowQueryIndexRecoveryCheck;
     private readonly HashSet<ValueSymbol> _jsDocTypedQueryParameters =
         new(ReferenceEqualityComparer.Instance);
     private TsType _currentReturnType = PrimitiveType.Any;
@@ -266,6 +271,8 @@ public sealed partial class Checker
     private int _onDemandCheckDepth;
 
     private readonly record struct PendingFunctionExpandoAssignment(string Name, TextSpan NameSpan, ExpressionSyntax Value);
+
+    private readonly record struct CompletionScopeInfo(TextSpan Span, int Depth, bool IsVarScope);
 
     private sealed class ReturnTypeCollector
     {
@@ -466,7 +473,9 @@ public sealed partial class Checker
             return _checkedSemanticModel;
         }
 
-        if (_linkContext is not null && GetProgramDiagnosticState(_linkContext).HasBlockingSyntaxErrors)
+        if (_linkContext is not null &&
+            !_allowQueryIndexRecoveryCheck &&
+            GetProgramDiagnosticState(_linkContext).HasBlockingSyntaxErrors)
         {
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
             // internal/compiler/program.go GetDiagnosticsOfAnyProgram returns the program's
@@ -569,6 +578,20 @@ public sealed partial class Checker
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
+        }
+    }
+
+    internal SemanticModel CheckForQueryIndexRecovery()
+    {
+        var previous = _allowQueryIndexRecoveryCheck;
+        _allowQueryIndexRecoveryCheck = true;
+        try
+        {
+            return Check();
+        }
+        finally
+        {
+            _allowQueryIndexRecoveryCheck = previous;
         }
     }
 
@@ -3183,6 +3206,10 @@ public sealed partial class Checker
         }
 
         _localScopes.Push(topLevelLexicalScope);
+        RegisterCompletionScope(
+            topLevelLexicalScope,
+            new TextSpan(0, _sourceFile.Source.Length),
+            isVarScope: true);
         var previousCheckingTopLevelStatements = _checkingTopLevelStatements;
         _checkingTopLevelStatements = true;
         try
@@ -3253,6 +3280,7 @@ public sealed partial class Checker
         finally
         {
             _checkingTopLevelStatements = previousCheckingTopLevelStatements;
+            _completionScopes.Remove(topLevelLexicalScope);
             _localScopes.Pop();
         }
     }
@@ -3898,6 +3926,8 @@ public sealed partial class Checker
 
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var functionScope = _localScopes.Peek();
+        RegisterCompletionScope(functionScope, declaration.Span, isVarScope: true);
+        RecordCompletionParameterScope(declaration.Span, declaration.Parameters);
         var functionFlow = new FlowState();
         if (_sourceFile.IsExternalModule)
         {
@@ -4031,11 +4061,11 @@ public sealed partial class Checker
             _parameterInitializerThisPolicyDepth = previousParameterInitializerThisPolicyDepth;
         }
 
-        PushBlockScopes(declaration.Body, isFunctionBody: true, lexicalTypeEnvironment: environment);
+        PushBlockScopes(declaration.Body!, isFunctionBody: true, lexicalTypeEnvironment: environment);
         Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
         try
         {
-            hoisted = HoistFunctionScope(declaration.Body, functionScope, environment);
+            hoisted = HoistFunctionScope(declaration.Body!, functionScope, environment);
         }
         catch
         {
@@ -4044,7 +4074,7 @@ public sealed partial class Checker
             throw;
         }
 
-        ReportFunctionBodyEnumScopeConflicts(declaration.Body, functionScope);
+        ReportFunctionBodyEnumScopeConflicts(declaration.Body!, functionScope);
 
         // Every non-arrow function has a runtime `arguments` binding. Arrow functions keep
         // looking it up through the enclosing function scope because they do not own one.
@@ -4137,7 +4167,7 @@ public sealed partial class Checker
         TsType? noImplicitReturnType = null;
         try
         {
-            var bodyResult = CheckBlockContents(declaration.Body);
+            var bodyResult = CheckBlockContents(declaration.Body!);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
             if (_iifeCallDepth > 0)
             {
@@ -4315,6 +4345,7 @@ public sealed partial class Checker
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();
             PopBlockScopes();
+            _completionScopes.Remove(functionScope);
             _localScopes.Pop();
         }
 
@@ -4565,7 +4596,7 @@ public sealed partial class Checker
                 case FunctionDeclarationSyntax nestedFunction:
                     if (!functionScope.ContainsKey(nestedFunction.Name.Value))
                     {
-                        functionScope[nestedFunction.Name.Value] = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
+                        var nestedFunctionSymbol = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
                         {
                             Type = ResolveFunctionSignature(nestedFunction, out _, typeEnvironment),
                             IsTypeResolved = true,
@@ -4573,6 +4604,20 @@ public sealed partial class Checker
                             IsFunction = true,
                             Modifiers = nestedFunction.Modifiers,
                         };
+                        functionScope[nestedFunction.Name.Value] = nestedFunctionSymbol;
+                        if (_completionScopes.TryGetValue(functionScope, out var completionScope))
+                        {
+                            RecordQueryValue(
+                                nestedFunction.Name.Span,
+                                nestedFunction.Name.Value,
+                                nestedFunctionSymbol,
+                                nestedFunctionSymbol.Type,
+                                SemanticQueryFactKind.Declaration,
+                                isTopLevel: false,
+                                isCompletionVisible: true,
+                                completionScopeSpan: completionScope.Span,
+                                completionScopeDepth: completionScope.Depth);
+                        }
                     }
 
                     break;
@@ -4638,6 +4683,17 @@ public sealed partial class Checker
                 }
 
                 _flow.Assigned[symbol] = true;
+                var nestedFunctionCompletionScope = GetCurrentCompletionScope();
+                RecordQueryValue(
+                    nestedFunction.Name.Span,
+                    nestedFunction.Name.Value,
+                    symbol,
+                    symbol.Type,
+                    SemanticQueryFactKind.Declaration,
+                    isTopLevel: false,
+                    isCompletionVisible: nestedFunctionCompletionScope.HasValue,
+                    completionScopeSpan: nestedFunctionCompletionScope?.Span,
+                    completionScopeDepth: nestedFunctionCompletionScope?.Depth ?? 0);
                 CheckFunctionDeclaration(nestedFunction, CurrentTypeEnvironment);
                 return FlowResult.FallThrough(_flow.Clone());
             case ExpressionStatementSyntax expressionStatement:
@@ -4722,6 +4778,22 @@ public sealed partial class Checker
                 if (nestedClass.Name is { } nestedClassIdentifier &&
                     !_classDeclarationNamespacePaths.ContainsKey(nestedClass))
                 {
+                    if (TryLookupLocalValue(nestedClassIdentifier.Value, out var nestedClassValue))
+                    {
+                        var nestedClassCompletionScope = GetCurrentCompletionScope();
+                        RecordQueryValue(
+                            nestedClassIdentifier.Span,
+                            nestedClassIdentifier.Value,
+                            nestedClassValue,
+                            nestedClassValue.Type,
+                            SemanticQueryFactKind.Declaration,
+                            isTopLevel: false,
+                            isCompletionVisible: nestedClassCompletionScope.HasValue,
+                            symbolKindOverride: CompletionItemKind.Class,
+                            completionScopeSpan: nestedClassCompletionScope?.Span,
+                            completionScopeDepth: nestedClassCompletionScope?.Depth ?? 0);
+                    }
+
                     _classDeclarationNamespacePaths[nestedClass] = [];
                     _classDeclarationNamespaceBlocks[nestedClass] = null;
                     var nestedClassSymbol = LookupLocalType(nestedClassIdentifier.Value) as ClassSymbol;
@@ -4843,6 +4915,7 @@ public sealed partial class Checker
         var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _localScopes.Push(valueScope);
         _localTypeScopes.Push(typeScope);
+        RegisterCompletionScope(valueScope, block.Span, isVarScope: isFunctionBody);
         if (isFunctionBody)
         {
             _functionBodyValueScopes.Add(valueScope);
@@ -4866,6 +4939,7 @@ public sealed partial class Checker
             }
 
             _functionBodyValueScopes.Remove(valueScope);
+            _completionScopes.Remove(valueScope);
             _localTypeScopes.Pop();
             _localScopes.Pop();
             throw;
@@ -4885,6 +4959,7 @@ public sealed partial class Checker
         }
 
         _functionBodyValueScopes.Remove(valueScope);
+        _completionScopes.Remove(valueScope);
     }
 
     private void ReportFunctionBodyEnumScopeConflicts(
@@ -4948,9 +5023,19 @@ public sealed partial class Checker
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
                     RegisterBlockInterfaceDeclaration(interfaceDeclaration, typeScope, reportConflicts);
+                    if (typeScope.TryGetValue(interfaceDeclaration.Name.Value, out var localInterface))
+                    {
+                        RecordLocalTypeCompletion(interfaceDeclaration.Name, localInterface);
+                    }
+
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
                     RegisterBlockTypeAliasDeclaration(typeAlias, typeScope, reportConflicts);
+                    if (typeScope.TryGetValue(typeAlias.Name.Value, out var localTypeAlias))
+                    {
+                        RecordLocalTypeCompletion(typeAlias.Name, localTypeAlias);
+                    }
+
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     RegisterBlockEnumDeclaration(
@@ -4959,6 +5044,11 @@ public sealed partial class Checker
                         typeScope,
                         reportConflicts,
                         recordEnumSymbols);
+                    if (typeScope.TryGetValue(enumDeclaration.Name.Value, out var localEnum))
+                    {
+                        RecordLocalTypeCompletion(enumDeclaration.Name, localEnum);
+                    }
+
                     break;
             }
         }
@@ -5015,6 +5105,7 @@ public sealed partial class Checker
                     {
                         _lexicalDeclarationScopes[classValue] = valueScope;
                         typeScope.TryAdd(className.Value, classSymbol);
+                        RecordLocalTypeCompletion(className, classSymbol);
                     }
 
                     break;
@@ -6421,7 +6512,9 @@ public sealed partial class Checker
 
     private FlowResult CheckForStatement(ForStatementSyntax forStatement)
     {
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var forScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(forScope);
+        RegisterCompletionScope(forScope, forStatement.Span);
         _ = PushIterationContext();
         try
         {
@@ -6509,13 +6602,16 @@ public sealed partial class Checker
         finally
         {
             _jumpContexts.Pop();
+            _completionScopes.Remove(forScope);
             _localScopes.Pop();
         }
     }
 
     private FlowResult CheckForInStatement(ForInStatementSyntax forInStatement)
     {
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var forInScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(forInScope);
+        RegisterCompletionScope(forInScope, forInStatement.Span);
         _ = PushIterationContext();
         try
         {
@@ -6685,6 +6781,7 @@ public sealed partial class Checker
         finally
         {
             _jumpContexts.Pop();
+            _completionScopes.Remove(forInScope);
             _localScopes.Pop();
         }
     }
@@ -6720,7 +6817,9 @@ public sealed partial class Checker
             }
         }
 
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var forOfScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(forOfScope);
+        RegisterCompletionScope(forOfScope, forOfStatement.Span);
         _ = PushIterationContext();
         try
         {
@@ -6921,6 +7020,7 @@ public sealed partial class Checker
         finally
         {
             _jumpContexts.Pop();
+            _completionScopes.Remove(forOfScope);
             _localScopes.Pop();
         }
     }
@@ -7159,6 +7259,9 @@ public sealed partial class Checker
             }
             if (declaration.Name is IdentifierNameSyntax localDeclarationName)
             {
+                var completionScope = list.DeclarationKind == SyntaxKind.VarKeyword
+                    ? GetCurrentVarCompletionScope()
+                    : GetCurrentCompletionScope();
                 RecordQueryValue(
                     localDeclarationName.Span,
                     localDeclarationName.Value,
@@ -7166,7 +7269,9 @@ public sealed partial class Checker
                     symbol.Type,
                     SemanticQueryFactKind.Declaration,
                     isTopLevel: false,
-                    isCompletionVisible: false);
+                    isCompletionVisible: completionScope.HasValue,
+                    completionScopeSpan: completionScope?.Span,
+                    completionScopeDepth: completionScope?.Depth ?? 0);
             }
 
             RecordNarrowingConditionAlias(symbol, declaration.Initializer, symbol.IsConst);
@@ -7253,6 +7358,79 @@ public sealed partial class Checker
         {
             Report(symbol.Span, 2300, DiagnosticMessages.Format(2300, symbol.Name));
         }
+    }
+
+    private CompletionScopeInfo? GetCurrentCompletionScope()
+    {
+        if (_localScopes.Count == 0)
+        {
+            return null;
+        }
+
+        return _completionScopes.TryGetValue(_localScopes.Peek(), out var info) ? info : null;
+    }
+
+    private void RegisterCompletionScope(
+        Dictionary<string, ValueSymbol> scope,
+        TextSpan span,
+        bool isVarScope = false)
+    {
+        if (_queryRecorder is not null)
+        {
+            _completionScopes[scope] = new CompletionScopeInfo(span, _localScopes.Count, isVarScope);
+        }
+    }
+
+    private void RecordCompletionParameterScope(TextSpan scopeSpan, IReadOnlyList<ParameterSyntax> parameters)
+    {
+        if (_queryRecorder is null || parameters.Count == 0)
+        {
+            return;
+        }
+
+        var parameterSpans = new TextSpan[parameters.Count];
+        for (var index = 0; index < parameters.Count; index++)
+        {
+            parameterSpans[index] = parameters[index].Span;
+        }
+
+        _queryRecorder.RecordCompletionParameterScope(_sourceFile.Source, scopeSpan, parameterSpans);
+    }
+
+    private CompletionScopeInfo? GetCurrentVarCompletionScope()
+    {
+        foreach (var scope in _localScopes)
+        {
+            if (_completionScopes.TryGetValue(scope, out var info) && info.IsVarScope)
+            {
+                return info;
+            }
+        }
+
+        return null;
+    }
+
+    private CompletionScopeInfo? GetCompletionScope(Dictionary<string, ValueSymbol> scope) =>
+        _completionScopes.TryGetValue(scope, out var info) ? info : null;
+
+    private void RecordLocalTypeCompletion(IdentifierNameSyntax name, TypeSymbol symbol)
+    {
+        if (_queryRecorder is null || GetCurrentCompletionScope() is not { } completionScope)
+        {
+            return;
+        }
+
+        _queryRecorder.RecordType(
+            _sourceFile.Source,
+            name.Span,
+            name.Value,
+            symbol,
+            SemanticQueryFactKind.Declaration,
+            isTopLevel: false,
+            isCompletionVisible: true,
+            typeDefinitionSymbol: symbol,
+            completionScopeSpan: completionScope.Span,
+            completionScopeDepth: completionScope.Depth);
     }
 
     private void CheckReturnStatement(ReturnStatementSyntax statement)
@@ -8838,7 +9016,9 @@ public sealed partial class Checker
         CompletionItemKind? symbolKindOverride = null,
         TypeSymbol? typeSymbolOverride = null,
         bool markUnsupported = false,
-        bool suppressHoverText = false)
+        bool suppressHoverText = false,
+        TextSpan? completionScopeSpan = null,
+        int completionScopeDepth = 0)
     {
         if (_queryRecorder is null || type is ErrorType)
         {
@@ -8898,7 +9078,9 @@ public sealed partial class Checker
             definitionTargetSymbol,
             hoverTextOverride,
             suppressHover,
-            markUnsupported || importsPublicAlias);
+            markUnsupported || importsPublicAlias,
+            completionScopeSpan,
+            completionScopeDepth);
     }
 
     private bool TryFormatNamespaceImportHover(
@@ -14360,7 +14542,252 @@ public sealed partial class Checker
         }
 
         RecordEvolvingArrayCallMutation(call, argumentTypes);
+        RecordQuerySignatureHelp(
+            call,
+            callee,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments,
+            contextualReturnType);
         return resultType;
+    }
+
+    private void RecordQuerySignatureHelp(
+        CallExpressionSyntax call,
+        TsType callee,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        TsType? contextualReturnType)
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        var openParen = FindCallOpenParen(call);
+        if (openParen < 0)
+        {
+            return;
+        }
+
+        var signatures = CollectQuerySignatureHelpSignatures(callee);
+        var calleeName = UnwrapParentheses(call.Expression) switch
+        {
+            IdentifierExpressionSyntax identifier => identifier.Value,
+            PropertyAccessExpressionSyntax access => access.Name.Value,
+            _ => null,
+        };
+        var queries = new SemanticQuerySignature[signatures.Count];
+        for (var index = 0; index < signatures.Count; index++)
+        {
+            var signature = signatures[index];
+            var display = signature.DisplayName;
+            var label = string.IsNullOrWhiteSpace(calleeName) ? display : calleeName + display;
+            var parameters = new string[signature.Parameters.Count];
+            for (var parameterIndex = 0; parameterIndex < signature.Parameters.Count; parameterIndex++)
+            {
+                parameters[parameterIndex] = signature.Parameters[parameterIndex].Name;
+            }
+
+            queries[index] = new SemanticQuerySignature(label, parameters);
+        }
+
+        var activeSignature = SelectQuerySignatureHelpActiveSignature(
+            signatures,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments,
+            contextualReturnType);
+        var lastArgumentEnd = call.Arguments.Count > 0 ? call.Arguments[^1].Span.End : openParen + 1;
+        var isTerminated = call.Span.End > lastArgumentEnd &&
+            call.Span.End > 0 &&
+            call.Span.End <= call.Source.Length &&
+            call.Source[call.Span.End - 1] == (byte)')';
+        var argumentSpans = new TextSpan[call.Arguments.Count];
+        for (var index = 0; index < call.Arguments.Count; index++)
+        {
+            argumentSpans[index] = call.Arguments[index].Span;
+        }
+
+        _queryRecorder.RecordSignatureHelp(
+            call.Source,
+            call.Span,
+            openParen + 1,
+            isTerminated,
+            activeSignature,
+            queries,
+            argumentSpans);
+    }
+
+    private static int FindCallOpenParen(CallExpressionSyntax call)
+    {
+        var source = call.Source;
+        var searchStart = call.TypeArguments.Count > 0
+            ? call.TypeArguments[^1].Span.End
+            : call.Expression.Span.End;
+        var limit = call.Arguments.Count > 0 ? call.Arguments[0].Span.Start : call.Span.End;
+        var scanner = new Scanner(source, new DiagnosticBag(), Math.Clamp(searchStart, 0, source.Length));
+        while (true)
+        {
+            scanner.NextToken();
+            var token = scanner.Token;
+            if (token.Kind == SyntaxKind.OpenParenToken)
+            {
+                return token.Start;
+            }
+
+            if (token.Kind == SyntaxKind.EndOfFileToken || token.Start > limit)
+            {
+                break;
+            }
+        }
+
+        for (var index = Math.Min(limit - 1, source.Length - 1); index >= Math.Min(searchStart, source.Length - 1); index--)
+        {
+            if (source[index] == (byte)'(')
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static List<FunctionType> CollectQuerySignatureHelpSignatures(TsType callee)
+    {
+        var signatures = new List<FunctionType>();
+        var seen = new HashSet<FunctionType>(ReferenceEqualityComparer.Instance);
+
+        void Collect(TsType rawType, int depth)
+        {
+            if (depth > 16 || rawType is ErrorType)
+            {
+                return;
+            }
+
+            switch (TypeRelations.Materialize(rawType))
+            {
+                case FunctionType function:
+                    if (seen.Add(function))
+                    {
+                        signatures.Add(function);
+                    }
+
+                    break;
+                case ObjectType { CallSignatures.Count: > 0 } callable:
+                    foreach (var signature in callable.CallSignatures)
+                    {
+                        if (seen.Add(signature))
+                        {
+                            signatures.Add(signature);
+                        }
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        Collect(member, depth + 1);
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        Collect(member, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: { } constraint }:
+                    Collect(constraint, depth + 1);
+                    break;
+                case TypeParameterType { ActualConstraint: { } actualConstraint }:
+                    Collect(actualConstraint, depth + 1);
+                    break;
+            }
+        }
+
+        Collect(ResolveOverloadCallTarget(callee), depth: 0);
+        return signatures;
+    }
+
+    private int SelectQuerySignatureHelpActiveSignature(
+        IReadOnlyList<FunctionType> signatures,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        TsType? contextualReturnType)
+    {
+        if (signatures.Count == 0)
+        {
+            return -1;
+        }
+
+        for (var index = 0; index < signatures.Count; index++)
+        {
+            var signature = signatures[index];
+            if (HasCorrectTypeArgumentArity(signature.TypeParameters, explicitTypeArguments.Count) &&
+                TryMatchSignature(
+                    signature.TypeParameters,
+                    signature.Parameters,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    out _,
+                    out var substitutedParameters,
+                    signature.ReturnType,
+                    contextualReturnType) &&
+                ArgumentsAssignable(substitutedParameters, argumentTypes))
+            {
+                return index;
+            }
+        }
+
+        for (var index = 0; index < signatures.Count; index++)
+        {
+            var signature = signatures[index];
+            if (!HasCorrectTypeArgumentArity(signature.TypeParameters, explicitTypeArguments.Count) ||
+                !CanAcceptSignatureHelpPrefix(signature.Parameters, argumentTypes.Count))
+            {
+                continue;
+            }
+
+            var matches = true;
+            for (var argumentIndex = 0; argumentIndex < argumentTypes.Count; argumentIndex++)
+            {
+                var parameter = argumentIndex < signature.Parameters.Count
+                    ? signature.Parameters[argumentIndex]
+                    : signature.Parameters.Count > 0 && signature.Parameters[^1].IsRest
+                        ? signature.Parameters[^1]
+                        : null;
+                if (parameter is null ||
+                    !IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[argumentIndex], parameter.Type) &&
+                    !AreKnownIdentical(argumentTypes[argumentIndex], parameter.Type) &&
+                    !TypeRelations.IsAssignableTo(argumentTypes[argumentIndex], parameter.Type))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+
+            if (matches)
+            {
+                return index;
+            }
+        }
+
+        return 0;
+    }
+
+    private static bool CanAcceptSignatureHelpPrefix(IReadOnlyList<ParameterType> parameters, int argumentCount)
+    {
+        if (argumentCount == 0 || parameters.Count >= argumentCount)
+        {
+            return true;
+        }
+
+        return parameters.Count > 0 && parameters[^1].IsRest;
     }
 
     private TsType NarrowTruthinessFilterResult(CallExpressionSyntax call, TsType rawResultType)
@@ -26902,6 +27329,8 @@ public sealed partial class Checker
             _queryRecorder.RecordUnsupportedMemberAccess(_sourceFile.Source, access.Name.Span);
         }
 
+        RecordQueryMemberCompletion(access, expressionType);
+
         if (TypeRelations.Materialize(expressionType) is PrimitiveType { DisplayName: "unknown" })
         {
             if (IsOptionalChainParticipant(access))
@@ -27039,6 +27468,128 @@ public sealed partial class Checker
             memberType,
             SemanticQueryFactKind.Reference,
             isMethod ? CompletionItemKind.Method : CompletionItemKind.Property);
+    }
+
+    private void RecordQueryMemberCompletion(PropertyAccessExpressionSyntax access, TsType receiverType)
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        var source = _sourceFile.Source;
+        var expressionEnd = access.Expression.Span.End;
+        var nameStart = access.Name.Span.Start;
+        var dot = -1;
+        for (var offset = Math.Min(source.Length - 1, nameStart - 1); offset >= expressionEnd; offset--)
+        {
+            if (source[offset] == (byte)'.')
+            {
+                dot = offset;
+                break;
+            }
+        }
+
+        if (dot < 0)
+        {
+            return;
+        }
+
+        var completionStart = dot + 1;
+        var completionEnd = Math.Max(completionStart, access.Name.Span.End);
+        if (!_queryMemberCompletions.TryGetValue(receiverType, out var members))
+        {
+            members = CollectQueryMemberCompletionItems(receiverType);
+            _queryMemberCompletions.Add(receiverType, members);
+        }
+
+        _queryRecorder.RecordMemberCompletion(
+            source,
+            new TextSpan(completionStart, completionEnd - completionStart),
+            members);
+    }
+
+    private static SemanticQueryMemberCompletionItem[] CollectQueryMemberCompletionItems(TsType receiverType)
+    {
+        var members = new Dictionary<string, SemanticQueryMemberCompletionItem>(StringComparer.Ordinal);
+
+        void AddMember(string name, TsType memberType, bool isMethod)
+        {
+            if (string.IsNullOrWhiteSpace(name) || members.ContainsKey(name))
+            {
+                return;
+            }
+
+            string? detail = null;
+            if (memberType is not ErrorType)
+            {
+                var display = TypeRelations.FormatTypeForDiagnostic(memberType);
+                if (!string.IsNullOrWhiteSpace(display) && !SemanticQueryRecorder.ContainsAbsoluteModuleDisplay(display))
+                {
+                    detail = $"{name}: {display}";
+                }
+            }
+
+            members.Add(
+                name,
+                new SemanticQueryMemberCompletionItem(
+                    name,
+                    isMethod || TypeRelations.Materialize(memberType) is FunctionType
+                        ? CompletionItemKind.Method
+                        : CompletionItemKind.Property,
+                    detail));
+        }
+
+        void Collect(TsType rawType, int depth)
+        {
+            if (depth > 16 || rawType is ErrorType)
+            {
+                return;
+            }
+
+            switch (TypeRelations.Materialize(rawType))
+            {
+                case ObjectType objectType:
+                    foreach (var property in objectType.Properties)
+                    {
+                        if (!property.IsSymbolKey)
+                        {
+                            AddMember(property.Name, property.Type, property.IsMethod);
+                        }
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        Collect(member, depth + 1);
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        Collect(member, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: { } constraint }:
+                    Collect(constraint, depth + 1);
+                    break;
+                case TypeParameterType { ActualConstraint: { } actualConstraint }:
+                    Collect(actualConstraint, depth + 1);
+                    break;
+                case ArrayType:
+                case TupleType:
+                    AddMember("length", PrimitiveType.Number, isMethod: false);
+                    break;
+            }
+        }
+
+        Collect(receiverType, depth: 0);
+        return members.Values
+            .OrderBy(static member => member.Label, StringComparer.Ordinal)
+            .ToArray();
     }
 
     private static TypeSymbol? ResolveQueryMemberOwner(TsType rawType)
@@ -31370,6 +31921,7 @@ public sealed partial class Checker
                 }
             }
 
+            RecordQueryMemberCompletion(access, baseType);
             RecordQueryMemberAccess(access, baseType, targetType);
 
             RecordPrivatePropertyRead(
@@ -32077,8 +32629,10 @@ public sealed partial class Checker
             return declaredArrowType;
         }
 
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
-        var arrowScope = _localScopes.Peek();
+        var arrowScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(arrowScope);
+        RegisterCompletionScope(arrowScope, arrow.Span, isVarScope: true);
+        RecordCompletionParameterScope(arrow.Span, arrow.Parameters);
         _functionBodyValueScopes.Add(arrowScope);
         var arrowFlow = new FlowState();
         CopyCapturedArrowFlow(arrow.Span, arrowFlow);
@@ -32424,6 +32978,7 @@ public sealed partial class Checker
             _currentNewTargetType = previousNewTargetType;
             _typeEnvironments.Pop();
             _functionBodyValueScopes.Remove(arrowScope);
+            _completionScopes.Remove(arrowScope);
             _localScopes.Pop();
         }
 
@@ -33384,6 +33939,9 @@ public sealed partial class Checker
                 _jsDocTypedQueryParameters.Add(simple);
             }
 
+            var completionScope = declarationKind == SyntaxKind.VarKeyword
+                ? GetCurrentVarCompletionScope()
+                : GetCompletionScope(scope);
             RecordQueryValue(
                 parameterOrLocalName.Span,
                 parameterOrLocalName.Value,
@@ -33391,10 +33949,12 @@ public sealed partial class Checker
                 simple.Type,
                 SemanticQueryFactKind.Declaration,
                 isTopLevel: false,
-                isCompletionVisible: false,
+                isCompletionVisible: completionScope.HasValue,
                 includeHoverText: includeHoverText,
                 symbolKindOverride: declaration is null ? CompletionItemKind.Parameter : null,
-                suppressHoverText: suppressHoverText);
+                suppressHoverText: suppressHoverText,
+                completionScopeSpan: completionScope?.Span,
+                completionScopeDepth: completionScope?.Depth ?? 0);
         }
 
         flow.Assigned[simple] = true;

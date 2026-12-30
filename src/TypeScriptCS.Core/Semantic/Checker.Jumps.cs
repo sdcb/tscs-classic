@@ -143,7 +143,9 @@ public sealed partial class Checker
         var hasDefault = false;
         var allCaseTypesUnit = true;
         var exhaustiveTypeofSwitch = IsExhaustiveTypeofSwitch(statement, typeofSwitchOperandType);
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var switchScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(switchScope);
+        RegisterCompletionScope(switchScope, statement.Span);
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
         try
         {
@@ -284,6 +286,7 @@ public sealed partial class Checker
         finally
         {
             _jumpContexts.Pop();
+            _completionScopes.Remove(switchScope);
             _localScopes.Pop();
         }
     }
@@ -372,7 +375,9 @@ public sealed partial class Checker
         FlowState entryState)
     {
         var result = new FlowResult();
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var trueSwitchScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(trueSwitchScope);
+        RegisterCompletionScope(trueSwitchScope, statement.Span);
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
         try
         {
@@ -510,6 +515,7 @@ public sealed partial class Checker
         finally
         {
             _jumpContexts.Pop();
+            _completionScopes.Remove(trueSwitchScope);
             _localScopes.Pop();
         }
     }

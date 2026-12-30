@@ -578,7 +578,7 @@ public sealed class ProjectAnalysisCoreQueryTests
     }
 
     [Fact]
-    public async Task CompletionReturnsOnlyKnownTopLevelDeclarationsAndRecordsScopeGap()
+    public async Task CompletionReturnsScopedIdentifiersAndRecordsRemainingScopeGaps()
     {
         using var workspace = CreateWorkspace("core-completion", ModelSource, MainSource);
         var mainPath = workspace.PathOf("src/main.ts");
@@ -598,16 +598,435 @@ public sealed class ProjectAnalysisCoreQueryTests
         Assert.Equal(new QueryRange(importedPrefix.Line, 0, importedPrefix.Line, 4), importedItem.Range);
         Assert.Contains(imported.Gaps, gap => gap.Kind == QueryGapKind.LocalScopeUnsupported);
 
-        var localPrefix = PositionOf(MainSource, "lo", occurrence: 3) with
+        var localPrefix = PositionOf(MainSource, "lo", occurrence: 4) with
         {
-            Character = PositionOf(MainSource, "lo", occurrence: 3).Character + 2,
+            Character = PositionOf(MainSource, "lo", occurrence: 4).Character + 2,
         };
         var local = await lease.CompletionAsync(
             new CompletionRequest(mainPath, localPrefix.Line, localPrefix.Character));
-        Assert.DoesNotContain(local.Items, item => item.Label == "localOnly");
-        Assert.Contains(local.Items, item => item.Label == "loadUser");
+        Assert.Equal(new[] { "loadUser", "localOnly" }, local.Items.Select(static item => item.Label).ToArray());
+        Assert.Equal(
+            new[] { CompletionItemKind.Function, CompletionItemKind.Constant },
+            local.Items.Select(static item => item.Kind).ToArray());
+        Assert.All(
+            local.Items,
+            item => Assert.Equal(
+                new QueryRange(localPrefix.Line, localPrefix.Character - 2, localPrefix.Line, localPrefix.Character),
+                item.Range));
         Assert.Contains(local.Gaps, gap => gap.Kind == QueryGapKind.LocalScopeUnsupported);
         Assert.True(analysis.GetDiagnostics().GapCount >= 2);
+    }
+
+    [Fact]
+    public async Task CompletionCoversEmptyMemberAccessLexicalScopesAndQueryOnlySyntaxRecovery()
+    {
+        const string source = """
+            interface Shape { alpha: number; beta(): string; }
+            function inspect(input: Shape) {
+                const localName = 1;
+                input.;
+                localName;
+            }
+            localName;
+            """;
+        using var workspace = new TemporaryWorkspace("core-completion-scope-member");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        var lines = source.Split('\n');
+        var memberLine = Array.FindIndex(lines, static line => line.Trim() == "input.;");
+        var localLine = Array.FindIndex(lines, static line => line.Trim() == "localName;");
+        var outsideLine = Array.FindLastIndex(lines, static line => line.Trim() == "localName;");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        Assert.Contains(analysis.Diagnostics, static diagnostic => diagnostic.Code == 1003);
+        Assert.DoesNotContain(analysis.Diagnostics, static diagnostic => diagnostic.Code is 2304 or 2339);
+
+        var member = await lease.CompletionAsync(new CompletionRequest(
+            path,
+            memberLine,
+            lines[memberLine].IndexOf('.') + 1));
+        Assert.Equal(new[] { "alpha", "beta" }, member.Items.Select(static item => item.Label).ToArray());
+        Assert.Equal(
+            new[] { CompletionItemKind.Property, CompletionItemKind.Method },
+            member.Items.Select(static item => item.Kind).ToArray());
+        Assert.All(
+            member.Items,
+            item => Assert.Equal(new QueryRange(memberLine, 10, memberLine, 10), item.Range));
+
+        var localStart = lines[localLine].IndexOf("localName", StringComparison.Ordinal);
+        var local = await lease.CompletionAsync(new CompletionRequest(path, localLine, localStart + 3));
+        var localItem = Assert.Single(local.Items);
+        Assert.Equal("localName", localItem.Label);
+        Assert.Equal(CompletionItemKind.Constant, localItem.Kind);
+
+        var outsideStart = lines[outsideLine].IndexOf("localName", StringComparison.Ordinal);
+        var outside = await lease.CompletionAsync(new CompletionRequest(path, outsideLine, outsideStart + 3));
+        Assert.DoesNotContain(outside.Items, static item => item.Label == "localName");
+    }
+
+    [Fact]
+    public async Task QueryIndexRecoveryDoesNotLeakBinderDiagnosticsFromCleanModules()
+    {
+        using var workspace = new TemporaryWorkspace("core-completion-recovery-diagnostics");
+        workspace.Write("tsconfig.json", CreateConfig("src/broken.ts", "src/main.ts"));
+        workspace.Write("src/broken.ts", "const broken = ;\n");
+        workspace.Write("src/main.ts", "type Clash = string;\ntype Clash = number;\n");
+        var brokenPath = Path.GetFullPath(workspace.PathOf("src/broken.ts"));
+        var cleanPath = Path.GetFullPath(workspace.PathOf("src/main.ts"));
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+
+        Assert.Contains(analysis.Diagnostics, diagnostic => Path.GetFullPath(diagnostic.FilePath) == brokenPath);
+        Assert.DoesNotContain(analysis.Diagnostics, diagnostic => Path.GetFullPath(diagnostic.FilePath) == cleanPath);
+        Assert.DoesNotContain(analysis.Diagnostics, static diagnostic => diagnostic.Code == 2300);
+    }
+
+    [Fact]
+    public async Task CompletionRespectsCommentsLiteralsFunctionScopedVarAndBlockShadowing()
+    {
+        const string source = """
+            function outer(param: string) {
+                { var hoisted = 2; }
+                hoisted;
+                later;
+                const later = 3;
+                type LocalType = string;
+                LocalType;
+                param;
+                const shadowed = 1;
+                {
+                    const shadowed = 2;
+                    shadowed;
+                }
+                shadowed;
+                // al
+                /* block al */
+                const text = "al";
+                const template = `al`;
+                const expression = `x ${al}`;
+                const regex = /al/;
+            }
+            const alpha = 1;
+            hoisted;
+            """;
+        using var workspace = new TemporaryWorkspace("core-completion-lexical-boundaries");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        var lines = source.Split('\n');
+
+        static int LineOf(string[] lines, string trimmed, int occurrence = 0)
+        {
+            var found = 0;
+            for (var index = 0; index < lines.Length; index++)
+            {
+                if (lines[index].Trim() != trimmed)
+                {
+                    continue;
+                }
+
+                if (found == occurrence)
+                {
+                    return index;
+                }
+
+                found++;
+            }
+
+            throw new InvalidOperationException($"Line '{trimmed}' occurrence {occurrence} was not found.");
+        }
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var hoistedLine = LineOf(lines, "hoisted;");
+        var hoisted = await lease.CompletionAsync(new CompletionRequest(path, hoistedLine, lines[hoistedLine].IndexOf("hoisted") + 3));
+        Assert.Contains(hoisted.Items, static item => item.Label == "hoisted");
+        var outsideHoistedLine = LineOf(lines, "hoisted;", 1);
+        var outsideHoisted = await lease.CompletionAsync(new CompletionRequest(path, outsideHoistedLine, lines[outsideHoistedLine].IndexOf("hoisted") + 3));
+        Assert.DoesNotContain(outsideHoisted.Items, static item => item.Label == "hoisted");
+
+        var laterLine = LineOf(lines, "later;");
+        var later = await lease.CompletionAsync(new CompletionRequest(path, laterLine, lines[laterLine].IndexOf("later") + 3));
+        Assert.Contains(later.Items, static item => item.Label == "later");
+
+        var localTypeLine = LineOf(lines, "LocalType;");
+        var localType = await lease.CompletionAsync(new CompletionRequest(path, localTypeLine, lines[localTypeLine].IndexOf("LocalType") + 2));
+        Assert.Contains(localType.Items, static item => item.Label == "LocalType");
+
+        var paramLine = LineOf(lines, "param;");
+        var parameter = await lease.CompletionAsync(new CompletionRequest(path, paramLine, lines[paramLine].IndexOf("param") + 2));
+        Assert.Contains(parameter.Items, static item => item.Label == "param");
+
+        var innerShadowLine = LineOf(lines, "shadowed;", 0);
+        var innerShadow = await lease.CompletionAsync(new CompletionRequest(path, innerShadowLine, lines[innerShadowLine].IndexOf("shadowed") + 3));
+        Assert.Equal("shadowed: 2", Assert.Single(innerShadow.Items).Detail);
+        var outerShadowLine = LineOf(lines, "shadowed;", 1);
+        var outerShadow = await lease.CompletionAsync(new CompletionRequest(path, outerShadowLine, lines[outerShadowLine].IndexOf("shadowed") + 3));
+        Assert.Equal("shadowed: 1", Assert.Single(outerShadow.Items).Detail);
+
+        var commentLine = LineOf(lines, "// al");
+        Assert.Empty((await lease.CompletionAsync(new CompletionRequest(path, commentLine, lines[commentLine].Length))).Items);
+        var blockCommentLine = LineOf(lines, "/* block al */");
+        Assert.Empty((await lease.CompletionAsync(new CompletionRequest(path, blockCommentLine, lines[blockCommentLine].IndexOf("al", StringComparison.Ordinal) + 2))).Items);
+        var stringLine = LineOf(lines, "const text = \"al\";");
+        Assert.Empty((await lease.CompletionAsync(new CompletionRequest(path, stringLine, lines[stringLine].IndexOf("\"al\"", StringComparison.Ordinal) + 3))).Items);
+        var templateLine = LineOf(lines, "const template = `al`;");
+        Assert.Empty((await lease.CompletionAsync(new CompletionRequest(path, templateLine, lines[templateLine].IndexOf("`al`", StringComparison.Ordinal) + 3))).Items);
+        var regexLine = LineOf(lines, "const regex = /al/;");
+        Assert.Empty((await lease.CompletionAsync(new CompletionRequest(path, regexLine, lines[regexLine].IndexOf("/al/", StringComparison.Ordinal) + 3))).Items);
+
+        var expressionLine = LineOf(lines, "const expression = `x ${al}`;");
+        var expression = await lease.CompletionAsync(new CompletionRequest(path, expressionLine, lines[expressionLine].IndexOf("al}", StringComparison.Ordinal) + 2));
+        Assert.Contains(expression.Items, static item => item.Label == "alpha");
+    }
+
+    [Fact]
+    public async Task RunningCompletionScanObservesCancellationAndSubsequentCompletionRecovers()
+    {
+        var source = new System.Text.StringBuilder();
+        for (var index = 0; index < 600; index++)
+        {
+            source.Append("const completionValue").Append(index).Append(" = ").Append(index).Append(";\n");
+        }
+        source.Append("completion");
+
+        using var workspace = new TemporaryWorkspace("core-completion-cancel");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source.ToString());
+        var path = workspace.PathOf("src/main.ts");
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        using var cancellation = new CancellationTokenSource();
+        using var release = new ManualResetEventSlim(false);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var midScanCheckpoints = 0;
+
+        void Observe(int index)
+        {
+            if (index == 0 || Interlocked.Increment(ref midScanCheckpoints) != 1)
+            {
+                return;
+            }
+
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("Completion scan cancellation checkpoint was not released.");
+            }
+        }
+
+        using (SemanticQueryCancellationObserver.Use(Observe))
+        {
+            var query = Task.Run(() => lease.CompletionAsync(
+                new CompletionRequest(path, Line: 600, Character: 10),
+                cancellation.Token));
+            try
+            {
+                var winner = await Task.WhenAny(entered.Task, query);
+                Assert.Same(entered.Task, winner);
+                Assert.False(query.IsCompleted, "Completion scan finished before its cancellation checkpoint.");
+                cancellation.Cancel();
+                Assert.False(query.IsCompleted, "Completion scan finished while its checkpoint was held.");
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+            Assert.Equal(1, Volatile.Read(ref midScanCheckpoints));
+        }
+
+        var afterCancel = await lease.CompletionAsync(new CompletionRequest(path, Line: 600, Character: 10));
+        Assert.Equal(600, afterCancel.Items.Count);
+        Assert.Equal(0, analysis.GetDiagnostics().ActiveQueryCount);
+        Assert.Equal(1, analysis.GetDiagnostics().PeakConcurrentQueryCount);
+    }
+
+    [Fact]
+    public async Task SignatureHelpReportsCallContextsOverloadsGenericsAndActiveParameter()
+    {
+        const string source = """
+            function add(left: number, right: number): number { return left + right; }
+            function outer(a: number, b: string, c: boolean): boolean { return c; }
+            function inner(x: number, y: number): number { return x + y; }
+            function overloaded(value: string): number;
+            function overloaded(value: number, strict: boolean): string;
+            function overloaded(value: string | number, strict?: boolean): string | number { return strict ? String(value) : value; }
+            function identity<T extends string>(value: T, repeat: number): T { return value; }
+            function configure(cfg: { a: number; b: number }): void {}
+            function choose(first: number, second = fir, firstLater: string): void {}
+            add(1, ;
+            outer((1 + 2), "a,b", true);
+            outer(inner(1, 2), "a,b", true);
+            add(1, 2);
+            configure({ a: 1, b: 2 });
+            overloaded(1, ;
+            identity<string>("ok", ;
+            const noCall = 1;
+            const arrowDefault = (arrowFirst: number, arrowSecond = ar) => arrowFirst;
+            """;
+        using var workspace = new TemporaryWorkspace("core-signature-contexts");
+        workspace.Write("tsconfig.json", CreateConfig("src/main.ts"));
+        workspace.Write("src/main.ts", source);
+        var path = workspace.PathOf("src/main.ts");
+        var lines = source.Split('\n');
+
+        static int LineOf(string[] lines, string trimmed, int occurrence = 0)
+        {
+            var found = 0;
+            for (var index = 0; index < lines.Length; index++)
+            {
+                if (lines[index].Trim() != trimmed)
+                {
+                    continue;
+                }
+
+                if (found == occurrence)
+                {
+                    return index;
+                }
+
+                found++;
+            }
+
+            throw new InvalidOperationException($"Line '{trimmed}' occurrence {occurrence} was not found.");
+        }
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var unfinishedAddLine = LineOf(lines, "add(1, ;");
+        var unfinishedAdd = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            unfinishedAddLine,
+            lines[unfinishedAddLine].IndexOf(';')));
+        Assert.Empty(unfinishedAdd.Gaps);
+        Assert.Equal(0, unfinishedAdd.ActiveSignature);
+        Assert.Equal(1, unfinishedAdd.ActiveParameter);
+        var addSignature = Assert.Single(unfinishedAdd.Signatures);
+        Assert.Contains("add(left: number, right: number)", addSignature.Label);
+        Assert.Equal(new[] { "left", "right" }, addSignature.Parameters.Select(static p => p.Label).ToArray());
+
+        var outerLine = LineOf(lines, "outer((1 + 2), \"a,b\", true);");
+        var outer = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            outerLine,
+            lines[outerLine].IndexOf("true", StringComparison.Ordinal) + 4));
+        Assert.Equal(2, outer.ActiveParameter);
+        Assert.Contains("outer(a: number, b: string, c: boolean)", Assert.Single(outer.Signatures).Label);
+        var outerStringArg = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            outerLine,
+            lines[outerLine].IndexOf("\"a,b\"", StringComparison.Ordinal) + 3));
+        Assert.Equal(1, outerStringArg.ActiveParameter);
+
+        var chainLine = LineOf(lines, "outer(inner(1, 2), \"a,b\", true);");
+        var inner = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            chainLine,
+            lines[chainLine].LastIndexOf('2') + 1));
+        Assert.Equal(1, inner.ActiveParameter);
+        Assert.Contains("inner(x: number, y: number)", Assert.Single(inner.Signatures).Label);
+        var outerAfterInner = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            chainLine,
+            lines[chainLine].IndexOf("\"a,b\"", StringComparison.Ordinal) + 1));
+        Assert.Equal(1, outerAfterInner.ActiveParameter);
+        Assert.Contains("outer(a: number, b: string, c: boolean)", Assert.Single(outerAfterInner.Signatures).Label);
+
+        var innerClosePosition = lines[chainLine].IndexOf(')') + 1;
+        var outerAtInnerClose = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            chainLine,
+            innerClosePosition));
+        Assert.Equal(0, outerAtInnerClose.ActiveParameter);
+        Assert.Contains("outer(a: number, b: string, c: boolean)", Assert.Single(outerAtInnerClose.Signatures).Label);
+
+        var completeAddLine = LineOf(lines, "add(1, 2);");
+        var afterCompleteAdd = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            completeAddLine,
+            lines[completeAddLine].LastIndexOf(')') + 1));
+        Assert.Empty(afterCompleteAdd.Signatures);
+        Assert.Contains(afterCompleteAdd.Gaps, static gap => gap.Kind == QueryGapKind.NoSymbol);
+
+        var configureLine = LineOf(lines, "configure({ a: 1, b: 2 });");
+        var objectCommaPosition = lines[configureLine].IndexOf(',') + 1;
+        var typedObjectComma = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            configureLine,
+            objectCommaPosition,
+            TriggerCharacter: ",",
+            IsRetrigger: false,
+            RestrictToSyntacticOwners: true));
+        Assert.Empty(typedObjectComma.Signatures);
+        Assert.Contains(typedObjectComma.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        var manualObjectComma = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            configureLine,
+            objectCommaPosition));
+        Assert.Contains("configure(cfg:", Assert.Single(manualObjectComma.Signatures).Label);
+
+        var overloadLine = LineOf(lines, "overloaded(1, ;");
+        var overloaded = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            overloadLine,
+            lines[overloadLine].IndexOf(';')));
+        Assert.Equal(1, overloaded.ActiveSignature);
+        Assert.Equal(1, overloaded.ActiveParameter);
+        Assert.Equal(2, overloaded.Signatures.Count);
+        Assert.Contains("overloaded(value: number, strict: boolean)", overloaded.Signatures[1].Label);
+
+        var genericLine = LineOf(lines, "identity<string>(\"ok\", ;");
+        var generic = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            genericLine,
+            lines[genericLine].IndexOf(';')));
+        Assert.Equal(1, generic.ActiveParameter);
+        var genericSignature = Assert.Single(generic.Signatures);
+        Assert.Contains("identity<T extends string>(value: T, repeat: number)", genericSignature.Label);
+        Assert.Equal(new[] { "value", "repeat" }, genericSignature.Parameters.Select(static p => p.Label).ToArray());
+
+        var noCallLine = LineOf(lines, "const noCall = 1;");
+        var noCall = await lease.SignatureHelpAsync(new SignatureHelpRequest(
+            path,
+            noCallLine,
+            lines[noCallLine].LastIndexOf('1') + 1));
+        Assert.Empty(noCall.Signatures);
+        Assert.Contains(noCall.Gaps, static gap => gap.Kind == QueryGapKind.NoSymbol);
+
+        var chooseLine = LineOf(lines, "function choose(first: number, second = fir, firstLater: string): void {}");
+        var chooseCompletion = await lease.CompletionAsync(new CompletionRequest(
+            path,
+            chooseLine,
+            lines[chooseLine].IndexOf("fir,", StringComparison.Ordinal) + 3));
+        Assert.Contains(chooseCompletion.Items, static item => item.Label == "first");
+        Assert.DoesNotContain(chooseCompletion.Items, static item => item.Label == "second");
+        Assert.DoesNotContain(chooseCompletion.Items, static item => item.Label == "firstLater");
+
+        var arrowLine = LineOf(lines, "const arrowDefault = (arrowFirst: number, arrowSecond = ar) => arrowFirst;");
+        var arrowCompletion = await lease.CompletionAsync(new CompletionRequest(
+            path,
+            arrowLine,
+            lines[arrowLine].IndexOf("ar)", StringComparison.Ordinal) + 2));
+        Assert.Contains(arrowCompletion.Items, static item => item.Label == "arrowFirst");
+        Assert.DoesNotContain(arrowCompletion.Items, static item => item.Label == "arrowSecond");
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lease.SignatureHelpAsync(
+            new SignatureHelpRequest(path, unfinishedAddLine, lines[unfinishedAddLine].IndexOf(';')),
+            cancelled.Token));
     }
 
     [Fact]

@@ -620,7 +620,14 @@ function Initialize-LspSession {
     Assert-True ((Get-JsonProperty $capabilities 'typeDefinitionProvider' $false) -eq $true) 'typeDefinitionProvider must be true.'
     Assert-True ((Get-JsonProperty $capabilities 'referencesProvider' $false) -eq $true) 'referencesProvider must be true.'
     Assert-True ((Get-JsonProperty $capabilities 'renameProvider' $false) -eq $true) 'renameProvider must be true.'
-    Assert-True ($null -eq (Get-JsonProperty $capabilities 'completionProvider')) 'completionProvider must not be advertised while completion is experimental.'
+    $completionProvider = Get-JsonProperty $capabilities 'completionProvider'
+    Assert-True ($null -ne $completionProvider) 'completionProvider must be advertised.'
+    $completionTriggers = @(Get-JsonProperty $completionProvider 'triggerCharacters' @())
+    Assert-True ($completionTriggers -contains '.') 'completionProvider.triggerCharacters must include dot.'
+    $signatureProvider = Get-JsonProperty $capabilities 'signatureHelpProvider'
+    Assert-True ($null -ne $signatureProvider) 'signatureHelpProvider must be advertised.'
+    $signatureTriggers = @(Get-JsonProperty $signatureProvider 'triggerCharacters' @())
+    Assert-True ($signatureTriggers -contains '(' -and $signatureTriggers -contains ',') 'signatureHelpProvider.triggerCharacters must include ( and ,.'
 
     Send-LspNotification -Method 'initialized' -Parameters ([ordered]@{})
 }
@@ -1231,18 +1238,44 @@ function hidden() {
         Assert-True ([System.IO.File]::ReadAllText($modelPath) -eq $originalModel) 'rename must not write model.ts to disk.'
         Assert-True ([System.IO.File]::ReadAllText($mainPath) -eq $originalMain) 'rename must not write main.ts to disk.'
 
-        $disabledCompletion = Invoke-LspRequest -Method 'textDocument/completion' -Parameters ([ordered]@{
+        $completion = Invoke-LspRequest -Method 'textDocument/completion' -Parameters ([ordered]@{
             textDocument = [ordered]@{ uri = $mainUri }
             position = [ordered]@{ line = 4; character = 4 }
         })
-        Assert-LspError $disabledCompletion -32601 'disabled completion method'
+        $completionResult = Get-JsonProperty $completion 'result'
+        Assert-True ($null -ne $completionResult) 'completion must return a CompletionList.'
+        $completionItems = @(Get-JsonProperty $completionResult 'items' @())
+        Assert-True ($completionItems.Count -eq 1) "completion must return one imported item, got $($completionItems.Count)."
+        Assert-True ((Get-JsonProperty $completionItems[0] 'label') -eq 'userCount') 'completion label mismatch.'
+        Assert-True ((Get-JsonProperty $completionItems[0] 'kind') -eq 21) 'imported const completion kind must be Constant (21).'
+        $completionEdit = Get-JsonProperty $completionItems[0] 'textEdit'
+        $completionRange = Get-JsonProperty $completionEdit 'range'
+        Assert-True ((Get-JsonProperty (Get-JsonProperty $completionRange 'start') 'line') -eq 4) 'completion start line mismatch.'
+        Assert-True ((Get-JsonProperty (Get-JsonProperty $completionRange 'start') 'character') -eq 0) 'completion start character mismatch.'
+        Assert-True ((Get-JsonProperty (Get-JsonProperty $completionRange 'end') 'character') -eq 4) 'completion end character mismatch.'
+        Assert-True ((Get-JsonProperty $completionEdit 'newText') -eq 'userCount') 'completion textEdit newText mismatch.'
+
+        $signatureLine = $lines[1]
+        $signatureCharacter = $signatureLine.IndexOf('loadUser') + 'loadUser('.Length
+        $signature = Invoke-LspRequest -Method 'textDocument/signatureHelp' -Parameters ([ordered]@{
+            textDocument = [ordered]@{ uri = $mainUri }
+            position = [ordered]@{ line = 1; character = $signatureCharacter }
+        })
+        $signatureResult = Get-JsonProperty $signature 'result'
+        Assert-True ($null -ne $signatureResult) 'signatureHelp must return a result.'
+        $signatureEntries = @(Get-JsonProperty $signatureResult 'signatures' @())
+        Assert-True ($signatureEntries.Count -eq 1) "signatureHelp must return one signature, got $($signatureEntries.Count)."
+        Assert-True (([string](Get-JsonProperty $signatureEntries[0] 'label' '')) -like 'loadUser(user: User)*') 'signatureHelp label mismatch.'
+        Assert-True ((Get-JsonProperty $signatureResult 'activeParameter' -1) -eq 0) 'signatureHelp activeParameter must be 0.'
 
         $queryMethods = @(
             'textDocument/hover',
             'textDocument/definition',
             'textDocument/typeDefinition',
             'textDocument/references',
-            'textDocument/rename'
+            'textDocument/rename',
+            'textDocument/completion',
+            'textDocument/signatureHelp'
         )
         foreach ($method in $queryMethods) {
             $missingDocumentParameters = [ordered]@{
@@ -1361,7 +1394,7 @@ function hidden() {
         Stop-LspServer
     }
 
-    Write-Host 'PASS: Core query definition/typeDefinition/references/rename, disabled completion, and cancellation regressions.'
+    Write-Host 'PASS: Core query definition/typeDefinition/references/rename, completion, signatureHelp, and cancellation regressions.'
 }
 
 function Invoke-DuplicateRequestIdRegressions {
