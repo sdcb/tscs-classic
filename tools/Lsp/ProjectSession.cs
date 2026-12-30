@@ -12,7 +12,8 @@ internal sealed record CompileRequest(
     IReadOnlyDictionary<string, OpenDocumentSnapshot> OpenDocuments,
     IReadOnlyDictionary<string, string> KnownUris,
     IReadOnlyCollection<string> AffectedPaths,
-    bool RetireAfterCompile);
+    bool RetireAfterCompile,
+    bool RefreshFromDisk);
 
 internal sealed class ProjectSession
 {
@@ -39,6 +40,14 @@ internal sealed class ProjectSession
     private long _analysisSequence = -1;
     private TaskCompletionSource<bool> _publicationSignal = CreatePublicationSignal();
     private bool _stopping;
+    // Disk freshness requested by didOpen/didClose remains a session obligation until a fresh
+    // compilation is published. A later didChange may replace the pending request's overlay and
+    // metadata, but must not downgrade that request back to the captured-base update path.
+    private bool _forceCreateRequired;
+    private bool _refreshFromDiskRequired;
+    // Closed/changed paths must remain publishable even when a later request cancels the compile
+    // that first reported them. Keep them until a successful publication includes every path.
+    private readonly HashSet<string> _unpublishedAffectedPaths = new(PathComparer);
 
     public ProjectSession(
         string projectPath,
@@ -232,7 +241,8 @@ internal sealed class ProjectSession
         IReadOnlyDictionary<string, OpenDocumentSnapshot> openDocuments,
         IReadOnlyDictionary<string, string> knownUris,
         IReadOnlyCollection<string> affectedPaths,
-        bool retireAfterCompile)
+        bool retireAfterCompile,
+        bool refreshFromDisk = false)
     {
         lock (_gate)
         {
@@ -242,7 +252,22 @@ internal sealed class ProjectSession
             }
 
             var sequence = ++_latestSequence;
-            _pending = new CompileRequest(sequence, overlay, forceCreate, openDocuments, knownUris, affectedPaths, retireAfterCompile);
+            _forceCreateRequired |= forceCreate;
+            _refreshFromDiskRequired |= refreshFromDisk;
+            foreach (var affectedPath in affectedPaths)
+            {
+                _unpublishedAffectedPaths.Add(affectedPath);
+            }
+
+            _pending = new CompileRequest(
+                sequence,
+                overlay,
+                forceCreate,
+                openDocuments,
+                knownUris,
+                affectedPaths,
+                retireAfterCompile,
+                refreshFromDisk);
             CancelCurrentNoThrow();
             _wake.Release();
         }
@@ -361,6 +386,7 @@ internal sealed class ProjectSession
     {
         ProjectSnapshot? newSnapshot = null;
         var retained = false;
+        var effectiveRequest = request;
         try
         {
             if (!IsCurrent(request, cts))
@@ -377,18 +403,43 @@ internal sealed class ProjectSession
                     return;
                 }
 
+                ProjectSnapshot? existingSnapshot;
+                bool forceCreate;
+                bool refreshFromDisk;
+                string[] affectedPaths;
+                lock (_gate)
+                {
+                    if (!IsCurrentLocked(request, cts))
+                    {
+                        return;
+                    }
+
+                    existingSnapshot = _snapshot;
+                    forceCreate = request.ForceCreate || _forceCreateRequired;
+                    refreshFromDisk = request.RefreshFromDisk || _refreshFromDiskRequired;
+                    affectedPaths = _unpublishedAffectedPaths.ToArray();
+                }
+
+                effectiveRequest = request with { AffectedPaths = affectedPaths };
                 ProjectSnapshotCompilation compilation;
-                if (_snapshot is null || request.ForceCreate)
+                if (existingSnapshot is null || forceCreate)
                 {
                     compilation = await _syntaxReuse.CreateForDiagnosticsAsync(
                         ProjectPath,
                         request.Overlay,
                         cts.Token).ConfigureAwait(false);
                 }
+                else if (refreshFromDisk)
+                {
+                    compilation = await _syntaxReuse.RefreshForDiagnosticsAsync(
+                        existingSnapshot,
+                        request.Overlay,
+                        cts.Token).ConfigureAwait(false);
+                }
                 else
                 {
                     compilation = _syntaxReuse.UpdateForDiagnostics(
-                        _snapshot,
+                        existingSnapshot,
                         request.Overlay,
                         cts.Token);
                 }
@@ -407,7 +458,7 @@ internal sealed class ProjectSession
                         return;
                     }
 
-                    _onCompiled(this, request, compilation.Result, newSnapshot);
+                    _onCompiled(this, effectiveRequest, compilation.Result, newSnapshot);
                     var previous = _snapshot;
                     var previousAnalysis = _analysis;
                     _snapshot = newSnapshot;
@@ -415,6 +466,17 @@ internal sealed class ProjectSession
                     _analysisSequence = -1;
                     _publishedSequence = request.Sequence;
                     _failedSequence = -1;
+                    if (existingSnapshot is null || forceCreate || refreshFromDisk)
+                    {
+                        _forceCreateRequired = false;
+                        _refreshFromDiskRequired = false;
+                    }
+
+                    foreach (var affectedPath in effectiveRequest.AffectedPaths)
+                    {
+                        _unpublishedAffectedPaths.Remove(affectedPath);
+                    }
+
                     SignalPublicationLocked();
                     retained = true;
                     previous?.Dispose();
@@ -441,7 +503,7 @@ internal sealed class ProjectSession
                     {
                         try
                         {
-                            _onFailed(this, request, exception);
+                            _onFailed(this, effectiveRequest, exception);
                         }
                         catch (Exception callbackException)
                         {

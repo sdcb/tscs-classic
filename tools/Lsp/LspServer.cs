@@ -382,6 +382,7 @@ internal sealed class LspServer
         var version = TryGetInt(textDocument["version"], out var parsedVersion) ? parsedVersion : 0;
         if (_documents.TryGetValue(filePath, out var existingDocument))
         {
+            CancelInFlightQueriesForDocumentChange(existingDocument.Session);
             existingDocument.Session.OpenPaths.Remove(filePath);
             _documents.Remove(filePath);
             if (existingDocument.Session.OpenPaths.Count == 0)
@@ -408,6 +409,7 @@ internal sealed class LspServer
             _allSessions.Add(session);
         }
 
+        CancelInFlightQueriesForDocumentChange(session);
         var document = new OpenDocument
         {
             FilePath = filePath,
@@ -470,6 +472,7 @@ internal sealed class LspServer
 
         document.Version = version;
         document.Text = text;
+        CancelInFlightQueriesForDocumentChange(document.Session);
         ScheduleCompilation(document.Session, forceCreate: false);
     }
 
@@ -491,14 +494,15 @@ internal sealed class LspServer
         }
 
         var session = document.Session;
-        CancelQueryRequestsForPath(filePath);
+        CancelInFlightQueriesForDocumentChange(session);
         session.OpenPaths.Remove(filePath);
         session.CancelPending();
         ScheduleCompilation(
             session,
             forceCreate: false,
             affectedPath: filePath,
-            retireAfterCompile: session.OpenPaths.Count == 0);
+            retireAfterCompile: session.OpenPaths.Count == 0,
+            refreshFromDisk: true);
     }
 
     private void HandleWorkspaceFoldersChanged(JsonNode? parametersNode)
@@ -542,7 +546,8 @@ internal sealed class LspServer
         ProjectSession session,
         bool forceCreate,
         string? affectedPath = null,
-        bool retireAfterCompile = false)
+        bool retireAfterCompile = false,
+        bool refreshFromDisk = false)
     {
         var overlay = FileOverlay.Create();
         var openDocuments = new Dictionary<string, OpenDocumentSnapshot>(PathComparer);
@@ -572,7 +577,8 @@ internal sealed class LspServer
                 openDocuments,
                 knownUris,
                 affectedPaths,
-                retireAfterCompile);
+                retireAfterCompile,
+                refreshFromDisk);
         }
         catch (InvalidOperationException exception)
         {
@@ -766,13 +772,14 @@ internal sealed class LspServer
         }
 
         var key = GetRequestKey(id);
+        var session = document.Session;
         var state = new QueryRequestState
         {
             Kind = kind,
             FilePath = request.FilePath,
+            Session = session,
             Cancellation = new CancellationTokenSource(),
         };
-        var session = document.Session;
         var frontier = session.LatestSequence;
         QueryRequestState? previousToCancel = null;
 
@@ -1014,13 +1021,13 @@ internal sealed class LspServer
         }
     }
 
-    private void CancelQueryRequestsForPath(string filePath)
+    private void CancelInFlightQueriesForDocumentChange(ProjectSession session)
     {
         lock (_queryGate)
         {
             foreach (var state in _queryRequests.Values)
             {
-                if (PathComparer.Equals(state.FilePath, filePath))
+                if (ReferenceEquals(state.Session, session))
                 {
                     state.ReturnNullOnCancellation = true;
                     CancelNoThrow(state.Cancellation);
@@ -1440,6 +1447,7 @@ internal sealed class LspServer
     {
         public required QueryRequestKind Kind { get; init; }
         public required string FilePath { get; init; }
+        public required ProjectSession Session { get; init; }
         public required CancellationTokenSource Cancellation { get; init; }
         public Task? Task { get; set; }
         public bool ReturnNullOnCancellation { get; set; }
