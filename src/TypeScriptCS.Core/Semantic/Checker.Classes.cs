@@ -84,7 +84,7 @@ public sealed partial class Checker
 
         PrepareClassHeritageDeclarations();
         var isDeclarationFile = _module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath);
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
         if (!isDeclarationFile)
         {
             EnsureAllClassStaticMemberCaches();
@@ -3307,7 +3307,7 @@ public sealed partial class Checker
     {
         if (!Strict ||
             _module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath))
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -3960,7 +3960,7 @@ public sealed partial class Checker
     {
         if (_diagnosticSuppressionDepth > 0 ||
             _module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
             (expression.Modifiers & SyntaxModifiers.Declare) != 0 ||
             !_checkedClassExpressionMethodBodies.Add(expression))
         {
@@ -4377,7 +4377,7 @@ public sealed partial class Checker
     private void CheckStaticFieldInitializerJsx(ClassDeclarationSyntax declaration)
     {
         if (_module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
@@ -4618,7 +4618,7 @@ public sealed partial class Checker
     {
         if (!_checkedStaticFieldInitializerDiagnostics.Add(declaration) ||
             _module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
@@ -4770,7 +4770,7 @@ public sealed partial class Checker
     {
         if (!_checkedInstanceFieldInitializerDiagnostics.Add(declaration) ||
             _module?.IsDeclarationFile == true ||
-            SourceModule.IsDeclarationPath(_sourceFile.Source.FilePath) ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
             (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
@@ -8771,6 +8771,16 @@ public sealed partial class Checker
                 CheckFunctionDeclarationGrammar(functionDeclaration, environment, namespacePath, inAmbientContext);
                 break;
             case ClassDeclarationSyntax classDeclaration:
+                TsType? classThisType = null;
+                if (Checker.ContainsThisTypeSyntax(classDeclaration))
+                {
+                    var classSymbol = classDeclaration.Name is { Value.Length: > 0 } declaredClassName
+                        ? TryGetLocalGrammarTypeSymbol(declaredClassName.Value, namespacePath)
+                        : null;
+                    classThisType = CreateGrammarReceiverType(
+                        classDeclaration.Name?.Value ?? "default",
+                        classSymbol);
+                }
                 CheckClassLikeGrammar(
                     classDeclaration.Name,
                     classDeclaration.TypeParameters,
@@ -8780,7 +8790,8 @@ public sealed partial class Checker
                     environment,
                     namespacePath,
                     inAmbientContext || (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0,
-                    allowLegacyParameterDecorators: Options?.EffectiveExperimentalDecorators == true);
+                    allowLegacyParameterDecorators: Options?.EffectiveExperimentalDecorators == true,
+                    classThisType: classThisType);
                 break;
             case InterfaceDeclarationSyntax interfaceDeclaration:
                 CheckReservedTypeName(interfaceDeclaration.Name, 2427);
@@ -8798,12 +8809,20 @@ public sealed partial class Checker
                     CheckTypeGrammar(extendedType, interfaceEnvironment, namespacePath, isAmbientInterface);
                 }
 
+                var interfaceMemberEnvironment = Checker.ContainsThisTypeSyntax(interfaceDeclaration)
+                    ? WithGrammarThisBinding(
+                        interfaceEnvironment,
+                        CreateGrammarReceiverType(
+                            interfaceDeclaration.Name.Value,
+                            TryGetLocalGrammarTypeSymbol(interfaceDeclaration.Name.Value, namespacePath)))
+                    : interfaceEnvironment;
                 foreach (var member in interfaceDeclaration.Members)
                 {
                     CheckTypeElementGrammar(
                         member,
-                        interfaceEnvironment,
+                        interfaceMemberEnvironment,
                         namespacePath,
+                        outerEnvironment: interfaceEnvironment,
                         isInterface: true,
                         inAmbientContext: isAmbientInterface);
                 }
@@ -9559,6 +9578,64 @@ public sealed partial class Checker
         return environment;
     }
 
+    private static IReadOnlyDictionary<string, TsType> WithGrammarThisBinding(
+        IReadOnlyDictionary<string, TsType> environment,
+        TsType? receiverType)
+    {
+        if (receiverType is null)
+        {
+            if (!environment.ContainsKey("this"))
+            {
+                return environment;
+            }
+
+            var stripped = new Dictionary<string, TsType>(environment, StringComparer.Ordinal);
+            stripped.Remove("this");
+            return WrapGrammarEnvironment(environment, stripped);
+        }
+
+        var values = new Dictionary<string, TsType>(environment, StringComparer.Ordinal)
+        {
+            ["this"] = TypeResolver.CreatePolymorphicThisType(receiverType),
+        };
+        return WrapGrammarEnvironment(environment, values);
+    }
+
+    private static IReadOnlyDictionary<string, TsType> WrapGrammarEnvironment(
+        IReadOnlyDictionary<string, TsType> source,
+        Dictionary<string, TsType> values) => source switch
+    {
+        TypeParameterEnvironment typeParameterEnvironment => new TypeParameterEnvironment(
+            values,
+            typeParameterEnvironment.DeclaredConstraints,
+            typeParameterEnvironment.Owner),
+        SignatureTypeParameterEnvironment signatureEnvironment => new SignatureTypeParameterEnvironment(
+            values,
+            signatureEnvironment.Owner),
+        _ => values,
+    };
+
+    private TypeSymbol? TryGetLocalGrammarTypeSymbol(string name, IReadOnlyList<string> namespacePath)
+    {
+        if (namespacePath.Count == 0)
+        {
+            return _types.TryGetValue(name, out var topLevel) ? topLevel : null;
+        }
+
+        var scope = _resolver.FindNamespaceScope(namespacePath);
+        return scope is not null && scope.Types.TryGetValue(name, out var scoped)
+            ? scoped
+            : null;
+    }
+
+    private static TsType CreateGrammarReceiverType(string displayName, TypeSymbol? symbol) =>
+        symbol switch
+        {
+            InterfaceSymbol interfaceSymbol when interfaceSymbol.Type is ObjectType interfaceType => interfaceType,
+            ClassSymbol classSymbol when classSymbol.Type is ObjectType classType => classType,
+            _ => new ObjectType(displayName, static () => []),
+        };
+
     private void CheckFunctionDeclarationGrammar(
         FunctionDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> environment,
@@ -9566,6 +9643,7 @@ public sealed partial class Checker
         bool inAmbientContext = false)
     {
         CheckDecoratorsGrammar(declaration.Decorators, environment, namespacePath);
+        environment = WithGrammarThisBinding(environment, receiverType: null);
         var isAmbientFunction =
             inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
         var functionEnvironment = CheckTypeParametersGrammar(
@@ -10000,6 +10078,20 @@ public sealed partial class Checker
         }
     }
 
+    private static SyntaxModifiers GetClassElementModifiers(ClassElementSyntax member) => member switch
+    {
+        // Provenance: pinned typescript-go internal/ast/utilities.go IsStatic treats every
+        // class static block as static even though the parser does not consume a Static token.
+        ClassStaticBlockDeclarationSyntax => SyntaxModifiers.Static,
+        ConstructorDeclarationSyntax constructor => constructor.Modifiers,
+        PropertyDeclarationSyntax property => property.Modifiers,
+        MethodDeclarationSyntax method => method.Modifiers,
+        GetAccessorDeclarationSyntax getter => getter.Modifiers,
+        SetAccessorDeclarationSyntax setter => setter.Modifiers,
+        ClassIndexSignatureSyntax indexSignature => indexSignature.Modifiers,
+        _ => SyntaxModifiers.None,
+    };
+
     private void CheckClassLikeGrammar(
         IdentifierNameSyntax? name,
         IReadOnlyList<TypeParameterSyntax> typeParameters,
@@ -10009,7 +10101,8 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext = false,
-        bool allowLegacyParameterDecorators = false)
+        bool allowLegacyParameterDecorators = false,
+        TsType? classThisType = null)
     {
         CheckReservedTypeName(name, 2414);
         CheckDecoratorsGrammar(decorators, environment, namespacePath);
@@ -10052,7 +10145,8 @@ public sealed partial class Checker
                 classEnvironment,
                 namespacePath,
                 inAmbientContext,
-                allowLegacyParameterDecorators);
+                allowLegacyParameterDecorators,
+                classThisType);
         }
     }
 
@@ -10061,8 +10155,17 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext = false,
-        bool allowLegacyParameterDecorators = false)
+        bool allowLegacyParameterDecorators = false,
+        TsType? classThisType = null)
     {
+        var outerEnvironment = environment;
+        var isStatic = (GetClassElementModifiers(member) & SyntaxModifiers.Static) != 0;
+        if (classThisType is not null || environment.ContainsKey("this"))
+        {
+            environment = WithGrammarThisBinding(
+                environment,
+                classThisType is not null && !isStatic ? classThisType : null);
+        }
         switch (member)
         {
             case ConstructorDeclarationSyntax constructorDeclaration:
@@ -10075,10 +10178,11 @@ public sealed partial class Checker
                         DiagnosticMessages.Format(1206));
                 }
 
-                CheckDecoratorsGrammar(constructorDeclaration.Decorators, environment, namespacePath);
+                CheckDecoratorsGrammar(constructorDeclaration.Decorators, outerEnvironment, namespacePath);
+                var constructorOuterEnvironment = WithGrammarThisBinding(outerEnvironment, receiverType: null);
                 var constructorEnvironment = CheckTypeParametersGrammar(
                     constructorDeclaration.TypeParameters,
-                    environment,
+                    constructorOuterEnvironment,
                     namespacePath,
                     inAmbientContext);
                 CheckParametersGrammar(
@@ -10107,9 +10211,12 @@ public sealed partial class Checker
 
                 if (constructorDeclaration.Body is not null)
                 {
+                    var constructorBodyEnvironment = WithGrammarThisBinding(
+                        constructorEnvironment,
+                        isStatic ? null : classThisType);
                     CheckStatementsGrammar(
                         constructorDeclaration.Body.Statements,
-                        constructorEnvironment,
+                        constructorBodyEnvironment,
                         namespacePath,
                         inAmbientContext: inAmbientContext,
                         ambientState: new AmbientStatementState
@@ -10120,8 +10227,8 @@ public sealed partial class Checker
 
                 break;
             case MethodDeclarationSyntax methodDeclaration:
-                CheckDecoratorsGrammar(methodDeclaration.Decorators, environment, namespacePath);
-                CheckNameGrammar(methodDeclaration.Name, environment, namespacePath);
+                CheckDecoratorsGrammar(methodDeclaration.Decorators, outerEnvironment, namespacePath);
+                CheckNameGrammar(methodDeclaration.Name, outerEnvironment, namespacePath);
                 CheckComputedPropertyNameCommaGrammar(methodDeclaration.Name);
                 // Provenance: pinned typescript-go internal/checker/checker.go
                 // checkMethodDeclaration reports TS1245 on the declaration name after grammar checks.
@@ -10205,8 +10312,8 @@ public sealed partial class Checker
 
                 break;
             case GetAccessorDeclarationSyntax getterDeclaration:
-                CheckDecoratorsGrammar(getterDeclaration.Decorators, environment, namespacePath);
-                CheckNameGrammar(getterDeclaration.Name, environment, namespacePath);
+                CheckDecoratorsGrammar(getterDeclaration.Decorators, outerEnvironment, namespacePath);
+                CheckNameGrammar(getterDeclaration.Name, outerEnvironment, namespacePath);
                 CheckParametersGrammar(
                     getterDeclaration.Parameters,
                     hasBody: getterDeclaration.Body is not null,
@@ -10252,8 +10359,8 @@ public sealed partial class Checker
 
                 break;
             case SetAccessorDeclarationSyntax setterDeclaration:
-                CheckDecoratorsGrammar(setterDeclaration.Decorators, environment, namespacePath);
-                CheckNameGrammar(setterDeclaration.Name, environment, namespacePath);
+                CheckDecoratorsGrammar(setterDeclaration.Decorators, outerEnvironment, namespacePath);
+                CheckNameGrammar(setterDeclaration.Name, outerEnvironment, namespacePath);
                 CheckParametersGrammar(
                     setterDeclaration.Parameters,
                     hasBody: setterDeclaration.Body is not null,
@@ -10300,8 +10407,8 @@ public sealed partial class Checker
 
                 break;
             case PropertyDeclarationSyntax propertyDeclaration:
-                CheckDecoratorsGrammar(propertyDeclaration.Decorators, environment, namespacePath);
-                CheckNameGrammar(propertyDeclaration.Name, environment, namespacePath);
+                CheckDecoratorsGrammar(propertyDeclaration.Decorators, outerEnvironment, namespacePath);
+                CheckNameGrammar(propertyDeclaration.Name, outerEnvironment, namespacePath);
                 if (propertyDeclaration.Name is LiteralNameSyntax
                     {
                         Kind: SyntaxKind.StringLiteral,
@@ -10402,12 +10509,14 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath,
         bool isInterface = false,
-        bool inAmbientContext = false)
+        bool inAmbientContext = false,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
     {
+        var nameEnvironment = outerEnvironment ?? environment;
         switch (member)
         {
             case PropertySignatureSyntax propertySignature:
-                CheckNameGrammar(propertySignature.Name, environment, namespacePath);
+                CheckNameGrammar(propertySignature.Name, nameEnvironment, namespacePath);
                 if (propertySignature.Type is not null)
                 {
                     var isDirectUnique = TryGetDirectUniqueSymbolType(
@@ -10487,7 +10596,7 @@ public sealed partial class Checker
 
                 break;
             case MethodSignatureSyntax methodSignature:
-                CheckNameGrammar(methodSignature.Name, environment, namespacePath);
+                CheckNameGrammar(methodSignature.Name, nameEnvironment, namespacePath);
                 var methodEnvironment = CheckTypeParametersGrammar(
                     methodSignature.TypeParameters,
                     environment,
@@ -10654,12 +10763,14 @@ public sealed partial class Checker
                 CheckTypeGrammar(parenthesizedType.Type, environment, namespacePath, inAmbientContext);
                 break;
             case ObjectTypeSyntax objectType:
+                var objectMemberEnvironment = WithGrammarThisBinding(environment, receiverType: null);
                 foreach (var member in objectType.Members)
                 {
                     CheckTypeElementGrammar(
                         member,
-                        environment,
+                        objectMemberEnvironment,
                         namespacePath,
+                        outerEnvironment: environment,
                         inAmbientContext: inAmbientContext);
                 }
 
@@ -11131,6 +11242,11 @@ public sealed partial class Checker
                         currentAmbientContext);
                     break;
                 case ClassExpressionSyntax classExpression:
+                    TsType? classExpressionThisType = Checker.ContainsThisTypeSyntax(classExpression)
+                        ? new ObjectType(
+                            classExpression.Name?.Value ?? "<class expression>",
+                            static () => [])
+                        : null;
                     CheckClassLikeGrammar(
                         classExpression.Name,
                         classExpression.TypeParameters,
@@ -11139,7 +11255,8 @@ public sealed partial class Checker
                         classExpression.Decorators,
                         currentEnvironment,
                         namespacePath,
-                        inAmbientContext: currentAmbientContext);
+                        inAmbientContext: currentAmbientContext,
+                        classThisType: classExpressionThisType);
                     break;
                 case AsExpressionSyntax asExpression:
                     CheckTypeGrammar(asExpression.Type, currentEnvironment, namespacePath, currentAmbientContext);

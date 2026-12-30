@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Semantic;
@@ -300,22 +301,63 @@ public sealed partial class Checker
         return false;
     }
 
+    private static readonly ConditionalWeakTable<SyntaxNode, ContainsThisTypeSyntaxCache> ContainsThisTypeSyntaxCaches = new();
+
+    private sealed class ContainsThisTypeSyntaxCache(bool value)
+    {
+        public bool Value { get; } = value;
+    }
+
     internal static bool ContainsThisTypeSyntax(SyntaxNode container)
     {
+        if (ContainsThisTypeSyntaxCaches.TryGetValue(container, out var cached))
+        {
+            return cached.Value;
+        }
+
+        var thisStarts = new List<int>();
+        var nestedContainers = new List<SyntaxNode>();
         var stack = new Stack<SyntaxNode>();
-        PushBinderChildren(stack, container);
+        stack.Push(container);
         while (stack.Count > 0)
         {
             var node = stack.Pop();
             if (node is ThisTypeSyntax)
             {
-                return true;
+                thisStarts.Add(node.Span.Start);
+            }
+
+            if (node is ClassDeclarationSyntax or InterfaceDeclarationSyntax or ClassExpressionSyntax)
+            {
+                nestedContainers.Add(node);
             }
 
             PushBinderChildren(stack, node);
         }
 
-        return false;
+        thisStarts.Sort();
+        bool ContainsThisInSpan(SyntaxNode candidate)
+        {
+            var index = thisStarts.BinarySearch(candidate.Span.Start);
+            if (index < 0)
+            {
+                index = ~index;
+            }
+
+            return index < thisStarts.Count && thisStarts[index] < candidate.Span.End;
+        }
+
+        // Cache every visited class/interface/class-expression container from this one walk.
+        // Nested declarations then resolve in O(1) instead of rescanning their subtrees.
+        foreach (var nestedContainer in nestedContainers)
+        {
+            var contains = ContainsThisInSpan(nestedContainer);
+            ContainsThisTypeSyntaxCaches.GetValue(
+                nestedContainer,
+                _ => new ContainsThisTypeSyntaxCache(contains));
+        }
+
+        return ContainsThisInSpan(container);
     }
 
     private static bool IsBinderThisBoundary(SyntaxNode node) =>
