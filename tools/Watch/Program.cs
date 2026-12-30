@@ -22,10 +22,18 @@ internal static class Program
         var maxEvents = -1;
         var debounceMs = 150;
         var idleExitMs = 0;
+        var emitEnabled = false;
+        var incrementalEnabled = false;
         for (var i = 0; i < args.Length; i++)
         {
             switch (args[i])
             {
+                case "--emit":
+                    emitEnabled = true;
+                    break;
+                case "--incremental":
+                    incrementalEnabled = true;
+                    break;
                 case "--events" when i + 1 < args.Length && int.TryParse(args[++i], out var eventCount) && eventCount >= 0:
                     maxEvents = eventCount;
                     break;
@@ -61,6 +69,12 @@ internal static class Program
             }
         }
 
+        if (emitEnabled && incrementalEnabled)
+        {
+            TryWriteStderr("tscs-watch: --incremental is diagnostics-only and cannot be combined with --emit.");
+            return 2;
+        }
+
         projectArgument ??= ".";
         using var cancellation = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, eventArgs) =>
@@ -71,6 +85,8 @@ internal static class Program
         Console.CancelKeyPress += handler;
 
         using var syntaxReuse = new SyntaxReuseSession();
+        SemanticIncrementalSession? incrementalSession = null;
+        SemanticIncrementalGeneration? incrementalGeneration = null;
         long publishedSnapshots = 0;
         var steadyExitCode = 0;
         ProjectSnapshot? currentSnapshot = null;
@@ -88,25 +104,94 @@ internal static class Program
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
-            var initialCompilation = await CreateInitialDiagnosticsAsync(
-                syntaxReuse,
-                projectArgument,
-                cancellationToken: cancellation.Token).ConfigureAwait(false);
-            currentSnapshot = initialCompilation.Snapshot;
-            cancellation.Token.ThrowIfCancellationRequested();
-            watchers.Reconcile(currentSnapshot);
+            int initialExitCode;
+            if (emitEnabled)
+            {
+                var initialCompilation = await CreateInitialEmitAsync(
+                    syntaxReuse,
+                    projectArgument,
+                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                currentSnapshot = initialCompilation.Snapshot;
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.Reconcile(currentSnapshot);
 
-            var initialResult = PrintCompilationResult(
-                currentSnapshot,
-                initialCompilation.Result,
-                generation: 1,
-                reason: "initial");
+                var initialEmitOutcome = await WatchEmitter.EmitAsync(
+                    currentSnapshot,
+                    initialCompilation.Result,
+                    watchers.RegisterIgnoredOutputs,
+                    cancellation.Token).ConfigureAwait(false);
+                var initialResult = PrintCompilationResult(
+                    currentSnapshot,
+                    initialEmitOutcome.Result,
+                    generation: 1,
+                    reason: "initial",
+                    emitRequested: true,
+                    emitOutcome: initialEmitOutcome);
+                initialExitCode = CompilerExitCodes.FromResult(
+                    initialResult,
+                    currentSnapshot.Project.Options,
+                    emitRequested: true);
+            }
+            else if (incrementalEnabled)
+            {
+                incrementalSession = new SemanticIncrementalSession();
+                var initialUpdate = await WatchIncrementalRunner.CreateAsync(
+                    incrementalSession,
+                    projectArgument,
+                    cancellation.Token).ConfigureAwait(false);
+                currentSnapshot = initialUpdate.Snapshot;
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.Reconcile(currentSnapshot);
+                if (initialUpdate.Generation is not null)
+                {
+                    incrementalGeneration = initialUpdate.Generation;
+                    initialExitCode = PrintIncrementalResult(
+                        currentSnapshot,
+                        initialUpdate.Generation.Result,
+                        generation: 1,
+                        reason: "initial",
+                        initialUpdate.Generation.Eligible);
+                }
+                else
+                {
+                    initialExitCode = PrintIncrementalFullFallback(
+                        currentSnapshot,
+                        initialUpdate.FullFallback!.Result,
+                        generation: 1,
+                        reason: "initial",
+                        decision: initialUpdate.RecoveryReason + "Fallback",
+                        fallbackReason: initialUpdate.RecoveryReason!,
+                        detail: initialUpdate.RecoveryDetail);
+                    incrementalSession.Dispose();
+                    incrementalSession = null;
+                }
+            }
+            else
+            {
+                var initialCompilation = await CreateInitialDiagnosticsAsync(
+                    syntaxReuse,
+                    projectArgument,
+                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                currentSnapshot = initialCompilation.Snapshot;
+                cancellation.Token.ThrowIfCancellationRequested();
+                watchers.Reconcile(currentSnapshot);
+                var initialResult = PrintCompilationResult(
+                    currentSnapshot,
+                    initialCompilation.Result,
+                    generation: 1,
+                    reason: "initial");
+                initialExitCode = CompilerExitCodes.FromResult(
+                    initialResult,
+                    currentSnapshot.Project.Options,
+                    emitRequested: false);
+            }
+
             publishedSnapshots = 1;
 
             if (maxEvents == 0)
             {
                 PrintStopped(publishedSnapshots);
-                return CompilerExitCodes.FromResult(initialResult, currentSnapshot.Project.Options, emitRequested: false);
+                return initialExitCode;
             }
 
             var handledVersion = 0L;
@@ -135,49 +220,161 @@ internal static class Program
                 var requiresFullRebuild = handled.RequiresFullRebuild;
                 ProjectSnapshot? nextSnapshot = null;
                 CompilationResult? nextResult = null;
+                ProjectSnapshotCompilation? nextCompilation = null;
+                WatchIncrementalUpdate? nextIncrementalUpdate = null;
+                SemanticIncrementalGeneration? nextIncrementalGeneration = null;
+                var resetIncrementalAfterCommit = false;
+                int nextExitCode;
                 while (true)
                 {
                     cancellation.Token.ThrowIfCancellationRequested();
-                    ProjectSnapshotCompilation nextCompilation;
+                    nextCompilation = null;
+                    nextIncrementalUpdate = null;
+                    nextIncrementalGeneration = null;
+                    resetIncrementalAfterCommit = false;
                     try
                     {
-                        // Phase 0 has no incremental/no-op refresh path: both branches always
-                        // capture a complete snapshot. Keep the overflow/Error latch explicit so
-                        // any future fast path cannot silently downgrade a required full rebuild.
-                        nextCompilation = requiresFullRebuild
-                            ? await RefreshDiagnosticsAsync(
-                                syntaxReuse,
-                                currentSnapshot,
-                                cancellationToken: cancellation.Token).ConfigureAwait(false)
-                            : await RefreshDiagnosticsAsync(
+                        if (emitEnabled)
+                        {
+                            nextCompilation = await RefreshEmitAsync(
                                 syntaxReuse,
                                 currentSnapshot,
                                 cancellationToken: cancellation.Token).ConfigureAwait(false);
+                        }
+                        else if (incrementalEnabled)
+                        {
+                            if (requiresFullRebuild)
+                            {
+                                // Watcher overflow/error remains an explicit full-refresh boundary.
+                                nextCompilation = await RefreshDiagnosticsAsync(
+                                    syntaxReuse,
+                                    currentSnapshot,
+                                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                                resetIncrementalAfterCommit = true;
+                            }
+                            else if (incrementalSession is null || incrementalGeneration is null)
+                            {
+                                incrementalSession = new SemanticIncrementalSession();
+                                nextIncrementalUpdate = await WatchIncrementalRunner.CreateAsync(
+                                    incrementalSession,
+                                    projectArgument,
+                                    cancellation.Token).ConfigureAwait(false);
+                                nextIncrementalGeneration = nextIncrementalUpdate.Generation;
+                            }
+                            else
+                            {
+                                nextIncrementalUpdate = await WatchIncrementalRunner.UpdateAsync(
+                                    incrementalSession,
+                                    incrementalGeneration,
+                                    cancellation.Token).ConfigureAwait(false);
+                                nextIncrementalGeneration = nextIncrementalUpdate.Generation;
+                            }
+                        }
+                        else
+                        {
+                            nextCompilation = await RefreshDiagnosticsAsync(
+                                    syntaxReuse,
+                                    currentSnapshot,
+                                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+                        }
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
+                        if (incrementalEnabled && incrementalGeneration is null)
+                        {
+                            incrementalSession?.Dispose();
+                            incrementalSession = null;
+                        }
+
                         await Task.Delay(RetryDelayMs, cancellation.Token).ConfigureAwait(false);
                         continue;
                     }
 
-                    nextSnapshot = nextCompilation.Snapshot;
+                    nextSnapshot =
+                        nextIncrementalGeneration?.Snapshot ??
+                        nextIncrementalUpdate?.Snapshot ??
+                        nextCompilation?.Snapshot ??
+                        throw new InvalidOperationException("Refresh produced no snapshot.");
                     try
                     {
                         // Only refresh/capture I/O is retryable. Output, formatting, and watcher
                         // failures must terminate rather than re-enter the refresh retry loop.
                         cancellation.Token.ThrowIfCancellationRequested();
                         watchers.Reconcile(nextSnapshot);
-                        nextResult = PrintCompilationResult(
-                            nextSnapshot,
-                            nextCompilation.Result,
-                            publishedSnapshots + 1,
-                            "change");
+                        if (emitEnabled)
+                        {
+                            var nextEmitOutcome = await WatchEmitter.EmitAsync(
+                                nextSnapshot,
+                                nextCompilation!.Result,
+                                watchers.RegisterIgnoredOutputs,
+                                cancellation.Token).ConfigureAwait(false);
+                            nextResult = PrintCompilationResult(
+                                nextSnapshot,
+                                nextEmitOutcome.Result,
+                                publishedSnapshots + 1,
+                                "change",
+                                emitRequested: true,
+                                emitOutcome: nextEmitOutcome);
+                            nextExitCode = CompilerExitCodes.FromResult(
+                                nextResult,
+                                nextSnapshot.Project.Options,
+                                emitRequested: true);
+                        }
+                        else if (incrementalEnabled)
+                        {
+                            if (nextIncrementalGeneration is not null)
+                            {
+                                nextExitCode = PrintIncrementalResult(
+                                    nextSnapshot,
+                                    nextIncrementalGeneration.Result,
+                                    publishedSnapshots + 1,
+                                    "change",
+                                    nextIncrementalGeneration.Eligible);
+                            }
+                            else if (nextIncrementalUpdate is not null)
+                            {
+                                nextExitCode = PrintIncrementalFullFallback(
+                                    nextSnapshot,
+                                    nextIncrementalUpdate.FullFallback!.Result,
+                                    publishedSnapshots + 1,
+                                    "change",
+                                    decision: nextIncrementalUpdate.RecoveryReason + "Fallback",
+                                    fallbackReason: nextIncrementalUpdate.RecoveryReason!,
+                                    detail: nextIncrementalUpdate.RecoveryDetail);
+                                resetIncrementalAfterCommit = true;
+                            }
+                            else
+                            {
+                                nextExitCode = PrintIncrementalFullFallback(
+                                    nextSnapshot,
+                                    nextCompilation!.Result,
+                                    publishedSnapshots + 1,
+                                    "change",
+                                    decision: "FullRebuild",
+                                    fallbackReason: "WatcherFullRebuild",
+                                    detail: "watcher overflow or error required a full rebuild");
+                                resetIncrementalAfterCommit = true;
+                            }
+                        }
+                        else
+                        {
+                            nextResult = PrintCompilationResult(
+                                nextSnapshot,
+                                nextCompilation!.Result,
+                                publishedSnapshots + 1,
+                                "change");
+                            nextExitCode = CompilerExitCodes.FromResult(
+                                nextResult,
+                                nextSnapshot.Project.Options,
+                                emitRequested: false);
+                        }
                     }
                     catch
                     {
                         nextSnapshot.Dispose();
                         nextSnapshot = null;
                         nextResult = null;
+                        nextIncrementalGeneration = null;
                         throw;
                     }
 
@@ -187,13 +384,31 @@ internal static class Program
                 var previousSnapshot = currentSnapshot;
                 currentSnapshot = nextSnapshot!;
                 nextSnapshot = null;
+                if (incrementalEnabled)
+                {
+                    if (resetIncrementalAfterCommit)
+                    {
+                        var previousIncrementalSnapshot = incrementalGeneration?.Snapshot;
+                        incrementalGeneration = null;
+                        incrementalSession?.Dispose();
+                        incrementalSession = null;
+                        if (previousIncrementalSnapshot is not null &&
+                            !ReferenceEquals(previousIncrementalSnapshot, previousSnapshot))
+                        {
+                            previousIncrementalSnapshot.Dispose();
+                        }
+                    }
+                    else if (nextIncrementalGeneration is not null)
+                    {
+                        incrementalGeneration = nextIncrementalGeneration;
+                        nextIncrementalGeneration = null;
+                    }
+                }
+
                 publishedSnapshots++;
                 previousSnapshot.Dispose();
                 handledVersion = handled.Version;
-                steadyExitCode = CompilerExitCodes.FromResult(
-                    nextResult!,
-                    currentSnapshot.Project.Options,
-                    emitRequested: false);
+                steadyExitCode = nextExitCode;
                 processed++;
                 if (maxEvents >= 0 && processed >= maxEvents)
                 {
@@ -229,6 +444,7 @@ internal static class Program
             watchers?.Dispose();
             changeEvents?.Dispose();
             Console.CancelKeyPress -= handler;
+            incrementalSession?.Dispose();
             currentSnapshot?.Dispose();
         }
     }
@@ -249,30 +465,179 @@ internal static class Program
             currentSnapshot,
             cancellationToken: cancellationToken);
 
+    private static async Task<ProjectSnapshotCompilation> CreateInitialEmitAsync(
+        SyntaxReuseSession syntaxReuse,
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        ProjectSnapshot? snapshot = null;
+        try
+        {
+            using var generation = syntaxReuse.Cache.BeginGeneration();
+            using var cacheScope = CompilationFileSystem.UseSyntaxCache(syntaxReuse.Cache);
+            snapshot = await ProjectSnapshot.CreateAsync(
+                projectPath,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new ProjectSnapshotCompilation(
+                snapshot,
+                await syntaxReuse.CompileAsync(
+                    snapshot,
+                    emit: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            snapshot?.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task<ProjectSnapshotCompilation> RefreshEmitAsync(
+        SyntaxReuseSession syntaxReuse,
+        ProjectSnapshot currentSnapshot,
+        CancellationToken cancellationToken)
+    {
+        ProjectSnapshot? snapshot = null;
+        try
+        {
+            using var generation = syntaxReuse.Cache.BeginGeneration();
+            using var cacheScope = CompilationFileSystem.UseSyntaxCache(syntaxReuse.Cache);
+            snapshot = await currentSnapshot.RefreshAsync(
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new ProjectSnapshotCompilation(
+                snapshot,
+                await syntaxReuse.CompileAsync(
+                    snapshot,
+                    emit: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            snapshot?.Dispose();
+            throw;
+        }
+    }
+
     private static CompilationResult PrintCompilationResult(
         ProjectSnapshot snapshot,
         CompilationResult result,
         long generation,
-        string reason)
+        string reason,
+        bool emitRequested = false,
+        WatchEmitOutcome? emitOutcome = null)
     {
-        var diagnostics = result.Diagnostics
+        var exitCode = CompilerExitCodes.FromResult(result, snapshot.Project.Options, emitRequested);
+        var sources = result.Files.ToDictionary(static file => file.Source.FilePath, static file => file.Source, PathComparer);
+        var diagnosticCount = result.Diagnostics.Count();
+        var header = $"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnosticCount}";
+        if (emitOutcome is not null)
+        {
+            header += $" emit=planned:{emitOutcome.PlannedCount},written:{emitOutcome.WrittenCount},unchanged:{emitOutcome.UnchangedCount}";
+        }
+
+        PrintDiagnosticBlock(
+            snapshot,
+            result.Diagnostics,
+            sources,
+            header + " ===",
+            exitCode);
+        return result;
+    }
+
+    private static int PrintIncrementalResult(
+        ProjectSnapshot snapshot,
+        SemanticIncrementalCompilationResult result,
+        long generation,
+        string reason,
+        bool eligible)
+    {
+        var sources = result.Files.ToDictionary(
+            static file => file.FilePath,
+            static file => file.Source,
+            PathComparer);
+        var header = $"=== snapshot {generation} reason={reason} exit={result.ExitCode} diagnostics={result.FullDiagnostics.Count} {FormatIncrementalStats(result.Stats, eligible)} ===";
+        return PrintDiagnosticBlock(
+            snapshot,
+            result.FullDiagnostics,
+            sources,
+            header,
+            result.ExitCode);
+    }
+
+    private static int PrintIncrementalFullFallback(
+        ProjectSnapshot snapshot,
+        CompilationResult result,
+        long generation,
+        string reason,
+        string decision,
+        string fallbackReason,
+        string? detail)
+    {
+        var diagnostics = result.Diagnostics.ToArray();
+        var exitCode = CompilerExitCodes.FromResult(result, snapshot.Project.Options, emitRequested: false);
+        var sources = result.Files.ToDictionary(static file => file.Source.FilePath, static file => file.Source, PathComparer);
+        var fileCount = result.Files.Count;
+        var telemetry =
+            $"incremental:decision={decision},eligible=false,modules={fileCount},parsed={fileCount}," +
+            $"checked={fileCount},skipped=0,entries={fileCount},observed=false," +
+            $"activeComponents=0,skippedComponents=0,cyclic=0," +
+            $"fallbacks={fallbackReason}:1,planFallbacks=none,detail={FormatIncrementalDetail(detail)}";
+        var header = $"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnostics.Length} {telemetry} ===";
+        return PrintDiagnosticBlock(snapshot, diagnostics, sources, header, exitCode);
+    }
+
+    private static int PrintDiagnosticBlock(
+        ProjectSnapshot snapshot,
+        IEnumerable<Diagnostic> diagnostics,
+        IReadOnlyDictionary<string, SourceText> sources,
+        string header,
+        int exitCode)
+    {
+        var ordered = diagnostics
             .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
             .ThenBy(static diagnostic => diagnostic.Span.Start)
             .ToArray();
-        var exitCode = CompilerExitCodes.FromResult(result, snapshot.Project.Options, emitRequested: false);
-        var sources = result.Files.ToDictionary(static file => file.Source.FilePath, static file => file.Source, PathComparer);
-        var lines = new List<string>(diagnostics.Length + 1)
-        {
-            $"=== snapshot {generation} reason={reason} exit={exitCode} diagnostics={diagnostics.Length} ===",
-        };
-        foreach (var diagnostic in diagnostics)
+        var lines = new List<string>(ordered.Length + 1) { header };
+        foreach (var diagnostic in ordered)
         {
             lines.Add(FormatDiagnostic(diagnostic, snapshot, sources));
         }
 
-        var block = string.Join(Environment.NewLine, lines) + Environment.NewLine;
-        WriteStdout(block);
-        return result;
+        WriteStdout(string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        return exitCode;
+    }
+
+    private static string FormatIncrementalStats(SemanticIncrementalStats stats, bool eligible)
+    {
+        var fallbackReasons = stats.FallbackReasons.Count == 0
+            ? "none"
+            : string.Join("+", stats.FallbackReasons.Select(static item => $"{item.Reason}:{item.Count}"));
+        var planFallbackReasons = stats.PlanFallbackReasons.Count == 0
+            ? "none"
+            : string.Join("+", stats.PlanFallbackReasons.Select(static item => $"{item.Reason}:{item.Count}"));
+        return
+            $"incremental:decision={stats.Decision},eligible={eligible.ToString().ToLowerInvariant()}," +
+            $"modules={stats.ModuleCount},parsed={stats.ParsedFileCount},checked={stats.CheckedFileCount}," +
+            $"skipped={stats.SkippedFileCount},entries={stats.SemanticCheckEntryCount}," +
+            $"observed={stats.SemanticCheckEntriesObserved.ToString().ToLowerInvariant()}," +
+            $"activeComponents={stats.ActiveComponentCount},skippedComponents={stats.SkippedComponentCount}," +
+            $"cyclic={stats.CyclicActiveComponentCount},fallbacks={fallbackReasons}," +
+            $"planFallbacks={planFallbackReasons},detail={FormatIncrementalDetail(stats.FallbackDetail)}";
+    }
+
+    private static string FormatIncrementalDetail(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            return "none";
+        }
+
+        var normalized = string.Join(
+            " ",
+            detail.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return normalized.Length <= 180 ? normalized : normalized[..180] + "...";
     }
 
     private static string FormatDiagnostic(
@@ -390,8 +755,12 @@ internal static class Program
     {
         WriteStdout(string.Join(Environment.NewLine,
         [
-            "TypeScriptCS watch (Phase 0): full ProjectSnapshot rebuild on every source/config change.",
-            "Usage: tscs-watch <project-or-tsconfig> [--events N] [--debounce-ms N]",
+            "TypeScriptCS watch: full ProjectSnapshot diagnostics by default, with opt-in incremental diagnostics and emit.",
+            "Usage: tscs-watch <project-or-tsconfig> [--emit | --incremental] [--events N] [--debounce-ms N]",
+            "  --emit         opt in to safe incremental emit (default is diagnostics-only)",
+            "                 unchanged outputs are not rewritten; stale/removed outputs are retained",
+            "  --incremental  opt in to SemanticIncrementalSession diagnostics; unchanged independent",
+            "                 modules are skipped; cannot be combined with --emit (diagnostics-only)",
             "  --events 0     compile once and exit",
             "  --events N     exit after N change-triggered rebuilds (default: run until Ctrl+C)",
             "  --idle-exit-ms N  exit after N ms without further file events (0 disables)",
@@ -536,6 +905,7 @@ internal static class Program
         private const int WatcherRetryBaseDelayMs = 250;
 
         private readonly WatchEventQueue _events;
+        private readonly OutputPathFilter _ignoredOutputPaths = new();
         private readonly Dictionary<string, ExternalWatcher> _externalWatchers = new(PathComparer);
         private readonly Dictionary<string, WatcherFailure> _watcherFailures = new(PathComparer);
         private readonly CancellationTokenSource _watcherRetryCancellation = new();
@@ -547,6 +917,11 @@ internal static class Program
         {
             _events = events;
         }
+
+        public void RegisterIgnoredOutputs(
+            IReadOnlyList<string> filePaths,
+            IReadOnlyList<string> directoryPaths) =>
+            _ignoredOutputPaths.Add(filePaths, directoryPaths);
 
         public void SetRoot(string directory)
         {
@@ -575,6 +950,12 @@ internal static class Program
                 return;
             }
 
+            // Output ownership belongs to the current generation only. A configuration or
+            // include/exclude change can turn a previously emitted artifact into a project
+            // input; retaining old paths here would silently swallow later edits to that input.
+            // The emitter registers this generation's candidates again before any physical
+            // write, so self-trigger suppression remains intact.
+            _ignoredOutputPaths.Reset();
             var root = NormalizeDirectory(snapshot.ProjectDirectory);
             SetRoot(root);
             var groups = new Dictionary<string, WatchGroup>(PathComparer);
@@ -1002,14 +1383,33 @@ internal static class Program
                 {
                     // Directory metadata updates (including reads during startup) are not input edits;
                     // file creation/deletion/rename emits its own event.
-                    if (IsExistingFile(eventArgs.FullPath))
+                    if (IsExistingFile(eventArgs.FullPath) && !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
                         _events.Enqueue();
                     }
                 };
-                watcher.Created += (_, _) => _events.Enqueue();
-                watcher.Deleted += (_, _) => _events.Enqueue();
-                watcher.Renamed += (_, _) => _events.Enqueue();
+                watcher.Created += (_, eventArgs) =>
+                {
+                    if (!_ignoredOutputPaths.Ignores(eventArgs.FullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Deleted += (_, eventArgs) =>
+                {
+                    if (!_ignoredOutputPaths.Ignores(eventArgs.FullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
+                watcher.Renamed += (_, eventArgs) =>
+                {
+                    if (!_ignoredOutputPaths.Ignores(eventArgs.FullPath) ||
+                        !_ignoredOutputPaths.Ignores(eventArgs.OldFullPath))
+                    {
+                        _events.Enqueue();
+                    }
+                };
                 watcher.Error += (_, _) =>
                 {
                     rootWatcher.Invalidate();
@@ -1040,28 +1440,35 @@ internal static class Program
                 var external = new ExternalWatcher(watcher, filter);
                 watcher.Changed += (_, eventArgs) =>
                 {
-                    if (IsExistingFile(eventArgs.FullPath) && external.Matches(eventArgs.FullPath))
+                    if (IsExistingFile(eventArgs.FullPath) &&
+                        external.Matches(eventArgs.FullPath) &&
+                        !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
                         _events.Enqueue();
                     }
                 };
                 watcher.Created += (_, eventArgs) =>
                 {
-                    if (external.Matches(eventArgs.FullPath))
+                    if (external.Matches(eventArgs.FullPath) &&
+                        !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
                         _events.Enqueue();
                     }
                 };
                 watcher.Deleted += (_, eventArgs) =>
                 {
-                    if (external.Matches(eventArgs.FullPath))
+                    if (external.Matches(eventArgs.FullPath) &&
+                        !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
                         _events.Enqueue();
                     }
                 };
                 watcher.Renamed += (_, eventArgs) =>
                 {
-                    if (external.Matches(eventArgs.FullPath) || external.Matches(eventArgs.OldFullPath))
+                    if ((external.Matches(eventArgs.FullPath) &&
+                         !_ignoredOutputPaths.Ignores(eventArgs.FullPath)) ||
+                        (external.Matches(eventArgs.OldFullPath) &&
+                         !_ignoredOutputPaths.Ignores(eventArgs.OldFullPath)))
                     {
                         _events.Enqueue();
                     }
@@ -1357,6 +1764,61 @@ internal static class Program
             public bool IsInvalidated => Volatile.Read(ref _invalidated) != 0;
 
             public void Invalidate() => Volatile.Write(ref _invalidated, 1);
+        }
+
+        private sealed class OutputPathFilter
+        {
+            private readonly object _gate = new();
+            private readonly HashSet<string> _filePaths = new(PathComparer);
+            private readonly HashSet<string> _directoryPaths = new(PathComparer);
+
+            public void Reset()
+            {
+                lock (_gate)
+                {
+                    _filePaths.Clear();
+                    _directoryPaths.Clear();
+                }
+            }
+
+            public void Add(IReadOnlyList<string> filePaths, IReadOnlyList<string> directoryPaths)
+            {
+                lock (_gate)
+                {
+                    foreach (var path in filePaths)
+                    {
+                        if (TryNormalizePath(path, out var normalized))
+                        {
+                            _filePaths.Add(normalized);
+                        }
+                    }
+
+                    foreach (var path in directoryPaths)
+                    {
+                        if (TryNormalizePath(path, out var normalized))
+                        {
+                            _directoryPaths.Add(normalized);
+                        }
+                    }
+                }
+            }
+
+            public bool Ignores(string? path)
+            {
+                if (!TryNormalizePath(path, out var normalized))
+                {
+                    return false;
+                }
+
+                lock (_gate)
+                {
+                    // Only suppress the exact output file or the exact directory creation event.
+                    // Output directories may overlap include globs (for example when exclude is
+                    // explicit []), so descendants such as newly created .ts sources must remain
+                    // observable to the watcher.
+                    return _filePaths.Contains(normalized) || _directoryPaths.Contains(normalized);
+                }
+            }
         }
     }
 }
