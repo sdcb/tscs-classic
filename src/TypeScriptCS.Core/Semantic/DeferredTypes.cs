@@ -207,9 +207,20 @@ internal sealed class ConditionalType(
 
     public TsType ExtendsType { get; } = extendsType;
 
-    public TsType TrueType => _trueType ??= _trueTypeResolver?.Invoke() ?? PrimitiveType.Any;
+    public TsType TrueType => _trueType ??= ResolveLazyBranch(_trueTypeResolver);
 
-    public TsType FalseType => _falseType ??= _falseTypeResolver?.Invoke() ?? PrimitiveType.Any;
+    public TsType FalseType => _falseType ??= ResolveLazyBranch(_falseTypeResolver);
+
+    private static TsType ResolveLazyBranch(Func<TsType>? resolver)
+    {
+        if (resolver is null)
+        {
+            return PrimitiveType.Any;
+        }
+
+        using var scope = TypeResolver.EnterLazyConditionalBranchResolution();
+        return resolver();
+    }
 
     internal TsType? ResolvedTrueType => _trueType;
 

@@ -2913,6 +2913,20 @@ public sealed class TypeParameterType(
 
     public object Identity { get; } = identity ?? new object();
 
+    private object? _instantiationKeyIdentityOverride;
+
+    // A substitution-like narrowing keeps the base parameter identity for type relations and
+    // substitution, but must not share the base parameter's alias-instantiation cache key.
+    // Provenance: pinned typescript-go internal/checker/checker.go getSubstitutionType gives
+    // each (base, constraint) pair a distinct substitution type id.
+    internal object GetInstantiationKeyIdentity() => _instantiationKeyIdentityOverride ?? Identity;
+
+    private TypeParameterType PreserveInstantiationKeyIdentity(TypeParameterType copy)
+    {
+        copy._instantiationKeyIdentityOverride = _instantiationKeyIdentityOverride;
+        return copy;
+    }
+
     public bool DisplayConstraint { get; } = displayConstraint;
 
     public TsType? ActualConstraint { get; } = defaultType is not null ? declaredConstraint : declaredConstraint ?? constraint;
@@ -2935,13 +2949,13 @@ public sealed class TypeParameterType(
             : Name;
 
     public TypeParameterType WithDeclaredConstraint(TsType? constraint) =>
-        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, nonNullAsserted: IsNonNullAsserted);
+        PreserveInstantiationKeyIdentity(new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, nonNullAsserted: IsNonNullAsserted));
 
     public TypeParameterType WithDefaultMetadata(TsType? constraint, TsType? defaultType) =>
-        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType, nonNullAsserted: IsNonNullAsserted);
+        PreserveInstantiationKeyIdentity(new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType, nonNullAsserted: IsNonNullAsserted));
 
     public TypeParameterType WithConstraintMetadata(TsType? constraint, TsType? actualConstraint, TsType? defaultType) =>
-        new(
+        PreserveInstantiationKeyIdentity(new(
             Name,
             constraint,
             Identity,
@@ -2949,18 +2963,18 @@ public sealed class TypeParameterType(
             declaredConstraint: actualConstraint,
             defaultType: defaultType,
             displayedDeclaredConstraint: actualConstraint,
-            nonNullAsserted: IsNonNullAsserted);
+            nonNullAsserted: IsNonNullAsserted));
 
     public TypeParameterType WithConstraintParts(TsType? constraint, TsType? actualConstraint, TsType? defaultType, TsType? declaredConstraint = null) =>
-        new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint, IsNonNullAsserted);
+        PreserveInstantiationKeyIdentity(new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint, IsNonNullAsserted));
 
     public TypeParameterType WithInferenceDefault() =>
         DefaultType is { } defaultType
-            ? new(Name, defaultType, Identity, displayConstraint: false, declaredConstraint: ActualConstraint, defaultType: defaultType, displayedDeclaredConstraint: DeclaredConstraint, nonNullAsserted: IsNonNullAsserted)
+            ? PreserveInstantiationKeyIdentity(new(Name, defaultType, Identity, displayConstraint: false, declaredConstraint: ActualConstraint, defaultType: defaultType, displayedDeclaredConstraint: DeclaredConstraint, nonNullAsserted: IsNonNullAsserted))
             : this;
 
     public TypeParameterType WithConstraint(TsType? constraint) =>
-        new(
+        PreserveInstantiationKeyIdentity(new(
             Name,
             constraint,
             Identity,
@@ -2968,17 +2982,32 @@ public sealed class TypeParameterType(
             constraint,
             DefaultType,
             DisplayConstraint ? DeclaredConstraint : constraint,
-            IsNonNullAsserted);
+            IsNonNullAsserted));
 
-    public TypeParameterType Narrow(TsType constraint) =>
-        ReferenceEquals(Constraint, constraint)
-            ? this
-            : new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint, nonNullAsserted: IsNonNullAsserted);
+    public TypeParameterType Narrow(TsType constraint)
+    {
+        if (ReferenceEquals(Constraint, constraint))
+        {
+            return this;
+        }
+
+        var narrowed = new TypeParameterType(
+            Name,
+            constraint,
+            Identity,
+            displayConstraint: true,
+            declaredConstraint: constraint,
+            defaultType: DefaultType,
+            displayedDeclaredConstraint: DeclaredConstraint,
+            nonNullAsserted: IsNonNullAsserted);
+        narrowed._instantiationKeyIdentityOverride = new object();
+        return narrowed;
+    }
 
     public TypeParameterType WithNonNullAssertion() =>
         IsNonNullAsserted
             ? this
-            : new(Name, Constraint, Identity, DisplayConstraint, ActualConstraint, DefaultType, DeclaredConstraint, nonNullAsserted: true);
+            : PreserveInstantiationKeyIdentity(new(Name, Constraint, Identity, DisplayConstraint, ActualConstraint, DefaultType, DeclaredConstraint, nonNullAsserted: true));
 }
 
 /// <summary>

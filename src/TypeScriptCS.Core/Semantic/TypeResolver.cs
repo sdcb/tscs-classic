@@ -3549,6 +3549,7 @@ public sealed class TypeResolver
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private readonly HashSet<TypeSyntax> _reportedInvalidTupleRestElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
+    private readonly HashSet<TypeSyntax> _activeTupleRestElementValidations = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private readonly HashSet<ThisTypeSyntax> _reportedThisTypeAvailability = new(SyntaxIdentityComparer<ThisTypeSyntax>.Instance);
     private readonly Stack<IReadOnlyDictionary<string, TypeQueryBinding>> _typeQueryValueBindings = new();
     private readonly Dictionary<BindingElementSyntax, TypeQueryBinding> _typeQueryBindingsByElement =
@@ -3597,6 +3598,54 @@ public sealed class TypeResolver
 
     [ThreadStatic]
     private static List<BranchDiagnosticAliasInstantiation>? t_branchDiagnosticAliasInstantiations;
+
+    [ThreadStatic]
+    private static int t_aliasInstantiationDepth;
+
+    [ThreadStatic]
+    private static int t_lazyConditionalBranchResolutionDepth;
+
+    [ThreadStatic]
+    private static int t_conditionalBranchDiagnosticDepth;
+
+    internal static bool IsResolvingAliasInstantiation => t_aliasInstantiationDepth > 0;
+
+    internal static bool IsResolvingLazyConditionalBranch => t_lazyConditionalBranchResolutionDepth > 0;
+
+    internal static bool IsResolvingConditionalBranchDiagnostics => t_conditionalBranchDiagnosticDepth > 0;
+
+    internal static AliasInstantiationScope EnterAliasInstantiation()
+    {
+        t_aliasInstantiationDepth++;
+        return default;
+    }
+
+    internal static LazyConditionalBranchScope EnterLazyConditionalBranchResolution()
+    {
+        t_lazyConditionalBranchResolutionDepth++;
+        return default;
+    }
+
+    private static ConditionalBranchDiagnosticScope EnterConditionalBranchDiagnostics()
+    {
+        t_conditionalBranchDiagnosticDepth++;
+        return default;
+    }
+
+    internal readonly struct AliasInstantiationScope : IDisposable
+    {
+        public void Dispose() => t_aliasInstantiationDepth--;
+    }
+
+    internal readonly struct LazyConditionalBranchScope : IDisposable
+    {
+        public void Dispose() => t_lazyConditionalBranchResolutionDepth--;
+    }
+
+    private readonly struct ConditionalBranchDiagnosticScope : IDisposable
+    {
+        public void Dispose() => t_conditionalBranchDiagnosticDepth--;
+    }
 
     private readonly record struct BranchDiagnosticAliasInstantiation(
         TypeAliasSymbol Alias,
@@ -5874,13 +5923,34 @@ public sealed class TypeResolver
             hasOptional |= isOptional;
 
             // Provenance: pinned typescript-go internal/checker/checker.go checkTupleType
-            // validates each rest type before continuing and stops at the first invalid rest.
-            if (isRestElement && !reportedInvalidRest && !IsArrayLikeRestType(declaredType))
+            // validates each source rest type before continuing and stops at the first invalid
+            // rest. getTypeFromArrayOrTupleTypeNode instantiates tuple elements without
+            // repeating that validation. This resolver uses ResolveTupleType for both source
+            // checking and lazy/conditional alias instantiation, so skip validation while
+            // materializing a lazy branch or speculatively instantiating another alias for
+            // branch diagnostics. Direct source branches and ordinary instantiations keep the
+            // diagnostic, and the active-element guard also prevents same-node re-entry.
+            var validateRestType = !IsResolvingLazyConditionalBranch &&
+                !(IsResolvingAliasInstantiation && IsResolvingConditionalBranchDiagnostics);
+            if (isRestElement &&
+                !reportedInvalidRest &&
+                validateRestType &&
+                _activeTupleRestElementValidations.Add(element))
             {
-                reportedInvalidRest = true;
-                if (_reportedInvalidTupleRestElements.Add(element))
+                try
                 {
-                    _diagnostics.ReportError(_source, element.Span, 2574, DiagnosticMessages.Format(2574));
+                    if (!IsArrayLikeRestType(declaredType))
+                    {
+                        reportedInvalidRest = true;
+                        if (_reportedInvalidTupleRestElements.Add(element))
+                        {
+                            _diagnostics.ReportError(_source, element.Span, 2574, DiagnosticMessages.Format(2574));
+                        }
+                    }
+                }
+                finally
+                {
+                    _activeTupleRestElementValidations.Remove(element);
                 }
             }
         }
@@ -13329,6 +13399,7 @@ public sealed class TypeResolver
         active.Add(new BranchDiagnosticAliasInstantiation(alias, argumentsKey));
         try
         {
+            using var aliasInstantiationScope = EnterAliasInstantiation();
             var environment = CreateEnvironment(alias.Declaration.TypeParameters, arguments);
             var resolved = ResolveTypeAlias(alias.Declaration, environment);
             if (resolved is DeferredType)
@@ -17535,6 +17606,9 @@ public sealed class TypeResolver
             outerEnvironment,
             trueBranchEnvironment,
             extendsType);
+        // Track the cross-resolver speculative diagnostic context separately from the
+        // existing per-resolver _conditionalBranchDiagnosticDepth counter below.
+        using var conditionalDiagnosticScope = EnterConditionalBranchDiagnostics();
         _conditionalBranchDiagnosticDepth++;
         try
         {
@@ -17587,7 +17661,13 @@ public sealed class TypeResolver
             return trueBranchEnvironment;
         }
 
-        var narrowed = new IntersectionType([impliedConstraint, binding]);
+        // Provenance: pinned typescript-go internal/checker/checker.go getSubstitutionType.
+        // A type-parameter base keeps its identity and carries the conditional's implied
+        // constraint. Wrapping it in a fresh intersection erases that identity while the
+        // grammar pass resolves nested conditionals such as `Parameters<T>`.
+        TsType narrowed = binding is TypeParameterType bindingParameter
+            ? bindingParameter.Narrow(impliedConstraint)
+            : new IntersectionType([impliedConstraint, binding]);
         if (ReferenceEquals(narrowed, binding))
         {
             return trueBranchEnvironment;

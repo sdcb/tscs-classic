@@ -206,7 +206,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
                     : "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
                 TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) =>
                     "tp:this@" + RuntimeHelpers.GetHashCode(parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType),
-                TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.Identity),
+                TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.GetInstantiationKeyIdentity()),
                 InferTypePlaceholder infer => "infer@" + RuntimeHelpers.GetHashCode(infer.Identity),
                 EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
                 ArrayType array => (array.IsReadonly ? "roarray<" : "array<") +
@@ -1354,6 +1354,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
         try
         {
+            using var aliasInstantiationScope = TypeResolver.EnterAliasInstantiation();
             var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
             if (resolved is ConditionalType conditionalInEnvironment &&
                 conditionalInEnvironment.AliasDisplayName is null)
@@ -1382,6 +1383,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
+        using var aliasInstantiationScope = TypeResolver.EnterAliasInstantiation();
         return _resolver.ResolveTypeAlias(_declaration, environment);
     }
 
@@ -1486,6 +1488,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
         try
         {
+            using var aliasInstantiationScope = TypeResolver.EnterAliasInstantiation();
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
             var result = _resolver.ResolveTypeAlias(_declaration, environment);
             if (result is ConditionalType conditional &&
