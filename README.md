@@ -177,11 +177,11 @@ Go 1.26.3 to build the pinned oracle (`pwsh ./eng/bootstrap-oracle.ps1`, `pwsh .
 `pwsh ./eng/conformance.ps1`); the oracle scripts currently target Windows x64. Build and test
 work on Windows, Linux and macOS.
 
-The released `tscs` CLI includes only the bounded project watch mode documented below and does
-not expose the standalone Watch extra modes, LSP, incremental observer, LSP scenarios or WarmLab
-hosts under `tools/` as commands. See the concise English
-[developer guide](docs/developer-guide.md) for their `net11.0` build commands, copyable usage
-steps, supported modes and boundaries.
+The published `v0.4.0` `tscs` CLI is single-shot. Unreleased `main` source builds add only the
+bounded project watch mode documented below and do not expose the standalone Watch extra modes,
+LSP, incremental observer, LSP scenarios or WarmLab hosts under `tools/` as commands. See the
+concise English [developer guide](docs/developer-guide.md) for their `net11.0` build commands,
+usage steps, supported modes and boundaries.
 
 ## Repository layout
 
@@ -211,14 +211,15 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Known limitations
 
-- This is an early preview, not a complete replacement for `tsc`. The official `tscs` CLI has a
-  narrow in-process `-w/--watch` mode for one tsconfig project, but no tsc-style
-  incremental/build (`.tsbuildinfo` or project-reference build) or language-server mode. An
-  explicit review-stage switch, `--incremental-local`, is accepted only with `--watch --noEmit`
-  for diagnostics-only semantic-local reuse (not emit or `.tsbuildinfo`). Watch mode takes
-  compiler options only from tsconfig.json, rejects CLI compiler overrides and source-file mode
-  with TS6370, writes only changed artifact bytes and retains stale outputs. Independent experimental
-  tools under `tools/` provide a bounded stdio LSP host
+- This is an early preview, not a complete replacement for `tsc`. The published `v0.4.0` CLI is
+  single-shot. Unreleased `main` source builds add a narrow in-process `-w/--watch` mode for one
+  tsconfig project, but no tsc-style incremental/build (`.tsbuildinfo` or project-reference build)
+  or language-server mode. An explicit review-stage switch, `--incremental-local`, is accepted
+  only with `--watch --noEmit` for diagnostics-only semantic-local reuse (not emit or
+  `.tsbuildinfo`). Watch mode takes compiler options only from tsconfig.json, rejects CLI compiler
+  overrides, source-file mode and `--noEmit false|null` with TS6370, writes only changed artifact
+  bytes and retains stale outputs. Independent experimental tools under `tools/` provide a
+  bounded stdio LSP host
   (`tscs-lsp`), a Watch host (`tscs-watch`), a diagnostics observer
   (`tscs-incremental-observer`), a pinned-Go LSP differential harness (`tscs-lsp-scenarios`) and
   a long-lived LSP warm lab (`tscs-lsp-warmlab`). They are manually built `net11.0` developer
@@ -238,16 +239,17 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Experimental watch, LSP and incremental tooling
 
-The official `tscs` CLI supports one narrow watch mode: `tscs -w/--watch [-p <project-or-tsconfig>]`
-runs the shared Watch host in-process against one tsconfig project. Compiler options come only
-from tsconfig.json; other CLI compiler overrides and source-file mode are rejected with TS6370.
-Watch emits by default through the byte-compare writer used by `tscs-watch --emit` (only changed
-bytes are written and stale/removed outputs are retained); `--noEmit` selects diagnostics-only.
-Its default contract has no `--incremental`, `--build`, `.tsbuildinfo` or LSP mode; the explicit
-review-stage `--watch --noEmit --incremental-local` combination enables diagnostics-only
-semantic-local reuse and never writes emit or `.tsbuildinfo`. The
-following entry points and the review-stage CLI switch make no maturity, editor-parity or
-performance claim (the `tools/` hosts are independent source-built `net11.0` experiments):
+On unreleased `main`, the source-built `tscs` CLI supports one narrow watch mode:
+`tscs -w/--watch [-p <project-or-tsconfig>]` runs the shared Watch host in-process against one
+tsconfig project. Compiler options come only from tsconfig.json; other CLI compiler overrides,
+source-file mode and `--noEmit false|null` are rejected with TS6370. Watch emits by default
+through the byte-compare writer used by `tscs-watch --emit` (only changed bytes are written and
+stale/removed outputs are retained); `--noEmit` selects diagnostics-only. Its default contract has
+no `--incremental`, `--build`, `.tsbuildinfo` or LSP mode; the explicit review-stage
+`--watch --noEmit --incremental-local` combination enables diagnostics-only semantic-local reuse
+and never writes emit or `.tsbuildinfo`. The following entry points and the review-stage CLI
+switch make no maturity, editor-parity or performance claim (the `tools/` hosts are independent
+source-built `net11.0` experiments):
 
 | Entry point | Manual purpose | Important boundaries |
 | --- | --- | --- |
@@ -270,16 +272,16 @@ back to full diagnostics at eligibility, recovery and guard boundaries, and neit
 persistent cache or semantic incremental emit. The LSP text-sync transport is Full by default and
 switches to validated UTF-16 range edits only in either incremental diagnostics mode.
 
-Reuse is deliberately narrow, and common real projects can still fall back completely. In
-2026-12-30 observations, Hono, the Vue subset and routing-controllers remained ineligible because
-`types: ["node"]` hit `type-directives`. Full `ts-essentials` still checks its 73-module
-component as a unit (classified 366 checked / 0 skipped, with explicit-declaration fallbacks);
-bundled-library checker callbacks are accounted separately rather than misclassified as project
-files. A derived library subset showed real partial skipping, and the 12-generation real stdio
-LSP run at `472914c` recorded `observed=true`, `localReuseApplied=true` on five safe
-generations, and conservative fallback/recovery on parse-error generations. These opt-in modes
-make no general speedup or broad incremental-support claim. See the
-[developer guide](docs/developer-guide.md) for actual commands and a manual editing walkthrough.
+Reuse is deliberately narrow and fail-closed; common real projects can still fall back
+completely. In recorded real-project observations, Hono is eligible under its fixed explicit
+`types` closure and shows real source reuse with exact cold/warm diagnostics, library order and
+callbacks; Vue remains conservatively `SessionIneligible` at the unresolved/dynamic
+`estree-walker` edge with 0 source-skip generations; routing-controllers remains at its prior
+boundary. Full `ts-essentials` still checks its 73-module component as a unit, while a derived
+subset shows partial skipping (Experiments 0098, 0099 and 0131). These opt-in modes make no
+general speedup or broad incremental-support claim. See the
+[developer guide](docs/developer-guide.md) for eligibility boundaries, commands and a manual
+editing walkthrough.
 
 ## Contributing and security
 

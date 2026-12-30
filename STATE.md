@@ -1,13 +1,13 @@
 # Project state
 
-Updated: 2026-12-26
+Updated: 2026-12-31
 
 ## Phase
 
-Open-source preview (`v0.4.0`) of tsc# (`tscs`), an independent C#/.NET implementation of the
-TypeScript compiler. The project compares behavior against one pinned Go oracle and explores the
-practical .NET Native AOT performance frontier. No numeric parity target and no upstream-tracking
-commitment.
+Published open-source preview (`v0.4.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
+the TypeScript compiler. The project compares behavior against one pinned Go oracle and explores
+the practical .NET Native AOT performance frontier. No numeric parity target and no
+upstream-tracking commitment.
 
 ## Frozen inputs
 
@@ -49,6 +49,19 @@ commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
+## Local main snapshot (`6aee05c`, 2026-12-31; unreleased)
+
+Accepted mainline work through [Experiment 0134](docs/history/experiments/0134-night12-latency3-combined-integration.md)
+includes single-tsconfig in-process Watch ([0095](docs/history/experiments/0095-night4-vuemore-hostd-combined-integration.md),
+[0115](docs/history/experiments/0115-night8-cli-watch-noemit-incremental-local.md),
+[0117](docs/history/experiments/0117-night8-race-hostincb-combined-integration.md)), fail-closed
+classic/local semantic reuse ([0098](docs/history/experiments/0098-joinedA-incD-leafB-combination.md),
+[0099](docs/history/experiments/0099-joinedB-library-order-skipped-diagnostics.md),
+[0131](docs/history/experiments/0131-night12-vue-next-libc-source-skip-hold.md)), prepared-graph
+reuse and LSP/session work. No post-release performance claim is made; these changes are not in
+the published `v0.4.0` tag. Details, reviewed experiment links and reproduction commands are in
+[`docs/developer-guide.md`](docs/developer-guide.md).
+
 ## Frozen evidence snapshot (`v0.4.0` preview, 2026-12-26)
 
 - compiler source freeze: `a7508c5`; release candidate `ed88c6a` adds version metadata `0.4.0`,
@@ -78,10 +91,10 @@ document map, and `docs/` for architecture notes and experiment records.
 
 ## Known limitations
 
-Still an early preview rather than a complete `tsc` replacement: no watch/incremental/build mode,
-no language-service/LSP features, no full compiler-API compatibility, and the public NuGet API is
-unstable. Audit coverage is partial, the 167-entry ledger has 3 confirmed blockers and 114
-confirmed should-fix entries, formal r3-r6 real-project reruns remain outstanding, and the r6
+Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
+compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
+remain experimental. Audit coverage is partial, the 167-entry ledger has 3 confirmed blockers and
+114 confirmed should-fix entries, formal r3-r6 real-project reruns remain outstanding, and the r6
 exploratory batch is 0/4. The final candidate is slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.4.0` is a preview milestone rather than a parity claim. See
