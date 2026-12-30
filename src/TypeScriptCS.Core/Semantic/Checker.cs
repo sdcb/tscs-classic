@@ -11268,13 +11268,20 @@ public sealed partial class Checker
     private static List<FunctionType> CombineUnionCallSignatures(
         IReadOnlyList<List<FunctionType>> signatureLists)
     {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getUnionSignatures. A union's call signatures are only those present in every
+        // constituent. Non-generic signatures match on their full parameter list (exact first,
+        // then the optional/rest partial fallback) while generic signatures require exact
+        // signature matches in every constituent. Overloaded constituents must therefore be
+        // paired by parameter shape, not by the first generic-compatible overload.
         var combined = new List<FunctionType>();
         if (signatureLists.Count == 0)
         {
             return combined;
         }
 
-        var overloadedLists = new List<int>();
+        var indexWithLengthOverOne = 0;
+        var countLengthOverOne = 0;
         for (var i = 0; i < signatureLists.Count; i++)
         {
             if (signatureLists[i].Count == 0)
@@ -11284,13 +11291,50 @@ public sealed partial class Checker
 
             if (signatureLists[i].Count > 1)
             {
-                overloadedLists.Add(i);
+                indexWithLengthOverOne = i;
+                countLengthOverOne++;
+            }
+
+            foreach (var signature in signatureLists[i])
+            {
+                if (combined.Count != 0 &&
+                    FindMatchingUnionSignature(
+                        combined,
+                        signature,
+                        partialMatch: false,
+                        ignoreThisTypes: false,
+                        ignoreReturnTypes: true) is not null)
+                {
+                    continue;
+                }
+
+                var unionSignatures = FindMatchingUnionSignatures(signatureLists, signature, i);
+                if (unionSignatures is null)
+                {
+                    continue;
+                }
+
+                var resultSignature = signature;
+                foreach (var match in unionSignatures)
+                {
+                    if (ReferenceEquals(match, signature))
+                    {
+                        continue;
+                    }
+
+                    resultSignature = CombineUnionOrIntersectionMemberSignatures(
+                        resultSignature,
+                        match,
+                        isUnion: true);
+                }
+
+                combined.Add(resultSignature);
             }
         }
 
-        if (overloadedLists.Count <= 1)
+        if (combined.Count == 0 && countLengthOverOne <= 1)
         {
-            var masterIndex = overloadedLists.Count == 1 ? overloadedLists[0] : 0;
+            var masterIndex = indexWithLengthOverOne;
             foreach (var masterSignature in signatureLists[masterIndex])
             {
                 var candidate = masterSignature;
@@ -11317,34 +11361,259 @@ public sealed partial class Checker
                     combined.Add(candidate);
                 }
             }
-
-            return combined;
-        }
-
-        foreach (var firstSignature in signatureLists[0])
-        {
-            var candidate = firstSignature;
-            var compatible = true;
-            for (var i = 1; i < signatureLists.Count; i++)
-            {
-                var match = signatureLists[i].FirstOrDefault(signature =>
-                    AreAwaitSignaturesCompatibleForUnion(candidate, signature));
-                if (match is null)
-                {
-                    compatible = false;
-                    break;
-                }
-
-                candidate = CombineUnionOrIntersectionMemberSignatures(candidate, match, isUnion: true);
-            }
-
-            if (compatible)
-            {
-                combined.Add(candidate);
-            }
         }
 
         return combined;
+    }
+
+    private static List<FunctionType>? FindMatchingUnionSignatures(
+        IReadOnlyList<List<FunctionType>> signatureLists,
+        FunctionType signature,
+        int listIndex)
+    {
+        if (signature.TypeParameters.Count != 0)
+        {
+            if (listIndex > 0)
+            {
+                return null;
+            }
+
+            for (var i = 1; i < signatureLists.Count; i++)
+            {
+                if (FindMatchingUnionSignature(
+                        signatureLists[i],
+                        signature,
+                        partialMatch: false,
+                        ignoreThisTypes: false,
+                        ignoreReturnTypes: false) is null)
+                {
+                    return null;
+                }
+            }
+
+            return [signature];
+        }
+
+        var result = new List<FunctionType>(signatureLists.Count);
+        for (var i = 0; i < signatureLists.Count; i++)
+        {
+            var match = i == listIndex
+                ? signature
+                : FindMatchingUnionSignature(
+                      signatureLists[i],
+                      signature,
+                      partialMatch: false,
+                      ignoreThisTypes: false,
+                      ignoreReturnTypes: true) ??
+                  FindMatchingUnionSignature(
+                      signatureLists[i],
+                      signature,
+                      partialMatch: true,
+                      ignoreThisTypes: false,
+                      ignoreReturnTypes: true);
+            if (match is null)
+            {
+                return null;
+            }
+
+            if (!result.Any(candidate => ReferenceEquals(candidate, match)))
+            {
+                result.Add(match);
+            }
+        }
+
+        return result;
+    }
+
+    private static FunctionType? FindMatchingUnionSignature(
+        IReadOnlyList<FunctionType> signatureList,
+        FunctionType signature,
+        bool partialMatch,
+        bool ignoreThisTypes,
+        bool ignoreReturnTypes)
+    {
+        foreach (var candidate in signatureList)
+        {
+            if (CompareUnionSignaturesIdentical(
+                    candidate,
+                    signature,
+                    partialMatch,
+                    ignoreThisTypes,
+                    ignoreReturnTypes))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool CompareUnionSignaturesIdentical(
+        FunctionType source,
+        FunctionType target,
+        bool partialMatch,
+        bool ignoreThisTypes,
+        bool ignoreReturnTypes)
+    {
+        if (ReferenceEquals(source, target))
+        {
+            return true;
+        }
+
+        if (!IsMatchingUnionSignature(source, target, partialMatch) ||
+            source.TypeParameters.Count != target.TypeParameters.Count)
+        {
+            return false;
+        }
+
+        Dictionary<object, TsType>? targetToSourceMapping = null;
+        if (target.TypeParameters.Count != 0)
+        {
+            targetToSourceMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < target.TypeParameters.Count; i++)
+            {
+                targetToSourceMapping[target.TypeParameters[i].Identity] = source.TypeParameters[i];
+            }
+
+            for (var i = 0; i < target.TypeParameters.Count; i++)
+            {
+                var sourceParameter = source.TypeParameters[i];
+                var targetParameter = target.TypeParameters[i];
+                if (ReferenceEquals(sourceParameter, targetParameter))
+                {
+                    continue;
+                }
+
+                var sourceConstraint = TypeRelations.Materialize(
+                    sourceParameter.ActualConstraint ?? PrimitiveType.Unknown);
+                var targetConstraint = TypeRelations.Materialize(TypeRelations.Substitute(
+                    targetParameter.ActualConstraint ?? PrimitiveType.Unknown,
+                    targetToSourceMapping));
+                var sourceDefault = TypeRelations.Materialize(
+                    sourceParameter.DefaultType ?? PrimitiveType.Unknown);
+                var targetDefault = TypeRelations.Materialize(TypeRelations.Substitute(
+                    targetParameter.DefaultType ?? PrimitiveType.Unknown,
+                    targetToSourceMapping));
+                if (!CompareUnionSignatureTypes(sourceConstraint, targetConstraint, partialMatch) ||
+                    !CompareUnionSignatureTypes(sourceDefault, targetDefault, partialMatch))
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (!ignoreThisTypes)
+        {
+            var sourceThisType = source.ThisParameter?.Type ?? source.ContextualThisType;
+            var targetThisType = target.ThisParameter?.Type ?? target.ContextualThisType;
+            if (sourceThisType is not null && targetThisType is not null)
+            {
+                sourceThisType = TypeRelations.Materialize(sourceThisType);
+                targetThisType = MapUnionSignatureType(targetThisType, targetToSourceMapping);
+                if (!CompareUnionSignatureTypes(sourceThisType, targetThisType, partialMatch))
+                {
+                    return false;
+                }
+            }
+        }
+
+        var targetParameterCount = GetSignatureParameterCount(target);
+        for (var i = 0; i < targetParameterCount; i++)
+        {
+            var sourceParameterType = TypeRelations.Materialize(
+                TryGetSignatureParameterTypeAtPosition(source, i) ?? PrimitiveType.Any);
+            var targetParameterType = MapUnionSignatureType(
+                TryGetSignatureParameterTypeAtPosition(target, i) ?? PrimitiveType.Any,
+                targetToSourceMapping);
+            if (!CompareUnionSignatureTypes(targetParameterType, sourceParameterType, partialMatch))
+            {
+                return false;
+            }
+        }
+
+        if (ignoreReturnTypes)
+        {
+            return true;
+        }
+
+        if (source.TypePredicate is not null || target.TypePredicate is not null)
+        {
+            if (source.TypePredicate is not { HasAssertedType: true } sourcePredicate ||
+                target.TypePredicate is not { HasAssertedType: true } targetPredicate ||
+                sourcePredicate.Kind != targetPredicate.Kind ||
+                GetUnionTypePredicateParameterIndex(source, sourcePredicate) !=
+                GetUnionTypePredicateParameterIndex(target, targetPredicate))
+            {
+                return false;
+            }
+
+            var sourceAssertedType = TypeRelations.Materialize(sourcePredicate.AssertedType);
+            var targetAssertedType = MapUnionSignatureType(
+                targetPredicate.AssertedType,
+                targetToSourceMapping);
+            return CompareUnionSignatureTypes(sourceAssertedType, targetAssertedType, partialMatch);
+        }
+
+        return CompareUnionSignatureTypes(
+            TypeRelations.Materialize(source.ReturnType),
+            MapUnionSignatureType(target.ReturnType, targetToSourceMapping),
+            partialMatch);
+    }
+
+    private static bool IsMatchingUnionSignature(
+        FunctionType source,
+        FunctionType target,
+        bool partialMatch)
+    {
+        var sourceParameterCount = GetSignatureParameterCount(source);
+        var targetParameterCount = GetSignatureParameterCount(target);
+        var sourceMinArgumentCount = GetSignatureMinArgumentCount(source);
+        var targetMinArgumentCount = GetSignatureMinArgumentCount(target);
+        var sourceHasRestParameter = HasEffectiveRestParameter(source);
+        var targetHasRestParameter = HasEffectiveRestParameter(target);
+        if (sourceParameterCount == targetParameterCount &&
+            sourceMinArgumentCount == targetMinArgumentCount &&
+            sourceHasRestParameter == targetHasRestParameter)
+        {
+            return true;
+        }
+
+        return partialMatch && sourceMinArgumentCount <= targetMinArgumentCount;
+    }
+
+    private static TsType MapUnionSignatureType(
+        TsType type,
+        IReadOnlyDictionary<object, TsType>? targetToSourceMapping) =>
+        targetToSourceMapping is null
+            ? TypeRelations.Materialize(type)
+            : TypeRelations.Materialize(TypeRelations.Substitute(type, targetToSourceMapping));
+
+    private static bool CompareUnionSignatureTypes(
+        TsType source,
+        TsType target,
+        bool partialMatch) =>
+        partialMatch
+            ? TypeRelations.IsAssignableTo(source, target)
+            : TypeRelations.AreIdentical(source, target);
+
+    private static int GetUnionTypePredicateParameterIndex(
+        FunctionType function,
+        TypePredicateInfo predicate)
+    {
+        if (predicate.Kind == TypePredicateKind.This)
+        {
+            return 0;
+        }
+
+        for (var i = 0; i < function.Parameters.Count; i++)
+        {
+            if (function.Parameters[i].Name == predicate.ParameterName)
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private static bool AreAwaitSignaturesCompatibleForUnion(

@@ -7140,70 +7140,125 @@ public sealed partial class Checker
         {
             materializedCallee = RemoveNullish(materializedCallee);
         }
-        var function = materializedCallee switch
-        {
-            FunctionType { TypePredicate: not null } direct => direct,
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures.FirstOrDefault(static signature => signature.TypePredicate is not null),
-            _ => null,
-        };
-        if (function?.TypePredicate is not { } predicate)
+
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // narrowTypeByCallExpression -> getEffectsSignature -> getResolvedSignature.
+        // Flow effects come from the overload selected by ordinary invocation order. In
+        // particular, Array.every's `this is S[]` overload must not narrow a boolean-only
+        // callback; doing so drops the remaining receiver type to never in the false branch.
+        // Provenance: pinned typescript-go internal/checker/checker.go getSignaturesOfType,
+        // resolveUnionTypeMembers/getUnionSignatures and resolveIntersectionTypeMembers.
+        // A callable union exposes its synthesized composite signatures rather than independent
+        // member callbacks; the composite predicate is computed from all constituents before flow
+        // effects are selected.
+        var signatureList = new List<FunctionType>();
+        if (!TryGetCallSignaturesOfType(materializedCallee, signatureList))
         {
             return false;
         }
 
-        if (!predicate.HasAssertedType)
+        IReadOnlyList<FunctionType> signatures = signatureList;
+        if (signatures.Count == 0)
         {
             return false;
         }
 
-        if (predicate.Kind is TypePredicateKind.This or TypePredicateKind.AssertsThis)
+        if (!signatures.Any(static signature => signature.TypePredicate is { HasAssertedType: true }))
         {
-            if (!TryGetTypePredicateReceiver(call.Expression, out argument))
+            return false;
+        }
+
+        var explicitTypeArguments = call.TypeArguments
+            .Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment))
+            .ToArray();
+        if (explicitTypeArguments.Length > 0)
+        {
+            signatures = OrderCallSignaturesForOverloadResolution(signatures);
+        }
+
+        var baseArgumentTypes = new TsType[call.Arguments.Count];
+        for (var i = 0; i < call.Arguments.Count; i++)
+        {
+            baseArgumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i]);
+        }
+
+        foreach (var candidate in signatures)
+        {
+            var argumentTypes = baseArgumentTypes;
+            for (var i = 0; i < call.Arguments.Count && i < candidate.Parameters.Count; i++)
+            {
+                if (candidate.Parameters[i].Type is not TypeParameterType { Identity: TypeParameterSyntax syntax } ||
+                    (syntax.Modifiers & SyntaxModifiers.Const) == 0)
+                {
+                    continue;
+                }
+
+                if (ReferenceEquals(argumentTypes, baseArgumentTypes))
+                {
+                    argumentTypes = (TsType[])baseArgumentTypes.Clone();
+                }
+
+                argumentTypes[i] = ResolveFlowExpressionType(
+                    state,
+                    call.Arguments[i],
+                    preserveConstInference: true);
+            }
+
+            if (!TryMatchSignature(
+                    candidate.TypeParameters,
+                    candidate.Parameters,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments: null,
+                    out var mapping,
+                    out var substitutedParameters,
+                    candidate.ReturnType,
+                    contextualType: null) ||
+                !ArgumentsAssignable(substitutedParameters, argumentTypes))
+            {
+                continue;
+            }
+
+            var predicate = candidate.TypePredicate;
+            if (predicate is null || !predicate.HasAssertedType)
             {
                 return false;
             }
-        }
-        else
-        {
-            var parameterIndex = -1;
-            for (var i = 0; i < function.Parameters.Count; i++)
+
+            if (predicate.Kind is TypePredicateKind.This or TypePredicateKind.AssertsThis)
             {
-                if (function.Parameters[i].Name == predicate.ParameterName)
+                if (!TryGetTypePredicateReceiver(call.Expression, out argument))
                 {
-                    parameterIndex = i;
-                    break;
+                    return false;
                 }
             }
-
-            if (parameterIndex < 0 || parameterIndex >= call.Arguments.Count)
+            else
             {
-                return false;
+                var parameterIndex = -1;
+                for (var i = 0; i < candidate.Parameters.Count; i++)
+                {
+                    if (candidate.Parameters[i].Name == predicate.ParameterName)
+                    {
+                        parameterIndex = i;
+                        break;
+                    }
+                }
+
+                if (parameterIndex < 0 || parameterIndex >= call.Arguments.Count)
+                {
+                    return false;
+                }
+
+                argument = call.Arguments[parameterIndex];
             }
 
-            argument = call.Arguments[parameterIndex];
+            assertedType = mapping is null
+                ? TypeRelations.Materialize(predicate.AssertedType)
+                : TypeRelations.Materialize(TypeRelations.Substitute(predicate.AssertedType, mapping));
+            return true;
         }
 
-        var asserted = predicate.AssertedType;
-        if (function.TypeParameters.Count > 0)
-        {
-            var explicitTypeArguments = call.TypeArguments
-                .Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment))
-                .ToArray();
-            var argumentTypes = new TsType[call.Arguments.Count];
-            for (var i = 0; i < call.Arguments.Count; i++)
-            {
-                var preserveConstInference = i < function.Parameters.Count &&
-                    function.Parameters[i].Type is TypeParameterType { Identity: TypeParameterSyntax syntax } &&
-                    (syntax.Modifiers & SyntaxModifiers.Const) != 0;
-                argumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i], preserveConstInference);
-            }
-
-            var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, function.Parameters, argumentTypes);
-            asserted = TypeRelations.Substitute(asserted, mapping);
-        }
-
-        assertedType = TypeRelations.Materialize(asserted);
-        return true;
+        return false;
     }
 
     private void ApplyAssertionCallFlowEffects(
@@ -7589,61 +7644,71 @@ public sealed partial class Checker
         predicate = null!;
         return false;
 
-        static IEnumerable<FunctionType> EnumerateCallSignatures(TsType rawType)
+    }
+
+    private static IEnumerable<FunctionType> EnumerateCallSignatures(TsType rawType)
+    {
+        switch (TypeRelations.Materialize(rawType))
         {
-            switch (TypeRelations.Materialize(rawType))
-            {
-                case FunctionType direct:
-                    yield return direct;
-                    break;
-                case ObjectType { CallSignatures.Count: > 0 } callable:
-                    foreach (var signature in callable.CallSignatures)
+            case FunctionType direct:
+                yield return direct;
+                break;
+            case ObjectType { CallSignatures.Count: > 0 } callable:
+                foreach (var signature in callable.CallSignatures)
+                {
+                    yield return signature;
+                }
+
+                break;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    foreach (var signature in EnumerateCallSignatures(member))
                     {
                         yield return signature;
                     }
+                }
 
-                    break;
-                case UnionType union:
-                    foreach (var member in union.Types)
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    foreach (var signature in EnumerateCallSignatures(member))
                     {
-                        foreach (var signature in EnumerateCallSignatures(member))
-                        {
-                            yield return signature;
-                        }
+                        yield return signature;
                     }
+                }
 
-                    break;
-                case IntersectionType intersection:
-                    foreach (var member in intersection.Types)
-                    {
-                        foreach (var signature in EnumerateCallSignatures(member))
-                        {
-                            yield return signature;
-                        }
-                    }
-
-                    break;
-            }
+                break;
         }
     }
 
     private TsType ResolveFlowExpressionType(FlowState state, ExpressionSyntax expression, bool preserveConstInference = false)
     {
+        var originalExpression = expression;
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
             expression = parenthesized.Expression;
         }
+        var topLevelNonNullAsserted = expression is NonNullExpressionSyntax;
 
-        if (TryGetStructuralFlowPath(expression, out var path) && path.Root is not null)
+        if (TryGetStructuralFlowPath(originalExpression, out var path, out var rootNonNullAsserted) && path.Root is not null)
         {
             var type = GetFlowType(state, path.Root);
             if (path.Property is null)
             {
-                return type;
+                return rootNonNullAsserted || topLevelNonNullAsserted
+                    ? RemoveNullishIncludingVoid(type)
+                    : type;
             }
 
             var propertyType = GetPropertyPathTypeForNarrowing(state, path, type, out var exists);
-            return exists ? propertyType : PrimitiveType.Any;
+            if (!exists)
+            {
+                return PrimitiveType.Any;
+            }
+
+            return topLevelNonNullAsserted ? RemoveNullishIncludingVoid(propertyType) : propertyType;
         }
 
         if (expression is LiteralExpressionSyntax literal)

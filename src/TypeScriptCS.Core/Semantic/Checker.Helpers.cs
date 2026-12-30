@@ -3852,17 +3852,73 @@ public sealed partial class Checker
                     ? CreateContextualIntersectionType([leftContextualThisType, rightContextualThisType])
                     : CreateContextualUnionType([leftContextualThisType, rightContextualThisType]);
 
+        var leftThisParameter = left.ThisParameter;
+        var rightThisParameter = right.ThisParameter is null
+            ? null
+            : right.ThisParameter with
+            {
+                Type = MapContextualType(right.ThisParameter.Type, rightMapping),
+            };
+        var thisParameter = leftThisParameter is null
+            ? rightThisParameter
+            : rightThisParameter is null
+                ? leftThisParameter
+                : leftThisParameter with
+                {
+                    Type = isUnion
+                        ? CreateContextualIntersectionType([leftThisParameter.Type, rightThisParameter.Type])
+                        : CreateContextualUnionType([leftThisParameter.Type, rightThisParameter.Type]),
+                };
+
         TypePredicateInfo? typePredicate = null;
-        if (left.TypePredicate is { } leftPredicate &&
-            right.TypePredicate is { } rightPredicate &&
-            leftPredicate.ParameterName == rightPredicate.ParameterName)
+        var leftPredicate = left.TypePredicate;
+        var rightPredicate = right.TypePredicate;
+        if (IsCompositeNarrowingPredicate(leftPredicate))
         {
-            var leftAssertedType = TypeRelations.Materialize(leftPredicate.AssertedType);
-            var rightAssertedType = MapContextualType(rightPredicate.AssertedType, rightMapping);
-            var assertedType = isUnion
-                ? CreateContextualUnionType([leftAssertedType, rightAssertedType])
-                : CreateContextualIntersectionType([leftAssertedType, rightAssertedType]);
-            typePredicate = leftPredicate with { AssertedType = assertedType };
+            if (IsCompositeNarrowingPredicate(rightPredicate))
+            {
+                var leftIndex = GetTypePredicateParameterIndex(left, leftPredicate!);
+                var rightIndex = GetTypePredicateParameterIndex(right, rightPredicate!);
+                if (leftIndex >= 0 &&
+                    leftIndex == rightIndex &&
+                    leftPredicate!.Kind == rightPredicate!.Kind)
+                {
+                    var leftAssertedType = TypeRelations.Materialize(leftPredicate.AssertedType);
+                    var rightAssertedType = MapContextualType(rightPredicate.AssertedType, rightMapping);
+                    var assertedType = isUnion
+                        ? CreateContextualUnionType([leftAssertedType, rightAssertedType])
+                        : CreateContextualIntersectionType([leftAssertedType, rightAssertedType]);
+                    var parameterName = leftPredicate.Kind == TypePredicateKind.This
+                        ? leftPredicate.ParameterName
+                        : parameters[leftIndex].Name;
+                    typePredicate = leftPredicate with
+                    {
+                        ParameterName = parameterName,
+                        AssertedType = assertedType,
+                    };
+                }
+            }
+            else if (isUnion && IsFalseLiteralReturnType(rightReturnType))
+            {
+                typePredicate = leftPredicate;
+            }
+        }
+        else if (isUnion &&
+                 IsFalseLiteralReturnType(leftReturnType) &&
+                 IsCompositeNarrowingPredicate(rightPredicate))
+        {
+            var rightIndex = GetTypePredicateParameterIndex(right, rightPredicate!);
+            if (rightIndex >= 0)
+            {
+                var parameterName = rightPredicate!.Kind == TypePredicateKind.This
+                    ? rightPredicate.ParameterName
+                    : parameters[rightIndex].Name;
+                typePredicate = rightPredicate with
+                {
+                    ParameterName = parameterName,
+                    AssertedType = MapContextualType(rightPredicate.AssertedType, rightMapping),
+                };
+            }
         }
 
         return new FunctionType(
@@ -3870,8 +3926,43 @@ public sealed partial class Checker
             returnType,
             typeParameters: typeParameters,
             typePredicate: typePredicate,
+            thisParameter: thisParameter,
             contextualThisType: contextualThisType);
     }
+
+    private static bool IsCompositeNarrowingPredicate(TypePredicateInfo? predicate) =>
+        predicate is
+        {
+            HasAssertedType: true,
+            Kind: TypePredicateKind.This or TypePredicateKind.Identifier,
+        };
+
+    private static int GetTypePredicateParameterIndex(
+        FunctionType function,
+        TypePredicateInfo predicate)
+    {
+        if (predicate.Kind == TypePredicateKind.This)
+        {
+            return 0;
+        }
+
+        for (var i = 0; i < function.Parameters.Count; i++)
+        {
+            if (function.Parameters[i].Name == predicate.ParameterName)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsFalseLiteralReturnType(TsType rawType) =>
+        TypeRelations.Materialize(rawType) is LiteralType
+        {
+            BaseType.DisplayName: "boolean",
+            Value: "false",
+        };
 
     private static IReadOnlyList<ParameterType> CombineUnionOrIntersectionParameters(
         FunctionType left,
