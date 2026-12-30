@@ -1270,7 +1270,10 @@ public sealed partial class Compiler
             }
 
             var specifier = ModuleGraph.Unquote(rawSpecifier);
-            var resolution = resolver.Resolve(normalizedPath, specifier);
+            var resolution = resolver.Resolve(
+                normalizedPath,
+                specifier,
+                ModuleGraph.GetResolutionModeForUsageLocation(statement));
             module.Edges[statement] = new ModuleEdge(
                 statement,
                 rawSpecifier,

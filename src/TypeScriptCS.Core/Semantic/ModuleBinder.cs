@@ -1135,9 +1135,10 @@ internal sealed class ModuleLinkContext
             var originFilePath = statementOrigins.TryGetValue(statement, out var statementOrigin)
                 ? statementOrigin
                 : ambientModule.FilePath;
+            var resolutionMode = ModuleGraph.GetResolutionModeForUsageLocation(statement);
             ResolvedModule? resolution = GetAmbientModule(specifier) is { } ambientTarget
                 ? new ResolvedModule(ambientTarget.FilePath, IsDeclarationFile: true, MappedFromJavaScript: false)
-                : resolver.Resolve(originFilePath, specifier);
+                : resolver.Resolve(originFilePath, specifier, resolutionMode);
             ambientModule.Edges[statement] = new ModuleEdge(
                 statement,
                 rawSpecifier,

@@ -7,6 +7,7 @@ using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
 using TypeScriptCS.Session;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -558,7 +559,9 @@ internal sealed class ModuleGraph
         HashSet<string> queued,
         bool noResolve)
     {
-        var resolution = noResolve ? null : resolver.Resolve(module.FilePath, specifier);
+        var resolution = noResolve
+            ? null
+            : resolver.Resolve(module.FilePath, specifier, GetResolutionModeForUsageLocation(node));
         module.Edges[node] = new ModuleEdge(
             node,
             rawSpecifier,
@@ -572,6 +575,55 @@ internal sealed class ModuleGraph
         {
             queue.Enqueue(resolution.FilePath);
         }
+    }
+
+    // Provenance: pinned typescript-go internal/compiler/fileloader.go
+    // getModeForUsageLocation and internal/ast/utilities.go
+    // IsExclusivelyTypeOnlyImportOrExport. A resolution-mode attribute overrides the
+    // containing file's mode only for exclusively type-only static import/export
+    // declarations. Inline `import { type X }` remains on the declaration's default mode.
+    internal static ModuleFormat GetResolutionModeForUsageLocation(SyntaxNode usage)
+    {
+        ImportAttributesSyntax? attributes = usage switch
+        {
+            ImportDeclarationSyntax { IsTypeOnly: true } import => import.ImportAttributes,
+            ExportDeclarationSyntax { IsTypeOnly: true } export => export.ImportAttributes,
+            _ => null,
+        };
+        return GetResolutionModeOverride(attributes);
+    }
+
+    // Provenance: pinned typescript-go internal/ast/ast.go
+    // ImportAttributesNode.GetResolutionModeOverride. Invalid or absent attributes do not
+    // override resolution and fall back to the usage location's default mode.
+    internal static ModuleFormat GetResolutionModeOverride(ImportAttributesSyntax? attributes)
+    {
+        if (attributes is null || attributes.Attributes.Count != 1)
+        {
+            return ModuleFormat.None;
+        }
+
+        var attribute = attributes.Attributes[0];
+        if (attribute.Name is not LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } nameLiteral ||
+            JsStringLiteralDecoder.DecodeQuoted(nameLiteral.Source.Slice(nameLiteral.Span)).Value != "resolution-mode")
+        {
+            return ModuleFormat.None;
+        }
+
+        if (attribute.Value is not LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } valueLiteral)
+        {
+            return ModuleFormat.None;
+        }
+
+        return valueLiteral.CookedValue switch
+        {
+            "import" => ModuleFormat.EsModule,
+            "require" => ModuleFormat.CommonJs,
+            _ => ModuleFormat.None,
+        };
     }
 
     private static bool TryGetDynamicImportSpecifier(
