@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -18,8 +19,14 @@ internal sealed class SemanticProgramContext
     [ThreadStatic]
     private static SemanticProgramContext? t_current;
 
-    private readonly ConditionalWeakTable<TypeSyntax, TypeResolver> _declarationTypeResolvers = new();
-    private readonly ConditionalWeakTable<SyntaxNode, ClassSymbol> _declaringClassByMember = new();
+    // Shared syntax nodes can outlive the program that populated these tables, while the
+    // values reach back to this context through resolvers and symbols. A weak-key table
+    // would therefore let live syntax in a later generation root every retired program.
+    // These maps are owned strongly by this context and live and die with the program.
+    private readonly ConcurrentDictionary<TypeSyntax, TypeResolver> _declarationTypeResolvers =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly ConcurrentDictionary<SyntaxNode, ClassSymbol> _declaringClassByMember =
+        new(ReferenceEqualityComparer.Instance);
     private readonly ConditionalWeakTable<ClassSymbol, object> _registeredClassSymbols = new();
     private readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> _classesBySource = new();
     private readonly ConditionalWeakTable<TypeSymbol, TypeRelations.GenericVarianceCacheEntry> _genericVarianceCaches = new();
@@ -61,7 +68,7 @@ internal sealed class SemanticProgramContext
     }
 
     internal void RegisterDeclarationTypeResolver(TypeSyntax type, TypeResolver resolver) =>
-        _declarationTypeResolvers.AddOrUpdate(type, resolver);
+        _declarationTypeResolvers[type] = resolver;
 
     internal bool TryGetDeclarationTypeResolver(
         TypeSyntax type,
@@ -84,12 +91,12 @@ internal sealed class SemanticProgramContext
         var declaration = symbol.Declaration;
         foreach (var member in declaration.Members)
         {
-            _declaringClassByMember.AddOrUpdate(member, symbol);
+            _declaringClassByMember[member] = symbol;
             if (member is ConstructorDeclarationSyntax constructor)
             {
                 foreach (var parameter in constructor.Parameters)
                 {
-                    _declaringClassByMember.AddOrUpdate(parameter, symbol);
+                    _declaringClassByMember[parameter] = symbol;
                 }
             }
         }
