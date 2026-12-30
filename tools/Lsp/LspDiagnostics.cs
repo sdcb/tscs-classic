@@ -44,30 +44,54 @@ internal static class LspDiagnostics
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
-    public static Dictionary<string, List<LspDiagnostic>> Build(CompilationResult result, ProjectSnapshot snapshot)
+    public static Dictionary<string, List<LspDiagnostic>> Build(CompilationResult result, ProjectSnapshot snapshot) =>
+        BuildCore(
+            snapshot,
+            result.Project.ConfigPath,
+            result.Files
+                .Select(static file => new DiagnosticFile(file.Source, file.Diagnostics.Diagnostics))
+                .ToArray(),
+            result.ProjectDiagnostics);
+
+    public static Dictionary<string, List<LspDiagnostic>> Build(
+        SemanticIncrementalCompilationResult result,
+        ProjectSnapshot snapshot) =>
+        BuildCore(
+            snapshot,
+            snapshot.Project.ConfigPath,
+            result.Files
+                .Select(static file => new DiagnosticFile(file.Source, file.Diagnostics))
+                .ToArray(),
+            result.ProjectDiagnostics);
+
+    private static Dictionary<string, List<LspDiagnostic>> BuildCore(
+        ProjectSnapshot snapshot,
+        string? resultConfigPath,
+        IReadOnlyList<DiagnosticFile> files,
+        IReadOnlyList<Diagnostic> projectDiagnostics)
     {
         var projectDirectory = snapshot.ProjectDirectory;
         var defaultConfigPath = Path.Combine(projectDirectory, "tsconfig.json");
         var configPath = ResolvePath(snapshot.ProjectPath, projectDirectory, defaultConfigPath);
-        if (!string.IsNullOrWhiteSpace(result.Project.ConfigPath))
+        if (!string.IsNullOrWhiteSpace(resultConfigPath))
         {
-            configPath = ResolvePath(result.Project.ConfigPath, projectDirectory, configPath);
+            configPath = ResolvePath(resultConfigPath, projectDirectory, configPath);
         }
 
         var diagnostics = new Dictionary<string, List<LspDiagnostic>>(PathComparer);
         var dedupe = new Dictionary<string, HashSet<string>>(PathComparer);
         var sources = new Dictionary<string, SourceText>(PathComparer);
 
-        foreach (var file in result.Files)
+        foreach (var file in files)
         {
             var sourcePath = ResolvePath(file.Source.FilePath, projectDirectory, configPath);
             sources[sourcePath] = file.Source;
         }
 
-        foreach (var file in result.Files)
+        foreach (var file in files)
         {
             var fallbackPath = ResolvePath(file.Source.FilePath, projectDirectory, configPath);
-            foreach (var diagnostic in file.Diagnostics.Diagnostics)
+            foreach (var diagnostic in file.Diagnostics)
             {
                 var diagnosticPath = string.IsNullOrWhiteSpace(diagnostic.FilePath)
                     ? fallbackPath
@@ -79,7 +103,7 @@ internal static class LspDiagnostics
             }
         }
 
-        foreach (var diagnostic in result.ProjectDiagnostics)
+        foreach (var diagnostic in projectDiagnostics)
         {
             var diagnosticPath = ResolvePath(diagnostic.FilePath, projectDirectory, configPath);
             var source = sources.TryGetValue(diagnosticPath, out var matchedSource)
@@ -95,6 +119,8 @@ internal static class LspDiagnostics
 
         return diagnostics;
     }
+
+    private sealed record DiagnosticFile(SourceText Source, IReadOnlyList<Diagnostic> Diagnostics);
 
     private static void AddDiagnostic(
         Dictionary<string, List<LspDiagnostic>> diagnostics,

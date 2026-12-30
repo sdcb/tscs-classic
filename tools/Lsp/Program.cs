@@ -2,10 +2,24 @@ namespace TypeScriptCS.Lsp;
 
 internal static class Program
 {
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
+        var incrementalDiagnostics = false;
+        foreach (var argument in args)
+        {
+            if (string.Equals(argument, "--incremental", StringComparison.Ordinal))
+            {
+                incrementalDiagnostics = true;
+                continue;
+            }
+
+            Console.Error.WriteLine($"[tscs-lsp] unknown argument: {argument}");
+            Console.Error.WriteLine("Usage: tscs-lsp [--incremental]");
+            return 2;
+        }
+
         var transport = new JsonRpcTransport(Console.OpenStandardInput(), Console.OpenStandardOutput());
-        var server = new LspServer(transport);
+        var server = new LspServer(transport, incrementalDiagnostics);
         try
         {
             return await server.RunAsync().ConfigureAwait(false);

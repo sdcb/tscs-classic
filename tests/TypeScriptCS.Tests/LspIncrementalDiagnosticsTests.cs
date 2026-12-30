@@ -1,0 +1,1043 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using TypeScriptCS.Lsp;
+using TypeScriptCS.Session;
+using Xunit.Abstractions;
+
+namespace TypeScriptCS.Tests;
+
+[Collection("SerializedStress")]
+public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
+{
+    private static readonly string DotnetPath =
+        Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
+
+    private const string Config = """
+        {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
+        """;
+
+    private const string LeafV1 = "export const value: number = 1;\n";
+    private const string EntryV1 =
+        "import { value } from \"./leaf\";\nexport const result: number = value;\n";
+    private const string EntryV2 =
+        "import { value } from \"./leaf\";\nexport const result: string = value;\nexport const currentTag: number = 2;\n";
+    private const string OneV1 = "export const one: number = 1;\n";
+    private const string TwoV1 = "export const two: string = \"two\";\n";
+
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalOptInSkipsCheckersAndMatchesColdAcrossUpdatesAndReopen()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/feature/leaf.ts", LeafV1);
+        workspace.Write("src/feature/entry.ts", EntryV1);
+        workspace.Write("src/standalone/one.ts", OneV1);
+        workspace.Write("src/standalone/two.ts", TwoV1);
+
+        var lspDll = FindLspDll();
+        await using var server = RealLspServer.Start(lspDll, workspace.Root, "--incremental");
+        var entryPath = workspace.PathOf("src/feature/entry.ts");
+        var onePath = workspace.PathOf("src/standalone/one.ts");
+        var twoPath = workspace.PathOf("src/standalone/two.ts");
+        var entryUri = ToFileUri(entryPath);
+        var oneUri = ToFileUri(onePath);
+        var twoUri = ToFileUri(twoPath);
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+
+        server.Notify("textDocument/didOpen", OpenParameters(entryUri, 1, EntryV1));
+        await server.WaitForDiagnosticsAsync(entryUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(oneUri, 1, OneV1));
+        await server.WaitForDiagnosticsAsync(entryUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(oneUri, expectedVersion: 1, expectedCodes: []);
+        var baselineLine = await server.WaitForTelemetryAsync(
+            0,
+            "decision=Baseline",
+            "checked=4",
+            "skipped=0",
+            "observed=false");
+        Assert.Equal("4", TelemetryField(baselineLine, "checked"));
+        output.WriteLine(baselineLine);
+
+        var editTelemetryStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(entryUri, 2, EntryV2));
+        await server.WaitForDiagnosticsAsync(entryUri, expectedVersion: 2, expectedCodes: [2322]);
+        var editLine = await server.WaitForTelemetryAsync(
+            editTelemetryStart,
+            "decision=Incremental",
+            "checked=2",
+            "skipped=2",
+            "entries=2",
+            "observed=true");
+        Assert.Equal("2", TelemetryField(editLine, "entries"));
+        output.WriteLine(editLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/entry.ts"] = EntryV2,
+                ["src/standalone/one.ts"] = OneV1,
+            },
+            ("src/feature/entry.ts", 2),
+            ("src/standalone/one.ts", 1));
+
+        var marker = FindTokenPosition(EntryV2, "currentTag");
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = entryUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = marker.Line,
+                    ["character"] = marker.Character + 1,
+                },
+            });
+        Assert.Equal("currentTag: number", hover["result"]?["contents"]?["value"]?.GetValue<string>());
+
+        var externalTelemetryStart = server.TelemetryCount;
+        workspace.Write("src/standalone/two.ts", "export const two: number = \"external\";\n");
+        server.Notify(
+            "workspace/didChangeWatchedFiles",
+            new JsonObject
+            {
+                ["changes"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["uri"] = twoUri,
+                        ["type"] = 2,
+                    },
+                },
+            });
+        await server.WaitForDiagnosticsAsync(twoUri, expectedVersion: null, expectedCodes: [2322]);
+        var externalLine = await server.WaitForTelemetryAsync(
+            externalTelemetryStart,
+            "decision=Incremental",
+            "checked=1",
+            "skipped=3",
+            "entries=1",
+            "observed=true");
+        Assert.Equal("1", TelemetryField(externalLine, "entries"));
+        output.WriteLine(externalLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/entry.ts"] = EntryV2,
+                ["src/standalone/one.ts"] = OneV1,
+            },
+            ("src/feature/entry.ts", 2),
+            ("src/standalone/one.ts", 1),
+            ("src/standalone/two.ts", null));
+
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = oneUri },
+            });
+        await server.WaitForDiagnosticsAsync(oneUri, expectedVersion: null, expectedCodes: []);
+
+        var reopenTelemetryStart = server.TelemetryCount;
+        workspace.Write("src/standalone/one.ts", "export const one: number = \"disk\";\n");
+        server.Notify("textDocument/didOpen", OpenParameters(oneUri, 1, OneV1));
+        await server.WaitForDiagnosticsAsync(oneUri, expectedVersion: 1, expectedCodes: []);
+        var reopenLine = await server.WaitForTelemetryAsync(
+            reopenTelemetryStart,
+            "decision=Baseline",
+            "checked=4",
+            "skipped=0",
+            "observed=false");
+        output.WriteLine(reopenLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/entry.ts"] = EntryV2,
+                ["src/standalone/one.ts"] = OneV1,
+            },
+            ("src/feature/entry.ts", 2),
+            ("src/standalone/one.ts", 1),
+            ("src/standalone/two.ts", null));
+
+        var closeTelemetryStart = server.TelemetryCount;
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = oneUri },
+            });
+        await server.WaitForDiagnosticsAsync(oneUri, expectedVersion: null, expectedCodes: [2322]);
+        var closeLine = await server.WaitForTelemetryAsync(
+            closeTelemetryStart,
+            "decision=Incremental",
+            "checked=1",
+            "skipped=3",
+            "entries=1",
+            "observed=true");
+        output.WriteLine(closeLine);
+        await AssertColdDiagnosticsMatchAsync(
+            server,
+            workspace.Root,
+            new Dictionary<string, string>
+            {
+                ["src/feature/entry.ts"] = EntryV2,
+            },
+            ("src/feature/entry.ts", 2),
+            ("src/standalone/one.ts", null),
+            ("src/standalone/two.ts", null));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DefaultModeKeepsSemanticIncrementalDisabled()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-default");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/main.ts", "export const value: number = 1;\n");
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var mainUri = ToFileUri(mainPath);
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, "export const value: number = 1;\n"));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 2, "export const value: number = \"bad\";\n"));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 2, expectedCodes: [2322]);
+        await server.RequestAsync(2, "shutdown", new JsonObject());
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("incremental:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_IncrementalModeCoversCloseCancelRenameCompletionSignatureAndErrorRecovery()
+    {
+        const string config = """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"esnext","moduleResolution":"bundler","lib":["es2022"],"types":[]},"include":["src/**/*.ts"]}
+            """;
+        const string model = """
+            export interface User {
+                id: number;
+                name: string;
+            }
+
+            export class Counter {
+                count: number = 0;
+
+                increment(step: number): number {
+                    return this.count + step;
+                }
+            }
+
+            export function combine(left: number, right: number): number {
+                return left + right;
+            }
+
+            export function formatUser(user: User, prefix?: string): string {
+                return `${prefix ?? ">"}${user.name}`;
+            }
+            """;
+        const string mainV1 = """
+            import { Counter, User, combine, formatUser } from "./model";
+
+            const user: User = { id: 1, name: "Ada" };
+            const counter = new Counter();
+
+            export const basic = combine(1, 2);
+            export const summary = formatUser(user, "pre");
+            export const total = counter.increment(2);
+            """;
+        const string mainSyntaxError = """
+            import { Counter, User, combine, formatUser } from "./model";
+
+            const user: User = { id: 1, name: "Ada" };
+            const counter = new Counter();
+            counter.;
+
+            export const basic = combine(1, 2);
+            export const summary = formatUser(user, "pre");
+            """;
+        const string mainRecovered = """
+            import { Counter, User, combine, formatUser } from "./model";
+
+            const user: User = { id: 1, name: "Ada" };
+            const counter = new Counter();
+
+            export const basic = combine(1, 2);
+            export const summary = formatUser(user, "pre");
+            export const afterCancel = combine(3, 4);
+            """;
+        const string mainIncremental = mainV1 + "\nexport const incrementalMarker = 1;\n";
+        const string closeValid = "export const closeTarget: number = 1;\n";
+        const string overlayValid = "export const overlayDoc: number = 1;\n";
+
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-combo");
+        workspace.Write("tsconfig.json", config);
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", mainV1);
+        workspace.Write("src/closeTarget.ts", closeValid);
+        workspace.Write("src/overlayDoc.ts", "export const overlayDoc: number = \"disk error\";\n");
+        workspace.Write("src/isolated/one.ts", "export const one: number = 1;\n");
+        workspace.Write("src/isolated/two.ts", "export const two: number = 2;\n");
+
+        var lspDll = FindLspDll();
+        await using var server = RealLspServer.Start(lspDll, workspace.Root, "--incremental");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var modelPath = workspace.PathOf("src/model.ts");
+        var closeTargetPath = workspace.PathOf("src/closeTarget.ts");
+        var overlayDocPath = workspace.PathOf("src/overlayDoc.ts");
+        var mainUri = ToFileUri(mainPath);
+        var modelUri = ToFileUri(modelPath);
+        var closeTargetUri = ToFileUri(closeTargetPath);
+        var overlayDocUri = ToFileUri(overlayDocPath);
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        var capabilities = initialize["result"]?["capabilities"];
+        Assert.NotNull(capabilities?["completionProvider"]);
+        Assert.NotNull(capabilities?["signatureHelpProvider"]);
+        server.Notify("initialized", new JsonObject());
+
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainV1));
+        server.Notify("textDocument/didOpen", OpenParameters(closeTargetUri, 1, closeValid));
+        server.Notify("textDocument/didOpen", OpenParameters(overlayDocUri, 1, overlayValid));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(closeTargetUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(overlayDocUri, expectedVersion: 1, expectedCodes: []);
+        _ = await server.WaitForTelemetryAsync(0, "decision=Baseline");
+
+        // Closing one document refreshes its disk content while another document's overlay stays
+        // authoritative, all on the opt-in semantic incremental generation.
+        workspace.Write("src/closeTarget.ts", "export const closeTarget: number = \"disk error\";\n");
+        var closeTelemetryStart = server.TelemetryCount;
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = closeTargetUri },
+            });
+        await server.WaitForDiagnosticsAsync(closeTargetUri, expectedVersion: null, expectedCodes: [2322]);
+        var closeLine = await server.WaitForTelemetryAsync(
+            closeTelemetryStart,
+            "decision=Incremental",
+            "recovery=None");
+        output.WriteLine(closeLine);
+
+        var overlayToken = FindTokenPosition(overlayValid, "overlayDoc");
+        var overlayHover = await server.RequestAsync(
+            10,
+            "textDocument/hover",
+            PositionParameters(overlayDocUri, overlayToken.Line, overlayToken.Character + 1));
+        Assert.Equal(
+            "overlayDoc: number",
+            overlayHover["result"]?["contents"]?["value"]?.GetValue<string>());
+
+        var overlayCloseTelemetryStart = server.TelemetryCount;
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = overlayDocUri },
+            });
+        await server.WaitForDiagnosticsAsync(overlayDocUri, expectedVersion: null, expectedCodes: [2322]);
+        var overlayCloseLine = await server.WaitForTelemetryAsync(
+            overlayCloseTelemetryStart,
+            "decision=Incremental",
+            "recovery=None");
+        output.WriteLine(overlayCloseLine);
+
+        // A syntax error must recover queries on the exact projected incremental generation.
+        var syntaxErrorTelemetryStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 2, mainSyntaxError));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 2, expectedCodes: [1003]);
+        var syntaxErrorLine = await server.WaitForTelemetryAsync(
+            syntaxErrorTelemetryStart,
+            "decision=FullRebuild",
+            "eligible=false",
+            "fallbacks=GraphCaptureUnsupported:1",
+            "recovery=None");
+        output.WriteLine(syntaxErrorLine);
+
+        var syntaxLines = mainSyntaxError.Split('\n');
+        var incompleteMemberLine = Array.FindIndex(syntaxLines, static line => line.Trim() == "counter.;");
+        Assert.True(incompleteMemberLine >= 0);
+        var syntaxCompletion = await server.RequestAsync(
+            20,
+            "textDocument/completion",
+            PositionParameters(
+                mainUri,
+                incompleteMemberLine,
+                syntaxLines[incompleteMemberLine].IndexOf('.') + 1));
+        var syntaxLabels = CompletionLabels(syntaxCompletion);
+        Assert.Contains("count", syntaxLabels);
+        Assert.Contains("increment", syntaxLabels);
+
+        var recoveryTelemetryStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 3, mainV1));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 3, expectedCodes: []);
+        var recoveryLine = await server.WaitForTelemetryAsync(
+            recoveryTelemetryStart,
+            "decision=FullRebuild",
+            "eligible=true",
+            "fallbacks=SessionIneligible:1",
+            "recovery=None");
+        output.WriteLine(recoveryLine);
+
+        var incrementalTelemetryStart = server.TelemetryCount;
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 4, mainIncremental));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 4, expectedCodes: []);
+        var incrementalLine = await server.WaitForTelemetryAsync(
+            incrementalTelemetryStart,
+            "decision=Incremental",
+            "recovery=None");
+        output.WriteLine(incrementalLine);
+
+        var incrementalScopeToken = FindTokenPosition(mainIncremental, "counter");
+        var incrementalCompletion = await server.RequestAsync(
+            23,
+            "textDocument/completion",
+            PositionParameters(mainUri, incrementalScopeToken.Line, incrementalScopeToken.Character + 3));
+        Assert.Contains("counter", CompletionLabels(incrementalCompletion));
+
+        var basicArgument = FindTokenPosition(mainIncremental, "2);");
+        var signature = await server.RequestAsync(
+            21,
+            "textDocument/signatureHelp",
+            PositionParameters(mainUri, basicArgument.Line, basicArgument.Character + 1));
+        var signatures = signature["result"]?["signatures"]?.AsArray();
+        Assert.NotNull(signatures);
+        var singleSignature = Assert.Single(signatures!);
+        Assert.Contains(
+            "combine(left: number, right: number",
+            singleSignature?["label"]?.GetValue<string>() ?? string.Empty,
+            StringComparison.Ordinal);
+        var signatureParameters = singleSignature?["parameters"]?.AsArray();
+        Assert.NotNull(signatureParameters);
+        Assert.Equal(2, signatureParameters!.Count);
+        Assert.Equal("left", signatureParameters[0]?["label"]?.GetValue<string>());
+        Assert.Equal("right", signatureParameters[1]?["label"]?.GetValue<string>());
+        Assert.Equal(1, signature["result"]?["activeParameter"]?.GetValue<int>() ?? -1);
+
+        var renamePosition = FindTokenPosition(mainIncremental, "combine(1, 2)");
+        var rename = await server.RequestAsync(
+            22,
+            "textDocument/rename",
+            RenameParameters(mainUri, renamePosition.Line, renamePosition.Character + 2, "joinNumbers"));
+        var renameChanges = rename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(renameChanges);
+        Assert.True(renameChanges!.ContainsKey(modelUri));
+        Assert.True(renameChanges.ContainsKey(mainUri));
+        Assert.True((renameChanges[modelUri]?.AsArray().Count ?? 0) > 0);
+        Assert.True((renameChanges[mainUri]?.AsArray().Count ?? 0) >= 2);
+        Assert.All(
+            renameChanges[modelUri]!.AsArray(),
+            static edit => Assert.Equal("joinNumbers", edit?["newText"]?.GetValue<string>()));
+
+        // Client cancellation must observe the published frontier and return -32800.
+        var filler = string.Join(
+            "\n",
+            Enumerable.Range(0, 1200).Select(static index => "const completionFiller" + index + " = " + index + ";"));
+        var mainSlowV5 = mainIncremental + "\n" + filler + "\n";
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 5, mainSlowV5));
+        const int completionCancelId = 400;
+        server.SendRequest(
+            completionCancelId,
+            "textDocument/completion",
+            PositionParameters(mainUri, basicArgument.Line, basicArgument.Character + 1));
+        server.Notify("$/cancelRequest", new JsonObject { ["id"] = completionCancelId });
+        var cancelledCompletion = await server.WaitForResponseAsync(completionCancelId, "completion");
+        Assert.Equal(-32800, cancelledCompletion["error"]?["code"]?.GetValue<int>() ?? 0);
+
+        // A document change supersedes an in-flight rename and returns null; the following
+        // generation must remain queryable and recover incrementally.
+        var renameCancelTelemetryStart = server.TelemetryCount;
+        var mainSlowV6 = mainSlowV5 + "// stale rename generation\n";
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 6, mainSlowV6));
+        const int staleRenameId = 401;
+        server.SendRequest(
+            staleRenameId,
+            "textDocument/rename",
+            RenameParameters(mainUri, renamePosition.Line, renamePosition.Character + 2, "staleName"));
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 7, mainRecovered));
+        var staleRename = await server.WaitForResponseAsync(staleRenameId, "rename");
+        Assert.True(staleRename.AsObject().ContainsKey("result"));
+        Assert.Null(staleRename["result"]);
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 7, expectedCodes: []);
+        var renameCancelLine = await server.WaitForTelemetryAsync(
+            renameCancelTelemetryStart,
+            "decision=Incremental",
+            "recovery=None");
+        output.WriteLine(renameCancelLine);
+
+        var recoveredScopeToken = FindTokenPosition(mainRecovered, "counter");
+        var recoveredCompletion = await server.RequestAsync(
+            402,
+            "textDocument/completion",
+            PositionParameters(mainUri, recoveredScopeToken.Line, recoveredScopeToken.Character + 3));
+        Assert.Contains("counter", CompletionLabels(recoveredCompletion));
+
+        var recoveredArgument = FindTokenPosition(mainRecovered, "2);");
+        var recoveredSignature = await server.RequestAsync(
+            403,
+            "textDocument/signatureHelp",
+            PositionParameters(mainUri, recoveredArgument.Line, recoveredArgument.Character + 1));
+        Assert.Single(recoveredSignature["result"]?["signatures"]?.AsArray() ?? new JsonArray());
+        Assert.Equal(1, recoveredSignature["result"]?["activeParameter"]?.GetValue<int>() ?? -1);
+
+        var freshRenamePosition = FindTokenPosition(mainRecovered, "combine(1, 2)");
+        var freshRename = await server.RequestAsync(
+            404,
+            "textDocument/rename",
+            RenameParameters(mainUri, freshRenamePosition.Line, freshRenamePosition.Character + 2, "joinNumbers"));
+        var freshChanges = freshRename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(freshChanges);
+        Assert.True(freshChanges!.ContainsKey(modelUri));
+        Assert.True(freshChanges.ContainsKey(mainUri));
+
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = mainUri },
+            });
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: null, expectedCodes: []);
+        var closedCompletion = await server.RequestAsync(
+            410,
+            "textDocument/completion",
+            PositionParameters(mainUri, 0, 0));
+        Assert.True(closedCompletion.AsObject().ContainsKey("result"));
+        Assert.Null(closedCompletion["result"]);
+        var closedSignature = await server.RequestAsync(
+            411,
+            "textDocument/signatureHelp",
+            PositionParameters(mainUri, 0, 0));
+        Assert.True(closedSignature.AsObject().ContainsKey("result"));
+        Assert.Null(closedSignature["result"]);
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    private static async Task AssertColdDiagnosticsMatchAsync(
+        RealLspServer server,
+        string projectRoot,
+        IReadOnlyDictionary<string, string> openOverlays,
+        params (string RelativePath, int? Version)[] paths)
+    {
+        var overlay = FileOverlay.Create(projectRoot);
+        foreach (var pair in openOverlays)
+        {
+            overlay = overlay.WithFile(pair.Key, pair.Value);
+        }
+
+        using var snapshot = ProjectSnapshot.Create(projectRoot, overlay);
+        var cold = await snapshot.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30));
+        var expected = LspDiagnostics.Build(cold, snapshot);
+        var checkedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (relativePath, version) in paths)
+        {
+            var path = Path.GetFullPath(Path.Combine(projectRoot, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+            checkedPaths.Add(path);
+            var uri = ToFileUri(path);
+            var codes = expected.TryGetValue(path, out var items)
+                ? items.Select(static item => item.Code).Distinct().Order().ToArray()
+                : [];
+            var payload = await server.WaitForDiagnosticsAsync(uri, version, codes);
+            var expectedSignatures = items is null ? Array.Empty<string>() : Signatures(items);
+            var actualSignatures = Signatures(payload);
+            Assert.True(
+                expectedSignatures.SequenceEqual(actualSignatures, StringComparer.Ordinal),
+                $"LSP diagnostics for '{relativePath}' diverged from the cold compile.\n" +
+                $"Cold:\n{string.Join("\n", expectedSignatures)}\nLSP:\n{string.Join("\n", actualSignatures)}");
+        }
+
+        foreach (var path in expected.Keys)
+        {
+            Assert.True(
+                checkedPaths.Contains(path),
+                $"Cold diagnostics contained an unchecked path '{path}'.");
+        }
+    }
+
+    private static JsonObject OpenParameters(string uri, int version, string text) => new()
+    {
+        ["textDocument"] = new JsonObject
+        {
+            ["uri"] = uri,
+            ["languageId"] = "typescript",
+            ["version"] = version,
+            ["text"] = text,
+        },
+    };
+
+    private static JsonObject ChangeParameters(string uri, int version, string text) => new()
+    {
+        ["textDocument"] = new JsonObject
+        {
+            ["uri"] = uri,
+            ["version"] = version,
+        },
+        ["contentChanges"] = new JsonArray
+        {
+            new JsonObject { ["text"] = text },
+        },
+    };
+
+    private static JsonObject PositionParameters(string uri, int line, int character) => new()
+    {
+        ["textDocument"] = new JsonObject { ["uri"] = uri },
+        ["position"] = new JsonObject
+        {
+            ["line"] = line,
+            ["character"] = character,
+        },
+    };
+
+    private static JsonObject RenameParameters(string uri, int line, int character, string newName)
+    {
+        var parameters = PositionParameters(uri, line, character);
+        parameters["newName"] = newName;
+        return parameters;
+    }
+
+    private static string[] CompletionLabels(JsonObject response) =>
+        response["result"]?["items"]?.AsArray()
+            .Select(static item => item?["label"]?.GetValue<string>() ?? string.Empty)
+            .ToArray()
+        ?? [];
+
+    private static string[] Signatures(IEnumerable<LspDiagnostic> diagnostics) =>
+        diagnostics
+            .Select(static diagnostic =>
+                String.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{diagnostic.StartLine}:{diagnostic.StartCharacter}:{diagnostic.EndLine}:{diagnostic.EndCharacter}:{diagnostic.Severity}:{diagnostic.Code}:{diagnostic.Message}"))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+    private static string[] Signatures(JsonObject payload)
+    {
+        var parameters = payload["params"]?.AsObject()
+            ?? throw new InvalidDataException("Missing publishDiagnostics params.");
+        var diagnostics = parameters["diagnostics"]?.AsArray()
+            ?? throw new InvalidDataException("Missing publishDiagnostics diagnostics.");
+        return diagnostics
+            .Select(static node =>
+            {
+                var diagnostic = node?.AsObject()
+                    ?? throw new InvalidDataException("Malformed diagnostic item.");
+                var range = diagnostic["range"]?.AsObject()
+                    ?? throw new InvalidDataException("Missing diagnostic range.");
+                var start = range["start"]?.AsObject()
+                    ?? throw new InvalidDataException("Missing diagnostic range start.");
+                var end = range["end"]?.AsObject()
+                    ?? throw new InvalidDataException("Missing diagnostic range end.");
+                return String.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{start["line"]}:{start["character"]}:{end["line"]}:{end["character"]}:{diagnostic["severity"]}:{diagnostic["code"]}:{diagnostic["message"]}");
+            })
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static string TelemetryField(string line, string name)
+    {
+        var prefix = "," + name + "=";
+        var start = line.IndexOf(prefix, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"Telemetry line did not contain '{name}': {line}");
+        start += prefix.Length;
+        var end = line.IndexOf(',', start);
+        return end < 0 ? line[start..] : line[start..end];
+    }
+
+    private static (int Line, int Character) FindTokenPosition(string source, string token)
+    {
+        var index = source.IndexOf(token, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"Token '{token}' was not found.");
+        var line = 0;
+        var lineStart = 0;
+        for (var position = 0; position < index; position++)
+        {
+            if (source[position] == '\n')
+            {
+                line++;
+                lineStart = position + 1;
+            }
+        }
+
+        return (line, index - lineStart);
+    }
+
+    private static string ToFileUri(string path) => new Uri(Path.GetFullPath(path)).AbsoluteUri;
+
+    private static string FindLspDll()
+    {
+        var baseDirectory = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
+        var configuration = baseDirectory.Parent?.Name ?? "Release";
+        var repoRoot = baseDirectory.Parent?.Parent?.Parent?.Parent?.Parent?.FullName;
+        var candidates = new List<string>
+        {
+            Path.Combine(AppContext.BaseDirectory, "tscs-lsp.dll"),
+        };
+        if (repoRoot is not null)
+        {
+            candidates.Add(Path.Combine(repoRoot, "tools", "Lsp", "bin", configuration, "net11.0", "tscs-lsp.dll"));
+            candidates.Add(Path.Combine(repoRoot, "tools", "Lsp", "bin", "Release", "net11.0", "tscs-lsp.dll"));
+            candidates.Add(Path.Combine(repoRoot, "tools", "Lsp", "bin", "Debug", "net11.0", "tscs-lsp.dll"));
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new FileNotFoundException(
+            "Could not find tscs-lsp.dll for the real protocol test. Checked: " + string.Join(" | ", candidates));
+    }
+
+    private sealed class RealLspServer : IAsyncDisposable
+    {
+        private readonly Process _process;
+        private readonly JsonRpcTransport _transport;
+        private readonly ConcurrentQueue<string> _stderr = new();
+        private readonly object _diagnosticsGate = new();
+        private readonly Dictionary<string, JsonObject> _latestDiagnostics = new(StringComparer.OrdinalIgnoreCase);
+        private int _incrementalTelemetryCount;
+
+        private RealLspServer(Process process)
+        {
+            _process = process;
+            _transport = new JsonRpcTransport(process.StandardOutput.BaseStream, process.StandardInput.BaseStream);
+        }
+
+        public static RealLspServer Start(string dllPath, string workingDirectory, params string[] arguments)
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = DotnetPath,
+                WorkingDirectory = workingDirectory,
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            startInfo.ArgumentList.Add(dllPath);
+            foreach (var argument in arguments)
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            var process = new Process
+            {
+                StartInfo = startInfo,
+                EnableRaisingEvents = true,
+            };
+            if (!process.Start())
+            {
+                throw new InvalidOperationException("Failed to start tscs-lsp.");
+            }
+
+            var server = new RealLspServer(process);
+            process.ErrorDataReceived += (_, eventArgs) =>
+            {
+                if (eventArgs.Data is null)
+                {
+                    return;
+                }
+
+                server._stderr.Enqueue(eventArgs.Data);
+                if (eventArgs.Data.Contains("incremental:", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref server._incrementalTelemetryCount);
+                }
+            };
+            process.BeginErrorReadLine();
+            return server;
+        }
+
+        public int TelemetryCount => Volatile.Read(ref _incrementalTelemetryCount);
+
+        public string[] StderrLines => _stderr.ToArray();
+
+        public void Notify(string method, JsonObject? parameters)
+        {
+            var message = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = method,
+            };
+            if (parameters is not null)
+            {
+                message["params"] = parameters.DeepClone();
+            }
+
+            _transport.Send(message);
+        }
+
+        public void SendRequest(int id, string method, JsonObject parameters)
+        {
+            _transport.Send(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id,
+                ["method"] = method,
+                ["params"] = parameters.DeepClone(),
+            });
+        }
+
+        public async Task<JsonObject> RequestAsync(int id, string method, JsonObject parameters)
+        {
+            SendRequest(id, method, parameters);
+            return await WaitForResponseAsync(id, method).ConfigureAwait(false);
+        }
+
+        public async Task<JsonObject> WaitForResponseAsync(int id, string method)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+            while (true)
+            {
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException($"Timed out waiting for response to {method} (id {id}).");
+                }
+
+                var message = await ReadMessageAsync(remaining);
+                if (message["id"]?.GetValue<int>() == id && !message.ContainsKey("method"))
+                {
+                    return message;
+                }
+            }
+        }
+
+        public async Task<JsonObject> WaitForDiagnosticsAsync(
+            string uri,
+            int? expectedVersion,
+            IReadOnlyCollection<int> expectedCodes)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+            while (true)
+            {
+                JsonObject? current;
+                lock (_diagnosticsGate)
+                {
+                    _latestDiagnostics.TryGetValue(uri, out current);
+                }
+
+                if (current is not null && MatchesDiagnostics(current, uri, expectedVersion, expectedCodes))
+                {
+                    return current;
+                }
+
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException(
+                        $"Timed out waiting for diagnostics for {uri} version={expectedVersion?.ToString() ?? "closed"} " +
+                        $"codes=[{string.Join(",", expectedCodes)}]. Stderr: {string.Join(" | ", StderrLines)}");
+                }
+
+                await ReadMessageAsync(remaining);
+            }
+        }
+
+        public async Task<string> WaitForTelemetryAsync(int startingCount, params string[] fragments)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+            while (DateTime.UtcNow < deadline)
+            {
+                var lines = _stderr.Where(static line => line.Contains("incremental:", StringComparison.Ordinal)).ToArray();
+                for (var index = startingCount; index < lines.Length; index++)
+                {
+                    if (fragments.All(fragment => lines[index].Contains(fragment, StringComparison.Ordinal)))
+                    {
+                        return lines[index];
+                    }
+                }
+
+                await Task.Delay(20);
+            }
+
+            throw new TimeoutException(
+                $"Timed out waiting for incremental telemetry [{string.Join(", ", fragments)}]. " +
+                $"Stderr: {string.Join(" | ", StderrLines)}");
+        }
+
+        public async Task<int> WaitForExitAsync()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                await _process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new TimeoutException("Timed out waiting for tscs-lsp to exit. Stderr: " + string.Join(" | ", StderrLines));
+            }
+
+            return _process.ExitCode;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                if (!_process.HasExited)
+                {
+                    _process.Kill(entireProcessTree: true);
+                }
+
+                await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _process.Dispose();
+            }
+        }
+
+        private async Task<JsonObject> ReadMessageAsync(TimeSpan timeout)
+        {
+            using var cancellation = new CancellationTokenSource(timeout);
+            var payload = await _transport.ReadPayloadAsync(cancellation.Token);
+            if (payload is null)
+            {
+                throw new EndOfStreamException("tscs-lsp closed stdout while a response was expected.");
+            }
+
+            var message = JsonRpcTransport.ParsePayload(payload)?.AsObject()
+                ?? throw new InvalidDataException("LSP frame did not contain a JSON object.");
+            if (message["method"]?.GetValue<string>() == "textDocument/publishDiagnostics" &&
+                message["params"] is JsonObject parameters &&
+                parameters["uri"]?.GetValue<string>() is { } uri)
+            {
+                lock (_diagnosticsGate)
+                {
+                    _latestDiagnostics[uri] = message.DeepClone().AsObject();
+                }
+            }
+
+            return message;
+        }
+
+        private static bool MatchesDiagnostics(
+            JsonObject message,
+            string expectedUri,
+            int? expectedVersion,
+            IReadOnlyCollection<int> expectedCodes)
+        {
+            var parameters = message["params"]?.AsObject();
+            if (parameters is null ||
+                !string.Equals(parameters["uri"]?.GetValue<string>(), expectedUri, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (expectedVersion.HasValue)
+            {
+                if (parameters["version"]?.GetValue<int>() != expectedVersion.Value)
+                {
+                    return false;
+                }
+            }
+            else if (parameters.ContainsKey("version"))
+            {
+                return false;
+            }
+
+            var actualCodes = (parameters["diagnostics"]?.AsArray() ?? new JsonArray())
+                .Select(static diagnostic => diagnostic?["code"]?.GetValue<int>() ?? 0)
+                .Distinct()
+                .Order()
+                .ToArray();
+            return actualCodes.SequenceEqual(expectedCodes.Distinct().Order());
+        }
+    }
+
+    private sealed class ProtocolWorkspace : IDisposable
+    {
+        public ProtocolWorkspace(string label)
+        {
+            Root = Path.Combine(
+                Path.GetTempPath(),
+                "tscs-lsp-incremental",
+                label,
+                Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Root);
+        }
+
+        public string Root { get; }
+
+        public string PathOf(string relativePath) =>
+            Path.Combine(Root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+
+        public void Write(string relativePath, string content)
+        {
+            var path = PathOf(relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (Directory.Exists(Root))
+                {
+                    Directory.Delete(Root, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+}

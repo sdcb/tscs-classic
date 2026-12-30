@@ -15,6 +15,59 @@ internal sealed record CompileRequest(
     bool RetireAfterCompile,
     bool RefreshFromDisk);
 
+internal sealed class ProjectCompilationOutcome
+{
+    internal ProjectCompilationOutcome(CompilationResult result, ProjectSnapshot snapshot)
+    {
+        FullResult = result ?? throw new ArgumentNullException(nameof(result));
+        RetainedSnapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        Snapshot = snapshot;
+    }
+
+    internal ProjectCompilationOutcome(
+        SemanticIncrementalGeneration generation,
+        ProjectSnapshot querySnapshot,
+        bool ownsQuerySnapshot,
+        bool recoveredFromIncrementalFailure)
+    {
+        IncrementalGeneration = generation ?? throw new ArgumentNullException(nameof(generation));
+        RetainedSnapshot = generation.Snapshot;
+        Snapshot = querySnapshot ?? throw new ArgumentNullException(nameof(querySnapshot));
+        OwnsQuerySnapshot = ownsQuerySnapshot;
+        RecoveredFromIncrementalFailure = recoveredFromIncrementalFailure;
+    }
+
+    internal CompilationResult? FullResult { get; }
+
+    internal SemanticIncrementalGeneration? IncrementalGeneration { get; }
+
+    internal SemanticIncrementalCompilationResult? IncrementalResult => IncrementalGeneration?.Result;
+
+    internal SemanticIncrementalStats? IncrementalStats => IncrementalResult?.Stats;
+
+    internal ProjectSnapshot RetainedSnapshot { get; }
+
+    // Never graph-only: queries and diagnostics consume this exact query-visible generation.
+    internal ProjectSnapshot Snapshot { get; }
+
+    internal bool OwnsQuerySnapshot { get; }
+
+    internal bool RecoveredFromIncrementalFailure { get; }
+
+    internal CompilationResult RequireFullResult() =>
+        FullResult ?? throw new InvalidOperationException("Incremental outcomes do not expose a full CompilationResult.");
+
+    internal void DisposeUnpublished()
+    {
+        if (OwnsQuerySnapshot && !ReferenceEquals(Snapshot, RetainedSnapshot))
+        {
+            Snapshot.Dispose();
+        }
+
+        RetainedSnapshot.Dispose();
+    }
+}
+
 internal sealed class ProjectSession
 {
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
@@ -22,22 +75,28 @@ internal sealed class ProjectSession
         : StringComparer.Ordinal;
 
     private readonly SemaphoreSlim _compileGate;
-    private readonly Action<ProjectSession, CompileRequest, CompilationResult, ProjectSnapshot> _onCompiled;
+    private readonly Action<ProjectSession, CompileRequest, ProjectCompilationOutcome> _onCompiled;
     private readonly Action<ProjectSession, CompileRequest, Exception> _onFailed;
     private readonly Action<string> _log;
+    private readonly Action<CompilationCheckpoint>? _incrementalCheckpointObserver;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
-    private readonly SyntaxReuseSession _syntaxReuse;
+    private readonly SyntaxReuseSession? _syntaxReuse;
+    private readonly SemanticIncrementalSession? _incrementalSession;
     private readonly Task _worker;
     private CancellationTokenSource? _currentCts;
     private ProjectSnapshot? _snapshot;
+    private ProjectSnapshot? _querySnapshot;
+    private SemanticIncrementalGeneration? _incrementalGeneration;
+    private SemanticIncrementalStats? _incrementalStats;
     private ProjectAnalysis? _analysis;
     private CompileRequest? _pending;
     private long _latestSequence;
     private long _publishedSequence = -1;
     private long _failedSequence = -1;
     private long _analysisSequence = -1;
+    private long _incrementalFailureRecoveryCount;
     private TaskCompletionSource<bool> _publicationSignal = CreatePublicationSignal();
     private bool _stopping;
     // Disk freshness requested by didOpen/didClose remains a session obligation until a fresh
@@ -55,20 +114,41 @@ internal sealed class ProjectSession
         Action<ProjectSession, CompileRequest, CompilationResult, ProjectSnapshot> onCompiled,
         Action<ProjectSession, CompileRequest, Exception> onFailed,
         Action<string> log)
+        : this(
+            projectPath,
+            compileGate,
+            WrapFullCallback(onCompiled),
+            onFailed,
+            log,
+            incrementalDiagnostics: false)
+    {
+    }
+
+    internal ProjectSession(
+        string projectPath,
+        SemaphoreSlim compileGate,
+        Action<ProjectSession, CompileRequest, ProjectCompilationOutcome> onCompiled,
+        Action<ProjectSession, CompileRequest, Exception> onFailed,
+        Action<string> log,
+        bool incrementalDiagnostics,
+        Action<CompilationCheckpoint>? incrementalCheckpointObserver = null)
     {
         ProjectPath = Path.GetFullPath(projectPath);
         _compileGate = compileGate ?? throw new ArgumentNullException(nameof(compileGate));
         _onCompiled = onCompiled ?? throw new ArgumentNullException(nameof(onCompiled));
         _onFailed = onFailed ?? throw new ArgumentNullException(nameof(onFailed));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _syntaxReuse = new SyntaxReuseSession();
+        _incrementalCheckpointObserver = incrementalCheckpointObserver;
+        _syntaxReuse = incrementalDiagnostics ? null : new SyntaxReuseSession();
+        _incrementalSession = incrementalDiagnostics ? new SemanticIncrementalSession() : null;
         try
         {
             _worker = Task.Run(ProcessLoopAsync);
         }
         catch
         {
-            _syntaxReuse.Dispose();
+            _syntaxReuse?.Dispose();
+            _incrementalSession?.Dispose();
             throw;
         }
     }
@@ -83,7 +163,30 @@ internal sealed class ProjectSession
 
     public Task Completion => _worker;
 
-    internal SourceSyntaxCacheStats SyntaxReuseStats => _syntaxReuse.Cache.Stats;
+    internal SourceSyntaxCacheStats SyntaxReuseStats =>
+        _incrementalSession?.SyntaxCacheStats ?? _syntaxReuse!.Cache.Stats;
+
+    internal SemanticIncrementalStats? IncrementalStats
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _incrementalStats;
+            }
+        }
+    }
+
+    internal long IncrementalFailureRecoveryCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _incrementalFailureRecoveryCount;
+            }
+        }
+    }
 
     public long LatestSequence
     {
@@ -114,7 +217,7 @@ internal sealed class ProjectSession
                     return null;
                 }
 
-                if (_snapshot is null || _publishedSequence < minimumSequence)
+                if (_querySnapshot is null || _publishedSequence < minimumSequence)
                 {
                     if (_failedSequence >= minimumSequence)
                     {
@@ -129,7 +232,7 @@ internal sealed class ProjectSession
                 }
                 else
                 {
-                    candidateSnapshot = _snapshot;
+                    candidateSnapshot = _querySnapshot;
                     candidateSequence = _publishedSequence;
                 }
             }
@@ -148,9 +251,9 @@ internal sealed class ProjectSession
                     return null;
                 }
 
-                if (_snapshot is null ||
+                if (_querySnapshot is null ||
                     _publishedSequence < minimumSequence ||
-                    !ReferenceEquals(_snapshot, candidateSnapshot) ||
+                    !ReferenceEquals(_querySnapshot, candidateSnapshot) ||
                     _publishedSequence != candidateSequence)
                 {
                     continue;
@@ -178,7 +281,7 @@ internal sealed class ProjectSession
 
                         if (_analysis is not null &&
                             _analysisSequence == candidateSequence &&
-                            ReferenceEquals(_snapshot, candidateSnapshot))
+                            ReferenceEquals(_querySnapshot, candidateSnapshot))
                         {
                             return _analysis.AcquireLease();
                         }
@@ -205,7 +308,7 @@ internal sealed class ProjectSession
                         }
 
                         var requestLease = created.AcquireLease();
-                        if (ReferenceEquals(_snapshot, candidateSnapshot) &&
+                        if (ReferenceEquals(_querySnapshot, candidateSnapshot) &&
                             _publishedSequence == candidateSequence &&
                             _analysis is null)
                         {
@@ -363,20 +466,28 @@ internal sealed class ProjectSession
             lock (_gate)
             {
                 var snapshot = _snapshot;
+                var querySnapshot = _querySnapshot;
                 var analysis = _analysis;
                 _snapshot = null;
+                _querySnapshot = null;
+                _incrementalGeneration = null;
                 _analysis = null;
                 _stopping = true;
                 _analysisSequence = -1;
                 SignalPublicationLocked();
                 try
                 {
-                    snapshot?.Dispose();
                     analysis?.Dispose();
+                    snapshot?.Dispose();
+                    if (querySnapshot is not null && !ReferenceEquals(querySnapshot, snapshot))
+                    {
+                        querySnapshot.Dispose();
+                    }
                 }
                 finally
                 {
-                    _syntaxReuse.Dispose();
+                    _incrementalSession?.Dispose();
+                    _syntaxReuse?.Dispose();
                 }
             }
         }
@@ -384,7 +495,7 @@ internal sealed class ProjectSession
 
     private async Task ProcessRequestAsync(CompileRequest request, CancellationTokenSource cts)
     {
-        ProjectSnapshot? newSnapshot = null;
+        ProjectCompilationOutcome? outcome = null;
         var retained = false;
         var effectiveRequest = request;
         try
@@ -421,30 +532,17 @@ internal sealed class ProjectSession
                 }
 
                 effectiveRequest = request with { AffectedPaths = affectedPaths };
-                ProjectSnapshotCompilation compilation;
-                if (existingSnapshot is null || forceCreate)
-                {
-                    compilation = await _syntaxReuse.CreateForDiagnosticsAsync(
-                        ProjectPath,
-                        request.Overlay,
-                        cts.Token).ConfigureAwait(false);
-                }
-                else if (refreshFromDisk)
-                {
-                    compilation = await _syntaxReuse.RefreshForDiagnosticsAsync(
+                outcome = _incrementalSession is null
+                    ? await CreateDefaultOutcomeAsync(
+                        request,
                         existingSnapshot,
-                        request.Overlay,
+                        forceCreate,
+                        refreshFromDisk,
+                        cts.Token).ConfigureAwait(false)
+                    : await CreateIncrementalOutcomeAsync(
+                        request,
+                        forceCreate,
                         cts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    compilation = _syntaxReuse.UpdateForDiagnostics(
-                        existingSnapshot,
-                        request.Overlay,
-                        cts.Token);
-                }
-
-                newSnapshot = compilation.Snapshot;
                 cts.Token.ThrowIfCancellationRequested();
                 if (!IsCurrent(request, cts))
                 {
@@ -458,10 +556,28 @@ internal sealed class ProjectSession
                         return;
                     }
 
-                    _onCompiled(this, effectiveRequest, compilation.Result, newSnapshot);
-                    var previous = _snapshot;
+                    if (outcome.IncrementalGeneration is { } incrementalGeneration)
+                    {
+                        _log(IncrementalDiagnosticsTelemetry.Format(
+                            incrementalGeneration,
+                            outcome.RecoveredFromIncrementalFailure));
+                    }
+
+                    var retainedSnapshot = outcome.RetainedSnapshot;
+                    var querySnapshot = outcome.Snapshot;
+                    _onCompiled(this, effectiveRequest, outcome);
+                    var previousSnapshot = _snapshot;
+                    var previousQuerySnapshot = _querySnapshot;
                     var previousAnalysis = _analysis;
-                    _snapshot = newSnapshot;
+                    _snapshot = retainedSnapshot;
+                    _querySnapshot = querySnapshot;
+                    _incrementalGeneration = outcome.IncrementalGeneration;
+                    _incrementalStats = outcome.IncrementalStats;
+                    if (outcome.RecoveredFromIncrementalFailure)
+                    {
+                        _incrementalFailureRecoveryCount++;
+                    }
+
                     _analysis = null;
                     _analysisSequence = -1;
                     _publishedSequence = request.Sequence;
@@ -479,8 +595,13 @@ internal sealed class ProjectSession
 
                     SignalPublicationLocked();
                     retained = true;
-                    previous?.Dispose();
                     previousAnalysis?.Dispose();
+                    previousSnapshot?.Dispose();
+                    if (previousQuerySnapshot is not null &&
+                        !ReferenceEquals(previousQuerySnapshot, previousSnapshot))
+                    {
+                        previousQuerySnapshot.Dispose();
+                    }
                 }
             }
             finally
@@ -520,9 +641,121 @@ internal sealed class ProjectSession
         {
             if (!retained)
             {
-                newSnapshot?.Dispose();
+                outcome?.DisposeUnpublished();
             }
         }
+    }
+
+    private async Task<ProjectCompilationOutcome> CreateDefaultOutcomeAsync(
+        CompileRequest request,
+        ProjectSnapshot? existingSnapshot,
+        bool forceCreate,
+        bool refreshFromDisk,
+        CancellationToken cancellationToken)
+    {
+        var syntaxReuse = _syntaxReuse!;
+        ProjectSnapshotCompilation compilation;
+        if (existingSnapshot is null || forceCreate)
+        {
+            compilation = await syntaxReuse.CreateForDiagnosticsAsync(
+                ProjectPath,
+                request.Overlay,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else if (refreshFromDisk)
+        {
+            compilation = await syntaxReuse.RefreshForDiagnosticsAsync(
+                existingSnapshot,
+                request.Overlay,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            compilation = syntaxReuse.UpdateForDiagnostics(
+                existingSnapshot,
+                request.Overlay,
+                cancellationToken);
+        }
+
+        return new ProjectCompilationOutcome(compilation.Result, compilation.Snapshot);
+    }
+
+    private async Task<ProjectCompilationOutcome> CreateIncrementalOutcomeAsync(
+        CompileRequest request,
+        bool forceCreate,
+        CancellationToken cancellationToken)
+    {
+        var session = _incrementalSession!;
+        SemanticIncrementalGeneration generation;
+        var recoveredFromFailure = false;
+        if (_incrementalGeneration is null || forceCreate)
+        {
+            generation = await session.CreateForDiagnosticsAsync(
+                ProjectPath,
+                request.Overlay,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            try
+            {
+                generation = await session.UpdateForDiagnosticsAsync(
+                    _incrementalGeneration,
+                    request.Overlay,
+                    cancellationToken,
+                    checkpointObserver: _incrementalCheckpointObserver,
+                    refreshFromDisk: true).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                _log($"Incremental diagnostics update failed for '{ProjectPath}'; retrying with a full baseline: {exception.Message}");
+                recoveredFromFailure = true;
+                generation = await session.CreateForDiagnosticsAsync(
+                    ProjectPath,
+                    request.Overlay,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        try
+        {
+            var querySnapshot = generation.Snapshot.IsGraphOnlyCapture
+                ? generation.Snapshot.CreateQuerySnapshot()
+                : generation.Snapshot;
+            return new ProjectCompilationOutcome(
+                generation,
+                querySnapshot,
+                ownsQuerySnapshot: !ReferenceEquals(generation.Snapshot, querySnapshot),
+                recoveredFromFailure);
+        }
+        catch (Exception exception) when (
+            exception is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            generation.Snapshot.Dispose();
+            _log($"Incremental query snapshot projection failed for '{ProjectPath}'; retrying with a full baseline: {exception.Message}");
+            recoveredFromFailure = true;
+            generation = await session.CreateForDiagnosticsAsync(
+                ProjectPath,
+                request.Overlay,
+                cancellationToken).ConfigureAwait(false);
+            return new ProjectCompilationOutcome(
+                generation,
+                generation.Snapshot,
+                ownsQuerySnapshot: false,
+                recoveredFromFailure);
+        }
+    }
+
+    private static Action<ProjectSession, CompileRequest, ProjectCompilationOutcome> WrapFullCallback(
+        Action<ProjectSession, CompileRequest, CompilationResult, ProjectSnapshot> onCompiled)
+    {
+        ArgumentNullException.ThrowIfNull(onCompiled);
+        return (session, request, outcome) =>
+            onCompiled(session, request, outcome.RequireFullResult(), outcome.Snapshot);
     }
 
     private bool IsCurrent(CompileRequest request, CancellationTokenSource cts)

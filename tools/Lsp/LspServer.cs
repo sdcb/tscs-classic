@@ -18,6 +18,7 @@ internal sealed class LspServer
     private readonly JsonRpcTransport _transport;
     private readonly TimeProvider? _cleanupTimeProvider;
     private readonly Action<Exception>? _taskFaultObserver;
+    private readonly bool _incrementalDiagnostics;
     private readonly SemaphoreSlim _compileGate = new(1, 1);
     private readonly object _queryGate = new();
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
@@ -29,9 +30,10 @@ internal sealed class LspServer
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
     private bool _closing;
 
-    public LspServer(JsonRpcTransport transport)
+    public LspServer(JsonRpcTransport transport, bool incrementalDiagnostics = false)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _incrementalDiagnostics = incrementalDiagnostics;
     }
 
     internal LspServer(
@@ -42,6 +44,7 @@ internal sealed class LspServer
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _cleanupTimeProvider = cleanupTimeProvider;
         _taskFaultObserver = taskFaultObserver;
+        _incrementalDiagnostics = false;
     }
 
     public async Task<int> RunAsync()
@@ -308,6 +311,10 @@ internal sealed class LspServer
                 HandleWorkspaceFoldersChanged(message["params"]);
                 return MessageDisposition.Continue;
 
+            case "workspace/didChangeWatchedFiles":
+                HandleDidChangeWatchedFiles(message["params"]);
+                return MessageDisposition.Continue;
+
             default:
                 if (hasId)
                 {
@@ -425,12 +432,20 @@ internal sealed class LspServer
         var projectPath = FindProjectPath(filePath);
         if (!_activeSessions.TryGetValue(projectPath, out var session))
         {
-            session = new ProjectSession(
-                projectPath,
-                _compileGate,
-                OnCompiled,
-                OnFailed,
-                Log);
+            session = _incrementalDiagnostics
+                ? new ProjectSession(
+                    projectPath,
+                    _compileGate,
+                    OnIncrementalCompiled,
+                    OnFailed,
+                    Log,
+                    incrementalDiagnostics: true)
+                : new ProjectSession(
+                    projectPath,
+                    _compileGate,
+                    OnCompiled,
+                    OnFailed,
+                    Log);
             _activeSessions.Add(projectPath, session);
             _allSessions.Add(session);
         }
@@ -568,6 +583,48 @@ internal sealed class LspServer
         }
     }
 
+    private void HandleDidChangeWatchedFiles(JsonNode? parametersNode)
+    {
+        if (!_incrementalDiagnostics)
+        {
+            return;
+        }
+
+        if (parametersNode is not JsonObject parameters ||
+            parameters["changes"] is not JsonArray changes)
+        {
+            Log("Ignoring malformed workspace/didChangeWatchedFiles notification.");
+            return;
+        }
+
+        var sessions = new HashSet<ProjectSession>();
+        foreach (var changeNode in changes)
+        {
+            if (changeNode is not JsonObject change ||
+                !TryGetString(change["uri"], out var uri) ||
+                !FileUri.TryGetFilePath(uri, out var filePath))
+            {
+                continue;
+            }
+
+            foreach (var session in _activeSessions.Values)
+            {
+                var projectDirectory = Path.GetDirectoryName(session.ProjectPath);
+                if (session.OpenPaths.Count != 0 &&
+                    projectDirectory is not null &&
+                    IsPathWithin(filePath, projectDirectory))
+                {
+                    sessions.Add(session);
+                }
+            }
+        }
+
+        foreach (var session in sessions)
+        {
+            ScheduleCompilation(session, forceCreate: false);
+        }
+    }
+
     private void ScheduleCompilation(
         ProjectSession session,
         bool forceCreate,
@@ -619,6 +676,25 @@ internal sealed class LspServer
         ProjectSnapshot snapshot)
     {
         var grouped = LspDiagnostics.Build(result, snapshot);
+        PublishDiagnostics(session, request, grouped);
+    }
+
+    private void OnIncrementalCompiled(
+        ProjectSession session,
+        CompileRequest request,
+        ProjectCompilationOutcome outcome)
+    {
+        var result = outcome.IncrementalResult
+            ?? throw new InvalidOperationException("Incremental project session published a full compilation outcome.");
+        var grouped = LspDiagnostics.Build(result, outcome.Snapshot);
+        PublishDiagnostics(session, request, grouped);
+    }
+
+    private void PublishDiagnostics(
+        ProjectSession session,
+        CompileRequest request,
+        Dictionary<string, List<LspDiagnostic>> grouped)
+    {
         var publishPaths = new HashSet<string>(PathComparer);
         if (!request.RetireAfterCompile)
         {

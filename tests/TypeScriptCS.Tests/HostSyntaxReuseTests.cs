@@ -329,6 +329,310 @@ public sealed class HostSyntaxReuseTests
     }
 
     [Fact]
+    public async Task LspProjectSession_IncrementalDiagnosticsSkipsCheckerEntriesAndProjectsSameGenerationForQueries()
+    {
+        using var workspace = new TempWorkspace("host-lsp-incremental");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        const string leafV1 = "export const value: number = 1;\n";
+        const string entryV1 =
+            "import { value } from \"./leaf\";\nexport const result: number = value;\n";
+        const string leafV2 = "export const value: string = \"overlay\";\n";
+        const string entryV2 =
+            "import { value } from \"./leaf\";\nexport const result: number = value;\nexport const currentTag: number = 2;\n";
+        workspace.Write("src/feature/leaf.ts", leafV1);
+        workspace.Write("src/feature/entry.ts", entryV1);
+        workspace.Write("src/standalone/one.ts", "export const one: number = 1;\n");
+        workspace.Write("src/standalone/two.ts", "export const two: string = \"two\";\n");
+
+        var observer = new IncrementalSessionObserver();
+        using var compileGate = new SemaphoreSlim(1, 1);
+        var session = new ProjectSession(
+            Path.Combine(workspace.Root, "tsconfig.json"),
+            compileGate,
+            observer.OnCompiled,
+            observer.OnFailed,
+            static _ => { },
+            incrementalDiagnostics: true);
+        try
+        {
+            var baselineWaiter = observer.Expect(1);
+            session.RequestCompile(
+                FileOverlay.Empty,
+                forceCreate: true,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var baseline = await baselineWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(baseline.Error);
+            var baselineOutcome = Assert.IsType<ProjectCompilationOutcome>(baseline.Outcome);
+            var baselineStats = Assert.IsType<SemanticIncrementalStats>(baselineOutcome.IncrementalStats);
+            Assert.Equal(SemanticIncrementalDecision.Baseline, baselineStats.Decision);
+            Assert.Equal(4, baselineStats.CheckedFileCount);
+            Assert.Equal(0, baselineStats.SkippedFileCount);
+            Assert.Same(baselineOutcome.RetainedSnapshot, baselineOutcome.Snapshot);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/feature/leaf.ts", leafV2)
+                .WithFile("src/feature/entry.ts", entryV2);
+            var incrementalWaiter = observer.Expect(2);
+            session.RequestCompile(
+                overlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var incremental = await incrementalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(incremental.Error);
+            var outcome = Assert.IsType<ProjectCompilationOutcome>(incremental.Outcome);
+            var generation = Assert.IsType<SemanticIncrementalGeneration>(outcome.IncrementalGeneration);
+            var stats = Assert.IsType<SemanticIncrementalStats>(outcome.IncrementalStats);
+            Assert.True(generation.Eligible, generation.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, stats.Decision);
+            Assert.Equal(2, stats.CheckedFileCount);
+            Assert.Equal(2, stats.SkippedFileCount);
+            Assert.True(stats.SemanticCheckEntriesObserved);
+            Assert.Equal(2, stats.SemanticCheckEntryCount);
+            Assert.Equal(1, stats.ActiveComponentCount);
+            Assert.Equal(2, stats.SkippedComponentCount);
+            Assert.Empty(stats.FallbackReasons);
+            Assert.True(outcome.RecoveredFromIncrementalFailure == false);
+            Assert.True(generation.Snapshot.IsGraphOnlyCapture);
+            Assert.False(outcome.Snapshot.IsGraphOnlyCapture);
+            Assert.Equal(generation.Snapshot.Generation, outcome.Snapshot.Generation);
+            Assert.Equal(generation.Snapshot.ProjectPath, outcome.Snapshot.ProjectPath);
+            Assert.Equal(
+                generation.Snapshot.Files.OrderBy(static pair => pair.Key, StringComparer.Ordinal)
+                    .Select(static pair => pair.Value.ContentVersion),
+                outcome.Snapshot.Files.OrderBy(static pair => pair.Key, StringComparer.Ordinal)
+                    .Select(static pair => pair.Value.ContentVersion));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => ProjectAnalysis.CreateAsync(generation.Snapshot));
+
+            await AssertIncrementalColdParityAsync(workspace.Root, overlay, generation.Result);
+            var projected = await outcome.Snapshot.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(4, projected.Files.Count);
+
+            // Change disk after publication, before a query. The analysis lease must project the
+            // exact graph-only generation content and identity instead of reading this disk state.
+            workspace.Write("src/feature/entry.ts", "export const diskOnly: string = \"disk\";\n");
+            workspace.Write("src/feature/leaf.ts", "export const value: number = 99;\n");
+            using (var analysisLease = await session.AcquireAnalysisAsync(
+                       session.LatestSequence,
+                       CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)))
+            {
+                Assert.NotNull(analysisLease);
+                var entryPath = Path.Combine(workspace.Root, "src", "feature", "entry.ts");
+                var tag = FindTokenPosition(entryV2, "currentTag");
+                var hover = await analysisLease.HoverAsync(
+                    new HoverRequest(entryPath, tag.Line, tag.Character + 1),
+                    CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.NotNull(hover);
+                Assert.Equal("currentTag: number", hover.PlainText);
+
+                var externalError = "export const two: number = \"external\";\n";
+                workspace.Write("src/standalone/two.ts", externalError);
+                var externalWaiter = observer.Expect(3);
+                session.RequestCompile(
+                    overlay,
+                    forceCreate: false,
+                    new Dictionary<string, OpenDocumentSnapshot>(),
+                    new Dictionary<string, string>(),
+                    [],
+                    retireAfterCompile: false);
+                var external = await externalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Null(external.Error);
+                var externalOutcome = Assert.IsType<ProjectCompilationOutcome>(external.Outcome);
+                var externalStats = Assert.IsType<SemanticIncrementalStats>(externalOutcome.IncrementalStats);
+                Assert.Equal(SemanticIncrementalDecision.Incremental, externalStats.Decision);
+                Assert.Equal(1, externalStats.CheckedFileCount);
+                Assert.Equal(3, externalStats.SkippedFileCount);
+                Assert.True(externalStats.SemanticCheckEntriesObserved);
+                Assert.Equal(1, externalStats.SemanticCheckEntryCount);
+                await AssertIncrementalColdParityAsync(
+                    workspace.Root,
+                    overlay,
+                    Assert.IsType<SemanticIncrementalGeneration>(externalOutcome.IncrementalGeneration).Result);
+
+                var oldHover = await analysisLease.HoverAsync(
+                    new HoverRequest(entryPath, tag.Line, tag.Character + 1),
+                    CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.NotNull(oldHover);
+                Assert.Equal("currentTag: number", oldHover.PlainText);
+            }
+
+            Assert.NotNull(session.IncrementalStats);
+            Assert.Equal(1, session.IncrementalStats!.CheckedFileCount);
+            Assert.Equal(3, session.IncrementalStats.SkippedFileCount);
+            Assert.Equal(0, session.IncrementalFailureRecoveryCount);
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+        }
+        finally
+        {
+            session.Stop();
+            try
+            {
+                await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
+        Assert.NotNull(session.IncrementalStats);
+        Assert.Equal(1, session.IncrementalStats!.CheckedFileCount);
+        Assert.Equal(3, session.IncrementalStats.SkippedFileCount);
+        Assert.Equal(1, session.IncrementalStats.SemanticCheckEntryCount);
+        Assert.Equal(0, session.SyntaxReuseStats.EntryCount);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+    }
+
+    [Fact]
+    public async Task LspProjectSession_IncrementalFailureAndCancellationFallBackConservatively()
+    {
+        using var workspace = new TempWorkspace("host-lsp-incremental-recovery");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        workspace.Write("src/feature/leaf.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/feature/entry.ts",
+            "import { value } from \"./leaf\";\nexport const result: number = value;\n");
+        workspace.Write("src/standalone/one.ts", "export const one: number = 1;\n");
+        workspace.Write("src/standalone/two.ts", "export const two: string = \"two\";\n");
+
+        var controller = new IncrementalCheckpointController();
+        using var checkpointScope = CompilationFileSystem.Use(
+            PhysicalFileSystem.Instance,
+            CancellationToken.None,
+            controller.OnCheckpoint);
+        var observer = new IncrementalSessionObserver();
+        using var compileGate = new SemaphoreSlim(1, 1);
+        var session = new ProjectSession(
+            Path.Combine(workspace.Root, "tsconfig.json"),
+            compileGate,
+            observer.OnCompiled,
+            observer.OnFailed,
+            static _ => { },
+            incrementalDiagnostics: true,
+            incrementalCheckpointObserver: controller.OnCheckpoint);
+        try
+        {
+            var baselineWaiter = observer.Expect(1);
+            session.RequestCompile(
+                FileOverlay.Empty,
+                forceCreate: true,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var baseline = await baselineWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(baseline.Error);
+
+            controller.ArmThrowOnce();
+            var failedOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/feature/leaf.ts", "export const value: number = \"bad\";\n");
+            var failedWaiter = observer.Expect(2);
+            session.RequestCompile(
+                failedOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var recoveredBaseline = await failedWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(recoveredBaseline.Error);
+            var recoveredOutcome = Assert.IsType<ProjectCompilationOutcome>(recoveredBaseline.Outcome);
+            Assert.True(recoveredOutcome.RecoveredFromIncrementalFailure);
+            var recoveredStats = Assert.IsType<SemanticIncrementalStats>(recoveredOutcome.IncrementalStats);
+            Assert.Equal(SemanticIncrementalDecision.Baseline, recoveredStats.Decision);
+            Assert.Equal(4, recoveredStats.CheckedFileCount);
+            Assert.Equal(0, recoveredStats.SkippedFileCount);
+            Assert.Equal(1, session.IncrementalFailureRecoveryCount);
+            await AssertIncrementalColdParityAsync(
+                workspace.Root,
+                failedOverlay,
+                Assert.IsType<SemanticIncrementalGeneration>(recoveredOutcome.IncrementalGeneration).Result);
+
+            var recoveryOverlay = failedOverlay.WithFile(
+                "src/feature/entry.ts",
+                "import { value } from \"./leaf\";\nexport const result: string = value;\n");
+            var nextWaiter = observer.Expect(3);
+            session.RequestCompile(
+                recoveryOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var next = await nextWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(next.Error);
+            var nextStats = Assert.IsType<SemanticIncrementalStats>(
+                Assert.IsType<ProjectCompilationOutcome>(next.Outcome).IncrementalStats);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, nextStats.Decision);
+            Assert.Equal(2, nextStats.CheckedFileCount);
+            Assert.Equal(2, nextStats.SkippedFileCount);
+            Assert.Equal(2, nextStats.SemanticCheckEntryCount);
+            Assert.True(nextStats.SemanticCheckEntriesObserved);
+
+            using var releaseCancellation = new ManualResetEventSlim(false);
+            var enteredCancellation = controller.ArmBlockOnce(releaseCancellation);
+            var canceledOverlay = recoveryOverlay.WithFile(
+                "src/standalone/one.ts",
+                "export const one: number = \"canceled\";\n");
+            var canceledWaiter = observer.Expect(4);
+            session.RequestCompile(
+                canceledOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            await enteredCancellation.WaitAsync(TimeSpan.FromSeconds(30));
+
+            var finalOverlay = recoveryOverlay.WithFile(
+                "src/standalone/one.ts",
+                "export const one: number = \"final\";\n");
+            var finalWaiter = observer.Expect(5);
+            session.RequestCompile(
+                finalOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            releaseCancellation.Set();
+            var final = await finalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.False(canceledWaiter.IsCompleted, "The superseded incremental request unexpectedly published diagnostics.");
+            Assert.Null(final.Error);
+            var finalOutcome = Assert.IsType<ProjectCompilationOutcome>(final.Outcome);
+            var finalStats = Assert.IsType<SemanticIncrementalStats>(finalOutcome.IncrementalStats);
+            Assert.Equal(SemanticIncrementalDecision.Incremental, finalStats.Decision);
+            Assert.Equal(1, finalStats.CheckedFileCount);
+            Assert.Equal(3, finalStats.SkippedFileCount);
+            Assert.Equal(1, finalStats.SemanticCheckEntryCount);
+            Assert.True(finalStats.SemanticCheckEntriesObserved);
+            await AssertIncrementalColdParityAsync(
+                workspace.Root,
+                finalOverlay,
+                Assert.IsType<SemanticIncrementalGeneration>(finalOutcome.IncrementalGeneration).Result);
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+        }
+        finally
+        {
+            session.Stop();
+            try
+            {
+                await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
+        Assert.Equal(0, session.SyntaxReuseStats.EntryCount);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+    }
+
+    [Fact]
     public async Task WatchDiagnosticsPath_ReusesUnchangedSyntaxAndMatchesColdFullCompile()
     {
         using var workspace = new TempWorkspace("host-watch-reuse");
@@ -516,6 +820,40 @@ public sealed class HostSyntaxReuseTests
         return await task.WaitAsync(TimeSpan.FromSeconds(30));
     }
 
+    private static (int Line, int Character) FindTokenPosition(string source, string token)
+    {
+        var index = source.IndexOf(token, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"Token '{token}' was not found in test source.");
+        var line = 0;
+        var lineStart = 0;
+        for (var position = 0; position < index; position++)
+        {
+            if (source[position] == '\n')
+            {
+                line++;
+                lineStart = position + 1;
+            }
+        }
+
+        return (line, index - lineStart);
+    }
+
+    private static async Task AssertIncrementalColdParityAsync(
+        string projectRoot,
+        FileOverlay? overlay,
+        SemanticIncrementalCompilationResult candidate)
+    {
+        using var cold = ProjectSnapshot.Create(projectRoot, overlay);
+        var coldResult = await cold.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30));
+        var report = IncrementalReuseAcceptance.Compare(
+            candidate.CreateDiagnosticSnapshot(),
+            IncrementalDiagnosticSnapshot.FromCompilation(coldResult));
+        Assert.True(
+            report.Accepted,
+            "Incremental result diverged from the cold compile: " +
+            string.Join(",", report.Differences.Select(static item => $"{item.Kind}:{item.Detail}")));
+    }
+
     private static FileCompilation FindFile(CompilationResult result, string fileName) =>
         Assert.Single(result.Files, file => file.Source.FilePath.EndsWith(fileName, StringComparison.Ordinal));
 
@@ -537,6 +875,99 @@ public sealed class HostSyntaxReuseTests
         Assert.True(
             string.Equals(expectedSignature, actualSignature, StringComparison.Ordinal),
             $"{context} diverged from the cold compile.\nCold:\n{expectedSignature}\nWarm:\n{actualSignature}");
+    }
+
+    private sealed class IncrementalSessionObserver
+    {
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<IncrementalOutcome>> _waiters = new();
+
+        public Task<IncrementalOutcome> Expect(long sequence)
+        {
+            var waiter = new TaskCompletionSource<IncrementalOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_waiters.TryAdd(sequence, waiter))
+            {
+                throw new InvalidOperationException($"A waiter already exists for sequence {sequence}.");
+            }
+
+            return waiter.Task;
+        }
+
+        public void OnCompiled(
+            ProjectSession session,
+            CompileRequest request,
+            ProjectCompilationOutcome outcome) =>
+            Publish(new IncrementalOutcome(
+                request.Sequence,
+                outcome,
+                null,
+                CompilationFileSystem.CurrentSyntaxCache is null));
+
+        public void OnFailed(ProjectSession session, CompileRequest request, Exception exception) =>
+            Publish(new IncrementalOutcome(
+                request.Sequence,
+                null,
+                exception,
+                CompilationFileSystem.CurrentSyntaxCache is null));
+
+        private void Publish(IncrementalOutcome outcome)
+        {
+            if (_waiters.TryRemove(outcome.Sequence, out var waiter))
+            {
+                waiter.TrySetResult(outcome);
+            }
+        }
+    }
+
+    private sealed record IncrementalOutcome(
+        long Sequence,
+        ProjectCompilationOutcome? Outcome,
+        Exception? Error,
+        bool CacheScopeWasCleared);
+
+    private sealed class IncrementalCheckpointController
+    {
+        private const int Normal = 0;
+        private const int ThrowOnce = 1;
+        private const int BlockOnce = 2;
+
+        private int _phase;
+        private TaskCompletionSource _blockEntered = CreateSignal();
+        private ManualResetEventSlim? _blockRelease;
+
+        public void ArmThrowOnce() => Volatile.Write(ref _phase, ThrowOnce);
+
+        public Task ArmBlockOnce(ManualResetEventSlim release)
+        {
+            _blockRelease = release;
+            _blockEntered = CreateSignal();
+            Volatile.Write(ref _phase, BlockOnce);
+            return _blockEntered.Task;
+        }
+
+        public void OnCheckpoint(CompilationCheckpoint checkpoint)
+        {
+            if (checkpoint != CompilationCheckpoint.SemanticCheckEntry)
+            {
+                return;
+            }
+
+            var phase = Volatile.Read(ref _phase);
+            if (phase == ThrowOnce &&
+                Interlocked.CompareExchange(ref _phase, Normal, ThrowOnce) == ThrowOnce)
+            {
+                throw new InvalidOperationException("synthetic incremental update failure");
+            }
+
+            if (phase == BlockOnce &&
+                Interlocked.CompareExchange(ref _phase, Normal, BlockOnce) == BlockOnce)
+            {
+                _blockEntered.TrySetResult();
+                _blockRelease!.Wait(TimeSpan.FromSeconds(20));
+            }
+        }
+
+        private static TaskCompletionSource CreateSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class SessionObserver(long? pinSequence = null)
