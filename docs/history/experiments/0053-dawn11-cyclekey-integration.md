@@ -139,6 +139,51 @@ The cli9 failure is retained as-is. Its dawn3-vs-dawn9 scope does not isolate a 
 dawn4–dawn9 commit, does not cover dawn10/dawn11, and was not retried or profiled here.
 Dawn11 therefore makes no performance claim.
 
+## Closing record: final cli11 FAIL and exploratory localization
+
+Reviewed the read-only closing reports `../tscs/artifacts/plan-b/cli11/report.md`,
+`../tscs/artifacts/plan-b/bisect8/report.md`, and
+`../tscs/artifacts/plan-b/fastTest/report.md`. No build, test, profiling, retry, or
+sample pooling was performed for this record.
+
+**Final formal cli11 result: FAIL** (dawn3 baseline vs dawn11 candidate; frozen
+`cliPrecise`/cli9 protocol, 9+155 pairs per direction, bootstrap 100000/seed 20261228):
+`structural=0`, `noise=0`, `divergence=0`, `point=1`, `ci=3` (120/124 checks). The
+threshold applies to both the folded ratio point estimate and its 95% CI upper bound:
+
+| Metric | Folded ratio | 95% CI | Threshold | Point / CI |
+| --- | ---: | --- | ---: | --- |
+| version | 1.003085 | [0.997238, 1.010501] | 1.05 | PASS / PASS |
+| medium | 1.003471 | [0.999117, 1.007366] | 1.02 | PASS / PASS |
+| declarations | 1.018081 | [1.012834, 1.026156] | 1.02 | PASS / FAIL |
+| huge-file | 1.038127 | [1.022287, 1.050926] | 1.02 | FAIL / FAIL |
+| compile3 | 1.019794 | [1.014192, 1.024962] | 1.02 | PASS / FAIL |
+| overall4 | 1.015591 | [1.011070, 1.020090] | 1.05 | PASS / PASS |
+
+All 1,316 main pairs were equivalent; maximum NoiseControl raw p95 relative was
+12.8523% (<=20%), maximum bidirectional divergence was 1.6911% (<=5%), and all residual
+checks were 0. This is a performance-gate failure only: dawn11 correctness acceptance
+remains **4,162/4,162** full serial xUnit, **105/105** and **949/949** per-case
+projections identical to dawn10, r6 `noNewRegressions=true`, and **922/922** r6 artifacts
+byte-identical to Go. No performance claim follows.
+
+Localization remains undetermined. `bisect8` found no clear single-version step on
+`huge-file`: its pre-registered dawn3-to-dawnN paired-median ratios [95% CI] were dawn4
+1.0013 [0.9824, 1.0503], dawn5 1.0141 [0.9833, 1.0404], dawn6 1.0239 [0.9880, 1.0881],
+dawn7 1.0193 [0.9761, 1.0598], dawn8 1.0198 [0.9703, 1.0517], and dawn9
+1.0239 [1.0010, 1.0550]. Only dawn9's CI excluded 1; the dawn8-vs-dawn7 step was +0.05%,
+and the cli8-style dawn8 raw median ratio was 1.0484 [0.9845, 1.0810]. No slowdown is
+attributed to a specific commit.
+
+`fastGuard` is exploratory only and was **not merged**. `fastTest` reports a diagnostic
+protocol PASS (124/124) for dawn9 baseline vs fastGuard candidate, but fastGuard had
+targeted 34/34 verification only and no full xUnit run; it is neither a formal gate nor
+a benefit claim. Folded ratios [95% CI] were version 0.996198 [0.990967, 1.003424]
+(threshold 1.05), medium 1.000607 [0.998028, 1.003819] (1.02), declarations 1.003290
+[0.998988, 1.010608] (1.02), huge-file 0.979866 [0.967487, 0.987854] (1.02), compile3
+0.994532 [0.990109, 0.998529] (1.02), and overall4 0.994948 [0.991482, 0.998586]
+(1.05). No samples were pooled or retried.
+
 ## Boundaries and evidence map
 
 Retained boundaries are unchanged from dawn10: frozen 105 28 fail / 16 skip; official 949
