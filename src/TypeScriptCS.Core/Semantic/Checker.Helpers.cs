@@ -1324,6 +1324,214 @@ public sealed partial class Checker
         return union.Types.Count == 1 ? union.Types[0] : union;
     }
 
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkConditionalExpression/getUnionTypeEx/removeSubtypes and
+    // internal/checker/relater.go propertiesRelatedTo. Union subtype reduction is deliberately
+    // limited here to the proven exact-property case for an unannotated binding-pattern
+    // conditional: a fresh object literal whose named, required properties are a subset of a
+    // public object/intersection branch with reference-identical or primitive/literal property
+    // types. Targets carrying private/protected members are rejected, including optional and
+    // inherited/intersection members, because a public same-name literal property is not a
+    // nominal match. Avoiding AreIdentical for general object property types also prevents
+    // distinct nested classes with private/protected state from appearing structurally equal.
+    private TsType CreateBindingPatternConditionalUnion(TsType whenTrue, TsType whenFalse)
+    {
+        if (IsExactFreshLiteralSubtypeForBindingPatternConditional(whenTrue, whenFalse))
+        {
+            return whenFalse;
+        }
+
+        if (IsExactFreshLiteralSubtypeForBindingPatternConditional(whenFalse, whenTrue))
+        {
+            return whenTrue;
+        }
+
+        return new UnionType([whenTrue, whenFalse]);
+    }
+
+    private bool IsExactFreshLiteralSubtypeForBindingPatternConditional(TsType rawSource, TsType rawTarget)
+    {
+        if (TypeRelations.Materialize(rawSource) is not ObjectType
+            {
+                IsFreshLiteral: true,
+                Name: null,
+                CallSignatures.Count: 0,
+                ConstructSignatures.Count: 0,
+                IndexValueType: null,
+            } source ||
+            source.IndexSignatures.Count != 0 ||
+            source.ContainsSpread)
+        {
+            return false;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is not (ObjectType or IntersectionType) ||
+            !HasExactObjectSurfaceForBindingPatternSubtype(target))
+        {
+            return false;
+        }
+
+        var sourceProperties = source.Properties;
+        if (sourceProperties.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var sourceProperty in sourceProperties)
+        {
+            if (sourceProperty.Key.Kind != TsPropertyKeyKind.String ||
+                sourceProperty.IsOptional ||
+                GetBindingPatternSubtypeTargetProperty(target, sourceProperty.Key) is not { } targetProperty ||
+                targetProperty.IsReadonly != sourceProperty.IsReadonly ||
+                !AreBindingPatternSubtypePropertyTypesSafe(sourceProperty.Type, targetProperty.Type))
+            {
+                return false;
+            }
+        }
+
+        return AllRequiredTargetPropertiesExistOnSource(target, source);
+    }
+
+    private static bool AreBindingPatternSubtypePropertyTypesSafe(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (ReferenceEquals(source, target))
+        {
+            return true;
+        }
+
+        return IsPrimitiveOrLiteralUnion(source) &&
+            IsPrimitiveOrLiteralUnion(target) &&
+            TypeRelations.AreIdentical(source, target);
+    }
+
+    private static bool IsPrimitiveOrLiteralUnion(TsType rawType, int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType or LiteralType => true,
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(member => IsPrimitiveOrLiteralUnion(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool HasExactObjectSurfaceForBindingPatternSubtype(TsType target)
+    {
+        if (target is ObjectType objectType)
+        {
+            return objectType.CallSignatures.Count == 0 &&
+                objectType.ConstructSignatures.Count == 0 &&
+                objectType.IndexValueType is null &&
+                objectType.IndexSignatures.Count == 0 &&
+                HasNoPrivateOrProtectedMembers(objectType);
+        }
+
+        if (target is not IntersectionType intersection || intersection.Types.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var member in intersection.Types)
+        {
+            if (TypeRelations.Materialize(member) is not ObjectType memberObject ||
+                memberObject.CallSignatures.Count != 0 ||
+                memberObject.ConstructSignatures.Count != 0 ||
+                memberObject.IndexValueType is not null ||
+                memberObject.IndexSignatures.Count != 0 ||
+                !HasNoPrivateOrProtectedMembers(memberObject))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasNoPrivateOrProtectedMembers(ObjectType objectType)
+    {
+        foreach (var property in objectType.Properties)
+        {
+            if (property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private TsProperty? GetBindingPatternSubtypeTargetProperty(TsType target, TsPropertyKey key)
+    {
+        if (target is ObjectType objectType)
+        {
+            return objectType.GetProperty(key);
+        }
+
+        if (target is not IntersectionType intersection || key.Kind != TsPropertyKeyKind.String)
+        {
+            return null;
+        }
+
+        var resolved = GetPropertyOfIntersectionType(
+            intersection,
+            key.Value,
+            skipObjectFunctionPropertyAugment: true);
+        return resolved is not null && resolved.Property.Key == key ? resolved.Property : null;
+    }
+
+    private static bool AllRequiredTargetPropertiesExistOnSource(TsType target, ObjectType source)
+    {
+        if (target is ObjectType objectType)
+        {
+            return RequiredPropertiesExistOnSource(objectType.Properties, source);
+        }
+
+        if (target is not IntersectionType intersection)
+        {
+            return false;
+        }
+
+        foreach (var member in intersection.Types)
+        {
+            if (TypeRelations.Materialize(member) is not ObjectType memberObject ||
+                !RequiredPropertiesExistOnSource(memberObject.Properties, source))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool RequiredPropertiesExistOnSource(
+        IReadOnlyList<TsProperty> targetProperties,
+        ObjectType source)
+    {
+        foreach (var targetProperty in targetProperties)
+        {
+            if (targetProperty.IsOptional)
+            {
+                continue;
+            }
+
+            if (targetProperty.Key.Kind != TsPropertyKeyKind.String ||
+                source.GetProperty(targetProperty.Key) is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static bool IsEnumLiteralContext(TsType? context, LiteralType source)
     {
         // Provenance: pinned typescript-go internal/checker/checker.go isLiteralOfContextualType
@@ -2007,8 +2215,11 @@ public sealed partial class Checker
                     inConstContext: inConstContext);
                 var falseExit = _flow.Clone();
                 _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
+                var conditionalType = materializedContext is ObjectType { IsBindingPatternContextualType: true }
+                    ? CreateBindingPatternConditionalUnion(whenTrue.Type, whenFalse.Type)
+                    : new UnionType([whenTrue.Type, whenFalse.Type]);
                 return new ContextCheckResult(
-                    new UnionType([whenTrue.Type, whenFalse.Type]),
+                    conditionalType,
                     whenTrue.HadError || whenFalse.HadError);
             }
 
