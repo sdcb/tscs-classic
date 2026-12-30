@@ -327,9 +327,7 @@ internal static class SemanticScenarioAssertions
             Check("semantic-public-api-break-skips-unrelated-components",
                 breakGeneration.Enabled && breakGeneration.Decision == "Incremental" &&
                 breakGeneration.CheckedFileCount == 6 && breakGeneration.SkippedFileCount == 5 &&
-                breakGeneration.ProjectSemanticCheckEntryCount == 6 &&
-                breakGeneration.SemanticCheckEntryCount ==
-                    breakGeneration.ProjectSemanticCheckEntryCount + breakGeneration.BundledLibrarySemanticCheckEntryCount,
+                HasCheckedPathAccounting(breakGeneration),
                 FormatSemantic(breakGeneration)),
             Check("semantic-public-api-recovery-clean-and-skipping",
                 warm[2].Compilation.DiagnosticCounts.Errors == 0 &&
@@ -511,7 +509,7 @@ internal static class SemanticScenarioAssertions
                        item.ProjectSemanticCheckEntryCount + item.BundledLibrarySemanticCheckEntryCount &&
                    (fullCompile
                        ? item.ProjectSemanticCheckEntryCount == cold[index].ProjectCheckerEntryCount
-                       : item.ProjectSemanticCheckEntryCount == item.CheckedFileCount);
+                       : HasCheckedPathAccounting(item));
         }).All(static match => match);
         assertions.Add(Check("semantic-long-sequence-real-skip-and-fallback-budget",
             skipped > 0 && checkedFiles > 0 && projectAccountingMatches &&
@@ -577,6 +575,27 @@ internal static class SemanticScenarioAssertions
 
     private static SemanticIncrementalObservation Semantic(WarmGenerationObservation generation) =>
         generation.Driver.SemanticIncremental;
+
+    private static bool HasCheckedPathAccounting(SemanticIncrementalObservation semantic)
+    {
+        if (semantic.CheckedFileCount is not int checkedFiles ||
+            checkedFiles < 0 ||
+            semantic.ProjectSemanticCheckEntryCount is not int projectEntries ||
+            semantic.BundledLibrarySemanticCheckEntryCount is not int bundledEntries ||
+            semantic.SemanticCheckEntryCount != projectEntries + bundledEntries ||
+            semantic.Details is null ||
+            !semantic.Details.TryGetValue("checkedModulePaths", out var checkedPathsText) ||
+            !semantic.Details.TryGetValue("unexpectedCheckedModulePaths", out var unexpectedText) ||
+            !int.TryParse(checkedPathsText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var checkedPaths) ||
+            !int.TryParse(unexpectedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unexpected))
+        {
+            return false;
+        }
+
+        return checkedPaths >= checkedFiles &&
+               unexpected == 0 &&
+               projectEntries >= checkedPaths;
+    }
 
     private static bool HasPlanFallback(SemanticIncrementalObservation semantic, string reason) =>
         semantic.PlanFallbackReasons?.Any(item => item.Reason == reason && item.Count > 0) == true;
