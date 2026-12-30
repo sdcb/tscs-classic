@@ -188,6 +188,35 @@ internal sealed class ProjectSession
         }
     }
 
+    internal bool IsKnownInputPath(string filePath)
+    {
+        var fullPath = Path.GetFullPath(filePath);
+        lock (_gate)
+        {
+            var snapshot = _snapshot;
+            if (snapshot is null)
+            {
+                return false;
+            }
+
+            if (PathComparer.Equals(snapshot.ProjectPath, fullPath) ||
+                snapshot.Files.ContainsKey(fullPath))
+            {
+                return true;
+            }
+
+            foreach (var modulePath in snapshot.ModulePaths)
+            {
+                if (PathComparer.Equals(modulePath, fullPath))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     public long LatestSequence
     {
         get

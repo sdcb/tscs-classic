@@ -609,10 +609,8 @@ internal sealed class LspServer
 
             foreach (var session in _activeSessions.Values)
             {
-                var projectDirectory = Path.GetDirectoryName(session.ProjectPath);
                 if (session.OpenPaths.Count != 0 &&
-                    projectDirectory is not null &&
-                    IsPathWithin(filePath, projectDirectory))
+                    IsRelevantWatchedFile(session, filePath))
                 {
                     sessions.Add(session);
                 }
@@ -621,8 +619,24 @@ internal sealed class LspServer
 
         foreach (var session in sessions)
         {
-            ScheduleCompilation(session, forceCreate: false);
+            ScheduleCompilation(session, forceCreate: false, refreshFromDisk: true);
         }
+    }
+
+    private bool IsRelevantWatchedFile(ProjectSession session, string filePath)
+    {
+        var projectDirectory = Path.GetDirectoryName(session.ProjectPath);
+        if (projectDirectory is not null && IsPathWithin(filePath, projectDirectory))
+        {
+            return true;
+        }
+
+        if (session.IsKnownInputPath(filePath))
+        {
+            return true;
+        }
+
+        return FindContainingWorkspaceRoot(filePath) is not null;
     }
 
     private void ScheduleCompilation(

@@ -239,6 +239,107 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         Assert.DoesNotContain(server.StderrLines, static line => line.Contains("incremental:", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RealStdioProtocol_IncrementalModeRefreshesExternalImportedInputOnWatchedFileNotification(
+        bool rootUriIsProjectDirectory)
+    {
+        const string config = """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"commonjs","types":[]},"include":["src/**/*.ts"]}
+            """;
+        const string main = """
+            import { dep } from "../../shared/dep";
+            export const value: number = dep;
+            """;
+        const string depV1 = "export const dep: number = 1;\n";
+        const string depV2 = "export const dep: string = \"bad\";\n";
+        const string depV3 = "export const dep: number = 2;\n";
+
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-external-input");
+        workspace.Write("project/tsconfig.json", config);
+        workspace.Write("project/src/main.ts", main);
+        workspace.Write("shared/dep.ts", depV1);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental");
+        var mainPath = workspace.PathOf("project/src/main.ts");
+        var dependencyPath = workspace.PathOf("shared/dep.ts");
+        var mainUri = ToFileUri(mainPath);
+        var dependencyUri = ToFileUri(dependencyPath);
+        var rootUri = rootUriIsProjectDirectory
+            ? ToFileUri(workspace.PathOf("project"))
+            : ToFileUri(workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = rootUri,
+                ["capabilities"] = new JsonObject(),
+            });
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, main));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        _ = await server.WaitForTelemetryAsync(0, "decision=Baseline");
+
+        workspace.Write("shared/dep.ts", depV2);
+        var failureTelemetryStart = server.TelemetryCount;
+        server.Notify(
+            "workspace/didChangeWatchedFiles",
+            new JsonObject
+            {
+                ["changes"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["uri"] = dependencyUri,
+                        ["type"] = 2,
+                    },
+                },
+            });
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [2322]);
+        var failureLine = await server.WaitForTelemetryAsync(
+            failureTelemetryStart,
+            "decision=FullRebuild",
+            "checked=2",
+            "skipped=0",
+            "observed=true",
+            "recovery=None");
+        output.WriteLine(failureLine);
+
+        workspace.Write("shared/dep.ts", depV3);
+        var recoveryTelemetryStart = server.TelemetryCount;
+        server.Notify(
+            "workspace/didChangeWatchedFiles",
+            new JsonObject
+            {
+                ["changes"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["uri"] = dependencyUri,
+                        ["type"] = 2,
+                    },
+                },
+            });
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        var recoveryLine = await server.WaitForTelemetryAsync(
+            recoveryTelemetryStart,
+            "decision=FullRebuild",
+            "checked=2",
+            "skipped=0",
+            "observed=true",
+            "recovery=None");
+        output.WriteLine(recoveryLine);
+
+        var shutdown = await server.RequestAsync(2, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task RealStdioProtocol_IncrementalModeCoversCloseCancelRenameCompletionSignatureAndErrorRecovery()
     {
