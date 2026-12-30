@@ -15675,6 +15675,7 @@ public sealed partial class Checker
                     var aggregateArgument = UnwrapParentheses(arguments[i]);
                     var aggregateContext = parameterType;
                     var useDirectAggregateContext = false;
+                    var usedUnionConstraintFallback = false;
                     if (aggregateArgument is ObjectLiteralExpressionSyntax aggregateObject &&
                         TypeRelations.Materialize(parameterType) is ObjectType aggregateParameterObject)
                     {
@@ -15732,19 +15733,21 @@ public sealed partial class Checker
                                 TypeRelations.Substitute(parameterType, contextualMapping));
                         }
 
-                        if (aggregateContext is ObjectType or ArrayType &&
-                            ContainsAnyTypeParameterIdentity(aggregateContext, typeParameters))
-                        {
-                            // Upstream getInferredType substitutes unresolved inference
-                            // variables with their default/constraint (or unknown) before
-                            // computing an argument's contextual type. Keeping an open
-                            // variable in the nested literal context makes ordinary
-                            // literal values look unassignable during the first check.
-                            aggregateContext = TypeRelations.Materialize(
-                                TypeRelations.Substitute(
-                                    aggregateContext,
-                                    CreateContextualFallbackMapping(mapping, typeParameters)));
-                        }
+                    }
+
+                    if (aggregateContext is ObjectType or ArrayType or UnionType &&
+                        ContainsAnyTypeParameterIdentity(aggregateContext, typeParameters))
+                    {
+                        // Upstream getInferredType substitutes unresolved inference
+                        // variables with their default/constraint (or unknown) before
+                        // computing an argument's contextual type. Keeping an open
+                        // variable in the nested literal context makes ordinary
+                        // literal values look unassignable during the first check.
+                        aggregateContext = TypeRelations.Materialize(
+                            TypeRelations.Substitute(
+                                aggregateContext,
+                                CreateContextualFallbackMapping(mapping, typeParameters)));
+                        usedUnionConstraintFallback = aggregateContext is UnionType;
                     }
 
                     if (TryPreInferReverseMappedAggregateContext(
@@ -15763,6 +15766,21 @@ public sealed partial class Checker
                              !ContainsAnyTypeParameterIdentity(normalizedAggregateContext, typeParameters))
                     {
                         aggregateContext = normalizedAggregateContext;
+                        useDirectAggregateContext = true;
+                    }
+
+                    if (!useDirectAggregateContext &&
+                        usedUnionConstraintFallback &&
+                        aggregateArgument is ObjectLiteralExpressionSyntax &&
+                        TryGetContextualObjectType(aggregateContext, out _))
+                    {
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // getContextualType and inference.go getInferredType. A union
+                        // containing an open call type parameter is contextualized from
+                        // its constraint (for `string | T extends Bar`, the object literal
+                        // method still receives Bar's signature) before checking the
+                        // aggregate, while the original open parameter remains available
+                        // for inference from the resulting literal type.
                         useDirectAggregateContext = true;
                     }
 

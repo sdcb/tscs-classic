@@ -10928,11 +10928,14 @@ public sealed partial class Checker
             var rawPropsParameter = signature.Parameters.Count > 0 ? signature.Parameters[0].Type : PrimitiveType.Unknown;
             var propsParameter = rawPropsParameter;
             var contextualPropsParameter = rawPropsParameter;
-            var returnType = signature.ReturnType;
+            var rawReturnType = signature.ReturnType;
+            var returnType = rawReturnType;
+            var contextualReturnType = rawReturnType;
             if (signature.TypeParameters.Count > 0)
             {
                 var mapping = BindJsxTypeArguments(signature, explicitTypeArguments, propsParameter, rawAttributes);
                 contextualPropsParameter = BuildJsxContextualParameter(rawPropsParameter, signature, mapping);
+                contextualReturnType = BuildJsxContextualParameter(rawReturnType, signature, mapping);
                 propsParameter = TypeRelations.Materialize(TypeRelations.Substitute(propsParameter, mapping));
                 returnType = TypeRelations.Materialize(TypeRelations.Substitute(returnType, mapping));
             }
@@ -10944,7 +10947,32 @@ public sealed partial class Checker
             var managedProps = ApplyJsxLibraryManagedAttributes(tagName, rawTagType, baseProps, jsxScope);
             managedProps = ApplyJsxIntrinsicAttributes(managedProps, returnType, signature.IsConstruct, jsxScope);
             var contextualManagedProps = managedProps;
-            if (!signature.IsConstruct)
+            if (signature.IsConstruct)
+            {
+                // Provenance: pinned typescript-go internal/checker/jsx.go
+                // getJsxPropsTypeFromClassType with the inference mapper in fixing
+                // mode. Class props are read from the instance type, so the contextual
+                // pass must substitute constrained class type parameters in both the
+                // instance type and the construct parameter before checking callbacks.
+                var contextualBaseProps = GetJsxClassAttributesType(
+                    contextualReturnType,
+                    contextualPropsParameter,
+                    jsxScope,
+                    attributes,
+                    elementSpan,
+                    reportMissingPropertyDiagnostic: false);
+                contextualManagedProps = ApplyJsxLibraryManagedAttributes(
+                    tagName,
+                    rawTagType,
+                    contextualBaseProps,
+                    jsxScope);
+                contextualManagedProps = ApplyJsxIntrinsicAttributes(
+                    contextualManagedProps,
+                    contextualReturnType,
+                    signature.IsConstruct,
+                    jsxScope);
+            }
+            else
             {
                 contextualManagedProps = ApplyJsxLibraryManagedAttributes(
                     tagName,
@@ -11287,8 +11315,8 @@ public sealed partial class Checker
             }
 
             var selectedContext = SelectJsxCallbackContext(
-                FindJsxContextualFunction(checkedContext, entry.Name),
-                FindJsxContextualFunction(fallbackContext, entry.Name));
+                FindJsxContextualFunction(checkedContext, entry.Name, expression),
+                FindJsxContextualFunction(fallbackContext, entry.Name, expression));
             var updatedType = CheckJsxCallbackWithContext(expression, selectedContext);
             raw.Direct[i] = (entry.Attribute, entry.Name, entry.NameSpan, updatedType);
             changed = true;
@@ -11322,8 +11350,8 @@ public sealed partial class Checker
                         semanticChildren.Count,
                         childIndex);
                     selectedContext = SelectJsxCallbackContext(
-                        checkedChildType is null ? null : FindContextualFunctionType(checkedChildType),
-                        fallbackChildType is null ? null : FindContextualFunctionType(fallbackChildType));
+                        checkedChildType is null ? null : FindJsxCallbackContextFunction(checkedChildType, childExpression),
+                        fallbackChildType is null ? null : FindJsxCallbackContextFunction(fallbackChildType, childExpression));
                 }
 
                 childTypes[childIndex] = CheckJsxCallbackWithContext(childExpression, selectedContext);
@@ -11372,16 +11400,202 @@ public sealed partial class Checker
         }
     }
 
-    private static FunctionType? FindJsxContextualFunction(TsType? rawContext, string propertyName)
+    private FunctionType? FindJsxContextualFunction(
+        TsType? rawContext,
+        string propertyName,
+        ExpressionSyntax callbackExpression)
     {
         if (rawContext is null ||
             IsJsxUnconstrainedProps(rawContext) ||
-            !TryFindJsxProperty(rawContext, propertyName, out var property))
+            !TryGetJsxContextualPropertyType(rawContext, propertyName, out var propertyType))
         {
             return null;
         }
 
-        return FindContextualFunctionType(property.Type);
+        return FindJsxCallbackContextFunction(propertyType, callbackExpression);
+    }
+
+    private FunctionType? FindJsxCallbackContextFunction(
+        TsType rawContext,
+        ExpressionSyntax callbackExpression)
+    {
+        if (IsJsxUnconstrainedProps(rawContext))
+        {
+            return null;
+        }
+
+        var expression = UnwrapParentheses(callbackExpression);
+        return expression switch
+        {
+            ArrowFunctionSyntax arrow => FindContextualFunctionType(
+                rawContext,
+                arrow.Parameters,
+                arrow.TypeParameters.Count,
+                FunctionLikeIsContextSensitive(arrow)),
+            FunctionExpressionSyntax function => FindContextualFunctionType(
+                rawContext,
+                function.Declaration.Parameters,
+                function.Declaration.TypeParameters.Count,
+                FunctionLikeIsContextSensitive(function)),
+            _ => FindContextualFunctionType(rawContext),
+        };
+    }
+
+    private static bool TryGetJsxContextualPropertyType(
+        TsType rawContext,
+        string propertyName,
+        out TsType propertyType)
+    {
+        var context = TypeRelations.Materialize(rawContext);
+        switch (context)
+        {
+            case IntersectionType intersection:
+                return TryGetJsxContextualIntersectionPropertyType(intersection, propertyName, out propertyType);
+            case UnionType union:
+                var unionTypes = new List<TsType>();
+                foreach (var member in union.Types)
+                {
+                    if (TryGetJsxContextualPropertyType(member, propertyName, out var memberType) &&
+                        !unionTypes.Any(existing => AreKnownIdentical(existing, memberType)))
+                    {
+                        unionTypes.Add(memberType);
+                    }
+                }
+
+                if (unionTypes.Count > 0)
+                {
+                    propertyType = CreateContextualUnionType(unionTypes);
+                    return true;
+                }
+
+                propertyType = null!;
+                return false;
+            case ObjectType objectType:
+                if (TryGetJsxConcreteContextualPropertyType(objectType, propertyName, out propertyType) ||
+                    TryGetJsxIndexContextualPropertyType(objectType, out propertyType))
+                {
+                    return true;
+                }
+
+                propertyType = null!;
+                return false;
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryGetJsxContextualPropertyType(parameter.Constraint, propertyName, out propertyType);
+            default:
+                propertyType = null!;
+                return false;
+        }
+    }
+
+    private static bool TryGetJsxContextualIntersectionPropertyType(
+        IntersectionType intersection,
+        string propertyName,
+        out TsType propertyType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getTypeOfPropertyOfContextualTypeEx. Concrete properties of every object
+        // constituent participate; once any concrete property exists, index signatures
+        // on the other constituents are ignored. An any constituent becomes unknown
+        // so it does not erase context from sibling properties.
+        var explicitTypes = new List<TsType>();
+        var indexCandidates = new List<ObjectType>();
+        var unionFallbackTypes = new List<TsType>();
+        foreach (var rawMember in intersection.Types)
+        {
+            var materialized = TypeRelations.Materialize(rawMember);
+            if (materialized is not ObjectType member)
+            {
+                // Preserve contextual lookup through a union constituent (for example
+                // Options<State, Actions>["actions"] narrowed to string | ActionsObject<State>).
+                // Such a value acts as an index-style fallback and never overrides a
+                // concrete property on an object constituent.
+                if (TryGetJsxContextualPropertyType(materialized, propertyName, out var fallbackType))
+                {
+                    AppendJsxContextualConstituent(unionFallbackTypes, fallbackType);
+                }
+
+                continue;
+            }
+
+            if (TryGetJsxConcreteContextualPropertyType(member, propertyName, out var memberType))
+            {
+                AppendJsxContextualConstituent(explicitTypes, memberType);
+            }
+            else
+            {
+                indexCandidates.Add(member);
+            }
+        }
+
+        var types = explicitTypes;
+        if (types.Count == 0)
+        {
+            foreach (var candidate in indexCandidates)
+            {
+                if (TryGetJsxIndexContextualPropertyType(candidate, out var memberType))
+                {
+                    AppendJsxContextualConstituent(types, memberType);
+                }
+            }
+
+            foreach (var fallbackType in unionFallbackTypes)
+            {
+                AppendJsxContextualConstituent(types, fallbackType);
+            }
+        }
+
+        if (types.Count > 0)
+        {
+            propertyType = CreateContextualIntersectionType(types);
+            return true;
+        }
+
+        propertyType = null!;
+        return false;
+    }
+
+    private static bool TryGetJsxConcreteContextualPropertyType(
+        ObjectType objectType,
+        string propertyName,
+        out TsType propertyType)
+    {
+        var direct = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        if (direct is null)
+        {
+            propertyType = null!;
+            return false;
+        }
+
+        propertyType = BindJsxPropertyThis(direct, objectType).Type;
+        return true;
+    }
+
+    private static bool TryGetJsxIndexContextualPropertyType(
+        ObjectType objectType,
+        out TsType propertyType)
+    {
+        if (objectType.GetIndexValueType(PrimitiveType.String) is not { } indexValue)
+        {
+            propertyType = null!;
+            return false;
+        }
+
+        propertyType = BindContextualPropertyThis(indexValue, objectType);
+        return true;
+    }
+
+    private static void AppendJsxContextualConstituent(List<TsType> types, TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            type = PrimitiveType.Unknown;
+        }
+
+        if (!types.Any(existing => AreKnownIdentical(existing, type)))
+        {
+            types.Add(type);
+        }
     }
 
     private static FunctionType? SelectJsxCallbackContext(
@@ -11404,12 +11618,11 @@ public sealed partial class Checker
     {
         if (rawProps is null ||
             IsJsxUnconstrainedProps(rawProps) ||
-            !TryFindJsxProperty(rawProps, childrenPropertyName, out var childrenProperty))
+            !TryGetJsxContextualPropertyType(rawProps, childrenPropertyName, out var targetType))
         {
             return null;
         }
 
-        var targetType = childrenProperty.Type;
         if (childCount <= 1)
         {
             return targetType;
@@ -12535,7 +12748,8 @@ public sealed partial class Checker
         TsType propsParameter,
         NamespaceScope? jsxScope,
         JsxAttributesSyntax attributes,
-        TextSpan elementSpan)
+        TextSpan elementSpan,
+        bool reportMissingPropertyDiagnostic = true)
     {
         var propertiesName = GetJsxElementPropertiesName(jsxScope);
         if (propertiesName is null)
@@ -12561,7 +12775,7 @@ public sealed partial class Checker
             return GetJsxAssignablePropertyType(property);
         }
 
-        if (attributes.Properties.Count > 0)
+        if (reportMissingPropertyDiagnostic && attributes.Properties.Count > 0)
         {
             Report(elementSpan, 2607, DiagnosticMessages.Format(2607, propertiesName));
         }
