@@ -51,7 +51,6 @@ internal sealed class ModuleGraph
         ModuleResolver resolver,
         SemanticQueryRecorder? queryRecorder)
     {
-        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var expectedModuleCount = Math.Max(16, project.SourceFiles.Count * 2);
         var modules = new Dictionary<string, SourceModule>(expectedModuleCount, comparer);
@@ -187,7 +186,6 @@ internal sealed class ModuleGraph
         bool isTypeDirectiveFile = false,
         bool experimentalDecorators = false)
     {
-        CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleGraph);
         var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
         var diagnostics = new DiagnosticBag();
         SourceText source;
