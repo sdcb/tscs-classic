@@ -28,13 +28,15 @@ internal sealed class ProjectCompilationOutcome
         SemanticIncrementalGeneration generation,
         ProjectSnapshot querySnapshot,
         bool ownsQuerySnapshot,
-        bool recoveredFromIncrementalFailure)
+        bool recoveredFromIncrementalFailure,
+        ProjectAnalysis? preparedAnalysis = null)
     {
         IncrementalGeneration = generation ?? throw new ArgumentNullException(nameof(generation));
         RetainedSnapshot = generation.Snapshot;
         Snapshot = querySnapshot ?? throw new ArgumentNullException(nameof(querySnapshot));
         OwnsQuerySnapshot = ownsQuerySnapshot;
         RecoveredFromIncrementalFailure = recoveredFromIncrementalFailure;
+        PreparedAnalysis = preparedAnalysis;
     }
 
     internal CompilationResult? FullResult { get; }
@@ -54,11 +56,22 @@ internal sealed class ProjectCompilationOutcome
 
     internal bool RecoveredFromIncrementalFailure { get; }
 
+    internal ProjectAnalysis? PreparedAnalysis { get; private set; }
+
     internal CompilationResult RequireFullResult() =>
         FullResult ?? throw new InvalidOperationException("Incremental outcomes do not expose a full CompilationResult.");
 
+    internal ProjectAnalysis? TakePreparedAnalysis()
+    {
+        var analysis = PreparedAnalysis;
+        PreparedAnalysis = null;
+        return analysis;
+    }
+
     internal void DisposeUnpublished()
     {
+        PreparedAnalysis?.Dispose();
+        PreparedAnalysis = null;
         if (OwnsQuerySnapshot && !ReferenceEquals(Snapshot, RetainedSnapshot))
         {
             Snapshot.Dispose();
@@ -98,6 +111,7 @@ internal sealed class ProjectSession
     private long _publishedSequence = -1;
     private long _failedSequence = -1;
     private long _analysisSequence = -1;
+    private long _queryDemandSequence = -1;
     private long _incrementalFailureRecoveryCount;
     private TaskCompletionSource<bool> _publicationSignal = CreatePublicationSignal();
     private bool _stopping;
@@ -257,6 +271,7 @@ internal sealed class ProjectSession
         long minimumSequence,
         CancellationToken cancellationToken)
     {
+        RequestQueryAnalysis(minimumSequence);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -450,6 +465,38 @@ internal sealed class ProjectSession
             CancelCurrentNoThrow();
             _wake.Release();
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Records that a real query request is waiting for the specified compilation sequence.
+    /// Syntax-error query recovery may be folded into that capture only when this demand is
+    /// observed before the compiler binds modules; diagnostics-only and Watch/observer sessions
+    /// never call this path.
+    /// </summary>
+    internal void RequestQueryAnalysis(long sequence)
+    {
+        if (!_enableExperimentalLocalReuse)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (!_stopping && sequence > _queryDemandSequence)
+            {
+                _queryDemandSequence = sequence;
+            }
+        }
+    }
+
+    private bool ShouldCaptureQueryAnalysis(long sequence)
+    {
+        lock (_gate)
+        {
+            return !_stopping &&
+                   _enableExperimentalLocalReuse &&
+                   _queryDemandSequence == sequence;
         }
     }
 
@@ -670,8 +717,9 @@ internal sealed class ProjectSession
                         _incrementalFailureRecoveryCount++;
                     }
 
-                    _analysis = null;
-                    _analysisSequence = -1;
+                    var preparedAnalysis = outcome.TakePreparedAnalysis();
+                    _analysis = preparedAnalysis;
+                    _analysisSequence = preparedAnalysis is null ? -1 : request.Sequence;
                     _publishedSequence = request.Sequence;
                     _failedSequence = -1;
                     if (existingSnapshot is null || forceCreate || refreshFromDisk)
@@ -795,7 +843,9 @@ internal sealed class ProjectSession
             generation = await session.CreateForDiagnosticsAsync(
                 ProjectPath,
                 request.Overlay,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                shouldCaptureQueryIndexForSyntaxErrors: () => ShouldCaptureQueryAnalysis(request.Sequence))
+                .ConfigureAwait(false);
         }
         else
         {
@@ -806,7 +856,9 @@ internal sealed class ProjectSession
                     request.Overlay,
                     cancellationToken,
                     checkpointObserver: _incrementalCheckpointObserver,
-                    refreshFromDisk: true).ConfigureAwait(false);
+                    refreshFromDisk: true,
+                    shouldCaptureQueryIndexForSyntaxErrors: () => ShouldCaptureQueryAnalysis(request.Sequence))
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -819,7 +871,9 @@ internal sealed class ProjectSession
                 generation = await session.CreateForDiagnosticsAsync(
                     ProjectPath,
                     request.Overlay,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    shouldCaptureQueryIndexForSyntaxErrors: () => ShouldCaptureQueryAnalysis(request.Sequence))
+                    .ConfigureAwait(false);
             }
         }
 
@@ -828,11 +882,13 @@ internal sealed class ProjectSession
             var querySnapshot = generation.Snapshot.IsGraphOnlyCapture
                 ? generation.Snapshot.CreateQuerySnapshot()
                 : generation.Snapshot;
+            var preparedAnalysis = CreatePreparedAnalysisIfAvailable(generation, querySnapshot);
             return new ProjectCompilationOutcome(
                 generation,
                 querySnapshot,
                 ownsQuerySnapshot: !ReferenceEquals(generation.Snapshot, querySnapshot),
-                recoveredFromFailure);
+                recoveredFromFailure,
+                preparedAnalysis);
         }
         catch (Exception exception) when (
             exception is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
@@ -843,13 +899,28 @@ internal sealed class ProjectSession
             generation = await session.CreateForDiagnosticsAsync(
                 ProjectPath,
                 request.Overlay,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                shouldCaptureQueryIndexForSyntaxErrors: () => ShouldCaptureQueryAnalysis(request.Sequence))
+                .ConfigureAwait(false);
             return new ProjectCompilationOutcome(
                 generation,
                 generation.Snapshot,
                 ownsQuerySnapshot: false,
-                recoveredFromFailure);
+                recoveredFromFailure,
+                CreatePreparedAnalysisIfAvailable(generation, generation.Snapshot));
         }
+    }
+
+    private static ProjectAnalysis? CreatePreparedAnalysisIfAvailable(
+        SemanticIncrementalGeneration generation,
+        ProjectSnapshot querySnapshot)
+    {
+        if (generation.QueryIndex is not { } queryIndex || querySnapshot.IsGraphOnlyCapture)
+        {
+            return null;
+        }
+
+        return ProjectAnalysis.CreatePrepared(querySnapshot, generation.Result, queryIndex);
     }
 
     private static Action<ProjectSession, CompileRequest, ProjectCompilationOutcome> WrapFullCallback(

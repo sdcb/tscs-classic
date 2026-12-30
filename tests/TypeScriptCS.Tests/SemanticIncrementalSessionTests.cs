@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
@@ -254,6 +255,206 @@ public sealed class SemanticIncrementalSessionTests(ITestOutputHelper output)
             {
                 snapshot.Dispose();
             }
+        }
+    }
+
+    [Fact]
+    public async Task ParseErrorFallback_ReusesPreparedGraphMatchesColdAndKeepsOldSnapshotStable()
+    {
+        using var workspace = new TempWorkspace("parse-error-prepared-graph");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/b.ts", "export const b: number = 2;\n");
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var overlay = FileOverlay.Create(workspace.Root)
+            .WithFile("src/a.ts", "export const a: number = ;\n");
+        ProjectSnapshot? updatedSnapshot = null;
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.Baseline, baseline.Result.Stats.Decision);
+
+            var coldCounts = new ConcurrentDictionary<CompilationCheckpoint, int>();
+            void CountCold(CompilationCheckpoint checkpoint) =>
+                coldCounts.AddOrUpdate(checkpoint, 1, static (_, value) => value + 1);
+
+            IReadOnlyList<Diagnostic> coldDiagnostics;
+            using (CompilationFileSystem.Use(CompilationFileSystem.Current, CancellationToken.None, CountCold))
+            {
+                var cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                try
+                {
+                    coldDiagnostics = cold.Result.Diagnostics.ToArray();
+                }
+                finally
+                {
+                    cold.Snapshot.Dispose();
+                }
+            }
+
+            var warmCounts = new ConcurrentDictionary<CompilationCheckpoint, int>();
+            void CountWarm(CompilationCheckpoint checkpoint) =>
+                warmCounts.AddOrUpdate(checkpoint, 1, static (_, value) => value + 1);
+
+            SemanticIncrementalGeneration updated;
+            using (CompilationFileSystem.Use(CompilationFileSystem.Current, CancellationToken.None, CountWarm))
+            {
+                updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            updatedSnapshot = updated.Snapshot;
+
+            Assert.False(updated.Eligible);
+            Assert.Equal("parse-errors", updated.EligibilityDetail);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Equal(1, updated.Result.Stats.GetFallbackCount(
+                SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+            Assert.Equal("parse-errors", updated.Result.Stats.FallbackCause?.Code);
+            Assert.True(updated.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(2, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+            Assert.Equal(coldCounts.GetValueOrDefault(CompilationCheckpoint.ModuleGraph),
+                warmCounts.GetValueOrDefault(CompilationCheckpoint.ModuleGraph));
+            Assert.Equal(coldCounts.GetValueOrDefault(CompilationCheckpoint.ModuleBind),
+                warmCounts.GetValueOrDefault(CompilationCheckpoint.ModuleBind));
+            Assert.Equal(coldCounts.GetValueOrDefault(CompilationCheckpoint.SemanticCheckEntry),
+                warmCounts.GetValueOrDefault(CompilationCheckpoint.SemanticCheckEntry));
+            Assert.Equal(coldCounts.GetValueOrDefault(CompilationCheckpoint.BundledLibraryLoad),
+                warmCounts.GetValueOrDefault(CompilationCheckpoint.BundledLibraryLoad));
+
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+            Assert.Equal(
+                coldDiagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray(),
+                updated.Result.FullDiagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray());
+
+            using var querySnapshot = updated.Snapshot.CreateQuerySnapshot();
+            using var analysis = await ProjectAnalysis.CreateAsync(querySnapshot).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(
+                coldDiagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray(),
+                analysis.Diagnostics.Select(static d => (d.Code, d.FilePath, d.Span, d.Message)).ToArray());
+
+            var oldCold = await baseline.Snapshot.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30));
+            var oldReport = IncrementalReuseAcceptance.Compare(
+                baseline.Result.CreateDiagnosticSnapshot(),
+                IncrementalDiagnosticSnapshot.FromCompilation(oldCold));
+            Assert.True(oldReport.Accepted);
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+        }
+        finally
+        {
+            updatedSnapshot?.Dispose();
+            baseline.Snapshot.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ParseErrorFallback_CancellationConcurrentSiblingsAndDisposeStayIsolated()
+    {
+        using var workspace = new TempWorkspace("parse-error-isolation");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/a.ts", "export const a: number = 1;\n");
+        workspace.Write("src/b.ts", "export const b: number = 2;\n");
+        using var session = new SemanticIncrementalSession();
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var brokenA = FileOverlay.Create(workspace.Root)
+            .WithFile("src/a.ts", "export const a: number = ;\n");
+        var brokenB = FileOverlay.Create(workspace.Root)
+            .WithFile("src/b.ts", "export const b: string = ;\n");
+        var recovered = FileOverlay.Create(workspace.Root)
+            .WithFile("src/a.ts", "export const a: number = 3;\n");
+        try
+        {
+            using (var cancellation = new CancellationTokenSource())
+            using (CompilationFileSystem.Use(
+                       CompilationFileSystem.Current,
+                       CancellationToken.None,
+                       checkpoint =>
+                       {
+                           if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
+                           {
+                               cancellation.Cancel();
+                           }
+                       }))
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() => session.UpdateForDiagnostics(
+                    baseline,
+                    brokenA,
+                    cancellation.Token));
+            }
+
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+            Assert.Empty(baseline.Result.DiagnosticsAdded);
+            Assert.Empty(baseline.Result.DiagnosticsRemoved);
+
+            var results = await Task.WhenAll(
+                    session.UpdateForDiagnosticsAsync(baseline, brokenA),
+                    session.UpdateForDiagnosticsAsync(baseline, brokenB))
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            var snapshots = new List<ProjectSnapshot>();
+            try
+            {
+                for (var index = 0; index < results.Length; index++)
+                {
+                    var result = results[index];
+                    var brokenPath = index == 0 ? "src/a.ts" : "src/b.ts";
+                    var cleanPath = index == 0 ? "src/b.ts" : "src/a.ts";
+                    snapshots.Add(result.Snapshot);
+                    Assert.False(result.Eligible);
+                    Assert.Equal("parse-errors", result.EligibilityDetail);
+                    Assert.Equal(1, result.Result.Stats.GetFallbackCount(
+                        SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+                    Assert.Contains(result.Result.Files, file =>
+                        file.FilePath.EndsWith(brokenPath.Replace('/', Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) &&
+                        file.Diagnostics.Count != 0);
+                    Assert.Contains(result.Result.Files, file =>
+                        file.FilePath.EndsWith(cleanPath.Replace('/', Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) &&
+                        file.Diagnostics.Count == 0);
+                    using var querySnapshot = result.Snapshot.CreateQuerySnapshot();
+                    using var analysis = await ProjectAnalysis.CreateAsync(querySnapshot)
+                        .WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.NotEmpty(analysis.Diagnostics);
+                    await AssertColdParityAsync(
+                        workspace.Root,
+                        index == 0 ? brokenA : brokenB,
+                        result.Result);
+                }
+            }
+            finally
+            {
+                foreach (var snapshot in snapshots)
+                {
+                    snapshot.Dispose();
+                }
+            }
+
+            var final = await session.UpdateForDiagnosticsAsync(baseline, recovered)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            try
+            {
+                Assert.True(final.Eligible, final.EligibilityDetail);
+                Assert.Equal(SemanticIncrementalDecision.Incremental, final.Result.Stats.Decision);
+                Assert.Equal(1, final.Result.Stats.CheckedFileCount);
+                Assert.Equal(1, final.Result.Stats.SkippedFileCount);
+                await AssertColdParityAsync(workspace.Root, recovered, final.Result);
+            }
+            finally
+            {
+                final.Snapshot.Dispose();
+            }
+
+            session.Dispose();
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+            var oldCold = await baseline.Snapshot.CompileAsync(emit: false).WaitAsync(TimeSpan.FromSeconds(30));
+            var oldReport = IncrementalReuseAcceptance.Compare(
+                baseline.Result.CreateDiagnosticSnapshot(),
+                IncrementalDiagnosticSnapshot.FromCompilation(oldCold));
+            Assert.True(oldReport.Accepted);
+        }
+        finally
+        {
+            baseline.Snapshot.Dispose();
         }
     }
 

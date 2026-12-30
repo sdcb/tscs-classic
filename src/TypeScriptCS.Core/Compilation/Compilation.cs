@@ -124,6 +124,21 @@ internal delegate void CompilationGraphObserver(
     IReadOnlyList<CompilationObservedReferenceTypeEdge> referenceTypeEdges,
     int parseErrorModuleCount);
 
+internal sealed record CapturedProjectGraph(
+    ModuleGraph Graph,
+    IReadOnlyList<string> ReferencedLibraries,
+    IReadOnlyList<CompilationObservedReferenceTypeEdge> ReferenceTypeEdges,
+    IReadOnlyList<Compiler.PendingReferenceTypeDiagnostic> ReferenceTypeDiagnostics,
+    int ParseErrorModuleCount,
+    IReadOnlyDictionary<SourceModule, IReadOnlyList<Diagnostic>> DeferredParseGrammarDiagnostics);
+
+internal sealed class CompilationQueryCapture(Func<bool> shouldCapture)
+{
+    internal Func<bool> ShouldCapture { get; } = shouldCapture ?? throw new ArgumentNullException(nameof(shouldCapture));
+
+    internal SemanticQueryIndex? Index { get; set; }
+}
+
 public sealed partial class Compiler
 {
     private static readonly ConcurrentDictionary<string, object> EmitPathLocks =
@@ -179,33 +194,41 @@ public sealed partial class Compiler
     /// Provenance: pinned typescript-go internal/compiler/fileloader.go and program.go; the
     /// graph-only incremental path must observe the same directives as a full compile.
     /// </summary>
-    internal static void CaptureProjectGraph(
-        CompilerProject project,
-        out ModuleGraph graph,
-        out IReadOnlyList<string> referencedLibraries,
-        out IReadOnlyList<CompilationObservedReferenceTypeEdge> referenceTypeEdges,
-        out int parseErrorModuleCount)
+    internal static CapturedProjectGraph CaptureProjectGraph(CompilerProject project)
     {
         var options = project.Options;
         var moduleResolver = new ModuleResolver(options);
-        graph = ModuleGraph.Build(
+        var graph = ModuleGraph.Build(
             project,
             moduleResolver,
             queryRecorder: null,
             captureModuleAugmentationEdges: true);
-        parseErrorModuleCount = graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+        var parseErrorModuleCount = graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+        var deferredParseGrammarDiagnostics =
+            new Dictionary<SourceModule, IReadOnlyList<Diagnostic>>(ReferenceEqualityComparer.Instance);
         foreach (var module in graph.Modules)
         {
-            _ = module.Diagnostics.ExtractParseGrammarDiagnostics();
+            var deferred = module.Diagnostics.ExtractParseGrammarDiagnostics();
+            if (deferred.Count != 0)
+            {
+                deferredParseGrammarDiagnostics[module] = Array.AsReadOnly(deferred.ToArray());
+            }
+
             module.Diagnostics.MarkParseDiagnosticBoundary();
         }
 
         var edges = new List<CompilationObservedReferenceTypeEdge>();
-        _ = ExpandTripleSlashTypeReferences(graph, moduleResolver, options, edges);
-        referencedLibraries = options.NoLib
+        var referenceTypeDiagnostics = ExpandTripleSlashTypeReferences(graph, moduleResolver, options, edges);
+        var referencedLibraries = options.NoLib
             ? Array.Empty<string>()
             : ModuleGraph.GetReferencedLibraries(graph.Modules);
-        referenceTypeEdges = edges;
+        return new CapturedProjectGraph(
+            graph,
+            referencedLibraries,
+            edges,
+            referenceTypeDiagnostics,
+            parseErrorModuleCount,
+            deferredParseGrammarDiagnostics);
     }
 
     internal static CompilationResult CompileProjectForSnapshot(
@@ -222,6 +245,26 @@ public sealed partial class Compiler
         out IReadOnlyList<string> modulePaths,
         CompilationGraphObserver? graphObserver)
     {
+        return CompileProjectForSnapshot(
+            project,
+            captureEmitInputs,
+            out modulePaths,
+            graphObserver,
+            out _,
+            shouldCaptureQueryIndexForSyntaxErrors: null);
+    }
+
+    internal static CompilationResult CompileProjectForSnapshot(
+        CompilerProject project,
+        bool captureEmitInputs,
+        out IReadOnlyList<string> modulePaths,
+        CompilationGraphObserver? graphObserver,
+        out SemanticQueryIndex? queryIndex,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors)
+    {
+        var queryCapture = shouldCaptureQueryIndexForSyntaxErrors is null
+            ? null
+            : new CompilationQueryCapture(shouldCaptureQueryIndexForSyntaxErrors);
         var result = CompileProjectCore(
             project,
             emit: captureEmitInputs,
@@ -229,8 +272,35 @@ public sealed partial class Compiler
             out _,
             out var graph,
             queryRecorder: null,
-            graphObserver);
+            graphObserver,
+            queryCapture: queryCapture);
         modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
+        queryIndex = queryCapture?.Index;
+        return result;
+    }
+
+    internal static CompilationResult CompileProjectFromPreparedGraph(
+        CompilerProject project,
+        CapturedProjectGraph capturedGraph,
+        bool emit,
+        bool writeEmit,
+        out SemanticQueryIndex? queryIndex,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
+    {
+        ArgumentNullException.ThrowIfNull(capturedGraph);
+        var queryCapture = shouldCaptureQueryIndexForSyntaxErrors is null
+            ? null
+            : new CompilationQueryCapture(shouldCaptureQueryIndexForSyntaxErrors);
+        var result = CompileProjectCore(
+            project,
+            emit,
+            writeEmit,
+            out _,
+            out _,
+            queryRecorder: null,
+            preparedGraph: capturedGraph,
+            queryCapture: queryCapture);
+        queryIndex = queryCapture?.Index;
         return result;
     }
 
@@ -292,7 +362,9 @@ public sealed partial class Compiler
         out ModuleGraph moduleGraph,
         SemanticQueryRecorder? queryRecorder,
         CompilationGraphObserver? graphObserver = null,
-        IReadOnlySet<string>? selectiveCheckPaths = null)
+        IReadOnlySet<string>? selectiveCheckPaths = null,
+        CapturedProjectGraph? preparedGraph = null,
+        CompilationQueryCapture? queryCapture = null)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -322,7 +394,7 @@ public sealed partial class Compiler
         // CompilerProject.Options' raw omitted state intact.
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
-        var graph = ModuleGraph.Build(
+        var graph = preparedGraph?.Graph ?? ModuleGraph.Build(
             project,
             moduleResolver,
             queryRecorder,
@@ -331,33 +403,60 @@ public sealed partial class Compiler
         var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
         var parseErrorModuleCount = graphObserver is null
             ? 0
-            : graph.Modules.Count(static module => module.Diagnostics.HasErrors);
-        var deferredParseGrammarDiagnostics =
-            new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
-        foreach (var module in graph.Modules)
+            : preparedGraph?.ParseErrorModuleCount ??
+              graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+        Dictionary<SourceModule, List<Diagnostic>> deferredParseGrammarDiagnostics;
+        if (preparedGraph is not null)
         {
-            var deferred = module.Diagnostics.ExtractParseGrammarDiagnostics();
-            if (deferred.Count > 0)
+            deferredParseGrammarDiagnostics =
+                new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in preparedGraph.DeferredParseGrammarDiagnostics)
             {
-                deferredParseGrammarDiagnostics[module] = deferred;
+                deferredParseGrammarDiagnostics[pair.Key] = pair.Value.ToList();
             }
+        }
+        else
+        {
+            deferredParseGrammarDiagnostics =
+                new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
+            foreach (var module in graph.Modules)
+            {
+                var deferred = module.Diagnostics.ExtractParseGrammarDiagnostics();
+                if (deferred.Count > 0)
+                {
+                    deferredParseGrammarDiagnostics[module] = deferred;
+                }
 
-            module.Diagnostics.MarkParseDiagnosticBoundary();
+                module.Diagnostics.MarkParseDiagnosticBoundary();
+            }
         }
 
-        var referenceTypeEdges = graphObserver is null
-            ? null
-            : new List<CompilationObservedReferenceTypeEdge>();
-        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(
-            graph,
-            moduleResolver,
-            options,
-            referenceTypeEdges);
+        List<CompilationObservedReferenceTypeEdge>? referenceTypeEdges;
+        List<PendingReferenceTypeDiagnostic> typeReferenceDiagnostics;
+        if (preparedGraph is not null)
+        {
+            referenceTypeEdges = graphObserver is null
+                ? null
+                : preparedGraph.ReferenceTypeEdges.ToList();
+            typeReferenceDiagnostics = preparedGraph.ReferenceTypeDiagnostics.ToList();
+        }
+        else
+        {
+            referenceTypeEdges = graphObserver is null
+                ? null
+                : new List<CompilationObservedReferenceTypeEdge>();
+            typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(
+                graph,
+                moduleResolver,
+                options,
+                referenceTypeEdges);
+        }
         var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
-        IReadOnlyList<string> referencedLibraries = options.NoLib
-            ? Array.Empty<string>()
-            : ModuleGraph.GetReferencedLibraries(graph.Modules);
+        IReadOnlyList<string> referencedLibraries = preparedGraph?.ReferencedLibraries ??
+            (options.NoLib
+                ? Array.Empty<string>()
+                : ModuleGraph.GetReferencedLibraries(graph.Modules));
         graphObserver?.Invoke(
             graph,
             referencedLibraries,
@@ -427,6 +526,21 @@ public sealed partial class Compiler
                     unselectedDiagnosticsBefore[module] = module.Diagnostics.Diagnostics.ToArray();
                 }
             }
+        }
+        var effectiveQueryRecorder = queryRecorder;
+        if (queryCapture is not null &&
+            effectiveQueryRecorder is null &&
+            selectiveSet is null &&
+            hasBlockingSyntaxErrors &&
+            !hasBlockingProgramErrors &&
+            queryCapture.ShouldCapture())
+        {
+            // Diagnostic captures normally skip checker entry for blocking parser errors.
+            // When a real LSP query is already waiting for this exact sequence, attach the
+            // recorder before binding so the ordinary query-recovery pass below populates both
+            // diagnostics and a detached query index in one compilation.
+            effectiveQueryRecorder = new SemanticQueryRecorder();
+            graph.Context.AttachQueryRecorderBeforeBinding(effectiveQueryRecorder);
         }
         if (bindModules)
         {
@@ -502,7 +616,7 @@ public sealed partial class Compiler
             }
         }
 
-        if (queryRecorder is not null &&
+        if (effectiveQueryRecorder is not null &&
             hasBlockingSyntaxErrors &&
             !hasBlockingProgramErrors &&
             !hasMissingCoreGlobals)
@@ -514,6 +628,11 @@ public sealed partial class Compiler
             // binder diagnostics cannot leak into query analysis (matching the pinned Go
             // GetDiagnosticsOfAnyProgram contract when syntactic diagnostics are present).
             PopulateQueryIndexForSyntaxErrorModules(graph, preBindDiagnosticCounts);
+            if (queryCapture is not null && queryRecorder is null)
+            {
+                queryCapture.Index = effectiveQueryRecorder.BuildIndex(
+                    CompilationFileSystem.CancellationToken);
+            }
         }
 
         var checkedModules = new List<(SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(graph.Modules.Count);
@@ -531,7 +650,7 @@ public sealed partial class Compiler
             hasBlockingSyntaxErrors,
             allProjectDiagnostics.Count,
             deferredParseGrammarDiagnostics.Count > 0,
-            allowsParallelChecking: queryRecorder is null && selectiveSet is null);
+            allowsParallelChecking: effectiveQueryRecorder is null && selectiveSet is null);
         var requiresTypedPropertyDescriptor = false;
         var initialLoadedLibraryFiles = libraries.LoadedFileNames.ToArray();
         foreach (var module in graph.Modules)
@@ -845,7 +964,7 @@ public sealed partial class Compiler
         TextSpan? ResolutionModeSpan,
         bool HasInvalidResolutionMode);
 
-    private readonly record struct PendingReferenceTypeDiagnostic(
+    internal readonly record struct PendingReferenceTypeDiagnostic(
         SourceModule Module,
         TextSpan Span,
         int Code,
@@ -1599,6 +1718,14 @@ public sealed partial class Compiler
         ModuleGraph graph,
         IReadOnlyDictionary<SourceModule, int> preBindDiagnosticCounts)
     {
+        static void RunQueryRecovery(SourceModule module)
+        {
+            using (CompilationFileSystem.UseQueryIndexRecovery())
+            {
+                module.Checker.CheckForQueryIndexRecovery();
+            }
+        }
+
         try
         {
             for (var index = 0; index < graph.Modules.Count; index++)
@@ -1614,13 +1741,13 @@ public sealed partial class Compiler
                 {
                     _ = RunOnLargeStack(() =>
                     {
-                        module.Checker.CheckForQueryIndexRecovery();
+                        RunQueryRecovery(module);
                         return 0;
                     });
                 }
                 else
                 {
-                    module.Checker.CheckForQueryIndexRecovery();
+                    RunQueryRecovery(module);
                 }
             }
         }

@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
+using TypeScriptCS.Semantic;
 
 namespace TypeScriptCS.Session;
 
@@ -64,15 +65,21 @@ public enum ProjectSnapshotCaptureMode
 /// </summary>
 public sealed class ProjectSnapshotCompilation
 {
-    internal ProjectSnapshotCompilation(ProjectSnapshot snapshot, CompilationResult result)
+    internal ProjectSnapshotCompilation(
+        ProjectSnapshot snapshot,
+        CompilationResult result,
+        SemanticQueryIndex? queryIndex = null)
     {
         Snapshot = snapshot;
         Result = result;
+        QueryIndex = queryIndex;
     }
 
     public ProjectSnapshot Snapshot { get; }
 
     public CompilationResult Result { get; }
+
+    internal SemanticQueryIndex? QueryIndex { get; }
 }
 
 /// <summary>
@@ -353,7 +360,8 @@ public sealed class ProjectSnapshot : IDisposable
         FileOverlay? overlay,
         CancellationToken cancellationToken,
         Action<CompilationCheckpoint>? checkpointObserver,
-        Action<CompilerOptions>? applyCommandLine = null)
+        Action<CompilerOptions>? applyCommandLine = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         var fullPath = Path.GetFullPath(projectPath);
         var effectiveOverlay = overlay ?? FileOverlay.Empty;
@@ -371,7 +379,8 @@ public sealed class ProjectSnapshot : IDisposable
                 cancellationToken,
                 ProjectSnapshotCaptureMode.DiagnosticsOnly,
                 checkpointObserver,
-                applyCommandLine).ToCompilation(),
+                applyCommandLine,
+                shouldCaptureQueryIndexForSyntaxErrors).ToCompilation(),
             cancellationToken);
     }
 
@@ -403,12 +412,14 @@ public sealed class ProjectSnapshot : IDisposable
     internal ProjectSnapshotCompilation UpdateForDiagnostics(
         FileOverlay? overlay,
         CancellationToken cancellationToken,
-        Action<CompilationCheckpoint>? checkpointObserver)
+        Action<CompilationCheckpoint>? checkpointObserver,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
         => UpdateCore(
             overlay,
             cancellationToken,
             ProjectSnapshotCaptureMode.DiagnosticsOnly,
-            checkpointObserver).ToCompilation();
+            checkpointObserver,
+            shouldCaptureQueryIndexForSyntaxErrors).ToCompilation();
 
     /// <summary>
     /// Capture the next module graph for the semantic incremental session. The default keeps
@@ -438,7 +449,8 @@ public sealed class ProjectSnapshot : IDisposable
         FileOverlay? overlay,
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         using var operationLease = RetainForOperation();
         cancellationToken.ThrowIfCancellationRequested();
@@ -453,7 +465,8 @@ public sealed class ProjectSnapshot : IDisposable
             cancellationToken,
             captureMode,
             checkpointObserver,
-            _applyCommandLine);
+            _applyCommandLine,
+            shouldCaptureQueryIndexForSyntaxErrors);
     }
 
     public ProjectSnapshot WithOverlay(FileOverlay overlay) => Update(overlay);
@@ -483,13 +496,15 @@ public sealed class ProjectSnapshot : IDisposable
     internal async Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
         FileOverlay? overlay,
         CancellationToken cancellationToken,
-        Action<CompilationCheckpoint>? checkpointObserver)
+        Action<CompilationCheckpoint>? checkpointObserver,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         var captured = await RefreshCapturedAsync(
             overlay,
             cancellationToken,
             ProjectSnapshotCaptureMode.DiagnosticsOnly,
-            checkpointObserver).ConfigureAwait(false);
+            checkpointObserver,
+            shouldCaptureQueryIndexForSyntaxErrors).ConfigureAwait(false);
         return captured.ToCompilation();
     }
 
@@ -497,7 +512,8 @@ public sealed class ProjectSnapshot : IDisposable
         FileOverlay? overlay,
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         var operationLease = RetainForOperation();
         try
@@ -516,7 +532,8 @@ public sealed class ProjectSnapshot : IDisposable
                             cancellationToken,
                             captureMode,
                             checkpointObserver,
-                            _applyCommandLine);
+                            _applyCommandLine,
+                            shouldCaptureQueryIndexForSyntaxErrors);
                     }
                     finally
                     {
@@ -630,7 +647,8 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
         Action<CompilationCheckpoint>? checkpointObserver = null,
-        Action<CompilerOptions>? applyCommandLine = null)
+        Action<CompilerOptions>? applyCommandLine = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         return CaptureSnapshot(
             projectInputPath,
@@ -641,7 +659,8 @@ public sealed class ProjectSnapshot : IDisposable
             cancellationToken,
             captureMode,
             checkpointObserver,
-            applyCommandLine);
+            applyCommandLine,
+            shouldCaptureQueryIndexForSyntaxErrors);
     }
 
     private static CapturedSnapshot CaptureSnapshot(
@@ -653,7 +672,8 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken,
         ProjectSnapshotCaptureMode captureMode,
         Action<CompilationCheckpoint>? checkpointObserver = null,
-        Action<CompilerOptions>? applyCommandLine = null)
+        Action<CompilerOptions>? applyCommandLine = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var resolved = overlay.Resolve(overlayBaseDirectory);
@@ -675,19 +695,49 @@ public sealed class ProjectSnapshot : IDisposable
         SnapshotModuleGraphObservation? observedGraph = null;
         IReadOnlyList<string>? referencedLibraries = null;
         var finalGraphCaptured = false;
-        var preflight = Compiler.CompileProjectForSnapshot(
-            project,
-            captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
-            out var modulePaths,
-            (compiledGraph, libraries, referenceTypeEdges, parseErrorModuleCount) =>
-            {
-                observedGraph = SnapshotObservationBuilder.CaptureGraph(
-                    compiledGraph,
-                    referenceTypeEdges,
-                    parseErrorModuleCount);
-                referencedLibraries = libraries.ToArray();
-                finalGraphCaptured = true;
-            });
+        IReadOnlyList<string> modulePaths = [];
+        SemanticQueryIndex? queryIndex = null;
+        CompilationResult CompileCaptured(Func<bool>? shouldCaptureQueryIndex)
+        {
+            observedGraph = null;
+            referencedLibraries = null;
+            finalGraphCaptured = false;
+            queryIndex = null;
+            return Compiler.CompileProjectForSnapshot(
+                project,
+                captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
+                out modulePaths,
+                graphObserver: (compiledGraph, libraries, referenceTypeEdges, parseErrorModuleCount) =>
+                {
+                    observedGraph = SnapshotObservationBuilder.CaptureGraph(
+                        compiledGraph,
+                        referenceTypeEdges,
+                        parseErrorModuleCount);
+                    referencedLibraries = libraries.ToArray();
+                    finalGraphCaptured = true;
+                },
+                out queryIndex,
+                shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndex);
+        }
+
+        CompilationResult preflight;
+        try
+        {
+            preflight = CompileCaptured(shouldCaptureQueryIndexForSyntaxErrors);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch when (
+            shouldCaptureQueryIndexForSyntaxErrors is not null &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            // Query recovery is additive preparation for syntax-error snapshots. If it fails,
+            // preserve the diagnostics capture contract by retrying without query capture so
+            // the same snapshot can still publish syntax diagnostics and construct analysis lazily.
+            preflight = CompileCaptured(shouldCaptureQueryIndex: null);
+        }
         cancellationToken.ThrowIfCancellationRequested();
         var baseFileSystem = recording.CreateSnapshot(capturedBase);
         var effective = new OverlayFileSystem(baseFileSystem, resolved);
@@ -739,7 +789,8 @@ public sealed class ProjectSnapshot : IDisposable
             applyCommandLine);
         return new CapturedSnapshot(
             snapshot,
-            captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null);
+            captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null,
+            queryIndex);
     }
 
     private static Action<CompilationCheckpoint> ComposeCheckpointObservers(
@@ -781,12 +832,11 @@ public sealed class ProjectSnapshot : IDisposable
                 return IncrementalGraphCapture.Unsupported(projectEligibility);
             }
 
-            Compiler.CaptureProjectGraph(
-                project,
-                out var graph,
-                out var referencedLibraries,
-                out var referenceTypeEdges,
-                out var parseErrorModuleCount);
+            var capturedProjectGraph = Compiler.CaptureProjectGraph(project);
+            var graph = capturedProjectGraph.Graph;
+            var referencedLibraries = capturedProjectGraph.ReferencedLibraries;
+            var referenceTypeEdges = capturedProjectGraph.ReferenceTypeEdges;
+            var parseErrorModuleCount = capturedProjectGraph.ParseErrorModuleCount;
             if (graph.Modules.Count == 0)
             {
                 return IncrementalGraphCapture.Unsupported("empty-module-graph");
@@ -865,16 +915,20 @@ public sealed class ProjectSnapshot : IDisposable
                 ProjectSnapshotCaptureMode.DiagnosticsOnly,
                 applyCommandLine,
                 graphOnlyCapture: true);
-            return IncrementalGraphCapture.Supported(snapshot, parsedModules);
+            return IncrementalGraphCapture.Supported(snapshot, parsedModules, capturedProjectGraph);
         }
     }
 
-    private readonly record struct CapturedSnapshot(ProjectSnapshot Snapshot, CompilationResult? DiagnosticsResult)
+    private readonly record struct CapturedSnapshot(
+        ProjectSnapshot Snapshot,
+        CompilationResult? DiagnosticsResult,
+        SemanticQueryIndex? QueryIndex)
     {
         public ProjectSnapshotCompilation ToCompilation() =>
             new(
                 Snapshot,
-                DiagnosticsResult ?? throw new InvalidOperationException("Diagnostics-only capture did not produce a check result."));
+                DiagnosticsResult ?? throw new InvalidOperationException("Diagnostics-only capture did not produce a check result."),
+                QueryIndex);
     }
 
     private static IReadOnlyDictionary<string, ProjectSnapshotFile> BuildFileTable(

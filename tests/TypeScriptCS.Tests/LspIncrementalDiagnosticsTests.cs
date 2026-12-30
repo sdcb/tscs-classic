@@ -475,6 +475,84 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task RealStdioProtocol_IncrementalLocalSyntaxErrorCancelsWaitingCompletion()
+    {
+        const string model = """
+            export interface Account {
+              id: number;
+              name: string;
+              active: boolean;
+            }
+            """;
+        const string cleanMain = """
+            import { Account } from "./model";
+            const account: Account = { id: 1, name: "Ada", active: true };
+            account.id;
+            account.name;
+            """;
+        var brokenMain = cleanMain.Replace("account.name;", "account.;", StringComparison.Ordinal)
+            + "\n"
+            + string.Join(
+                "\n",
+                Enumerable.Range(0, 1200).Select(static index => "const completionFiller" + index + " = " + index + ";"))
+            + "\n";
+        Assert.NotEqual(cleanMain, brokenMain);
+
+        using var workspace = new ProtocolWorkspace("real-protocol-incremental-local-cancel");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", cleanMain);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental-local");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainUri = ToFileUri(mainPath);
+        var modelUri = ToFileUri(modelPath);
+
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(modelUri, 1, model));
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, cleanMain));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        await server.WaitForDiagnosticsAsync(modelUri, expectedVersion: 1, expectedCodes: []);
+
+        var position = FindTokenPosition(brokenMain, "account.;");
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 2, brokenMain));
+        const int completionId = 20;
+        server.SendRequest(
+            completionId,
+            "textDocument/completion",
+            PositionParameters(mainUri, position.Line, position.Character + "account.".Length));
+        server.Notify("$/cancelRequest", new JsonObject { ["id"] = completionId });
+        var cancelled = await server.WaitForResponseAsync(completionId, "completion");
+        Assert.Equal(-32800, cancelled["error"]?["code"]?.GetValue<int>() ?? 0);
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 2, expectedCodes: [1003]);
+
+        var completion = await server.RequestAsync(
+            21,
+            "textDocument/completion",
+            PositionParameters(mainUri, position.Line, position.Character + "account.".Length));
+        var labels = CompletionLabels(completion);
+        Assert.Contains("active", labels);
+        Assert.Contains("id", labels);
+        Assert.Contains("name", labels);
+
+        var shutdown = await server.RequestAsync(22, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task RealStdioProtocol_IncrementalLocalArgumentConflictsWithIncremental()
     {
         using var workspace = new ProtocolWorkspace("real-protocol-incremental-local-conflict");

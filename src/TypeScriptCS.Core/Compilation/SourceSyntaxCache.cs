@@ -324,20 +324,27 @@ internal sealed class SyntaxReuseSession : IDisposable
         string projectPath,
         FileOverlay? overlay = null,
         CancellationToken cancellationToken = default,
-        Action<CompilationCheckpoint>? checkpointObserver = null)
+        Action<CompilationCheckpoint>? checkpointObserver = null,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
         => RunInGenerationAsync(
             () => ProjectSnapshot.CreateForDiagnosticsAsync(
                 projectPath,
                 overlay,
                 cancellationToken,
                 checkpointObserver,
-                _applyCommandLine));
+                _applyCommandLine,
+                shouldCaptureQueryIndexForSyntaxErrors));
 
     internal ProjectSnapshotCompilation UpdateForDiagnostics(
         ProjectSnapshot previous,
         FileOverlay? overlay = null,
-        CancellationToken cancellationToken = default)
-        => RunInGeneration(() => previous.UpdateForDiagnostics(overlay, cancellationToken));
+        CancellationToken cancellationToken = default,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
+        => RunInGeneration(() => previous.UpdateForDiagnostics(
+            overlay,
+            cancellationToken,
+            checkpointObserver: null,
+            shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors));
 
     internal ProjectSnapshotCompilation RefreshForDiagnostics(
         ProjectSnapshot previous,
@@ -347,9 +354,14 @@ internal sealed class SyntaxReuseSession : IDisposable
     internal Task<ProjectSnapshotCompilation> RefreshForDiagnosticsAsync(
         ProjectSnapshot previous,
         FileOverlay? overlay = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<bool>? shouldCaptureQueryIndexForSyntaxErrors = null)
         => RunInGenerationAsync(
-            () => previous.RefreshForDiagnosticsAsync(overlay, cancellationToken));
+            () => previous.RefreshForDiagnosticsAsync(
+                overlay,
+                cancellationToken,
+                checkpointObserver: null,
+                shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors));
 
     internal CompilationResult CompileSnapshot(ProjectSnapshot snapshot, bool emit = false)
         => RunInGeneration(() => snapshot.CompileSnapshot(emit: emit));

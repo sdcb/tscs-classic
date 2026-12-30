@@ -488,6 +488,381 @@ public sealed class HostSyntaxReuseTests
     }
 
     [Fact]
+    public async Task LspProjectSession_IncrementalLocalSyntaxErrorPublishesPreparedAnalysisWithoutRecompile()
+    {
+        using var workspace = new TempWorkspace("host-lsp-local-prepared");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        const string model = """
+            export interface Account {
+              id: number;
+              name: string;
+              active: boolean;
+            }
+            export function describeAccount(account: Account): string { return account.name; }
+            """;
+        const string cleanMain = """
+            import { Account, describeAccount } from "./model";
+            const account: Account = { id: 1, name: "Ada", active: true };
+            describeAccount(account);
+            account.id;
+            account.name;
+            """;
+        var brokenMain = cleanMain.Replace("account.name;", "account.;", StringComparison.Ordinal);
+        Assert.NotEqual(cleanMain, brokenMain);
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/main.ts", cleanMain);
+        var mainPath = Path.Combine(workspace.Root, "src", "main.ts");
+        var completionPosition = FindTokenPosition(brokenMain, "account.;");
+        var completionRequest = new CompletionRequest(
+            mainPath,
+            completionPosition.Line,
+            completionPosition.Character + "account.".Length);
+
+        var observer = new IncrementalSessionObserver();
+        var preparedAtPublish = new ConcurrentDictionary<long, (bool HasPrepared, ProjectAnalysis? Analysis)>();
+        var controller = new IncrementalCheckpointController();
+        using var checkpointScope = CompilationFileSystem.Use(
+            PhysicalFileSystem.Instance,
+            CancellationToken.None,
+            controller.OnCheckpoint);
+        using var compileGate = new SemaphoreSlim(1, 1);
+        ManualResetEventSlim? releaseCancellation = null;
+        ProjectSession? session = null;
+        try
+        {
+            session = new ProjectSession(
+                Path.Combine(workspace.Root, "tsconfig.json"),
+                compileGate,
+                (compiledSession, request, outcome) =>
+                {
+                    preparedAtPublish[request.Sequence] = (
+                        outcome.PreparedAnalysis is not null,
+                        outcome.PreparedAnalysis);
+                    observer.OnCompiled(compiledSession, request, outcome);
+                },
+                observer.OnFailed,
+                static _ => { },
+                incrementalDiagnostics: true,
+                enableExperimentalLocalReuse: true);
+
+            var baselineWaiter = observer.Expect(1);
+            session.RequestCompile(
+                FileOverlay.Empty,
+                forceCreate: true,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var baseline = await baselineWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(baseline.Error);
+            var baselineOutcome = Assert.IsType<ProjectCompilationOutcome>(baseline.Outcome);
+            var baselineGeneration = Assert.IsType<SemanticIncrementalGeneration>(baselineOutcome.IncrementalGeneration);
+            Assert.Null(baselineGeneration.QueryIndex);
+            Assert.False(preparedAtPublish[1].HasPrepared);
+
+            var brokenOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", brokenMain);
+            var brokenWaiter = observer.Expect(2);
+            await compileGate.WaitAsync();
+            try
+            {
+                session.RequestCompile(
+                    brokenOverlay,
+                    forceCreate: false,
+                    new Dictionary<string, OpenDocumentSnapshot>(),
+                    new Dictionary<string, string>(),
+                    [],
+                    retireAfterCompile: false);
+                session.RequestQueryAnalysis(session.LatestSequence);
+            }
+            finally
+            {
+                compileGate.Release();
+            }
+            var broken = await brokenWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(broken.Error);
+            var brokenOutcome = Assert.IsType<ProjectCompilationOutcome>(broken.Outcome);
+            var brokenGeneration = Assert.IsType<SemanticIncrementalGeneration>(brokenOutcome.IncrementalGeneration);
+            Assert.NotNull(brokenGeneration.QueryIndex);
+            Assert.Equal(1, brokenGeneration.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.True(preparedAtPublish[2].HasPrepared);
+            var preparedAnalysis = preparedAtPublish[2].Analysis ?? throw new InvalidOperationException("Expected a prepared analysis.");
+            await AssertIncrementalColdParityAsync(workspace.Root, brokenOverlay, brokenGeneration.Result);
+
+            using var coldSnapshot = ProjectSnapshot.Create(workspace.Root, brokenOverlay);
+            using var coldAnalysis = await ProjectAnalysis.CreateAsync(coldSnapshot);
+            Assert.Equal(
+                DiagnosticSequenceSignature(coldAnalysis.Diagnostics),
+                DiagnosticSequenceSignature(preparedAnalysis.Diagnostics));
+            Assert.Equal(
+                coldAnalysis.GetDiagnostics().IndexedHoverCount,
+                preparedAnalysis.GetDiagnostics().IndexedHoverCount);
+            Assert.Equal(
+                coldAnalysis.GetDiagnostics().IndexedSymbolCount,
+                preparedAnalysis.GetDiagnostics().IndexedSymbolCount);
+            CompletionResult coldCompletion;
+            using (var coldLease = coldAnalysis.AcquireLease())
+            {
+                coldCompletion = await coldLease.CompletionAsync(completionRequest);
+            }
+
+            var checkpointsDuringQueries = new ConcurrentBag<CompilationCheckpoint>();
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       checkpoint => checkpointsDuringQueries.Add(checkpoint)))
+            {
+                var queryTasks = Enumerable.Range(0, 8)
+                    .Select(async _ =>
+                    {
+                        using var lease = await session.AcquireAnalysisAsync(
+                            session.LatestSequence,
+                            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                        Assert.NotNull(lease);
+                        Assert.Same(preparedAnalysis, lease!.Analysis);
+                        return await lease.CompletionAsync(completionRequest)
+                            .WaitAsync(TimeSpan.FromSeconds(30));
+                    })
+                    .ToArray();
+                var completions = await Task.WhenAll(queryTasks);
+                Assert.Empty(checkpointsDuringQueries);
+                Assert.Equal(1, preparedAnalysis.GetDiagnostics().PeakConcurrentQueryCount);
+                Assert.Equal(8, preparedAnalysis.GetDiagnostics().CompletedQueryCount);
+                foreach (var completion in completions)
+                {
+                    Assert.Equal(coldCompletion.Gaps, completion.Gaps);
+                    Assert.Equal(coldCompletion.Items.ToArray(), completion.Items.ToArray());
+                }
+
+                Assert.Contains(completions[0].Items, static item => item.Label == "active");
+                Assert.Contains(completions[0].Items, static item => item.Label == "id");
+                Assert.Contains(completions[0].Items, static item => item.Label == "name");
+            }
+
+            var retainedLease = await session.AcquireAnalysisAsync(
+                session.LatestSequence,
+                CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.NotNull(retainedLease);
+            var fixedOverlay = brokenOverlay.WithFile("src/main.ts", cleanMain);
+            var fixedWaiter = observer.Expect(3);
+            session.RequestCompile(
+                fixedOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var fixedGeneration = await fixedWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(fixedGeneration.Error);
+            var fixedOutcome = Assert.IsType<ProjectCompilationOutcome>(fixedGeneration.Outcome);
+            Assert.Null(Assert.IsType<SemanticIncrementalGeneration>(fixedOutcome.IncrementalGeneration).QueryIndex);
+            Assert.False(preparedAtPublish[3].HasPrepared);
+
+            Assert.False(retainedLease!.Analysis.IsDisposed);
+            var oldCompletion = await retainedLease.CompletionAsync(completionRequest)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(coldCompletion.Items.ToArray(), oldCompletion.Items.ToArray());
+            retainedLease.Dispose();
+
+            releaseCancellation = new ManualResetEventSlim(false);
+            var enteredCancellation = controller.ArmBlockOnce(releaseCancellation);
+            var canceledOverlay = fixedOverlay.WithFile("src/main.ts", brokenMain);
+            var canceledWaiter = observer.Expect(4);
+            await compileGate.WaitAsync();
+            try
+            {
+                session.RequestCompile(
+                    canceledOverlay,
+                    forceCreate: false,
+                    new Dictionary<string, OpenDocumentSnapshot>(),
+                    new Dictionary<string, string>(),
+                    [],
+                    retireAfterCompile: false);
+                session.RequestQueryAnalysis(session.LatestSequence);
+            }
+            finally
+            {
+                compileGate.Release();
+            }
+            await enteredCancellation.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(preparedAnalysis.IsDisposed);
+            Assert.True(brokenGeneration.Snapshot.IsDisposed);
+
+            var finalOverlay = fixedOverlay.WithFile(
+                "src/main.ts",
+                cleanMain + "\nexport const finalTail: number = 1;\n");
+            var finalWaiter = observer.Expect(5);
+            session.RequestCompile(
+                finalOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            releaseCancellation.Set();
+            var final = await finalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(final.Error);
+            Assert.False(canceledWaiter.IsCompleted, "The canceled syntax-error recovery unexpectedly published.");
+            var finalOutcome = Assert.IsType<ProjectCompilationOutcome>(final.Outcome);
+            Assert.Null(Assert.IsType<SemanticIncrementalGeneration>(finalOutcome.IncrementalGeneration).QueryIndex);
+            Assert.False(preparedAtPublish[5].HasPrepared);
+
+            controller.ArmThrowOnce();
+            var diagnosticFallbackOverlay = finalOverlay.WithFile("src/main.ts", brokenMain);
+            var diagnosticFallbackWaiter = observer.Expect(6);
+            await compileGate.WaitAsync();
+            try
+            {
+                session.RequestCompile(
+                    diagnosticFallbackOverlay,
+                    forceCreate: false,
+                    new Dictionary<string, OpenDocumentSnapshot>(),
+                    new Dictionary<string, string>(),
+                    [],
+                    retireAfterCompile: false);
+                session.RequestQueryAnalysis(session.LatestSequence);
+            }
+            finally
+            {
+                compileGate.Release();
+            }
+            var diagnosticFallback = await diagnosticFallbackWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(diagnosticFallback.Error);
+            var diagnosticFallbackOutcome = Assert.IsType<ProjectCompilationOutcome>(diagnosticFallback.Outcome);
+            var diagnosticFallbackGeneration = Assert.IsType<SemanticIncrementalGeneration>(
+                diagnosticFallbackOutcome.IncrementalGeneration);
+            Assert.Null(diagnosticFallbackGeneration.QueryIndex);
+            Assert.False(preparedAtPublish[6].HasPrepared);
+            Assert.Contains(diagnosticFallbackGeneration.Result.FullDiagnostics, static diagnostic => diagnostic.Code == 1003);
+            await AssertIncrementalColdParityAsync(
+                workspace.Root,
+                diagnosticFallbackOverlay,
+                diagnosticFallbackGeneration.Result);
+        }
+        finally
+        {
+            releaseCancellation?.Set();
+            if (session is not null)
+            {
+                session.Stop();
+                try
+                {
+                    await session.Completion.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LspProjectSession_IncrementalLocalSyntaxErrorWithoutQueryDoesNotRunQueryRecovery()
+    {
+        using var workspace = new TempWorkspace("host-lsp-local-no-query");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        workspace.Write(
+            "src/model.ts",
+            "export interface Account { id: number; name: string; active: boolean; }\n");
+        const string cleanMain = """
+            import { Account } from "./model";
+            const account: Account = { id: 1, name: "Ada", active: true };
+            account.id;
+            account.name;
+            """;
+        var brokenMain = cleanMain.Replace("account.name;", "account.;", StringComparison.Ordinal);
+        Assert.NotEqual(cleanMain, brokenMain);
+        workspace.Write("src/main.ts", cleanMain);
+        var mainPath = Path.Combine(workspace.Root, "src", "main.ts");
+
+        var rawCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using var checkpointScope = CompilationFileSystem.Use(
+            PhysicalFileSystem.Instance,
+            CancellationToken.None,
+            checkpoint => rawCounts.AddOrUpdate(checkpoint.ToString(), 1, static (_, value) => value + 1));
+        var observer = new IncrementalSessionObserver();
+        var preparedAtPublish = new ConcurrentDictionary<long, (bool HasPrepared, ProjectAnalysis? Analysis)>();
+        using var compileGate = new SemaphoreSlim(1, 1);
+        ProjectSession? session = null;
+        try
+        {
+            session = new ProjectSession(
+                Path.Combine(workspace.Root, "tsconfig.json"),
+                compileGate,
+                (compiledSession, request, outcome) =>
+                {
+                    preparedAtPublish[request.Sequence] = (
+                        outcome.PreparedAnalysis is not null,
+                        outcome.PreparedAnalysis);
+                    observer.OnCompiled(compiledSession, request, outcome);
+                },
+                observer.OnFailed,
+                static _ => { },
+                incrementalDiagnostics: true,
+                enableExperimentalLocalReuse: true);
+
+            var baselineWaiter = observer.Expect(1);
+            session.RequestCompile(
+                FileOverlay.Empty,
+                forceCreate: true,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            Assert.Null((await baselineWaiter.WaitAsync(TimeSpan.FromSeconds(30))).Error);
+
+            rawCounts.Clear();
+            var brokenOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", brokenMain);
+            var brokenWaiter = observer.Expect(2);
+            session.RequestCompile(
+                brokenOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var broken = await brokenWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(broken.Error);
+            var brokenOutcome = Assert.IsType<ProjectCompilationOutcome>(broken.Outcome);
+            var brokenGeneration = Assert.IsType<SemanticIncrementalGeneration>(brokenOutcome.IncrementalGeneration);
+            Assert.Null(brokenGeneration.QueryIndex);
+            Assert.False(preparedAtPublish[2].HasPrepared);
+            Assert.Equal(1, brokenGeneration.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(1, rawCounts.GetValueOrDefault(nameof(CompilationCheckpoint.SemanticCheckEntry)));
+            Assert.Equal(0, rawCounts.GetValueOrDefault(nameof(CompilationCheckpoint.TopLevelStatements)));
+            Assert.Equal(28, rawCounts.GetValueOrDefault(nameof(CompilationCheckpoint.ModuleBind)));
+            Assert.True(rawCounts.GetValueOrDefault(nameof(CompilationCheckpoint.BundledLibraryLoad)) > 0);
+
+            var position = FindTokenPosition(brokenMain, "account.;");
+            var request = new CompletionRequest(
+                mainPath,
+                position.Line,
+                position.Character + "account.".Length);
+            using var lease = await session.AcquireAnalysisAsync(
+                session.LatestSequence,
+                CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.NotNull(lease);
+            var completion = await lease!.CompletionAsync(request).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Contains(completion.Items, static item => item.Label == "active");
+            Assert.Contains(completion.Items, static item => item.Label == "id");
+            Assert.Contains(completion.Items, static item => item.Label == "name");
+        }
+        finally
+        {
+            if (session is not null)
+            {
+                session.Stop();
+                try
+                {
+                    await session.Completion.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task LspProjectSession_IncrementalFailureAndCancellationFallBackConservatively()
     {
         using var workspace = new TempWorkspace("host-lsp-incremental-recovery");
@@ -864,6 +1239,12 @@ public sealed class HostSyntaxReuseTests
                 .Select(static diagnostic =>
                     $"{diagnostic.FilePath}|{diagnostic.Span.Start}|{diagnostic.Span.Length}|{diagnostic.Severity}|{diagnostic.Code}|{diagnostic.Message}")
                 .Order(StringComparer.Ordinal));
+
+    private static string DiagnosticSequenceSignature(IEnumerable<Diagnostic> diagnostics) =>
+        string.Join(
+            "\n",
+            diagnostics.Select(static diagnostic =>
+                $"{diagnostic.FilePath}|{diagnostic.Span.Start}|{diagnostic.Span.Length}|{diagnostic.Severity}|{diagnostic.Code}|{diagnostic.Message}"));
 
     private static void AssertDiagnosticParity(
         CompilationResult expected,

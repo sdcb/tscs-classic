@@ -126,7 +126,8 @@ internal sealed class SemanticCheckEntryCounter
 
     internal void Observe(CompilationCheckpoint checkpoint)
     {
-        if (!CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
+        if (CompilationFileSystem.IsQueryIndexRecovery ||
+            !CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint))
         {
             return;
         }
@@ -154,9 +155,12 @@ public static class CompilationFileSystem
     private static readonly AsyncLocal<AmbientState?> State = new();
     private static readonly AsyncLocal<int> PathCasingProbeDepth = new();
     private static readonly AsyncLocal<int> BundledLibrarySemanticCheckDepth = new();
+    private static readonly AsyncLocal<int> QueryIndexRecoveryDepth = new();
     private static readonly AsyncLocal<Compilation.SourceSyntaxCache?> SyntaxCacheState = new();
 
     internal static bool IsPathCasingProbe => PathCasingProbeDepth.Value > 0;
+
+    internal static bool IsQueryIndexRecovery => QueryIndexRecoveryDepth.Value > 0;
 
     internal static PathCasingProbeScope BeginPathCasingProbe()
     {
@@ -191,6 +195,18 @@ public static class CompilationFileSystem
         var previous = BundledLibrarySemanticCheckDepth.Value;
         BundledLibrarySemanticCheckDepth.Value = previous + 1;
         return new BundledLibrarySemanticCheckScope(previous);
+    }
+
+    /// <summary>
+    /// Marks checker entry performed solely to populate an optional query index on a snapshot
+    /// whose diagnostics skip semantic checking. Diagnostic checker-entry counters must not
+    /// count this work, while raw checkpoint observers and cancellation still observe it.
+    /// </summary>
+    internal static QueryIndexRecoveryScope UseQueryIndexRecovery()
+    {
+        var previous = QueryIndexRecoveryDepth.Value;
+        QueryIndexRecoveryDepth.Value = previous + 1;
+        return new QueryIndexRecoveryScope(previous);
     }
 
     internal static void CheckSemanticCheckEntry() => CheckCancellation(
@@ -305,6 +321,15 @@ public static class CompilationFileSystem
         internal BundledLibrarySemanticCheckScope(int previous) => _previous = previous;
 
         public void Dispose() => BundledLibrarySemanticCheckDepth.Value = _previous;
+    }
+
+    internal readonly struct QueryIndexRecoveryScope : IDisposable
+    {
+        private readonly int _previous;
+
+        internal QueryIndexRecoveryScope(int previous) => _previous = previous;
+
+        public void Dispose() => QueryIndexRecoveryDepth.Value = _previous;
     }
 
     internal readonly struct PathCasingProbeScope : IDisposable

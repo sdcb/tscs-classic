@@ -542,7 +542,20 @@ internal sealed class ModuleLinkContext
 
     public CompilerOptions Options { get; }
 
-    internal SemanticQueryRecorder? QueryRecorder { get; }
+    internal SemanticQueryRecorder? QueryRecorder { get; private set; }
+
+    // Attached before BindModules when a query-enabled recovery compilation is requested;
+    // every checker created by binding then receives this compile-scoped recorder.
+    internal void AttachQueryRecorderBeforeBinding(SemanticQueryRecorder recorder)
+    {
+        ArgumentNullException.ThrowIfNull(recorder);
+        if (QueryRecorder is not null)
+        {
+            throw new InvalidOperationException("A query recorder is already attached to this module graph.");
+        }
+
+        QueryRecorder = recorder;
+    }
 
     internal SemanticProgramContext ProgramContext { get; } = new();
 

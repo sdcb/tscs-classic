@@ -979,6 +979,7 @@ internal sealed class LspServer
             Cancellation = new CancellationTokenSource(),
         };
         var frontier = session.LatestSequence;
+        session.RequestQueryAnalysis(frontier);
         QueryRequestState? previousToCancel = null;
 
         lock (_queryGate)

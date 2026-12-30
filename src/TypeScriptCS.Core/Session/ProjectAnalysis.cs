@@ -112,11 +112,13 @@ public sealed record ProjectAnalysisDiagnostics(
     long GapCount);
 
 /// <summary>
-/// Immutable query view of one project snapshot. Creation performs one query-enabled full
-/// compilation while holding a snapshot lease. All facts produced by that compilation belong
-/// exclusively to this analysis generation; checker and symbol state are never shared with
-/// another snapshot. Disposing the owner retires new leases, while request leases keep the
-/// internal snapshot lease alive until the last request operation exits.
+/// Immutable query view of one project snapshot. Creation normally performs one query-enabled
+/// full compilation while holding a snapshot lease; a diagnostics capture that already built
+/// a detached query index for the exact same snapshot may hand it over through
+/// <see cref="CreatePrepared"/> without compiling a second time. All facts belong exclusively
+/// to this analysis generation; checker and symbol state are never shared with another
+/// snapshot. Disposing the owner retires new leases, while request leases keep the internal
+/// snapshot lease alive until the last request operation exits.
 /// </summary>
 public sealed class ProjectAnalysis : IDisposable
 {
@@ -196,6 +198,29 @@ public sealed class ProjectAnalysis : IDisposable
 
         var snapshotLease = snapshot.AcquireLease();
         return CreateCoreAsync(snapshotLease, cancellationToken);
+    }
+
+    internal static ProjectAnalysis CreatePrepared(
+        ProjectSnapshot snapshot,
+        SemanticIncrementalCompilationResult result,
+        SemanticQueryIndex index)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(result);
+        ArgumentNullException.ThrowIfNull(index);
+        if (snapshot.IsGraphOnlyCapture)
+        {
+            throw new InvalidOperationException(
+                "Graph-only snapshots cannot be analyzed directly; project a query snapshot from the same generation.");
+        }
+
+        var snapshotLease = snapshot.AcquireLease();
+        return new ProjectAnalysis(
+            snapshotLease,
+            snapshot.Generation,
+            result.Files.Count,
+            result.FullDiagnostics,
+            index);
     }
 
     public ProjectAnalysisDiagnostics GetDiagnostics()
