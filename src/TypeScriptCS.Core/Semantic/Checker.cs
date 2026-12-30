@@ -13522,14 +13522,10 @@ public sealed partial class Checker
             return left;
         }
 
-        if (falsyLeft is PrimitiveType { IsNever: true })
-        {
-            _flow = afterRight;
-            return right;
-        }
-
         _flow = MergeStates([falsyState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return CreateLogicalAndUnion(falsyLeft, right);
+        return falsyLeft is PrimitiveType { IsNever: true }
+            ? right
+            : CreateLogicalAndUnion(falsyLeft, right);
     }
 
     private TsType CheckLogicalOr(BinaryExpressionSyntax expression, TsType? contextualType = null)
