@@ -17,6 +17,31 @@ internal static class SnapshotProjectCloner
         ConfigDiagnostics = source.ConfigDiagnostics.Select(static diagnostic => diagnostic with { }).ToArray(),
     };
 
+    public static CompilerProject CloneSubset(
+        CompilerProject source,
+        IReadOnlySet<string> includedFiles,
+        StringComparer pathComparer)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(includedFiles);
+        ArgumentNullException.ThrowIfNull(pathComparer);
+        return new CompilerProject
+        {
+            ConfigPath = source.ConfigPath,
+            Directory = source.Directory,
+            Options = CloneOptions(source.Options),
+            SourceFiles = source.SourceFiles.Where(includedFiles.Contains).ToArray(),
+            DiagnosticRootFiles = source.DiagnosticRootFiles?.Where(includedFiles.Contains).ToArray(),
+            FileInclusionReasons = source.FileInclusionReasons
+                .Where(pair => includedFiles.Contains(pair.Key))
+                .ToDictionary(static pair => pair.Key, static pair => pair.Value, pathComparer),
+            TypeDirectiveFiles = new HashSet<string>(
+                source.TypeDirectiveFiles.Where(includedFiles.Contains),
+                StringComparer.OrdinalIgnoreCase),
+            ConfigDiagnostics = source.ConfigDiagnostics.Select(static diagnostic => diagnostic with { }).ToArray(),
+        };
+    }
+
     public static CompilerOptions CloneOptions(CompilerOptions source)
     {
         var copy = new CompilerOptions

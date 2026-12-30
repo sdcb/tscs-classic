@@ -444,7 +444,8 @@ internal sealed record SnapshotModuleObservation
         IEnumerable<SnapshotReferenceDirectiveObservation> referencePaths,
         IEnumerable<SnapshotReferenceDirectiveObservation> referenceLibraries,
         IEnumerable<SnapshotModuleEdgeObservation> edges,
-        IEnumerable<SnapshotImportTypeReferenceObservation>? importTypeReferences = null)
+        IEnumerable<SnapshotImportTypeReferenceObservation>? importTypeReferences = null,
+        bool affectsGlobalScope = false)
     {
         Path = path;
         IsDeclarationFile = isDeclarationFile;
@@ -457,6 +458,7 @@ internal sealed record SnapshotModuleObservation
         ReferenceLibraries = SnapshotCollections.Copy(referenceLibraries);
         Edges = SnapshotCollections.Copy(edges);
         ImportTypeReferences = SnapshotCollections.Copy(importTypeReferences ?? []);
+        AffectsGlobalScope = affectsGlobalScope;
     }
 
     public string Path { get; }
@@ -480,6 +482,13 @@ internal sealed record SnapshotModuleObservation
     public IReadOnlyList<SnapshotModuleEdgeObservation> Edges { get; }
 
     public IReadOnlyList<SnapshotImportTypeReferenceObservation> ImportTypeReferences { get; }
+
+    /// <summary>
+    /// True when this module has a process-wide declaration surface: scripts, declarations,
+    /// automatic type directives, generated libraries, namespaces/modules, or global/UMD
+    /// augmentations. Semantic reuse must fail closed while any such surface can change.
+    /// </summary>
+    public bool AffectsGlobalScope { get; }
 }
 
 internal sealed record SnapshotModuleGraphObservation
@@ -487,11 +496,13 @@ internal sealed record SnapshotModuleGraphObservation
     public SnapshotModuleGraphObservation(
         IEnumerable<string> modulePaths,
         IEnumerable<SnapshotModuleObservation> modules,
-        IEnumerable<SnapshotReferenceTypeEdgeObservation>? referenceTypeEdges = null)
+        IEnumerable<SnapshotReferenceTypeEdgeObservation>? referenceTypeEdges = null,
+        int parseErrorModuleCount = 0)
     {
         ModulePaths = SnapshotCollections.Copy(modulePaths);
         Modules = SnapshotCollections.Copy(modules);
         ReferenceTypeEdges = SnapshotCollections.Copy(referenceTypeEdges ?? []);
+        ParseErrorModuleCount = parseErrorModuleCount;
     }
 
     public IReadOnlyList<string> ModulePaths { get; }
@@ -499,6 +510,12 @@ internal sealed record SnapshotModuleGraphObservation
     public IReadOnlyList<SnapshotModuleObservation> Modules { get; }
 
     public IReadOnlyList<SnapshotReferenceTypeEdgeObservation> ReferenceTypeEdges { get; }
+
+    /// <summary>
+    /// Number of modules carrying parser/JSON errors at graph-capture time. The planner treats a
+    /// nonzero count in either snapshot as an unsafe semantic reuse boundary.
+    /// </summary>
+    public int ParseErrorModuleCount { get; }
 
     public int EdgeCount =>
         Modules.Sum(static module => module.Edges.Count + module.ImportTypeReferences.Count) +
@@ -652,8 +669,11 @@ internal static class SnapshotObservationBuilder
 
     public static SnapshotModuleGraphObservation CaptureGraph(
         ModuleGraph graph,
-        IReadOnlyList<CompilationObservedReferenceTypeEdge>? referenceTypeEdges = null)
+        IReadOnlyList<CompilationObservedReferenceTypeEdge>? referenceTypeEdges = null,
+        int? parseErrorModuleCount = null)
     {
+        var effectiveParseErrorModuleCount = parseErrorModuleCount ??
+            graph.Modules.Count(static module => module.Diagnostics.HasErrors);
         var modules = new List<SnapshotModuleObservation>(graph.Modules.Count);
         var modulePaths = new List<string>(graph.Modules.Count);
         foreach (var module in graph.Modules)
@@ -693,6 +713,13 @@ internal static class SnapshotObservationBuilder
                 .ThenBy(static reference => reference.ResolvedPath, StringComparer.Ordinal)
                 .ThenBy(static reference => reference.ResolutionMode, StringComparer.Ordinal)
                 .ToArray();
+            var affectsGlobalScope =
+                module.IsDeclarationFile ||
+                module.IsTypeDirectiveFile ||
+                module.IsGeneratedLibrary ||
+                !module.Syntax.IsExternalModule ||
+                module.Syntax.Statements.Any(static statement =>
+                    statement is ModuleDeclarationSyntax or NamespaceExportDeclarationSyntax);
             modules.Add(new SnapshotModuleObservation(
                 module.FilePath,
                 module.IsDeclarationFile,
@@ -704,7 +731,8 @@ internal static class SnapshotObservationBuilder
                 referencePaths,
                 referenceLibs,
                 orderedEdges,
-                importTypeReferences));
+                importTypeReferences,
+                affectsGlobalScope));
         }
 
         var observedReferenceTypeEdges = (referenceTypeEdges ?? [])
@@ -721,7 +749,11 @@ internal static class SnapshotObservationBuilder
             .ThenBy(static edge => edge.SpanLength)
             .ThenBy(static edge => edge.TypeName, StringComparer.Ordinal)
             .ToArray();
-        return new SnapshotModuleGraphObservation(modulePaths, modules, observedReferenceTypeEdges);
+        return new SnapshotModuleGraphObservation(
+            modulePaths,
+            modules,
+            observedReferenceTypeEdges,
+            effectiveParseErrorModuleCount);
     }
 
     public static SnapshotLibraryObservation CaptureLibraries(

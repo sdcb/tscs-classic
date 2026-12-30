@@ -332,6 +332,11 @@ internal sealed class SyntaxReuseSession : IDisposable
     internal CompilationResult CompileSnapshot(ProjectSnapshot snapshot, bool emit = false)
         => RunInGeneration(() => snapshot.CompileSnapshot(emit: emit));
 
+    internal T ExecuteInGeneration<T>(Func<T> operation) => RunInGeneration(operation);
+
+    internal Task<T> ExecuteInGenerationAsync<T>(Func<Task<T>> operation) =>
+        RunInGenerationAsync(operation);
+
     internal async Task<CompilationResult> CompileAsync(
         ProjectSnapshot snapshot,
         bool emit = false,

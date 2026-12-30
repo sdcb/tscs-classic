@@ -103,6 +103,12 @@ internal readonly record struct CompilationObservedReferenceTypeEdge(
     string? TargetPath,
     int DiagnosticCode);
 
+internal delegate void CompilationGraphObserver(
+    ModuleGraph graph,
+    IReadOnlyList<string> referencedLibraries,
+    IReadOnlyList<CompilationObservedReferenceTypeEdge> referenceTypeEdges,
+    int parseErrorModuleCount);
+
 public sealed partial class Compiler
 {
     private static readonly ConcurrentDictionary<string, object> EmitPathLocks =
@@ -155,7 +161,7 @@ public sealed partial class Compiler
     internal static CompilationResult CompileProjectForSnapshot(
         CompilerProject project,
         out IReadOnlyList<string> modulePaths,
-        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver)
+        CompilationGraphObserver? graphObserver)
     {
         return CompileProjectForSnapshot(project, captureEmitInputs: true, out modulePaths, graphObserver);
     }
@@ -164,7 +170,7 @@ public sealed partial class Compiler
         CompilerProject project,
         bool captureEmitInputs,
         out IReadOnlyList<string> modulePaths,
-        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver)
+        CompilationGraphObserver? graphObserver)
     {
         var result = CompileProjectCore(
             project,
@@ -219,7 +225,7 @@ public sealed partial class Compiler
         out CompilationPhaseTimings timings,
         out ModuleGraph moduleGraph,
         SemanticQueryRecorder? queryRecorder,
-        Action<ModuleGraph, IReadOnlyList<string>, IReadOnlyList<CompilationObservedReferenceTypeEdge>>? graphObserver = null)
+        CompilationGraphObserver? graphObserver = null)
     {
         var totalStarted = Stopwatch.GetTimestamp();
         var phaseStarted = totalStarted;
@@ -252,6 +258,9 @@ public sealed partial class Compiler
         var graph = ModuleGraph.Build(project, moduleResolver, queryRecorder);
         moduleGraph = graph;
         var rootDirDiagnostics = CollectRootDirDiagnostics(graph, project);
+        var parseErrorModuleCount = graphObserver is null
+            ? 0
+            : graph.Modules.Count(static module => module.Diagnostics.HasErrors);
         var deferredParseGrammarDiagnostics =
             new Dictionary<SourceModule, List<Diagnostic>>(ReferenceEqualityComparer.Instance);
         foreach (var module in graph.Modules)
@@ -282,7 +291,8 @@ public sealed partial class Compiler
             graph,
             referencedLibraries,
             (IReadOnlyList<CompilationObservedReferenceTypeEdge>?)referenceTypeEdges ??
-            Array.Empty<CompilationObservedReferenceTypeEdge>());
+            Array.Empty<CompilationObservedReferenceTypeEdge>(),
+            parseErrorModuleCount);
         var referenceLibraryDiagnostics = options.NoLib
             ? new List<PendingReferenceTypeDiagnostic>()
             : CollectReferenceLibraryDiagnostics(graph.Modules);

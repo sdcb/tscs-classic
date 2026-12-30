@@ -115,6 +115,7 @@ public sealed class ProjectSnapshot : IDisposable
     private readonly CompilerProject _project;
     private readonly SnapshotObservation _observation;
     private readonly ProjectSnapshotCaptureMode _captureMode;
+    private readonly bool _graphOnlyCapture;
     // Preserve the directory-or-config input so deriving snapshots issues the same loader probes as Create;
     // ProjectPath itself is normalized to the resolved tsconfig.json path.
     private readonly string _projectInputPath;
@@ -134,7 +135,8 @@ public sealed class ProjectSnapshot : IDisposable
         string projectInputPath,
         SnapshotObservation observation,
         long generation,
-        ProjectSnapshotCaptureMode captureMode)
+        ProjectSnapshotCaptureMode captureMode,
+        bool graphOnlyCapture = false)
     {
         ProjectPath = projectPath;
         ProjectDirectory = projectDirectory;
@@ -148,6 +150,7 @@ public sealed class ProjectSnapshot : IDisposable
         _observation = observation;
         Generation = generation;
         _captureMode = captureMode;
+        _graphOnlyCapture = graphOnlyCapture;
     }
 
     public string ProjectPath { get; }
@@ -169,6 +172,8 @@ public sealed class ProjectSnapshot : IDisposable
     public IFileSystem FileSystem => _effectiveFileSystem;
 
     internal SnapshotObservation Observation => _observation;
+
+    internal bool IsGraphOnlyCapture => _graphOnlyCapture;
 
     internal SnapshotDiffResult ComputeDiff(ProjectSnapshot previous)
     {
@@ -325,6 +330,22 @@ public sealed class ProjectSnapshot : IDisposable
         CancellationToken cancellationToken)
         => UpdateCore(overlay, cancellationToken, ProjectSnapshotCaptureMode.DiagnosticsOnly).ToCompilation();
 
+    internal IncrementalGraphCapture UpdateForIncrementalGraph(
+        FileOverlay? overlay,
+        CancellationToken cancellationToken)
+    {
+        using var operationLease = RetainForOperation();
+        cancellationToken.ThrowIfCancellationRequested();
+        return CaptureIncrementalGraph(
+            _projectInputPath,
+            ProjectDirectory,
+            overlay ?? FileOverlay.Empty,
+            _baseFileSystem,
+            Generation + 1,
+            cancellationToken,
+            _observation);
+    }
+
     private CapturedSnapshot UpdateCore(
         FileOverlay? overlay,
         CancellationToken cancellationToken,
@@ -411,6 +432,12 @@ public sealed class ProjectSnapshot : IDisposable
 
     public Task<CompilationResult> CompileAsync(bool emit = false, CancellationToken cancellationToken = default)
     {
+        if (_graphOnlyCapture)
+        {
+            throw new InvalidOperationException(
+                "Graph-only snapshots are internal semantic-session state and cannot be compiled directly.");
+        }
+
         var operationLease = RetainForOperation();
         try
         {
@@ -537,9 +564,12 @@ public sealed class ProjectSnapshot : IDisposable
                 project,
                 captureEmitInputs: captureMode == ProjectSnapshotCaptureMode.FullEmitInputs,
                 out var modulePaths,
-                (compiledGraph, libraries, referenceTypeEdges) =>
+                (compiledGraph, libraries, referenceTypeEdges, parseErrorModuleCount) =>
                 {
-                    observedGraph = SnapshotObservationBuilder.CaptureGraph(compiledGraph, referenceTypeEdges);
+                    observedGraph = SnapshotObservationBuilder.CaptureGraph(
+                        compiledGraph,
+                        referenceTypeEdges,
+                        parseErrorModuleCount);
                     referencedLibraries = libraries.ToArray();
                     finalGraphCaptured = true;
                 });
@@ -594,6 +624,107 @@ public sealed class ProjectSnapshot : IDisposable
             return new CapturedSnapshot(
                 snapshot,
                 captureMode == ProjectSnapshotCaptureMode.DiagnosticsOnly ? preflight : null);
+        }
+    }
+
+    private static IncrementalGraphCapture CaptureIncrementalGraph(
+        string projectInputPath,
+        string overlayBaseDirectory,
+        FileOverlay overlay,
+        SnapshotFileSystem capturedBase,
+        long generation,
+        CancellationToken cancellationToken,
+        SnapshotObservation previousObservation)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var resolved = overlay.Resolve(overlayBaseDirectory);
+        var recording = new RecordingFileSystem(PhysicalFileSystem.Instance, capturedBase, cancellationToken);
+        var overlayFileSystem = new OverlayFileSystem(recording, resolved);
+        var observationFileSystem = new ObservationFileSystem(overlayFileSystem);
+        using (CompilationFileSystem.Use(observationFileSystem, cancellationToken))
+        {
+            observationFileSystem.BeginConfigFileReads();
+            var project = ProjectLoader.Load(projectInputPath);
+            var configFiles = observationFileSystem.EndConfigFileReads();
+            if (!IncrementalSemanticEligibility.TryCheckProject(project, out var projectEligibility))
+            {
+                return IncrementalGraphCapture.Unsupported(projectEligibility);
+            }
+
+            var moduleResolver = new ModuleResolver(project.Options);
+            var graph = ModuleGraph.Build(project, moduleResolver, queryRecorder: null);
+            if (graph.Modules.Count == 0)
+            {
+                return IncrementalGraphCapture.Unsupported("empty-module-graph");
+            }
+
+            var referencedLibraries = ModuleGraph.GetReferencedLibraries(graph.Modules);
+            if (referencedLibraries.Count != 0)
+            {
+                return IncrementalGraphCapture.Unsupported("referenced-libraries");
+            }
+
+            var parseErrorModuleCount = graph.Modules.Count(static module => module.Diagnostics.HasErrors);
+            var modulePaths = graph.Modules.Select(static module => module.FilePath).ToArray();
+            var graphObservation = SnapshotObservationBuilder.CaptureGraph(
+                graph,
+                Array.Empty<CompilationObservedReferenceTypeEdge>(),
+                parseErrorModuleCount);
+            var parsedModules = graph.Modules.Select(static module => new IncrementalParsedModule(
+                module.FilePath,
+                module.Source,
+                module.Syntax,
+                module.IsDeclarationFile,
+                module.IsJsonFile)).ToArray();
+            var baseFileSystem = recording.CreateSnapshot(capturedBase);
+            var effective = new OverlayFileSystem(baseFileSystem, resolved);
+            var files = BuildFileTable(baseFileSystem, resolved);
+            var fileObservations = files.Values
+                .Select(static file => new SnapshotFileObservation(
+                    file.Path,
+                    file.Length,
+                    file.ContentVersion,
+                    file.IsOverlay))
+                .ToArray();
+            var incompleteReasons = observationFileSystem
+                .GetIncompleteReasons(baseFileSystem.GetDiagnostics().NotCapturedQueryCount)
+                .ToList();
+            if (incompleteReasons.Count != 0)
+            {
+                return IncrementalGraphCapture.Unsupported(
+                    "incomplete-graph-observation:" + string.Join(",", incompleteReasons));
+            }
+
+            var libraryObservation = SnapshotObservationBuilder.CaptureLibraries(
+                referencedLibraries,
+                previousObservation.Libraries.LoadedBundledLibraries,
+                graphObservation,
+                fileObservations);
+            var observation = SnapshotObservationBuilder.Capture(
+                generation,
+                project,
+                fileObservations,
+                observationFileSystem.GetQueries(),
+                graphObservation,
+                libraryObservation,
+                configFiles,
+                incompleteReasons);
+            var configPath = string.IsNullOrEmpty(project.ConfigPath) ? projectInputPath : project.ConfigPath;
+            var snapshot = new ProjectSnapshot(
+                configPath,
+                project.Directory,
+                project,
+                overlay,
+                effective,
+                baseFileSystem,
+                modulePaths,
+                files,
+                projectInputPath,
+                observation,
+                generation,
+                ProjectSnapshotCaptureMode.DiagnosticsOnly,
+                graphOnlyCapture: true);
+            return IncrementalGraphCapture.Supported(snapshot, parsedModules);
         }
     }
 
