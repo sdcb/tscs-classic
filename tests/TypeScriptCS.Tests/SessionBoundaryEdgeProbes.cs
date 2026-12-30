@@ -1,3 +1,4 @@
+using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
 using TypeScriptCS.Session;
 using TypeScriptCS.Text;
@@ -185,6 +186,133 @@ public sealed class SessionBoundaryEdgeProbes
             Assert.Same(outer, CompilationFileSystem.Current);
         }
 
+        Assert.Same(PhysicalFileSystem.Instance, CompilationFileSystem.Current);
+    }
+
+    [Fact]
+    public async Task CompilationFileSystem_InheritedAmbientContextSurvivesParentScopeRelease()
+    {
+        var fileSystem = new MemoryFileSystem();
+        using var cancellation = new CancellationTokenSource();
+        using var syntaxCache = new SourceSyntaxCache();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCheckpoints = 0;
+
+        Action<CompilationCheckpoint> observe = _ => Interlocked.Increment(ref observedCheckpoints);
+
+        Task<(
+            bool SameFileSystem,
+            bool SameToken,
+            bool SameObserver,
+            bool SameSyntaxCache,
+            int ObservedCheckpoints,
+            int CanceledChecks)> child;
+        using (CompilationFileSystem.Use(fileSystem, cancellation.Token, observe))
+        using (CompilationFileSystem.UseSyntaxCache(syntaxCache))
+        {
+            child = Task.Run(async () =>
+            {
+                entered.SetResult();
+                await release.Task.ConfigureAwait(false);
+
+                var sameFileSystem = ReferenceEquals(CompilationFileSystem.Current, fileSystem);
+                var sameToken = CompilationFileSystem.CancellationToken == cancellation.Token;
+                var sameObserver = ReferenceEquals(CompilationFileSystem.CurrentCheckpointObserver, observe);
+                var sameSyntaxCache = ReferenceEquals(CompilationFileSystem.CurrentSyntaxCache, syntaxCache);
+                var canceledChecks = 0;
+                try
+                {
+                    CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleParse);
+                }
+                catch (OperationCanceledException)
+                {
+                    canceledChecks++;
+                }
+
+                try
+                {
+                    CompilationFileSystem.CheckSemanticCheckEntry();
+                }
+                catch (OperationCanceledException)
+                {
+                    canceledChecks++;
+                }
+
+                return (
+                    sameFileSystem,
+                    sameToken,
+                    sameObserver,
+                    sameSyntaxCache,
+                    Volatile.Read(ref observedCheckpoints),
+                    canceledChecks);
+            });
+            await entered.Task;
+        }
+
+        cancellation.Cancel();
+        release.SetResult();
+        var observed = await child;
+
+        Assert.Equal(
+            (true, true, true, true, 2, 2),
+            (
+                observed.SameFileSystem,
+                observed.SameToken,
+                observed.SameObserver,
+                observed.SameSyntaxCache,
+                observed.ObservedCheckpoints,
+                observed.CanceledChecks));
+        Assert.Same(PhysicalFileSystem.Instance, CompilationFileSystem.Current);
+        Assert.Equal(CancellationToken.None, CompilationFileSystem.CancellationToken);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+    }
+
+    [Fact]
+    public async Task CompilationFileSystem_InheritedScopeIsIndependentOfUnrelatedActiveScopes()
+    {
+        var inherited = new MemoryFileSystem();
+        var unrelated = new MemoryFileSystem();
+        var childEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runChildFirstCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childFirstCheckFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChildSecondCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unrelatedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUnrelated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task<(bool WhileUnrelatedActive, bool AfterUnrelatedReleased)> child;
+        using (CompilationFileSystem.Use(inherited))
+        {
+            child = Task.Run(async () =>
+            {
+                childEntered.SetResult();
+                await runChildFirstCheck.Task.ConfigureAwait(false);
+                var whileActive = ReferenceEquals(CompilationFileSystem.Current, inherited);
+                childFirstCheckFinished.SetResult();
+                await releaseChildSecondCheck.Task.ConfigureAwait(false);
+                var afterReleased = ReferenceEquals(CompilationFileSystem.Current, inherited);
+                return (whileActive, afterReleased);
+            });
+            await childEntered.Task;
+        }
+
+        var unrelatedTask = Task.Run(async () =>
+        {
+            using var unrelatedScope = CompilationFileSystem.Use(unrelated);
+            unrelatedEntered.SetResult();
+            await releaseUnrelated.Task.ConfigureAwait(false);
+        });
+        await unrelatedEntered.Task;
+
+        runChildFirstCheck.SetResult();
+        await childFirstCheckFinished.Task;
+        releaseUnrelated.SetResult();
+        await unrelatedTask;
+        releaseChildSecondCheck.SetResult();
+
+        var observed = await child;
+        Assert.True(observed.WhileUnrelatedActive);
+        Assert.True(observed.AfterUnrelatedReleased);
         Assert.Same(PhysicalFileSystem.Instance, CompilationFileSystem.Current);
     }
 

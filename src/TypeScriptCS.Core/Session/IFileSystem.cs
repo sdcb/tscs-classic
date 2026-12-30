@@ -209,10 +209,20 @@ public static class CompilationFileSystem
         return new QueryIndexRecoveryScope(previous);
     }
 
-    internal static void CheckSemanticCheckEntry() => CheckCancellation(
-        BundledLibrarySemanticCheckDepth.Value > 0
-            ? CompilationCheckpoint.BundledLibrarySemanticCheckEntry
-            : CompilationCheckpoint.SemanticCheckEntry);
+    internal static void CheckSemanticCheckEntry()
+    {
+        var state = State.Value;
+        if (state is null)
+        {
+            return;
+        }
+
+        CheckCancellation(
+            state,
+            BundledLibrarySemanticCheckDepth.Value > 0
+                ? CompilationCheckpoint.BundledLibrarySemanticCheckEntry
+                : CompilationCheckpoint.SemanticCheckEntry);
+    }
 
     public static Scope Use(IFileSystem fileSystem, CancellationToken cancellationToken = default) =>
         Use(fileSystem, cancellationToken, State.Value?.CheckpointObserver);
@@ -242,50 +252,70 @@ public static class CompilationFileSystem
             return;
         }
 
+        CheckCancellation(state, checkpoint);
+    }
+
+    private static void CheckCancellation(AmbientState state, CompilationCheckpoint checkpoint)
+    {
         state.CheckpointObserver?.Invoke(checkpoint);
         state.CancellationToken.ThrowIfCancellationRequested();
     }
 
+    private static void ThrowIfCancellationRequested(AmbientState? state)
+    {
+        if (state is not null)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
     public static bool FileExists(string path)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.FileExists(path);
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).FileExists(path);
     }
 
     public static bool DirectoryExists(string path)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.DirectoryExists(path);
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).DirectoryExists(path);
     }
 
     public static byte[] ReadAllBytes(string path)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.ReadAllBytes(path);
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).ReadAllBytes(path);
     }
 
     public static string[] EnumerateFiles(string directory)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.EnumerateFiles(directory).ToArray();
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).EnumerateFiles(directory).ToArray();
     }
 
     public static string[] EnumerateDirectories(string directory)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.EnumerateDirectories(directory).ToArray();
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).EnumerateDirectories(directory).ToArray();
     }
 
     public static string? FindFile(string directory, string searchPattern)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.FindFile(directory, searchPattern);
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).FindFile(directory, searchPattern);
     }
 
     public static string? FindDirectory(string directory, string searchPattern)
     {
-        CancellationToken.ThrowIfCancellationRequested();
-        return Current.FindDirectory(directory, searchPattern);
+        var state = State.Value;
+        ThrowIfCancellationRequested(state);
+        return (state?.FileSystem ?? PhysicalFileSystem.Instance).FindDirectory(directory, searchPattern);
     }
 
     public sealed class Scope : IDisposable
