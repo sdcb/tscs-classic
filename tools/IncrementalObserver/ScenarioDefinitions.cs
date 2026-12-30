@@ -5,7 +5,10 @@ internal sealed record ScenarioDefinition(
     string Description,
     IReadOnlyList<string> Coverage,
     IReadOnlyList<SequenceStep> EditSteps,
-    Func<IReadOnlyList<CompilationObservation>, IReadOnlyList<WarmGenerationObservation>, IReadOnlyList<GenerationDiffObservation>, IReadOnlyList<AssertionObservation>> SpecificAssertions);
+    Func<IReadOnlyList<CompilationObservation>, IReadOnlyList<WarmGenerationObservation>, IReadOnlyList<GenerationDiffObservation>, IReadOnlyList<AssertionObservation>> SpecificAssertions)
+{
+    public string FixtureName { get; init; } = "DailyProject";
+}
 
 internal static class ScenarioDefinitions
 {

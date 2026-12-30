@@ -26,9 +26,10 @@ internal static class Program
             return args[0].ToLowerInvariant() switch
             {
                 "scenario-suite" or "validate" => await RunScenarioSuiteAsync(args[1..], cancellation.Token).ConfigureAwait(false),
+                "semantic-suite" => await RunSemanticSuiteAsync(args[1..], cancellation.Token).ConfigureAwait(false),
                 "observe" => await RunObserveAsync(args[1..], cancellation.Token).ConfigureAwait(false),
                 _ => throw new ArgumentException(
-                    $"Unknown command '{args[0]}'. Use 'scenario-suite', 'validate', or 'observe'."),
+                    $"Unknown command '{args[0]}'. Use 'scenario-suite', 'validate', 'semantic-suite', or 'observe'."),
             };
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -58,6 +59,7 @@ internal static class Program
         string? label = null;
         uint seed = 20261230;
         var longSteps = 56;
+        var driverKind = ObserverDriverKind.SyntaxReuse;
         for (var index = 0; index < args.Length; index++)
         {
             var option = args[index];
@@ -71,6 +73,9 @@ internal static class Program
                     break;
                 case "--seed":
                     seed = ParseSeed(RequireValue(args, ref index, option));
+                    break;
+                case "--driver":
+                    driverKind = ObserverDrivers.Parse(RequireValue(args, ref index, option));
                     break;
                 case "--long-steps":
                     if (!int.TryParse(RequireValue(args, ref index, option), NumberStyles.Integer, CultureInfo.InvariantCulture, out longSteps))
@@ -94,6 +99,52 @@ internal static class Program
             seed,
             longSteps,
             label,
+            cancellationToken,
+            driverKind).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunSemanticSuiteAsync(string[] args, CancellationToken cancellationToken)
+    {
+        string? outRoot = null;
+        string? label = null;
+        uint seed = 20261230;
+        var longSteps = 320;
+        for (var index = 0; index < args.Length; index++)
+        {
+            var option = args[index];
+            switch (option)
+            {
+                case "--out-root":
+                    outRoot = RequireValue(args, ref index, option);
+                    break;
+                case "--label":
+                    label = RequireValue(args, ref index, option);
+                    break;
+                case "--seed":
+                    seed = ParseSeed(RequireValue(args, ref index, option));
+                    break;
+                case "--long-steps":
+                    if (!int.TryParse(RequireValue(args, ref index, option), NumberStyles.Integer, CultureInfo.InvariantCulture, out longSteps))
+                    {
+                        throw new ArgumentException("--long-steps requires an integer.");
+                    }
+
+                    break;
+                default:
+                    throw new ArgumentException($"Unrecognized semantic-suite option '{option}'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(outRoot))
+        {
+            throw new ArgumentException("semantic-suite requires --out-root <fresh-directory>.");
+        }
+
+        return await ScenarioSuite.RunSemanticSuiteAsync(
+            outRoot,
+            seed,
+            longSteps,
+            label,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -104,6 +155,7 @@ internal static class Program
         string? outRoot = null;
         string? name = null;
         string? label = null;
+        var driverKind = ObserverDriverKind.SyntaxReuse;
         for (var index = 0; index < args.Length; index++)
         {
             var option = args[index];
@@ -124,6 +176,9 @@ internal static class Program
                 case "--label":
                     label = RequireValue(args, ref index, option);
                     break;
+                case "--driver":
+                    driverKind = ObserverDrivers.Parse(RequireValue(args, ref index, option));
+                    break;
                 default:
                     throw new ArgumentException($"Unrecognized observe option '{option}'.");
             }
@@ -140,7 +195,8 @@ internal static class Program
             outRoot,
             name,
             label,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            driverKind).ConfigureAwait(false);
     }
 
     private static string RequireValue(string[] args, ref int index, string option)
@@ -180,17 +236,21 @@ internal static class Program
         [
             "tscs-incremental-observer - post-edit diagnostics differential observer",
             "",
-            "The warm side uses a real ProjectSnapshot + SyntaxReuseSession; every generation is compared",
-            "with a fresh cold ProjectSnapshot in DiagnosticsOnly capture mode.",
+            "The warm side uses a real ProjectSnapshot with SyntaxReuseSession (default) or the explicit",
+            "SemanticIncrementalSession driver; every generation is compared with a fresh cold ProjectSnapshot",
+            "in DiagnosticsOnly capture mode.",
             "",
             "Commands:",
-            "  scenario-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--label TEXT]",
+            "  scenario-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--driver syntax|semantic] [--label TEXT]",
             "      Materialize checked-in real fixtures under inputs/, run local/API/chain/cycle/",
             "      add-delete-modify/error-recovery/long-sequence cases, and write separated evidence.",
             "  validate ...",
             "      Alias of scenario-suite for a small initial correctness pass (for example --long-steps 14).",
+            "  semantic-suite --out-root <fresh-dir> [--long-steps N] [--seed N] [--label TEXT]",
+            "      Run semantic public-API/global/third-party/cycle/add-delete/recovery scenarios and a",
+            "      seeded long sequence (default 320 edits, 321 generations) with the explicit semantic driver.",
             "  observe --project <dir-or-tsconfig> --sequence <edits.json> --out-root <fresh-dir>",
-            "          [--name NAME] [--label TEXT]",
+            "          [--driver syntax|semantic] [--name NAME] [--label TEXT]",
             "      Run a user-provided real project fixture with a reusable JSON edit sequence.",
             "",
             "Default seed: 20261230; default long sequence: 56 edit generations.",

@@ -9,19 +9,30 @@ internal static class FixtureCatalog
 
     internal static string SmokeSequencePath => Path.Combine(Root, "sequences", "smoke.json");
 
-    internal static IReadOnlyList<InputFileDigest> CopyWorkspace(string destination)
+    internal static string RootFor(string fixtureName) => fixtureName switch
     {
-        if (!Directory.Exists(Root))
+        "DailyProject" => Root,
+        "SemanticDailyProject" => Path.Combine(AppContext.BaseDirectory, "Fixtures", "SemanticDailyProject"),
+        _ => throw new ArgumentException($"Unknown checked-in fixture '{fixtureName}'.", nameof(fixtureName)),
+    };
+
+    internal static IReadOnlyList<InputFileDigest> CopyWorkspace(string destination) =>
+        CopyWorkspace("DailyProject", destination);
+
+    internal static IReadOnlyList<InputFileDigest> CopyWorkspace(string fixtureName, string destination)
+    {
+        var root = RootFor(fixtureName);
+        if (!Directory.Exists(root))
         {
-            throw new DirectoryNotFoundException($"Checked-in fixture was not found: {Root}");
+            throw new DirectoryNotFoundException($"Checked-in fixture was not found: {root}");
         }
 
         Directory.CreateDirectory(destination);
         var files = new List<InputFileDigest>();
-        foreach (var source in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories)
+        foreach (var source in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
                      .Order(StringComparer.Ordinal))
         {
-            var relative = Path.GetRelativePath(Root, source).Replace('\\', '/');
+            var relative = Path.GetRelativePath(root, source).Replace('\\', '/');
             if (relative.StartsWith("sequences/", StringComparison.Ordinal))
             {
                 continue;

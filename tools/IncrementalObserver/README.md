@@ -1,14 +1,15 @@
 # tscs incremental diagnostics observer
 
 `tscs-incremental-observer` is a standalone, reusable post-edit diagnostics observation and
-differential tool. It exercises the real `ProjectSnapshot` and internal `SyntaxReuseSession`
-through the single `InternalsVisibleTo` entry in `TypeScriptCS.Core.csproj`; it does not change
-compiler behavior.
+differential tool. It exercises the real `ProjectSnapshot` plus either the bench1 default
+`SyntaxReuseSession` or the explicit inc2 `SemanticIncrementalSession` through the single
+`InternalsVisibleTo` entry in `TypeScriptCS.Core.csproj`; it does not change compiler behavior.
 
 ## What each generation measures
 
-- The warm side creates one `SyntaxReuseSession`, captures the initial diagnostics-only snapshot,
-  and derives each edited snapshot with `UpdateForDiagnostics` using a cumulative `FileOverlay`.
+- The warm side uses one session for the whole sequence: the bench1 default creates one
+  `SyntaxReuseSession`, while `--driver semantic` creates one `SemanticIncrementalSession`.
+  Each edit is a cumulative `FileOverlay` applied to the previous snapshot.
 - The cold side creates a brand-new `ProjectSnapshot.CreateForDiagnosticsAsync` for the same
   project and overlay on every generation, without a syntax cache.
 - Diagnostics are compared as an exact multiset of file path, relative path, byte span, 0-based
@@ -23,6 +24,8 @@ compiler behavior.
   quiet-host performance sample.
 - `ProjectSnapshot` generation isolation is checked: cold snapshots stay at generation `0` and
   the warm snapshot advances one generation per edit.
+- Output paths must contain only explicit relative segments. `.`, `..`, rooted/drive/colon
+  paths, empty segments and escapes outside the fixture are rejected before any snapshot work.
 
 ## Coverage and inputs
 
@@ -42,36 +45,68 @@ scenario's `inputs/<scenario>/workspace` and applies overlays for:
 `write`/`delete` operations. That is the entry point for repository or user fixtures without
 changing the tool.
 
+`semantic-suite` uses the checked-in real fixture at `Fixtures/SemanticDailyProject` and covers:
+
+- `semantic-public-api`: an exported interface change diagnoses an unchanged consumer while
+  unrelated acyclic components are genuinely skipped;
+- `semantic-cycle`: a cyclic weak component is checked as a unit while unrelated components skip;
+- `semantic-error-recovery`: parse failures force full fallback, then semantic errors/fixes keep
+  real component skipping after recovery;
+- `semantic-add-delete`: added/deleted files and a deleted/readded import record planner fallback
+  reasons and recovery;
+- `semantic-global-third-party`: added/removed `declare global` and `.d.ts` surfaces fail closed,
+  then incremental skipping resumes;
+- `semantic-long-sequence`: a deterministic seeded 20-step pattern repeated over at least 300
+  edits (default 320 edits / 321 generations), with parse and semantic recovery inside each
+  20-step repetition.
+
 ## Semantic incremental extension point
 
-`IIncrementalWarmDriver` is the replacement seam for a future syntax + semantic incremental
-engine. The default `SyntaxReuseWarmDriver` owns `SyntaxReuseSession` and reports syntax reuse
-only. A future driver can implement the same create/update contract, keep the fresh
-`ProjectSnapshot` cold baseline, and populate `SemanticIncrementalObservation` (reused modules,
-declarations, types, symbols, invalidated modules, optional elapsed time and details). The
-diagnostic diff, schema, sequence generator, evidence layout and assertions stay unchanged.
-The emitted `driver.semanticIncremental` block explicitly records that semantic reuse is disabled
-for `SyntaxReuseSession`.
+`IIncrementalWarmDriver` is the reusable seam. `SyntaxReuseWarmDriver` remains the default and
+reports syntax reuse only. `SemanticIncrementalWarmDriver` is explicitly selected with
+`--driver semantic` or `semantic-suite`; it wraps the real `SemanticIncrementalSession`, does not
+construct a fake `CompilationResult`/`SemanticModel`, and keeps the cold baseline outside the
+warm counters.
+
+Each warm semantic generation reports the actual session decision (`Baseline`, `NoChanges`,
+`Incremental`, `FullRebuild`), parsed/checked/skipped counts, real
+`SemanticCheckEntryCount` (with `SemanticCheckEntriesObserved`), active/skipped/cyclic component
+counts, session-level `FallbackReasons`, planner-level `PlanFallbackReasons`, and fallback detail.
+Per-file identities carry `WasChecked`/`WasReused`; skipped files must have unchanged content and
+identical syntax references. Declarations, types and symbols reused across generations remain
+zero because inc2 reuses only detached immutable diagnostics. Aggregates in `report.json` and
+`summary.md` report real skipped checks, checked files, checker entries, decision counts and
+fallback reasons. `CycleDetected` in plan reasons is a conservative cycle boundary carried in
+incremental plans; actual full fallback generations are counted separately in
+`semanticFallbackGenerations` / `fallbackReasons`.
 
 ## Commands
 
 ```powershell
 dotnet build tools/IncrementalObserver/TypeScriptCS.IncrementalObserver.csproj -c Release -m:1 -nr:false
 
-# Small initial correctness pass
+# Small initial bench1 default correctness pass (SyntaxReuseSession)
 dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
-  validate --out-root artifacts/day/bench1/smoke --long-steps 14 --seed 20261230
+  validate --out-root artifacts/day/bench2/bench1-default-smoke --long-steps 14 --seed 20261230
 
-# Full built-in suite with a 56-edit reproducible long sequence
+# Bench1 default suite with a 56-edit reproducible long sequence
 dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
-  scenario-suite --out-root artifacts/day/bench1 --long-steps 56 --seed 20261230
+  scenario-suite --out-root artifacts/day/bench2/bench1-suite --long-steps 56 --seed 20261230
 
-# Any real fixture plus a supplied sequence
+# Explicit semantic incremental suite with 320 edit steps (321 generations)
 dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
-  observe --project tools/IncrementalObserver/Fixtures/DailyProject `
-  --sequence tools/IncrementalObserver/Fixtures/DailyProject/sequences/smoke.json `
-  --out-root artifacts/day/bench1/observe-fixture
+  semantic-suite --out-root artifacts/day/bench2/final --long-steps 320 --seed 20261230
+
+# Any real fixture plus a supplied sequence with the explicit semantic driver
+dotnet tools/IncrementalObserver/bin/Release/net11.0/tscs-incremental-observer.dll `
+  observe --driver semantic --project tools/IncrementalObserver/Fixtures/SemanticDailyProject `
+  --sequence tools/IncrementalObserver/Fixtures/SemanticDailyProject/sequences/semantic-smoke.json `
+  --out-root artifacts/day/bench2/semantic-observe
 ```
+
+Without `--driver`, `scenario-suite`, `validate` and `observe` retain the bench1
+`SyntaxReuseSession` default and their existing scenarios/assertions. `--driver` accepts
+`syntax` (default) or `semantic`.
 
 The tool uses `DiagnosticsOnly` snapshots and never emits files. It performs no networking and
 rejects a non-empty `--out-root`, preserving earlier evidence.
@@ -86,4 +121,4 @@ rejects a non-empty `--out-root`, preserving earlier evidence.
 ```
 
 Inputs, cold baselines and warm product output never share a directory. Check exit status `0`
-only when every exact diagnostic parity and reuse assertion passes.
+only when every exact diagnostic parity, reuse, semantic-counter and path-guard assertion passes.

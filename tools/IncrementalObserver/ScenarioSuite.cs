@@ -11,6 +11,42 @@ internal static class ScenarioSuite
         uint seed,
         int longSteps,
         string? label,
+        CancellationToken cancellationToken,
+        ObserverDriverKind driverKind = ObserverDriverKind.SyntaxReuse) =>
+        await RunBuiltInSuiteAsync(
+            outRoot,
+            seed,
+            longSteps,
+            label,
+            driverKind,
+            "scenario-suite",
+            ScenarioDefinitions.Build(seed, longSteps),
+            cancellationToken).ConfigureAwait(false);
+
+    internal static Task<int> RunSemanticSuiteAsync(
+        string outRoot,
+        uint seed,
+        int longSteps,
+        string? label,
+        CancellationToken cancellationToken) =>
+        RunBuiltInSuiteAsync(
+            outRoot,
+            seed,
+            longSteps,
+            label,
+            ObserverDriverKind.SemanticIncremental,
+            "semantic-suite",
+            SemanticScenarioDefinitions.Build(seed, longSteps),
+            cancellationToken);
+
+    private static async Task<int> RunBuiltInSuiteAsync(
+        string outRoot,
+        uint seed,
+        int longSteps,
+        string? label,
+        ObserverDriverKind driverKind,
+        string suiteKind,
+        IReadOnlyList<ScenarioDefinition> definitions,
         CancellationToken cancellationToken)
     {
         if (longSteps < 0 || longSteps > 512)
@@ -18,10 +54,16 @@ internal static class ScenarioSuite
             throw new ArgumentException("--long-steps must be between 0 and 512.");
         }
 
+        var pathGuard = PathGuardValidator.Validate();
+        if (!pathGuard.Passed)
+        {
+            throw new InvalidOperationException("Path guard self-validation failed before observation.");
+        }
+
+        var driverEngine = ObserverDrivers.DefaultName(driverKind);
         var generatedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         var environment = EnvironmentProbe.Capture();
         var layout = EvidenceLayout.CreateFresh(outRoot);
-        var definitions = ScenarioDefinitions.Build(seed, longSteps);
         var prepared = new List<PreparedScenario>(definitions.Count);
 
         foreach (var definition in definitions)
@@ -30,7 +72,7 @@ internal static class ScenarioSuite
             var editSteps = ScenarioDefinitions.NormalizeEditSteps(definition.EditSteps);
             var steps = SequencePlan.Normalize(editSteps);
             var workspace = layout.InputPath(definition.Name, "workspace");
-            var initialFiles = FixtureCatalog.CopyWorkspace(workspace);
+            var initialFiles = FixtureCatalog.CopyWorkspace(definition.FixtureName, workspace);
             var sequenceDocument = new InputSequenceDocument(
                 ObserverSchema.Version,
                 definition.Name,
@@ -59,7 +101,10 @@ internal static class ScenarioSuite
             environment,
             ObserverSchema.CaptureMode,
             FormalPerformanceClaim: false,
-            prepared.Select(static item => item.InputSummary).ToArray());
+            prepared.Select(static item => item.InputSummary).ToArray())
+        {
+            DriverEngine = driverEngine,
+        };
         JsonIo.Write(Path.Combine(layout.Inputs, "manifest.json"), manifest);
 
         var summaries = new List<ScenarioSummary>(prepared.Count);
@@ -71,6 +116,7 @@ internal static class ScenarioSuite
                 item.ProjectInput,
                 item.InputSummary.ProjectInput,
                 item.Steps,
+                driverFactory: () => ObserverDrivers.Create(driverKind),
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             var scenarioAssertions = item.Definition.SpecificAssertions(
                 result.Baseline.Generations,
@@ -90,7 +136,10 @@ internal static class ScenarioSuite
             Console.WriteLine(
                 $"[{marker}] {summary.Name}: generations={summary.Generations} assertions={summary.AssertionCount} " +
                 $"reused={summary.TotalProjectFilesReused} reparsed={summary.TotalProjectFilesReparsed} " +
-                $"cacheHits={summary.TotalCacheHitsDelta} cacheMisses={summary.TotalCacheMissesDelta}");
+                $"cacheHits={summary.TotalCacheHitsDelta} cacheMisses={summary.TotalCacheMissesDelta}" +
+                (summary.SemanticEnabledGenerations > 0
+                    ? $" semanticSkipped={summary.TotalSemanticSkippedFiles} semanticChecked={summary.TotalSemanticCheckedFiles} semanticFallbacks={summary.SemanticFallbackGenerations}"
+                    : string.Empty));
         }
 
         var finalHeap = MemorySampler.ForceGcCheckpoint();
@@ -98,7 +147,7 @@ internal static class ScenarioSuite
         var failedAssertions = summaries.Sum(static summary => summary.FailedAssertionCount);
         var suite = new SuiteReport(
             ObserverSchema.Version,
-            "scenario-suite",
+            suiteKind,
             generatedAt,
             label,
             environment,
@@ -116,12 +165,27 @@ internal static class ScenarioSuite
             summaries.Sum(static summary => summary.TotalCacheHitsDelta),
             summaries.Sum(static summary => summary.TotalCacheMissesDelta),
             finalHeap,
-            summaries);
+            summaries)
+        {
+            DriverEngine = driverEngine,
+            TotalSemanticSkippedFiles = summaries.Sum(static summary => summary.TotalSemanticSkippedFiles),
+            TotalSemanticCheckedFiles = summaries.Sum(static summary => summary.TotalSemanticCheckedFiles),
+            TotalSemanticCheckEntries = summaries.Sum(static summary => summary.TotalSemanticCheckEntries),
+            SemanticFallbackGenerations = summaries.Sum(static summary => summary.SemanticFallbackGenerations),
+            SemanticFallbackReasonsTotal = summaries.Sum(static summary => summary.SemanticFallbackReasonsTotal),
+            SemanticFallbackReasons = AggregateReasons(summaries.SelectMany(static summary => summary.SemanticFallbackReasons)),
+            SemanticPlanFallbackReasons = AggregateReasons(summaries.SelectMany(static summary => summary.SemanticPlanFallbackReasons)),
+            SemanticDecisions = AggregateDecisions(summaries),
+            PathGuard = pathGuard,
+        };
         JsonIo.Write(Path.Combine(layout.Outputs, "report.json"), suite);
         WriteSummaryMarkdown(Path.Combine(layout.Outputs, "summary.md"), suite);
         Console.WriteLine(
-            $"[{(suite.Passed ? "PASS" : "FAIL")}] scenario suite: scenarios={suite.ScenarioCount} " +
-            $"generations={suite.GenerationCount} assertions={suite.AssertionCount} failed={suite.FailedAssertionCount}");
+            $"[{(suite.Passed ? "PASS" : "FAIL")}] {suite.Kind}: driver={driverEngine} scenarios={suite.ScenarioCount} " +
+            $"generations={suite.GenerationCount} assertions={suite.AssertionCount} failed={suite.FailedAssertionCount}" +
+            (suite.TotalSemanticSkippedFiles > 0 || suite.SemanticFallbackGenerations > 0
+                ? $" semanticSkipped={suite.TotalSemanticSkippedFiles} semanticChecked={suite.TotalSemanticCheckedFiles} semanticFallbacks={suite.SemanticFallbackGenerations}"
+                : string.Empty));
         Console.WriteLine($"Evidence: {layout.Root}");
         return suite.Passed ? 0 : 1;
     }
@@ -132,8 +196,15 @@ internal static class ScenarioSuite
         string outRoot,
         string? nameOverride,
         string? label,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ObserverDriverKind driverKind = ObserverDriverKind.SyntaxReuse)
     {
+        var pathGuard = PathGuardValidator.Validate();
+        if (!pathGuard.Passed)
+        {
+            throw new InvalidOperationException("Path guard self-validation failed before observation.");
+        }
+
         var projectFullPath = Path.GetFullPath(projectInput);
         if (!Directory.Exists(projectFullPath) && !File.Exists(projectFullPath))
         {
@@ -148,6 +219,7 @@ internal static class ScenarioSuite
 
         var generatedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         var environment = EnvironmentProbe.Capture();
+        var driverEngine = ObserverDrivers.DefaultName(driverKind);
         var loaded = SequencePlan.LoadDocument(sequenceFullPath);
         var scenarioName = MakeSafeName(nameOverride ?? loaded.Name);
         var editSteps = ScenarioDefinitions.NormalizeEditSteps(loaded.Steps);
@@ -167,6 +239,7 @@ internal static class ScenarioSuite
             projectFullPath,
             projectFullPath,
             steps,
+            driverFactory: () => ObserverDrivers.Create(driverKind),
             cancellationToken: cancellationToken).ConfigureAwait(false);
         var initialFiles = result.Baseline.Generations[0].Snapshot.Files
             .Select(static file => new InputFileDigest(
@@ -195,7 +268,10 @@ internal static class ScenarioSuite
                 environment,
                 ObserverSchema.CaptureMode,
                 FormalPerformanceClaim: false,
-                [inputSummary]));
+                [inputSummary])
+            {
+                DriverEngine = driverEngine,
+            });
 
         var summary = WriteScenarioEvidence(
             layout,
@@ -226,13 +302,28 @@ internal static class ScenarioSuite
             TotalCacheHitsDelta: summary.TotalCacheHitsDelta,
             TotalCacheMissesDelta: summary.TotalCacheMissesDelta,
             PostDisposeForcedGcManagedHeapBytes: summary.PostDisposeForcedGcManagedHeapBytes,
-            [summary]);
+            [summary])
+        {
+            DriverEngine = driverEngine,
+            TotalSemanticSkippedFiles = summary.TotalSemanticSkippedFiles,
+            TotalSemanticCheckedFiles = summary.TotalSemanticCheckedFiles,
+            TotalSemanticCheckEntries = summary.TotalSemanticCheckEntries,
+            SemanticFallbackGenerations = summary.SemanticFallbackGenerations,
+            SemanticFallbackReasonsTotal = summary.SemanticFallbackReasonsTotal,
+            SemanticFallbackReasons = summary.SemanticFallbackReasons,
+            SemanticPlanFallbackReasons = summary.SemanticPlanFallbackReasons,
+            SemanticDecisions = AggregateDecisions([summary]),
+            PathGuard = pathGuard,
+        };
         JsonIo.Write(Path.Combine(layout.Outputs, "report.json"), suite);
         WriteSummaryMarkdown(Path.Combine(layout.Outputs, "summary.md"), suite);
         Console.WriteLine(
             $"[{(suite.Passed ? "PASS" : "FAIL")}] observe {scenarioName}: generations={summary.Generations} " +
             $"assertions={summary.AssertionCount} failed={summary.FailedAssertionCount} reused={summary.TotalProjectFilesReused} " +
-            $"cacheHits={summary.TotalCacheHitsDelta} cacheMisses={summary.TotalCacheMissesDelta}");
+            $"cacheHits={summary.TotalCacheHitsDelta} cacheMisses={summary.TotalCacheMissesDelta}" +
+            (summary.SemanticEnabledGenerations > 0
+                ? $" semanticSkipped={summary.TotalSemanticSkippedFiles} semanticChecked={summary.TotalSemanticCheckedFiles} semanticFallbacks={summary.SemanticFallbackGenerations}"
+                : string.Empty));
         Console.WriteLine($"Evidence: {layout.Root}");
         return suite.Passed ? 0 : 1;
     }
@@ -259,6 +350,19 @@ internal static class ScenarioSuite
         JsonIo.Write(diffPath, result.Diffs);
         var warmGenerations = result.Warm.Generations;
         var last = warmGenerations[^1].Compilation;
+        var semanticItems = warmGenerations
+            .Select(static generation => generation.Driver.SemanticIncremental)
+            .Where(static semantic => semantic.Enabled)
+            .ToArray();
+        var semanticFallbackReasons = AggregateReasons(
+            semanticItems.SelectMany(static semantic => semantic.FallbackReasons ?? []));
+        var semanticPlanFallbackReasons = AggregateReasons(
+            semanticItems.SelectMany(static semantic => semantic.PlanFallbackReasons ?? []));
+        var semanticDecisionCounts = semanticItems
+            .Where(static semantic => semantic.Decision is not null)
+            .GroupBy(static semantic => semantic.Decision!, StringComparer.Ordinal)
+            .OrderBy(static group => DecisionOrder(group.Key))
+            .ToDictionary(static group => group.Key, static group => group.Count(), StringComparer.Ordinal);
         var summary = new ScenarioSummary(
             name,
             description,
@@ -287,10 +391,58 @@ internal static class ScenarioSuite
             RelativeToRoot(layout.Root, baselinePath),
             RelativeToRoot(layout.Root, warmPath),
             RelativeToRoot(layout.Root, diffPath),
-            allAssertions);
+            allAssertions)
+        {
+            DriverEngine = result.Warm.DriverEngine,
+            SemanticEnabledGenerations = semanticItems.Length,
+            TotalSemanticSkippedFiles = semanticItems.Sum(static semantic => (long)(semantic.SkippedFileCount ?? 0)),
+            TotalSemanticCheckedFiles = semanticItems.Sum(static semantic => (long)(semantic.CheckedFileCount ?? 0)),
+            TotalSemanticCheckEntries = semanticItems.Sum(static semantic => (long)(semantic.SemanticCheckEntryCount ?? 0)),
+            SemanticFallbackGenerations = semanticItems.Count(static semantic => (semantic.FallbackCount ?? 0) > 0),
+            SemanticFallbackReasonsTotal = semanticFallbackReasons.Sum(static reason => reason.Count),
+            SemanticFallbackReasons = semanticFallbackReasons,
+            SemanticPlanFallbackReasons = semanticPlanFallbackReasons,
+            SemanticDecisionCounts = semanticDecisionCounts,
+        };
         JsonIo.Write(layout.ScenarioSummaryPath(name), summary);
         return summary;
     }
+
+    private static IReadOnlyList<ReasonCountObservation> AggregateReasons(IEnumerable<ReasonCountObservation> reasons) =>
+        reasons.GroupBy(static reason => reason.Reason, StringComparer.Ordinal)
+            .Select(static group => new ReasonCountObservation(group.Key, group.Sum(static reason => reason.Count)))
+            .OrderBy(static reason => reason.Reason, StringComparer.Ordinal)
+            .ToArray();
+
+    private static IReadOnlyList<DecisionCountObservation> AggregateDecisions(IEnumerable<ScenarioSummary> summaries)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var summary in summaries)
+        {
+            foreach (var pair in summary.SemanticDecisionCounts)
+            {
+                counts[pair.Key] = counts.TryGetValue(pair.Key, out var current) ? current + pair.Value : pair.Value;
+            }
+        }
+
+        return counts.OrderBy(static pair => DecisionOrder(pair.Key))
+            .Select(static pair => new DecisionCountObservation(pair.Key, pair.Value))
+            .ToArray();
+    }
+
+    private static int DecisionOrder(string decision) => decision switch
+    {
+        "Baseline" => 0,
+        "NoChanges" => 1,
+        "Incremental" => 2,
+        "FullRebuild" => 3,
+        _ => 9,
+    };
+
+    private static string FormatReasons(IReadOnlyList<ReasonCountObservation> reasons) =>
+        reasons.Count == 0
+            ? "none"
+            : string.Join(",", reasons.Select(static reason => $"{reason.Reason}:{reason.Count}"));
 
     private static void WriteSummaryMarkdown(string path, SuiteReport suite)
     {
@@ -299,25 +451,67 @@ internal static class ScenarioSuite
         builder.AppendLine();
         builder.AppendLine($"- Result: **{(suite.Passed ? "PASS" : "FAIL")}**");
         builder.AppendLine($"- Kind: `{suite.Kind}`");
+        builder.AppendLine($"- Driver: `{suite.DriverEngine ?? "unknown"}`");
         builder.AppendLine($"- Generated (UTC): `{suite.GeneratedAtUtc}`");
         if (!string.IsNullOrWhiteSpace(suite.Label))
         {
             builder.AppendLine($"- Label: {suite.Label}");
         }
 
-        builder.AppendLine($"- Scope: serial single-pass correctness observation; `ProjectSnapshotCaptureMode={ObserverSchema.CaptureMode}`; warm side uses `SyntaxReuseSession`, cold side uses a fresh `ProjectSnapshot` for every generation.");
+        builder.AppendLine($"- Scope: serial single-pass correctness observation; `ProjectSnapshotCaptureMode={ObserverSchema.CaptureMode}`; warm side uses `{suite.DriverEngine ?? "unknown"}`, cold side uses a fresh `ProjectSnapshot` for every generation.");
         builder.AppendLine("- Timing and memory are single serial observations of snapshot capture plus diagnostics compilation. They are not a formal performance sample and support no speedup claim.");
         builder.AppendLine($"- Seed: `{suite.Seed}`; seeded edit steps: `{suite.LongSequenceSteps}`");
         builder.AppendLine($"- Assertions: {suite.AssertionCount - suite.FailedAssertionCount}/{suite.AssertionCount} passed; generations: {suite.GenerationCount}; scenarios: {suite.ScenarioCount}");
+        if (suite.PathGuard is { } pathGuard)
+        {
+            builder.AppendLine($"- Path guard: **{(pathGuard.Passed ? "PASS" : "FAIL")}**; rejected `{pathGuard.RejectedPaths.Count}` explicit `.`/`..`/rooted/empty-segment probes; accepted `{pathGuard.AcceptedPath}`.");
+        }
+
+        var hasSemantic = suite.SemanticFallbackGenerations > 0 ||
+            suite.TotalSemanticSkippedFiles > 0 ||
+            suite.TotalSemanticCheckedFiles > 0 ||
+            (suite.DriverEngine?.Contains("SemanticIncremental", StringComparison.Ordinal) ?? false);
+        if (hasSemantic)
+        {
+            builder.AppendLine(
+                $"- Semantic incremental: decisions={string.Join(',', suite.SemanticDecisions.Select(static decision => $"{decision.Decision}:{decision.Count}"))}; " +
+                $"skippedFiles={suite.TotalSemanticSkippedFiles}; checkedFiles={suite.TotalSemanticCheckedFiles}; " +
+                $"semanticCheckEntries={suite.TotalSemanticCheckEntries}; fallbackGenerations={suite.SemanticFallbackGenerations}; " +
+                $"fallbackReasons={FormatReasons(suite.SemanticFallbackReasons)}; planFallbackReasons={FormatReasons(suite.SemanticPlanFallbackReasons)}");
+        }
+
         builder.AppendLine($"- Final forced-GC managed heap: {suite.PostDisposeForcedGcManagedHeapBytes.ToString("N0", CultureInfo.InvariantCulture)} bytes");
         builder.AppendLine();
-        builder.AppendLine("| Scenario | Gens | Pass | Reused | Reparsed | Added | Deleted | Cache hits | Cache misses | Warm ms | Cold ms | Final errors |");
-        builder.AppendLine("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        builder.AppendLine(hasSemantic
+            ? "| Scenario | Gens | Pass | Reused | Reparsed | Added | Deleted | Cache hits | Cache misses | Sem skipped | Sem checked | Fallbacks | Warm ms | Cold ms | Final errors |"
+            : "| Scenario | Gens | Pass | Reused | Reparsed | Added | Deleted | Cache hits | Cache misses | Warm ms | Cold ms | Final errors |");
+        builder.AppendLine(hasSemantic
+            ? "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            : "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
         foreach (var scenario in suite.Scenarios)
         {
+            var semanticCells = hasSemantic
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $" {scenario.TotalSemanticSkippedFiles} | {scenario.TotalSemanticCheckedFiles} | {scenario.SemanticFallbackGenerations} |")
+                : string.Empty;
             builder.AppendLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"| {scenario.Name} | {scenario.Generations} | {(scenario.Passed ? "PASS" : "FAIL")} | {scenario.TotalProjectFilesReused} | {scenario.TotalProjectFilesReparsed} | {scenario.TotalProjectFilesAdded} | {scenario.TotalProjectFilesDeleted} | {scenario.TotalCacheHitsDelta} | {scenario.TotalCacheMissesDelta} | {scenario.WarmElapsedMillisecondsTotal:F3} | {scenario.ColdElapsedMillisecondsTotal:F3} | {scenario.FinalErrorCount} |"));
+                $"| {scenario.Name} | {scenario.Generations} | {(scenario.Passed ? "PASS" : "FAIL")} | {scenario.TotalProjectFilesReused} | {scenario.TotalProjectFilesReparsed} | {scenario.TotalProjectFilesAdded} | {scenario.TotalProjectFilesDeleted} | {scenario.TotalCacheHitsDelta} | {scenario.TotalCacheMissesDelta} |{semanticCells} {scenario.WarmElapsedMillisecondsTotal:F3} | {scenario.ColdElapsedMillisecondsTotal:F3} | {scenario.FinalErrorCount} |"));
+        }
+
+        if (hasSemantic)
+        {
+            builder.AppendLine();
+            builder.AppendLine("## Semantic fallback reasons");
+            builder.AppendLine();
+            builder.AppendLine("| Scenario | Decision counts | Fallback reasons | Plan fallback reasons |");
+            builder.AppendLine("| --- | --- | --- | --- |");
+            foreach (var scenario in suite.Scenarios)
+            {
+                var decisionCounts = string.Join(",", scenario.SemanticDecisionCounts.Select(static pair => $"{pair.Key}:{pair.Value}"));
+                builder.AppendLine($"| {scenario.Name} | {decisionCounts} | {FormatReasons(scenario.SemanticFallbackReasons)} | {FormatReasons(scenario.SemanticPlanFallbackReasons)} |");
+            }
         }
 
         var failures = suite.Scenarios
@@ -336,7 +530,7 @@ internal static class ScenarioSuite
         }
 
         builder.AppendLine();
-        builder.AppendLine("Evidence is separated into `inputs/` (fixture copies, normalized edit sequences and digests), `baselines/` (fresh cold `ProjectSnapshot` observations), and `outputs/` (warm `SyntaxReuseSession` observations, per-generation diagnostic diffs, summaries and final report).");
+        builder.AppendLine($"Evidence is separated into `inputs/` (fixture copies, normalized edit sequences and digests), `baselines/` (fresh cold `ProjectSnapshot` observations), and `outputs/` (warm `{suite.DriverEngine ?? "driver"}` observations, per-generation diagnostic diffs, summaries and final report).");
         MarkdownIo.Write(path, builder.ToString());
     }
 

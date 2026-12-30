@@ -80,7 +80,21 @@ internal sealed record ProjectFileObservation(
     bool IsDeclarationFile,
     bool IsJsonFile,
     long SyntaxId,
-    long SourceId);
+    long SourceId)
+{
+    public bool? WasChecked { get; init; }
+
+    public bool? WasReused { get; init; }
+}
+
+internal sealed record ReasonCountObservation(string Reason, int Count);
+
+internal sealed record DecisionCountObservation(string Decision, int Count);
+
+internal sealed record PathGuardObservation(
+    bool Passed,
+    IReadOnlyList<string> RejectedPaths,
+    string AcceptedPath);
 
 internal sealed record DiagnosticLocationObservation(
     int SpanStart,
@@ -194,7 +208,46 @@ internal sealed record SemanticIncrementalObservation(
     long ReusedSymbols,
     int InvalidatedModules,
     double? ElapsedMilliseconds,
-    IReadOnlyDictionary<string, string>? Details);
+    IReadOnlyDictionary<string, string>? Details)
+{
+    public string? Decision { get; init; }
+
+    public bool? Eligible { get; init; }
+
+    public string? EligibilityDetail { get; init; }
+
+    public int? ModuleCount { get; init; }
+
+    public int? ParsedFileCount { get; init; }
+
+    public int? CheckedFileCount { get; init; }
+
+    public int? SkippedFileCount { get; init; }
+
+    public int? SemanticCheckEntryCount { get; init; }
+
+    public bool? SemanticCheckEntriesObserved { get; init; }
+
+    public int? ActiveComponentCount { get; init; }
+
+    public int? SkippedComponentCount { get; init; }
+
+    public int? CyclicActiveComponentCount { get; init; }
+
+    public int? FallbackCount { get; init; }
+
+    public int? PlanFallbackCount { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation>? FallbackReasons { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation>? PlanFallbackReasons { get; init; }
+
+    public string? FallbackDetail { get; init; }
+
+    public int? ExitCode { get; init; }
+
+    public bool? HasErrors { get; init; }
+}
 
 internal sealed record DriverObservation(
     string Engine,
@@ -252,7 +305,22 @@ internal sealed record GenerationDiffObservation(
     long WarmAllocatedBytesDelta,
     long ColdAllocatedBytesDelta,
     bool Passed,
-    IReadOnlyList<AssertionObservation> Assertions);
+    IReadOnlyList<AssertionObservation> Assertions)
+{
+    public string? SemanticDecision { get; init; }
+
+    public int? SemanticCheckedFiles { get; init; }
+
+    public int? SemanticSkippedFiles { get; init; }
+
+    public int? SemanticCheckEntries { get; init; }
+
+    public int? SemanticFallbackCount { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation>? SemanticFallbackReasons { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation>? SemanticPlanFallbackReasons { get; init; }
+}
 
 internal sealed record GenerationDiffDocument(
     int SchemaVersion,
@@ -288,7 +356,29 @@ internal sealed record ScenarioSummary(
     string BaselinePath,
     string WarmOutputPath,
     string DiffPath,
-    IReadOnlyList<AssertionObservation> ScenarioAssertions);
+    IReadOnlyList<AssertionObservation> ScenarioAssertions)
+{
+    public string? DriverEngine { get; init; }
+
+    public int SemanticEnabledGenerations { get; init; }
+
+    public long TotalSemanticSkippedFiles { get; init; }
+
+    public long TotalSemanticCheckedFiles { get; init; }
+
+    public long TotalSemanticCheckEntries { get; init; }
+
+    public int SemanticFallbackGenerations { get; init; }
+
+    public int SemanticFallbackReasonsTotal { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation> SemanticFallbackReasons { get; init; } = [];
+
+    public IReadOnlyList<ReasonCountObservation> SemanticPlanFallbackReasons { get; init; } = [];
+
+    public IReadOnlyDictionary<string, int> SemanticDecisionCounts { get; init; } =
+        new Dictionary<string, int>(StringComparer.Ordinal);
+}
 
 internal sealed record EnvironmentObservation(
     string OperatingSystem,
@@ -306,7 +396,10 @@ internal sealed record InputManifest(
     EnvironmentObservation Environment,
     string CaptureMode,
     bool FormalPerformanceClaim,
-    IReadOnlyList<ScenarioInputSummary> Scenarios);
+    IReadOnlyList<ScenarioInputSummary> Scenarios)
+{
+    public string? DriverEngine { get; init; }
+}
 
 internal sealed record ScenarioInputSummary(
     string Name,
@@ -342,4 +435,25 @@ internal sealed record SuiteReport(
     int TotalCacheHitsDelta,
     int TotalCacheMissesDelta,
     long PostDisposeForcedGcManagedHeapBytes,
-    IReadOnlyList<ScenarioSummary> Scenarios);
+    IReadOnlyList<ScenarioSummary> Scenarios)
+{
+    public string? DriverEngine { get; init; }
+
+    public long TotalSemanticSkippedFiles { get; init; }
+
+    public long TotalSemanticCheckedFiles { get; init; }
+
+    public long TotalSemanticCheckEntries { get; init; }
+
+    public int SemanticFallbackGenerations { get; init; }
+
+    public int SemanticFallbackReasonsTotal { get; init; }
+
+    public IReadOnlyList<ReasonCountObservation> SemanticFallbackReasons { get; init; } = [];
+
+    public IReadOnlyList<ReasonCountObservation> SemanticPlanFallbackReasons { get; init; } = [];
+
+    public IReadOnlyList<DecisionCountObservation> SemanticDecisions { get; init; } = [];
+
+    public PathGuardObservation? PathGuard { get; init; }
+}

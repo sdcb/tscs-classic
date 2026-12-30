@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "name": "semantic-real-fixture-smoke",
+  "description": "Checked-in semantic fixture with incremental skips, public API error recovery and a global fallback.",
+  "coverage": ["real-fixture", "semantic-skip", "public-api", "global", "error-recovery"],
+  "steps": [
+    {
+      "label": "local feature leaf edit",
+      "coverage": ["local", "semantic-skip"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/feature/leaf.ts",
+          "content": "export const leafValue: number = 2;\n// revision: smoke-2\n"
+        }
+      ]
+    },
+    {
+      "label": "public API label break",
+      "coverage": ["public-api", "error-recovery"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/feature/api.ts",
+          "content": "import { leafValue } from \"./leaf\";\n\nexport interface PublicRecord {\n  id: number;\n  label: number;\n}\n\nexport function publicTotal(record: PublicRecord): number {\n  return leafValue + record.id;\n}\n"
+        }
+      ]
+    },
+    {
+      "label": "public API label recovery",
+      "coverage": ["public-api", "error-recovery", "semantic-skip"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/feature/api.ts",
+          "content": "import { leafValue } from \"./leaf\";\n\nexport interface PublicRecord {\n  id: number;\n  label: string;\n}\n\nexport function publicTotal(record: PublicRecord): number {\n  return leafValue + record.id;\n}\n// revision: smoke-fixed\n"
+        }
+      ]
+    },
+    {
+      "label": "add global augmentation",
+      "coverage": ["global", "fallback"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/globals/augment.ts",
+          "content": "export {};\ndeclare global {\n  interface BenchGlobalState {\n    revision: number;\n  }\n}\n"
+        }
+      ]
+    },
+    {
+      "label": "remove global augmentation",
+      "coverage": ["global", "recovery", "fallback"],
+      "operations": [
+        {
+          "kind": "delete",
+          "path": "src/globals/augment.ts"
+        }
+      ]
+    },
+    {
+      "label": "incremental after global recovery",
+      "coverage": ["local", "semantic-skip"],
+      "operations": [
+        {
+          "kind": "write",
+          "path": "src/feature/leaf.ts",
+          "content": "export const leafValue: number = 3;\n// revision: smoke-3\n"
+        }
+      ]
+    }
+  ]
+}

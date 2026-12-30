@@ -1,19 +1,87 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using TypeScriptCS.Compilation;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Session;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.IncrementalObserver;
 
+internal enum ObserverDriverKind
+{
+    SyntaxReuse,
+    SemanticIncremental,
+}
+
+internal static class ObserverDrivers
+{
+    internal static ObserverDriverKind Parse(string value) => value.Trim().ToLowerInvariant() switch
+    {
+        "syntax" or "syntax-reuse" => ObserverDriverKind.SyntaxReuse,
+        "semantic" or "semantic-incremental" => ObserverDriverKind.SemanticIncremental,
+        _ => throw new ArgumentException(
+            $"Unsupported driver '{value}'. Expected 'syntax' (bench1 default) or 'semantic'."),
+    };
+
+    internal static IIncrementalWarmDriver Create(ObserverDriverKind kind) => kind switch
+    {
+        ObserverDriverKind.SyntaxReuse => new SyntaxReuseWarmDriver(),
+        ObserverDriverKind.SemanticIncremental => new SemanticIncrementalWarmDriver(),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported warm driver kind."),
+    };
+
+    internal static string DefaultName(ObserverDriverKind kind) => kind switch
+    {
+        ObserverDriverKind.SyntaxReuse => "SyntaxReuseSession+ProjectSnapshot",
+        ObserverDriverKind.SemanticIncremental => "SemanticIncrementalSession+ProjectSnapshot",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported warm driver kind."),
+    };
+}
+
+internal sealed record DriverFileView(
+    string FilePath,
+    SourceText Source,
+    SourceFileSyntax Syntax,
+    bool IsDeclarationFile,
+    bool IsJsonFile,
+    bool? WasChecked = null,
+    bool? WasReused = null);
+
+internal sealed record DriverCompilationView(
+    ProjectSnapshot Snapshot,
+    IReadOnlyList<DriverFileView> Files,
+    IReadOnlyList<Diagnostic> Diagnostics,
+    int LoadedLibraryCount,
+    SemanticIncrementalCompilationResult? SemanticResult)
+{
+    internal static DriverCompilationView FromProjectSnapshotCompilation(ProjectSnapshotCompilation compilation) =>
+        new(
+            compilation.Snapshot,
+            compilation.Result.Files
+                .Select(static file => new DriverFileView(
+                    file.Source.FilePath,
+                    file.Source,
+                    file.Syntax,
+                    file.IsDeclarationFile,
+                    file.IsJsonFile))
+                .ToArray(),
+            compilation.Result.Diagnostics.ToArray(),
+            compilation.Result.LoadedLibraryFiles.Count,
+            SemanticResult: null);
+}
+
 internal sealed record WarmDriverGeneration(
-    ProjectSnapshotCompilation Compilation,
+    DriverCompilationView Compilation,
+    SemanticIncrementalGeneration? SemanticGeneration,
     SyntaxCacheObservation? SyntaxCache,
     DriverObservation Driver);
 
 /// <summary>
-/// Extension seam for a future syntax + semantic incremental engine. The default implementation
-/// owns a real SyntaxReuseSession; a future engine can replace only this driver and keep the
-/// cold ProjectSnapshot oracle, diagnostics diff, per-generation report and evidence layout.
+/// Extension seam for syntax and semantic incremental engines. `SyntaxReuseWarmDriver` remains the
+/// bench1 default; `SemanticIncrementalWarmDriver` is explicitly selected with --driver semantic.
+/// Both keep the cold ProjectSnapshot oracle, diagnostics diff, evidence layout and assertions.
 /// </summary>
 internal interface IIncrementalWarmDriver : IDisposable
 {
@@ -82,15 +150,7 @@ internal sealed class SyntaxReuseWarmDriver : IIncrementalWarmDriver
         SourceSyntaxCacheStats before,
         SourceSyntaxCacheStats after)
     {
-        var cache = new SyntaxCacheObservation(
-            after.Hits,
-            after.Misses,
-            after.Hits - before.Hits,
-            after.Misses - before.Misses,
-            after.EntryCount,
-            after.Generation,
-            after.Generation - before.Generation,
-            ScopeReleased: CompilationFileSystem.CurrentSyntaxCache is null);
+        var cache = DriverObservationFactory.CreateCacheObservation(before, after);
         var semantic = new SemanticIncrementalObservation(
             Provider: "none",
             Enabled: false,
@@ -106,8 +166,170 @@ internal sealed class SyntaxReuseWarmDriver : IIncrementalWarmDriver
             SyntaxReuseEnabled: true,
             SemanticIncrementalSupported: SupportsSemanticIncremental,
             SemanticIncremental: semantic);
-        return new WarmDriverGeneration(compilation, cache, driver);
+        return new WarmDriverGeneration(
+            DriverCompilationView.FromProjectSnapshotCompilation(compilation),
+            SemanticGeneration: null,
+            cache,
+            driver);
     }
+}
+
+internal sealed class SemanticIncrementalWarmDriver : IIncrementalWarmDriver
+{
+    private readonly SemanticIncrementalSession _session = new();
+
+    public string Name => "SemanticIncrementalSession+ProjectSnapshot";
+
+    public bool SupportsSemanticIncremental => true;
+
+    public async Task<WarmDriverGeneration> CreateAsync(
+        string projectInput,
+        CancellationToken cancellationToken)
+    {
+        var before = _session.SyntaxCacheStats;
+        var generation = await _session.CreateForDiagnosticsAsync(
+            projectInput,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        var after = _session.SyntaxCacheStats;
+        return CreateGeneration(generation, before, after);
+    }
+
+    public async Task<WarmDriverGeneration> UpdateAsync(
+        WarmDriverGeneration previous,
+        FileOverlay overlay,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(overlay);
+        if (previous.SemanticGeneration is null)
+        {
+            throw new InvalidOperationException("Semantic warm driver requires a semantic previous generation.");
+        }
+
+        var before = _session.SyntaxCacheStats;
+        var generation = await _session.UpdateForDiagnosticsAsync(
+            previous.SemanticGeneration,
+            overlay,
+            cancellationToken).ConfigureAwait(false);
+        var after = _session.SyntaxCacheStats;
+        return CreateGeneration(generation, before, after);
+    }
+
+    public void Dispose() => _session.Dispose();
+
+    private WarmDriverGeneration CreateGeneration(
+        SemanticIncrementalGeneration generation,
+        SourceSyntaxCacheStats before,
+        SourceSyntaxCacheStats after)
+    {
+        var result = generation.Result;
+        var stats = result.Stats;
+        var fallbackReasons = stats.FallbackReasons
+            .Select(static reason => new ReasonCountObservation(reason.Reason.ToString(), reason.Count))
+            .ToArray();
+        var planFallbackReasons = stats.PlanFallbackReasons
+            .Select(static reason => new ReasonCountObservation(reason.Reason.ToString(), reason.Count))
+            .ToArray();
+        var fallbackCount = fallbackReasons.Sum(static reason => reason.Count);
+        var planFallbackCount = planFallbackReasons.Sum(static reason => reason.Count);
+        var details = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["decision"] = stats.Decision.ToString(),
+            ["eligible"] = generation.Eligible ? "true" : "false",
+            ["eligibilityDetail"] = generation.EligibilityDetail,
+            ["parsedFiles"] = stats.ParsedFileCount.ToString(CultureInfo.InvariantCulture),
+            ["checkedFiles"] = stats.CheckedFileCount.ToString(CultureInfo.InvariantCulture),
+            ["skippedFiles"] = stats.SkippedFileCount.ToString(CultureInfo.InvariantCulture),
+            ["semanticCheckEntries"] = stats.SemanticCheckEntryCount.ToString(CultureInfo.InvariantCulture),
+            ["semanticCheckEntriesObserved"] = stats.SemanticCheckEntriesObserved ? "true" : "false",
+            ["activeComponents"] = stats.ActiveComponentCount.ToString(CultureInfo.InvariantCulture),
+            ["skippedComponents"] = stats.SkippedComponentCount.ToString(CultureInfo.InvariantCulture),
+            ["cyclicActiveComponents"] = stats.CyclicActiveComponentCount.ToString(CultureInfo.InvariantCulture),
+            ["fallbackReasons"] = FormatReasons(fallbackReasons),
+            ["planFallbackReasons"] = FormatReasons(planFallbackReasons),
+            ["fallbackDetail"] = stats.FallbackDetail ?? string.Empty,
+            ["exitCode"] = result.ExitCode.ToString(CultureInfo.InvariantCulture),
+            ["hasErrors"] = result.HasErrors ? "true" : "false",
+            ["semanticObjectReuse"] = "immutable-diagnostics-only",
+        };
+        var semantic = new SemanticIncrementalObservation(
+            Provider: "SemanticIncrementalSession",
+            Enabled: true,
+            ReusedModules: stats.SkippedFileCount,
+            ReusedDeclarations: 0,
+            ReusedTypes: 0,
+            ReusedSymbols: 0,
+            InvalidatedModules: stats.CheckedFileCount,
+            ElapsedMilliseconds: null,
+            Details: details)
+        {
+            Decision = stats.Decision.ToString(),
+            Eligible = generation.Eligible,
+            EligibilityDetail = generation.EligibilityDetail,
+            ModuleCount = stats.ModuleCount,
+            ParsedFileCount = stats.ParsedFileCount,
+            CheckedFileCount = stats.CheckedFileCount,
+            SkippedFileCount = stats.SkippedFileCount,
+            SemanticCheckEntryCount = stats.SemanticCheckEntryCount,
+            SemanticCheckEntriesObserved = stats.SemanticCheckEntriesObserved,
+            ActiveComponentCount = stats.ActiveComponentCount,
+            SkippedComponentCount = stats.SkippedComponentCount,
+            CyclicActiveComponentCount = stats.CyclicActiveComponentCount,
+            FallbackCount = fallbackCount,
+            PlanFallbackCount = planFallbackCount,
+            FallbackReasons = fallbackReasons,
+            PlanFallbackReasons = planFallbackReasons,
+            FallbackDetail = stats.FallbackDetail,
+            ExitCode = result.ExitCode,
+            HasErrors = result.HasErrors,
+        };
+        var driver = new DriverObservation(
+            Name,
+            SyntaxReuseEnabled: true,
+            SemanticIncrementalSupported: SupportsSemanticIncremental,
+            SemanticIncremental: semantic);
+        var compilation = new DriverCompilationView(
+            generation.Snapshot,
+            result.Files
+                .Select(static file => new DriverFileView(
+                    file.FilePath,
+                    file.Source,
+                    file.Syntax,
+                    file.IsDeclarationFile,
+                    file.IsJsonFile,
+                    file.WasChecked,
+                    file.WasReused))
+                .ToArray(),
+            result.FullDiagnostics.ToArray(),
+            result.LoadedLibraryFiles.Count,
+            result);
+        return new WarmDriverGeneration(
+            compilation,
+            generation,
+            DriverObservationFactory.CreateCacheObservation(before, after),
+            driver);
+    }
+
+    private static string FormatReasons(IReadOnlyList<ReasonCountObservation> reasons) =>
+        string.Join(
+            ",",
+            reasons.Select(static reason => $"{reason.Reason}:{reason.Count.ToString(CultureInfo.InvariantCulture)}"));
+}
+
+internal static class DriverObservationFactory
+{
+    internal static SyntaxCacheObservation CreateCacheObservation(
+        SourceSyntaxCacheStats before,
+        SourceSyntaxCacheStats after) =>
+        new(
+            after.Hits,
+            after.Misses,
+            after.Hits - before.Hits,
+            after.Misses - before.Misses,
+            after.EntryCount,
+            after.Generation,
+            after.Generation - before.Generation,
+            ScopeReleased: CompilationFileSystem.CurrentSyntaxCache is null);
 }
 
 internal sealed class ObjectIdentityTracker

@@ -73,17 +73,7 @@ internal sealed class CumulativeOverlay
 
     private string NormalizeAndValidatePath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            throw new ArgumentException("Edit operation path must not be empty.");
-        }
-
-        var normalized = path.Replace('\\', '/');
-        if (Path.IsPathRooted(normalized))
-        {
-            throw new ArgumentException($"Edit operation path must be relative to the fixture: {path}");
-        }
-
+        var normalized = RelativePathGuard.Normalize(path);
         var fullPath = Path.GetFullPath(Path.Combine(_projectDirectory, normalized.Replace('/', Path.DirectorySeparatorChar)));
         var prefix = _projectDirectory.EndsWith(Path.DirectorySeparatorChar)
             ? _projectDirectory
@@ -95,6 +85,105 @@ internal sealed class CumulativeOverlay
         }
 
         return Path.GetRelativePath(_projectDirectory, fullPath).Replace('\\', '/');
+    }
+}
+
+internal static class RelativePathGuard
+{
+    internal static string Normalize(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException("Edit operation path must not be empty.");
+        }
+
+        var normalized = path.Replace('\\', '/');
+        if (Path.IsPathRooted(normalized) ||
+            Path.IsPathFullyQualified(normalized) ||
+            normalized.Contains(':', StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"Edit operation path must be relative to the fixture: {path}");
+        }
+
+        var segments = normalized.Split('/');
+        if (segments.Length == 0 ||
+            segments.Any(static segment =>
+                segment.Length == 0 ||
+                segment is "." or ".." ||
+                segment.Contains(':', StringComparison.Ordinal)))
+        {
+            throw new ArgumentException(
+                $"Edit operation path must contain only explicit relative segments ('.' and '..' are forbidden): {path}");
+        }
+
+        return normalized;
+    }
+}
+
+internal static class PathGuardValidator
+{
+    internal static PathGuardObservation Validate()
+    {
+        var root = Path.Combine(Environment.CurrentDirectory, ".path-guard-probe-root");
+        var invalidPaths = new[]
+        {
+            ".",
+            "..",
+            "./src/a.ts",
+            "src/./a.ts",
+            "src/../a.ts",
+            "../escape.ts",
+            "/src/a.ts",
+            "C:/src/a.ts",
+            "src//a.ts",
+        };
+        var rejected = new List<string>();
+        foreach (var path in invalidPaths)
+        {
+            var rejectedByOverlay = false;
+            var rejectedBySequence = false;
+            try
+            {
+                var overlay = new CumulativeOverlay(root);
+                overlay.Apply([new EditOperation("write", path, "export const probe = 1;\n")]);
+            }
+            catch (ArgumentException)
+            {
+                rejectedByOverlay = true;
+            }
+
+            try
+            {
+                SequencePlan.NormalizeOperation(new EditOperation("write", path, "export const probe = 1;\n"));
+            }
+            catch (ArgumentException)
+            {
+                rejectedBySequence = true;
+            }
+
+            if (rejectedByOverlay && rejectedBySequence)
+            {
+                rejected.Add(path);
+            }
+        }
+
+        var acceptedPath = "src/valid.ts";
+        var accepted = true;
+        try
+        {
+            var overlay = new CumulativeOverlay(root);
+            overlay.Apply([new EditOperation("write", acceptedPath, "export const probe = 1;\n")]);
+            SequencePlan.NormalizeOperation(new EditOperation("write", acceptedPath, "export const probe = 1;\n"));
+        }
+        catch (ArgumentException)
+        {
+            accepted = false;
+        }
+
+        return new PathGuardObservation(
+            accepted && rejected.Count == invalidPaths.Length,
+            rejected,
+            acceptedPath);
     }
 }
 
@@ -159,6 +248,8 @@ internal static class SequencePlan
             throw new ArgumentException("Edit operation path must not be empty.");
         }
 
+        var normalizedPath = RelativePathGuard.Normalize(operation.Path);
+
         string? hash = null;
         if (kind == "write")
         {
@@ -174,6 +265,6 @@ internal static class SequencePlan
             throw new ArgumentException($"delete operation for '{operation.Path}' must not include content.");
         }
 
-        return new EditOperation(kind, operation.Path.Replace('\\', '/'), operation.Content, hash);
+        return new EditOperation(kind, normalizedPath, operation.Content, hash);
     }
 }

@@ -21,8 +21,16 @@ internal static class DiagnosticFormatter
             sources[file.Source.FilePath] = file.Source;
         }
 
+        return Observe(result.Diagnostics, snapshot, sources);
+    }
+
+    internal static IReadOnlyList<DiagnosticObservation> Observe(
+        IEnumerable<Diagnostic> diagnostics,
+        ProjectSnapshot snapshot,
+        IReadOnlyDictionary<string, SourceText> sources)
+    {
         var observations = new List<DiagnosticObservation>();
-        foreach (var diagnostic in result.Diagnostics)
+        foreach (var diagnostic in diagnostics)
         {
             observations.Add(ToObservation(diagnostic, snapshot, sources));
         }
