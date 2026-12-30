@@ -47,17 +47,17 @@ The client negotiates each server's real protocol:
 - Fixed Go advertises `textDocumentSyncKind = 2` (incremental) and `diagnosticProvider`; the
   harness sends minimal UTF-16 range changes and observes authoritative diagnostics through
   fresh `textDocument/diagnostic` pull reports.
-- Current tscs advertises `textDocumentSyncKind = 1` (full) and no `diagnosticProvider`; the
-  harness follows that capability and observes `textDocument/publishDiagnostics` pushes.
+- Default `tscs-lsp` advertises `textDocumentSyncKind = 1` (full) and no `diagnosticProvider`;
+  the harness follows that capability and observes `textDocument/publishDiagnostics` pushes.
 - `--incremental` (alias `--tscs-incremental`) forwards `--incremental` to the tscs-lsp
-  process. A future tscs build that advertises incremental sync receives minimal range edits
-  automatically without a harness protocol change. Current tscs accepts the invocation and
-  still advertises full sync.
+  process. Current `tscs-lsp` then advertises `textDocumentSyncKind = 2` (range sync) with
+  classic semantic-diagnostics reuse and push diagnostics; the harness sends minimal UTF-16
+  range edits automatically.
 - `--incremental-local` (alias `--tscs-incremental-local`) forwards the explicit experimental
   local-reuse flag to tscs-lsp and is mutually exclusive with `--incremental` (invalid
-  combinations exit 2 before creating evidence). Current tscs accepts the flag while still
-  advertising full sync/push; local reuse changes which modules diagnostics compile, not the
-  edit transport.
+  combinations exit 2 before creating evidence). Current `tscs-lsp` also advertises
+  `textDocumentSyncKind = 2` with push diagnostics; local reuse changes which modules
+  diagnostics compile, while range sync changes the edit transport.
 
 Stale diagnostic correlation is guarded in both transport modes:
 
@@ -93,7 +93,8 @@ critical mismatches:
   10);
 - signature display layout (`=>`/`:` return type style, typed versus bare parameter labels,
   per-signature active-parameter override);
-- full-sync/push versus incremental/pull transport and their observed counters.
+- full-sync/push (default tscs) or range-sync/push (either tscs incremental mode) versus
+  range-sync/pull (fixed Go) transport and their observed counters.
 
 `summary.json` records the observed transport modes, edit sync modes, diagnostic push/pull
 counters, and explicit transport difference strings. Go may still emit occasional push

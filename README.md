@@ -177,13 +177,18 @@ Go 1.26.3 to build the pinned oracle (`pwsh ./eng/bootstrap-oracle.ps1`, `pwsh .
 `pwsh ./eng/conformance.ps1`); the oracle scripts currently target Windows x64. Build and test
 work on Windows, Linux and macOS.
 
+The released `tscs` CLI and packages do not include the experimental Watch, LSP, incremental
+observer, LSP scenarios or WarmLab hosts under `tools/`. See the concise English
+[developer guide](docs/developer-guide.md) for their `net11.0` build commands, copyable usage
+steps, supported modes and boundaries.
+
 ## Repository layout
 
 ```text
 src/TypeScriptCS.Core/       Compiler core: Text, Syntax, Semantic, Emit, Project, Compilation; LINQPad samples
 src/TypeScriptCS.Cli/        `tscs` command-line compiler
 tests/TypeScriptCS.Tests/    xUnit test suite
-tools/                       Conformance runner, differential harness, diagnostic generator
+tools/                       Experimental Watch/LSP hosts, observer, scenarios, WarmLab, conformance, harness
 benchmarks/                  Frozen manifests, configs and smoke benchmark inputs
 eng/                         Verification, conformance, benchmark and oracle scripts
 docs/                        Architecture notes and experiment records
@@ -205,8 +210,14 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Known limitations
 
-- This is an early preview, not a complete replacement for `tsc`: watch mode, incremental/build
-  mode, language-service/LSP features and full compiler-API compatibility are not implemented.
+- This is an early preview, not a complete replacement for `tsc`. The official `tscs` CLI has no
+  `--watch`, incremental/build (`.tsbuildinfo` or project-reference build), or language-server
+  mode. Independent experimental tools under `tools/` provide a bounded stdio LSP host
+  (`tscs-lsp`), a Watch host (`tscs-watch`), a diagnostics observer
+  (`tscs-incremental-observer`), a pinned-Go LSP differential harness (`tscs-lsp-scenarios`) and
+  a long-lived LSP warm lab (`tscs-lsp-warmlab`). They are manually built `net11.0` developer
+  projects, not released `tscs` subcommands or AOT assets; see
+  [Experimental watch, LSP and incremental tooling](#experimental-watch-lsp-and-incremental-tooling).
 - Audit coverage is partial: the 167-entry ledger has 3 confirmed blockers and 114 confirmed
   should-fix entries, the full official 12,444-case corpus is not exhausted, formal r3-r6
   real-project reruns are still required, and the r6 exploratory batch is 0/4. See
@@ -219,11 +230,43 @@ upstream.lock.json           Pinned upstream and oracle versions
 - NuGet packages are preview releases distributed as GitHub Release assets and mirrored to the
   project's internal ProGet test feed, not nuget.org; their public API is not yet stable.
 
+## Experimental watch, LSP and incremental tooling
+
+The official `tscs` CLI remains single-shot compile/check/emit. The following entry points are
+independent, source-built experiments targeting `net11.0` and make no maturity, editor-parity or
+performance claim:
+
+| Entry point | Manual purpose | Important boundaries |
+| --- | --- | --- |
+| `tscs-watch` (`tools/Watch`) | Full diagnostics by default; `--emit` writes only changed artifact bytes; `--incremental` opts into classic semantic diagnostics reuse; `--incremental-local` opts into experimental local semantic reuse | Standalone host, not `tsc --watch`; `--emit` is mutually exclusive with `--incremental` and `--incremental-local`; those two flags are also mutually exclusive; stale/removed outputs are retained; no persistent build state. |
+| `tscs-lsp` (`tools/Lsp`) | Minimal stdio LSP with hover, definition, type definition, references, rename, completion and signature help | Default text sync is Full (`textDocumentSync: 1`); `--incremental` and `--incremental-local` opt into UTF-16 range sync (`2`), watched-file refresh and their respective semantic diagnostics sessions. Diagnostics are push-only; queries, multi-edit notifications and shutdown use cooperative cancellation; closing the last document retires the session. No emit, pull diagnostics or rich editor features. |
+| `tscs-incremental-observer` (`tools/IncrementalObserver`) | Diagnostics-only differential observer for syntax reuse, classic semantic reuse and experimental semantic-local reuse | Uses internal sessions, never emits, requires a fresh output root with separated evidence trees; single-pass timings are not performance samples. |
+| `tscs-lsp-scenarios` (`tools/LspScenarios`) | Serial real-process editing journeys against pinned Go `tsgo --lsp --stdio`, including capability negotiation and `$/cancelRequest` | One-iteration runs are functional checks only; 100-iteration runs belong on a quiet dedicated host; no small-run timing claim. |
+| `tscs-lsp-warmlab` (`tools/LspWarmLab`) | Long-lived single-process, multi-round LSP differential; negotiates Full versus UTF-16 range sync and forwards `--incremental` or `--incremental-local` | Functional runs are not performance samples; 100-round runs belong on a quiet dedicated host; the artifact root must stay under `artifacts/day`. |
+
+There is no `tsc`-style incremental build: the official CLI has no `--incremental`,
+`--incremental-local`, `--build` or `.tsbuildinfo` cache. Syntax reuse (`SyntaxReuseSession`) is
+in-memory and distinct from the narrow, diagnostics-only semantic reuse in
+`SemanticIncrementalSession`. Classic `--incremental` skips unchanged closed acyclic components;
+`--incremental-local` adds an experimental, fail-closed projection for one local edit. Both fall
+back to full diagnostics at eligibility, recovery and guard boundaries, and neither provides a
+persistent cache or semantic incremental emit. The LSP text-sync transport is Full by default and
+switches to validated UTF-16 range edits only in either incremental diagnostics mode.
+
+Reuse is deliberately narrow, and common real projects can still fall back completely. In a
+2026-12-30 observation of r6 fixtures, Hono, the Vue subset and routing-controllers were
+ineligible because `types: ["node"]` hit `type-directives`; full `ts-essentials` hit a
+73-module weak component and extra bundled-library checker callbacks, triggering fallbacks; only
+a derived 4-file subset skipped unchanged modules. These opt-in modes make no general speedup or
+broad incremental-support claim. See the
+[developer guide](docs/developer-guide.md) for actual commands and a manual editing walkthrough.
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build/test requirements, verification rules and pull
-request expectations, and [SECURITY.md](SECURITY.md) for private vulnerability reporting. Please do
-not open public issues containing security-sensitive details.
+request expectations, the [developer guide](docs/developer-guide.md) for the experimental CLI,
+watch, LSP and incremental workflows, and [SECURITY.md](SECURITY.md) for private vulnerability
+reporting. Please do not open public issues containing security-sensitive details.
 
 ## License
 

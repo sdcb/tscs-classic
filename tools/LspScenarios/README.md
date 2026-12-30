@@ -30,9 +30,11 @@ Every iteration covers:
 
 The client negotiates with each server's real protocol:
 
-- Full-sync servers (`tscs-lsp`, sync kind 1) receive whole-document changes.
+- The default `tscs-lsp` launch used by this harness advertises Full sync (kind 1) and receives
+  whole-document changes. (`tscs-lsp` switches to range sync kind 2 only when launched with an
+  opt-in incremental diagnostics flag; WarmLab exercises those modes.)
 - Incremental servers (fixed Go, sync kind 2) receive minimal UTF-16 range replacements.
-- Servers without `diagnosticProvider` (`tscs-lsp`) are observed through
+- Servers without `diagnosticProvider` (default `tscs-lsp`) are observed through
   `textDocument/publishDiagnostics`.
 - Servers advertising `diagnosticProvider` (fixed Go) are observed through
   `textDocument/diagnostic` pull requests.
