@@ -253,12 +253,15 @@ back to full diagnostics at eligibility, recovery and guard boundaries, and neit
 persistent cache or semantic incremental emit. The LSP text-sync transport is Full by default and
 switches to validated UTF-16 range edits only in either incremental diagnostics mode.
 
-Reuse is deliberately narrow, and common real projects can still fall back completely. In a
-2026-12-30 observation of r6 fixtures, Hono, the Vue subset and routing-controllers were
-ineligible because `types: ["node"]` hit `type-directives`; full `ts-essentials` hit a
-73-module weak component and extra bundled-library checker callbacks, triggering fallbacks; only
-a derived 4-file subset skipped unchanged modules. These opt-in modes make no general speedup or
-broad incremental-support claim. See the
+Reuse is deliberately narrow, and common real projects can still fall back completely. In
+2026-12-30 observations, Hono, the Vue subset and routing-controllers remained ineligible because
+`types: ["node"]` hit `type-directives`. Full `ts-essentials` still checks its 73-module
+component as a unit (classified 366 checked / 0 skipped, with explicit-declaration fallbacks);
+bundled-library checker callbacks are accounted separately rather than misclassified as project
+files. A derived library subset showed real partial skipping, and the 12-generation real stdio
+LSP run at `472914c` recorded `observed=true`, `localReuseApplied=true` on five safe
+generations, and conservative fallback/recovery on parse-error generations. These opt-in modes
+make no general speedup or broad incremental-support claim. See the
 [developer guide](docs/developer-guide.md) for actual commands and a manual editing walkthrough.
 
 ## Contributing and security

@@ -246,24 +246,48 @@ literal export surface with stable signatures. Named value and type-only imports
 cycles, multiple direct changes, inferred or unsafe exports, default/namespace/deferred imports,
 import attributes, import-equals, import types, expando/global/third-party surfaces and on-demand
 checker entries fall back conservatively. A fresh selective compilation still runs, and any
-unselected diagnostic mutation or extra checker entry triggers `LocalReuseGuardFailed` fallback.
+unselected diagnostic mutation, project checker-entry mismatch, or unaccounted checker callback
+triggers `LocalReuseGuardFailed` fallback. Bundled-library check callbacks are observed and
+classified separately from project entries and remain part of exact total accounting.
 
 These sessions provide no public persistent cache and no semantic incremental emit path. In
 Watch, `--emit` uses syntax reuse, not semantic reuse; in LSP, all modes are diagnostics-only.
 
 ### Observed limits on real projects
 
-A 2026-12-30 cold/warm observation of r6 fixtures (recorded in the development workspace under
-`../tscs-day-stress1-1230/artifacts/day/stress1`) shows why these modes are not a speed claim:
+The 2026-12-30 r6 observations (historical `stress1` plus the classified `stressPort` rerun under
+`../tscs-day-stressport-1230/artifacts/day/stressPort`) show why these modes are not a speed claim:
 
-- Hono, the Vue subset and routing-controllers were ineligible at baseline and on every update
-  because `types: ["node"]` hit the `type-directives` boundary; they skipped no modules.
-- Full `ts-essentials` connected its 73 modules through the `lib/index.ts` barrel. Editing a leaf
-  selected all 73 modules, and bundled-library checks raised real checker callbacks to 80, so
-  `SemanticCheckEntryMismatch` forced full rebuilds. Adding or removing an explicit `.d.ts` also
-  triggered fail-closed fallback.
-- Only a separately derived 4-file `ts-essentials-min` subset skipped three unchanged modules on
-  a leaf edit with zero fallback. That subset does not represent the full project.
+- Hono, the Vue subset and routing-controllers remain ineligible at baseline and on every update
+  because `types: ["node"]` hits the `type-directives` boundary; they skip no modules. The
+  classified Hono run measured cold/warm totals 612 (471 project + 141 bundled-library) and
+  checked/skipped 798/0 with two `SessionIneligible/type-directives` fallbacks.
+- Full `ts-essentials` still checks its 73-module connected component as one unit. The
+  classified run recorded cold/warm totals 400 (365 project + 35 bundled-library),
+  checked/skipped **366/0**, and two explicit-declaration boundary fallbacks. Extra bundled-library
+  callbacks are now accounted separately rather than being misclassified as project files, so the
+  older apparent `SemanticCheckEntryMismatch` attribution no longer applies and the result still
+  provides no reusable skip on the full project.
+- A separately derived `ts-essentials-lib-min` subset measured cold 23 total / 20 project /
+  3 bundled and warm 18 / 15 / 3 entries, with checked/skipped 15/5 and two
+  `LoadedLibraryClosureChanged` fallbacks. It verifies the classified library-closure boundary
+  but does not represent the full project.
+- Conditions that still force conservative full rebuilds are visible as stable
+  `(reason, code, subject)` causes such as `GraphCaptureUnsupported`,
+  `SessionIneligible`, `LoadedLibraryClosureChanged` and `LocalReuseGuardFailed`. The
+  `liveSkip` real-stdio LSP run at `472914c`
+  (`../tscs-day-liveskip-1230/artifacts/day/liveSkip/README.md`) recorded 12 generations with
+  `observed=true`, exact cold parity 302/302, and real `localReuseApplied=true` on generations
+  1, 2, 3, 6 and 9 (1 project entry, 5 skipped files); a parse error at generation 7 caused
+  `GraphCaptureUnsupported`, recovery at generation 8 caused `SessionIneligible`, and local
+  reuse resumed at generation 9. This is functional checker-skip evidence, not a speed result.
+
+The post-memFix same-machine `warmMem` report
+(`../tscs/artifacts/day/warmMem/report.md`) reduced 100+3 post-GC live heap from 56,663,155 B /
+732,034 objects to 3,210,847 B / 19,612 objects, but its two-module fixture still reported
+`localReuseApplied=false` and `skipped=0` for all 1,034 checker telemetry lines. Memory
+boundedness and real checker skips therefore come from different fixtures; neither observation is
+a latency claim.
 
 Common real projects can therefore fall back completely even when an incremental flag is enabled.
 Use the observer and differential tools to verify the actual decision and fallback reason for a
@@ -274,6 +298,10 @@ given project; do not infer a speedup from an opt-in flag.
 `tscs-incremental-observer` runs each warm generation against a fresh cold `ProjectSnapshot` and
 compares diagnostics as an exact multiset. It never emits. Each run requires a fresh
 `--out-root` and separates `inputs/`, `baselines/` and `outputs/`:
+
+Observer JSON requires real checkpoint observation (`observed=true`), reports total/project/
+bundled-library checker entry counts separately, and aggregates fallback causes as stable
+`(reason, code, subject)` tuples.
 
 ```powershell
 $observer = '.\tools\IncrementalObserver\bin\Release\net11.0\tscs-incremental-observer.exe'
