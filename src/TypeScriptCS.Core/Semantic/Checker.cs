@@ -6837,30 +6837,47 @@ public sealed partial class Checker
             var collectionType = TypeRelations.Materialize(CheckExpression(forOfStatement.Expression));
             collectionType = TypeRelations.Materialize(
                 CheckNonNullishBinaryOperand(forOfStatement.Expression, collectionType));
-            var isIterable = collectionType is ArrayType or TupleType ||
-                collectionType is PrimitiveType { DisplayName: "string" } ||
-                collectionType is LiteralType { BaseType.DisplayName: "string" } ||
-                TryGetIterableElementType(collectionType, out _);
+            var isIterable = false;
+            TsType elementType = PrimitiveType.Any;
+            if (forOfStatement.IsAwait)
+            {
+                // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+                // checkRightHandSideOfForOf / getIteratedTypeOrElementType. For-await
+                // accepts async iterables before sync iterables and awaits yielded values.
+                if (TryGetForAwaitElementType(collectionType, out var awaitedElementType))
+                {
+                    isIterable = true;
+                    elementType = awaitedElementType;
+                }
+            }
+            else
+            {
+                isIterable = collectionType is ArrayType or TupleType ||
+                    collectionType is PrimitiveType { DisplayName: "string" } ||
+                    collectionType is LiteralType { BaseType.DisplayName: "string" } ||
+                    TryGetIterableElementType(collectionType, out _);
+                elementType = collectionType switch
+                {
+                    ArrayType array => array.ElementType,
+                    TupleType tuple => GetForOfTupleElementType(tuple),
+                    PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
+                    LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
+                    _ when TryGetIterableElementType(collectionType, out var iterableElement) => iterableElement,
+                    _ => PrimitiveType.Any,
+                };
+            }
+
             if (!isIterable &&
                 !collectionType.IsAny &&
                 !collectionType.IsNever &&
                 collectionType is not ErrorType)
             {
+                var diagnosticCode = forOfStatement.IsAwait ? 2504 : 2488;
                 Report(
                     forOfStatement.Expression.Span,
-                    2488,
-                    DiagnosticMessages.Format(2488, collectionType.DisplayName));
+                    diagnosticCode,
+                    DiagnosticMessages.Format(diagnosticCode, collectionType.DisplayName));
             }
-
-            var elementType = collectionType switch
-            {
-                ArrayType array => array.ElementType,
-                TupleType tuple => GetForOfTupleElementType(tuple),
-                PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
-                LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
-                _ when TryGetIterableElementType(collectionType, out var iterableElement) => iterableElement,
-                _ => PrimitiveType.Any,
-            };
 
             // Provenance: pinned typescript-go internal/binder/binder.go
             // bindForInOrForOfStatement adds the post-RHS pre-loop state as an antecedent
@@ -25856,6 +25873,478 @@ public sealed partial class Checker
 
         elementType = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryGetForAwaitElementType(TsType rawType, out TsType elementType) =>
+        TryGetForAwaitElementTypeCore(
+            rawType,
+            out elementType,
+            depth: 0,
+            allowAsync: true,
+            allowSync: true);
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getIteratedTypeOrElementType / getIterationTypesOfIterableWorker and
+    // getAsyncFromSyncIterationTypes. For-await-of resolves an async iterable first,
+    // falls back to a sync iterable, and awaits the yielded value type.
+    private bool TryGetForAwaitElementTypeCore(
+        TsType rawType,
+        out TsType elementType,
+        int depth,
+        bool allowAsync,
+        bool allowSync)
+    {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        if (type is UnionType union)
+        {
+            var elements = new List<TsType>();
+            foreach (var member in union.Types)
+            {
+                if (!TryGetForAwaitElementTypeCore(
+                        member,
+                        out var memberElement,
+                        depth + 1,
+                        allowAsync,
+                        allowSync))
+                {
+                    elementType = PrimitiveType.Any;
+                    return false;
+                }
+
+                elements.Add(memberElement);
+            }
+
+            elementType = elements.Count == 0
+                ? PrimitiveType.Never
+                : elements.Count == 1 ? elements[0] : new UnionType(elements);
+            return true;
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // getIterationTypesOfIterableWorker resolves [Symbol.asyncIterator] from the
+            // intersection property table before considering [Symbol.iterator]. Do not
+            // combine a sync constituent's yield type with an async constituent's yield.
+            if (allowAsync &&
+                TryGetForAwaitIntersectionElementType(
+                    intersection,
+                    out elementType,
+                    depth + 1,
+                    allowAsync: true,
+                    allowSync: false))
+            {
+                return true;
+            }
+
+            if (allowSync &&
+                TryGetForAwaitIntersectionElementType(
+                    intersection,
+                    out elementType,
+                    depth + 1,
+                    allowAsync: false,
+                    allowSync: true))
+            {
+                return true;
+            }
+
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            return TryGetForAwaitElementTypeCore(
+                parameter.Constraint,
+                out elementType,
+                depth + 1,
+                allowAsync,
+                allowSync);
+        }
+
+        TsType? yieldedType = null;
+        switch (type)
+        {
+            case PrimitiveType { DisplayName: "string" }:
+            case LiteralType { BaseType.DisplayName: "string" }:
+            case TemplateLiteralType:
+                if (!allowSync)
+                {
+                    elementType = PrimitiveType.Any;
+                    return false;
+                }
+
+                yieldedType = PrimitiveType.String;
+                break;
+            case ArrayType array:
+                if (!allowSync)
+                {
+                    elementType = PrimitiveType.Any;
+                    return false;
+                }
+
+                yieldedType = array.ElementType;
+                break;
+            case TupleType tuple:
+                if (!allowSync)
+                {
+                    elementType = PrimitiveType.Any;
+                    return false;
+                }
+
+                yieldedType = GetForOfTupleElementType(tuple);
+                break;
+            case ObjectType objectType:
+                var asyncMatches = allowAsync &&
+                    TryGetObjectAsyncIterableElementType(objectType, out yieldedType, depth);
+                if (!asyncMatches &&
+                    !(allowSync && TryGetForAwaitSyncIterableElementType(objectType, out yieldedType, depth)))
+                {
+                    elementType = PrimitiveType.Any;
+                    return false;
+                }
+
+                break;
+        }
+
+        if (yieldedType is null)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = UnwrapAwaitType(yieldedType);
+        return true;
+    }
+
+    private bool TryGetForAwaitIntersectionElementType(
+        IntersectionType intersection,
+        out TsType elementType,
+        int depth,
+        bool allowAsync,
+        bool allowSync)
+    {
+        var elements = new List<TsType>();
+        foreach (var member in intersection.Types)
+        {
+            if (TryGetForAwaitElementTypeCore(
+                    member,
+                    out var memberElement,
+                    depth,
+                    allowAsync,
+                    allowSync))
+            {
+                elements.Add(memberElement);
+            }
+        }
+
+        if (elements.Count == 0)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
+        return true;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getIterationTypesOfIterableFast / getIterationTypesOfIterableSlow for the
+    // asyncIterationTypesResolver.
+    private bool TryGetObjectAsyncIterableElementType(
+        ObjectType objectType,
+        out TsType elementType,
+        int depth)
+    {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var arguments = TypeRelations.GetTypeArgumentValues(objectType);
+        if (arguments is { Count: > 0 } &&
+            IsBundledNamedInterface(
+                objectType,
+                "AsyncIterable",
+                "AsyncIteratorObject",
+                "AsyncIterableIterator",
+                "AsyncGenerator"))
+        {
+            elementType = arguments[0];
+            return true;
+        }
+
+        var iteratorProperty = objectType.Properties.FirstOrDefault(static property =>
+            property.IsSymbolKey &&
+            property.Name == "[Symbol.asyncIterator]" &&
+            !property.IsOptional);
+        if (iteratorProperty is null)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        return TryGetAsyncIteratorMethodElementType(iteratorProperty.Type, out elementType, depth + 1);
+    }
+
+    private static bool TryGetForAwaitSyncIterableElementType(
+        ObjectType objectType,
+        out TsType elementType,
+        int depth)
+    {
+        var hasSyncIteratorProperty = objectType.Properties.Any(static property =>
+            property.IsSymbolKey &&
+            property.Name == "[Symbol.iterator]" &&
+            !property.IsOptional);
+        if (hasSyncIteratorProperty)
+        {
+            return TryGetObjectIterableElementType(objectType, out elementType, depth);
+        }
+
+        var arguments = TypeRelations.GetTypeArgumentValues(objectType);
+        if (arguments is { Count: > 0 } &&
+            IsBundledNamedInterface(
+                objectType,
+                "Iterable",
+                "IteratorObject",
+                "IterableIterator",
+                "Generator"))
+        {
+            elementType = arguments[0];
+            return true;
+        }
+
+        elementType = PrimitiveType.Any;
+        return false;
+    }
+
+    private bool TryGetAsyncIteratorMethodElementType(
+        TsType rawMethodType,
+        out TsType elementType,
+        int depth)
+    {
+        var methodType = TypeRelations.Materialize(rawMethodType);
+        if (methodType.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        IReadOnlyList<FunctionType> signatures = methodType switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+
+        var elements = new List<TsType>();
+        foreach (var signature in signatures)
+        {
+            if (GetMinimumArgumentCount(signature.Parameters) != 0)
+            {
+                continue;
+            }
+
+            if (TryGetAsyncIteratorElementType(signature.ReturnType, out var iteratorElement, depth + 1))
+            {
+                elements.Add(iteratorElement);
+            }
+        }
+
+        if (elements.Count == 0)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
+        return true;
+    }
+
+    private bool TryGetAsyncIteratorElementType(
+        TsType rawIteratorType,
+        out TsType elementType,
+        int depth)
+    {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var iteratorType = TypeRelations.Materialize(rawIteratorType);
+        if (iteratorType.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        if (iteratorType is not ObjectType iteratorObject)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var arguments = TypeRelations.GetTypeArgumentValues(iteratorObject);
+        if (arguments is { Count: > 0 } &&
+            IsBundledNamedInterface(
+                iteratorObject,
+                "AsyncIterator",
+                "AsyncIteratorObject",
+                "AsyncIterableIterator",
+                "AsyncGenerator"))
+        {
+            elementType = arguments[0];
+            return true;
+        }
+
+        var nextProperty = iteratorObject.Properties.FirstOrDefault(static property =>
+            !property.IsSymbolKey && property.Name == "next" && !property.IsOptional);
+        if (nextProperty is null)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var nextType = TypeRelations.Materialize(nextProperty.Type);
+        if (nextType.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        IReadOnlyList<FunctionType> nextSignatures = nextType switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+
+        var elements = new List<TsType>();
+        foreach (var signature in nextSignatures)
+        {
+            var resolvedReturnType = UnwrapAwaitType(signature.ReturnType);
+            if (TryGetIteratorResultYieldType(resolvedReturnType, out var yieldedElement, depth + 1))
+            {
+                elements.Add(yieldedElement);
+            }
+        }
+
+        if (elements.Count == 0)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
+        return true;
+    }
+
+    private static bool TryGetIteratorResultYieldType(
+        TsType rawResultType,
+        out TsType elementType,
+        int depth)
+    {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var resultType = TypeRelations.Materialize(rawResultType);
+        if (resultType.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        if (resultType is UnionType union)
+        {
+            var elements = new List<TsType>();
+            foreach (var member in union.Types)
+            {
+                if (TryGetIteratorResultYieldType(member, out var memberElement, depth + 1))
+                {
+                    elements.Add(memberElement);
+                }
+            }
+
+            if (elements.Count == 0)
+            {
+                elementType = PrimitiveType.Any;
+                return false;
+            }
+
+            elementType = elements.Count == 1 ? elements[0] : new UnionType(elements);
+            return true;
+        }
+
+        if (resultType is not ObjectType resultObject)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var doneProperty = resultObject.GetProperty("done");
+        if (doneProperty is not null && !BooleanTypeCanBeFalse(doneProperty.Type))
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        var valueProperty = resultObject.GetProperty("value");
+        if (valueProperty is null)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
+        elementType = valueProperty.Type;
+        return true;
+    }
+
+    private static bool BooleanTypeCanBeFalse(TsType rawType, int depth = 0)
+    {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            ErrorType or PrimitiveType { IsAny: true } => true,
+            PrimitiveType { DisplayName: "boolean" or "unknown" } => true,
+            LiteralType { BaseType.DisplayName: "boolean" } literal => literal.Value == "false",
+            UnionType union => union.Types.Any(member => BooleanTypeCanBeFalse(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.All(member => BooleanTypeCanBeFalse(member, depth + 1)),
+            TypeParameterType { Constraint: not null } parameter =>
+                BooleanTypeCanBeFalse(parameter.Constraint, depth + 1),
+            _ => false,
+        };
+    }
+
+    private static bool IsBundledNamedInterface(ObjectType objectType, params string[] names)
+    {
+        var name = BaseGenericName(objectType.Name ?? objectType.AliasDisplayName ?? string.Empty);
+        return names.Contains(name, StringComparer.Ordinal) &&
+            objectType.GenericSymbol is InterfaceSymbol
+            {
+                Declaration.Source.FilePath: var filePath,
+            } &&
+            filePath.StartsWith("<bundled>/", StringComparison.Ordinal);
     }
 
     private static bool IsDefinitelyNonIterableForOfType(TsType rawType)
