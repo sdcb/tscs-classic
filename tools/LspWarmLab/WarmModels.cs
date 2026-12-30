@@ -15,6 +15,7 @@ internal sealed record WarmToolOptions(
     int TimeoutMs,
     bool Quiet,
     bool TscsIncremental,
+    bool TscsIncrementalLocal,
     bool GcProbe,
     string ServerOrder);
 

@@ -16,6 +16,7 @@ param(
     [ValidateRange(100, 3600000)][int]$TimeoutMs = 15000,
     [ValidateSet('tscs-first', 'go-first')][string]$ServerOrder = 'tscs-first',
     [switch]$TscsIncremental,
+    [switch]$TscsIncrementalLocal,
     [switch]$NoGcProbe,
     [string]$TscsLsp = '',
     [string]$Tsgo = '',
@@ -90,6 +91,13 @@ $arguments = @(
 )
 if ($TscsIncremental) {
     $arguments += '--incremental'
+}
+if ($TscsIncrementalLocal) {
+    if ($TscsIncremental) {
+        throw 'The -TscsIncremental and -TscsIncrementalLocal switches are mutually exclusive.'
+    }
+
+    $arguments += '--incremental-local'
 }
 if ($NoGcProbe) {
     $arguments += '--no-gc-probe'

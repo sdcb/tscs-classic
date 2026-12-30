@@ -131,6 +131,7 @@ internal static class WarmSummaryBuilder
                 ["expectedProcessRounds"] = expectedProcessRounds,
                 ["timeoutMs"] = options.TimeoutMs,
                 ["tscsIncrementalFlag"] = options.TscsIncremental,
+                ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
                 ["gcProbe"] = options.GcProbe,
                 ["serverOrder"] = options.ServerOrder,
                 ["serializedProcesses"] = true,

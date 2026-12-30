@@ -53,6 +53,11 @@ The client negotiates each server's real protocol:
   process. A future tscs build that advertises incremental sync receives minimal range edits
   automatically without a harness protocol change. Current tscs accepts the invocation and
   still advertises full sync.
+- `--incremental-local` (alias `--tscs-incremental-local`) forwards the explicit experimental
+  local-reuse flag to tscs-lsp and is mutually exclusive with `--incremental` (invalid
+  combinations exit 2 before creating evidence). Current tscs accepts the flag while still
+  advertising full sync/push; local reuse changes which modules diagnostics compile, not the
+  edit transport.
 
 Stale diagnostic correlation is guarded in both transport modes:
 
@@ -147,6 +152,10 @@ These are functional checks, not performance sampling.
 .\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe `
   --rounds 3 --warmup-rounds 1 --incremental --server-order go-first `
   --run-id warmlab-functional-check
+
+.\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe `
+  --rounds 3 --warmup-rounds 1 --incremental-local --server-order go-first `
+  --run-id warmlab-incremental-local-check
 ```
 
 For a measured first phase use `--warmup-rounds 0` (the default):
@@ -182,8 +191,9 @@ $runId = 'warmlab-formal-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 
 `-WarmupRounds 0` gives exactly 100 measured process rounds per server (1 first, 99
 subsequent). Pass `-WarmupRounds 1` for 100 measured subsequent rounds after one unmeasured
-initial round (101 process rounds total). Add `-TscsIncremental` to forward `--incremental` to a
-future incremental-capable tscs-lsp; add `-NoGcProbe` to skip `dotnet-gcdump`. Use
+initial round (101 process rounds total). Add `-TscsIncremental` to forward `--incremental`, or
+`-TscsIncrementalLocal` for the explicit experimental local-reuse mode (mutually exclusive);
+add `-NoGcProbe` to skip `dotnet-gcdump`. Use
 `-ServerOrder go-first` to reverse the serial server order across separate runs.
 
 Equivalent direct invocation (with `--quiet`):

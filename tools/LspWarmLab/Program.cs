@@ -75,7 +75,11 @@ internal static class Program
 
             var environment = BuildEnvironment();
             var pins = BuildPins(options, identity);
-            var tscsSpec = BuildTscsLspSpec(options.TscsLspPath, options.TscsIncremental, tscsWorkspace);
+            var tscsSpec = BuildTscsLspSpec(
+                options.TscsLspPath,
+                options.TscsIncremental,
+                options.TscsIncrementalLocal,
+                tscsWorkspace);
             var goSpec = new LspProcessSpec(
                 options.TsgoPath,
                 ["--lsp", "--stdio"],
@@ -102,6 +106,7 @@ internal static class Program
                         ["warmupRounds"] = options.WarmupRounds,
                         ["timeoutMs"] = options.TimeoutMs,
                         ["tscsIncrementalFlag"] = options.TscsIncremental,
+                        ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
                         ["gcProbe"] = options.GcProbe,
                         ["serverOrder"] = options.ServerOrder,
                         ["quiet"] = options.Quiet,
@@ -463,24 +468,36 @@ internal static class Program
         return new LspProcessSpec(processPath, arguments, workingDirectory, "timeout-guard hang server");
     }
 
-    private static LspProcessSpec BuildTscsLspSpec(string path, bool incremental, string workingDirectory)
+    private static LspProcessSpec BuildTscsLspSpec(
+        string path,
+        bool incremental,
+        bool incrementalLocal,
+        string workingDirectory)
     {
+        var modeArguments = incrementalLocal
+            ? new[] { "--incremental-local" }
+            : incremental
+                ? new[] { "--incremental" }
+                : Array.Empty<string>();
         if (string.Equals(Path.GetExtension(path), ".dll", StringComparison.OrdinalIgnoreCase))
         {
             var arguments = new List<string> { path };
-            if (incremental)
-            {
-                arguments.Add("--incremental");
-            }
+            arguments.AddRange(modeArguments);
 
-            return new LspProcessSpec("dotnet", arguments, workingDirectory, "tscs-lsp via dotnet");
+            return new LspProcessSpec(
+                "dotnet",
+                arguments,
+                workingDirectory,
+                incrementalLocal ? "tscs-lsp via dotnet --incremental-local"
+                    : incremental ? "tscs-lsp via dotnet --incremental" : "tscs-lsp via dotnet");
         }
 
         return new LspProcessSpec(
             path,
-            incremental ? ["--incremental"] : [],
+            modeArguments,
             workingDirectory,
-            incremental ? "tscs-lsp --incremental" : "tscs-lsp");
+            incrementalLocal ? "tscs-lsp --incremental-local"
+                : incremental ? "tscs-lsp --incremental" : "tscs-lsp");
     }
 
     private static string DescribeProcessSpec(LspProcessSpec spec)
@@ -502,6 +519,7 @@ internal static class Program
         var timeoutMs = 15000;
         var quiet = false;
         var tscsIncremental = false;
+        var tscsIncrementalLocal = false;
         var gcProbe = true;
         var serverOrder = "tscs-first";
         for (var index = 0; index < args.Length; index++)
@@ -547,6 +565,10 @@ internal static class Program
                 case "--tscs-incremental":
                     tscsIncremental = true;
                     break;
+                case "--incremental-local":
+                case "--tscs-incremental-local":
+                    tscsIncrementalLocal = true;
+                    break;
                 case "--gc-probe":
                     gcProbe = true;
                     break;
@@ -574,6 +596,11 @@ internal static class Program
             throw new ArgumentException("--timeout-ms must be at least 100.");
         }
 
+        if (tscsIncremental && tscsIncrementalLocal)
+        {
+            throw new ArgumentException("--incremental and --incremental-local are mutually exclusive.");
+        }
+
         var defaultTscs = FindDefaultTscsLsp(repoRoot);
         var tscsPath = ResolveExistingFile(tscsLsp ?? defaultTscs, repoRoot, "tscs-lsp");
         var defaultTsgo = FindDefaultTsgo(repoRoot);
@@ -594,6 +621,7 @@ internal static class Program
             timeoutMs,
             quiet,
             tscsIncremental,
+            tscsIncrementalLocal,
             gcProbe,
             serverOrder);
     }
@@ -803,6 +831,7 @@ internal static class Program
         ["tscsLspSha256"] = identity.TscsLspSha256,
         ["tscsLspBytes"] = identity.TscsLspBytes,
         ["tscsIncrementalFlag"] = options.TscsIncremental,
+        ["tscsIncrementalLocalFlag"] = options.TscsIncrementalLocal,
         ["schemaVersion"] = WarmSummaryBuilder.SchemaVersion,
     };
 
@@ -875,6 +904,8 @@ internal static class Program
           --timeout-ms <n>        per-operation timeout (default: 15000)
           --incremental           pass --incremental to tscs-lsp for incremental-capable builds
           --tscs-incremental      alias of --incremental
+          --incremental-local     pass --incremental-local to tscs-lsp (experimental local reuse)
+          --tscs-incremental-local alias of --incremental-local
           --gc-probe              run dotnet-gcdump after timing when available (default)
           --no-gc-probe           disable the post-timing GC heap probe
           --server-order <order>  tscs-first or go-first (default: tscs-first)
