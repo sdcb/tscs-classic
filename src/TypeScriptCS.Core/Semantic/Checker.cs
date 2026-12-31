@@ -31198,8 +31198,10 @@ public sealed partial class Checker
             ? propertyType
             : null;
 
+    // Relation checks probe primitive apparent members without widening the active
+    // compilation's lazy library closure or eagerly expanding every interface member.
     private TsType? ResolveStringApparentPropertyTypeForRelation(string propertyName) =>
-        TryGetStringWrapperPropertyType(propertyName, out var propertyType) ? propertyType : null;
+        TryGetStringWrapperPropertyType(propertyName, out var propertyType, provisionalOnly: true) ? propertyType : null;
 
     private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
     {
@@ -31296,7 +31298,10 @@ public sealed partial class Checker
         return true;
     }
 
-    private bool TryGetStringWrapperPropertyType(string propertyName, out TsType propertyType)
+    private bool TryGetStringWrapperPropertyType(
+        string propertyName,
+        out TsType propertyType,
+        bool provisionalOnly = false)
     {
         if (propertyName == "length")
         {
@@ -31307,33 +31312,43 @@ public sealed partial class Checker
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("String", out var localString) &&
             localString is InterfaceSymbol localStringInterface &&
-            TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
         {
             return true;
         }
 
-        if (_libraries is not null &&
-            _libraries.TryGetType("String", out var libraryString) &&
-            libraryString is InterfaceSymbol libraryStringInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
+        if (_libraries is not null)
         {
-            return true;
+            var foundString = provisionalOnly
+                ? _libraries.TryGetLoadedType("String", out var libraryString)
+                : _libraries.TryGetType("String", out libraryString);
+            if (foundString &&
+                libraryString is InterfaceSymbol libraryStringInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
+            {
+                return true;
+            }
         }
 
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
         {
             return true;
         }
 
-        if (_libraries is not null &&
-            _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        if (_libraries is not null)
         {
-            return true;
+            var foundObject = provisionalOnly
+                ? _libraries.TryGetLoadedType("Object", out var libraryObject)
+                : _libraries.TryGetType("Object", out libraryObject);
+            if (foundObject &&
+                libraryObject is InterfaceSymbol libraryObjectInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
+            {
+                return true;
+            }
         }
 
         propertyType = PrimitiveType.Any;
@@ -31405,14 +31420,28 @@ public sealed partial class Checker
         InterfaceSymbol interfaceSymbol,
         TsType elementType,
         string propertyName,
-        out TsType propertyType)
+        out TsType propertyType,
+        bool provisionalOnly = false)
     {
         var instantiated = interfaceSymbol.EffectiveTypeParameters.Count == 0
             ? interfaceSymbol.Type
             : interfaceSymbol.Instantiate([elementType]);
         if (instantiated is ObjectType objectType)
         {
-            var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+            TsProperty? property;
+            if (provisionalOnly && objectType.GenericSymbol is InterfaceSymbol genericSymbol)
+            {
+                property = genericSymbol.TryGetProvisionalProperty(propertyName, objectType.TypeArguments);
+                if (property is not null && !property.MatchesName(propertyName))
+                {
+                    property = null;
+                }
+            }
+            else
+            {
+                property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+            }
+
             if (property is not null)
             {
                 propertyType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);

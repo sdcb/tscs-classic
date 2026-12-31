@@ -1247,6 +1247,53 @@ internal sealed class BundledLibraryLoader(
         }
     }
 
+    // Relation-time apparent-property probes must observe the already-loaded library
+    // surface without extending the lazy library load order of the active program.
+    internal bool TryGetLoadedType(string name, out TypeSymbol symbol)
+    {
+        ThrowIfInParallelReadOnlyCheck();
+        if (!_mergedTypes.ContainsKey(name))
+        {
+            var hasLoadedInterface = false;
+            foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
+            {
+                if (library.Model.Types.TryGetValue(name, out var candidate) &&
+                    candidate is InterfaceSymbol)
+                {
+                    hasLoadedInterface = true;
+                    break;
+                }
+            }
+
+            if (hasLoadedInterface)
+            {
+                MergeLoadedInterfaces(name);
+            }
+        }
+
+        if (_mergedTypes.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
+        foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
+        {
+            if (library.Model.Types.TryGetValue(name, out symbol!))
+            {
+                return true;
+            }
+        }
+
+        if (_programTypes.TryGetValue(name, out var programTypes) && programTypes.Count > 0)
+        {
+            symbol = programTypes[0];
+            return true;
+        }
+
+        symbol = null!;
+        return false;
+    }
+
     public bool TryGetValue(string name, out ValueSymbol symbol)
     {
         ThrowIfInParallelReadOnlyCheck();
