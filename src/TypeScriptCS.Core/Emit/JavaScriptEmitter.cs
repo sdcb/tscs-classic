@@ -4341,7 +4341,7 @@ public sealed partial class JavaScriptEmitter
                 var unwrappedAssertion = TryUnwrapAssertionExpression(
                     parenthesized.Expression,
                     out var assertionBase,
-                    out var innermostAsAssertion);
+                    out _);
 
                 // Provenance: pinned typescript-go internal/printer/printer.go
                 // emitPropertyAccessExpression requests OperatorPrecedenceOptionalChain when the
@@ -4355,10 +4355,7 @@ public sealed partial class JavaScriptEmitter
                      ExpressionEmitsLoweredConditional(assertionBase)))
                 {
                     WriteExpression(assertionBase, needsValue, parenthesizePrivateUpdateResult);
-                    EmitErasedAssertionComments(
-                        parenthesized.Source,
-                        SourceMapRanges.GetEnd(assertionBase),
-                        innermostAsAssertion);
+                    EmitElidedAssertionComments(parenthesized, assertionBase);
                 }
                 else
                 {
@@ -5039,26 +5036,10 @@ public sealed partial class JavaScriptEmitter
                 break;
             case NonNullExpressionSyntax nonNull:
                 WriteExpression(nonNull.Expression, needsValue);
-                if (_sourceMayHaveComments)
-                {
-                    var expressionEnd = SourceMapRanges.GetEnd(nonNull.Expression);
-                    var bangPosition = FindFirstByteOutsideComments(
-                        nonNull.Source,
-                        expressionEnd,
-                        nonNull.Span.End,
-                        (byte)'!');
-                    if (bangPosition > expressionEnd)
-                    {
-                        EmitCommentsInRange(
-                            nonNull.Source,
-                            expressionEnd,
-                            bangPosition,
-                            pendingBlockSpace: false,
-                            spaceBeforeInlineComment: true,
-                            preserveTrailingBlockCommentLineBreak: false);
-                    }
-                }
-
+                EmitErasedNonNullComments(
+                    nonNull.Source,
+                    SourceMapRanges.GetEnd(nonNull.Expression),
+                    nonNull);
                 break;
             case InstantiationExpressionSyntax instantiation:
                 if (IsTargetAtLeast(2020) && IsOptionalChainParticipant(instantiation.Expression))

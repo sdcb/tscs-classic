@@ -519,6 +519,109 @@ public sealed partial class JavaScriptEmitter
             preserveTrailingBlockCommentLineBreak: false);
     }
 
+    private void EmitErasedNonNullComments(SourceText source, int expressionEnd, NonNullExpressionSyntax nonNull)
+    {
+        if (!_sourceMayHaveComments)
+        {
+            return;
+        }
+
+        var bangPosition = FindFirstByteOutsideComments(
+            source,
+            expressionEnd,
+            nonNull.Span.End,
+            (byte)'!');
+        if (bangPosition > expressionEnd)
+        {
+            EmitCommentsInRange(
+                source,
+                expressionEnd,
+                bangPosition,
+                pendingBlockSpace: false,
+                spaceBeforeInlineComment: true,
+                preserveTrailingBlockCommentLineBreak: false);
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/printer/printer.go
+    // emitPartiallyEmittedExpression preserves trailing comments attached to erased assertion,
+    // non-null, and parenthesis nodes in inner-to-outer source order. Replay only those gaps
+    // when the assertion parentheses are elided so comments and following source-map columns stay
+    // aligned without re-emitted delimiters.
+    private void EmitElidedAssertionComments(
+        ParenthesizedExpressionSyntax parenthesized,
+        ExpressionSyntax assertionBase)
+    {
+        if (_options.RemoveComments || !_sourceMayHaveComments)
+        {
+            return;
+        }
+
+        var wrappers = new List<ExpressionSyntax>();
+        var current = parenthesized.Expression;
+        while (!ReferenceEquals(current, assertionBase))
+        {
+            wrappers.Add(current);
+            current = current switch
+            {
+                ParenthesizedExpressionSyntax nested => nested.Expression,
+                AsExpressionSyntax assertion => assertion.Expression,
+                TypeAssertionExpressionSyntax typeAssertion => typeAssertion.Expression,
+                NonNullExpressionSyntax nonNull => nonNull.Expression,
+                _ => assertionBase,
+            };
+        }
+
+        var child = assertionBase;
+        for (var index = wrappers.Count - 1; index >= 0; index--)
+        {
+            var wrapper = wrappers[index];
+            switch (wrapper)
+            {
+                case AsExpressionSyntax assertion:
+                    EmitErasedAssertionComments(
+                        assertion.Source,
+                        SourceMapRanges.GetEnd(child),
+                        assertion);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    EmitErasedNonNullComments(
+                        nonNull.Source,
+                        SourceMapRanges.GetEnd(child),
+                        nonNull);
+                    break;
+                case ParenthesizedExpressionSyntax nested:
+                    EmitCommentsToClosingParenthesis(nested, child);
+                    break;
+            }
+
+            MapSourcePosition(SourceMapRanges.GetEnd(wrapper));
+            child = wrapper;
+        }
+
+        EmitCommentsToClosingParenthesis(parenthesized, child);
+    }
+
+    private void EmitCommentsToClosingParenthesis(
+        ParenthesizedExpressionSyntax parenthesized,
+        ExpressionSyntax child)
+    {
+        var closeParen = FindLastByteOutsideComments(
+            parenthesized.Source,
+            child.Span.End,
+            parenthesized.Span.End,
+            (byte)')');
+        if (closeParen >= 0)
+        {
+            EmitCommentsInRange(
+                parenthesized.Source,
+                child.Span.End,
+                closeParen,
+                pendingBlockSpace: false,
+                preserveTrailingBlockCommentLineBreak: false);
+        }
+    }
+
     private bool EmitInlineCommentsInRange(SourceText source, int start, int end)
     {
         if (!_sourceMayHaveComments)

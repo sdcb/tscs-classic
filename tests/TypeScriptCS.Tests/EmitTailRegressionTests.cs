@@ -302,6 +302,79 @@ public sealed class EmitTailRegressionTests
     }
 
     [Fact]
+    public void OptionalChainAssertionElisionPreservesErasedWrapperComments()
+    {
+        const string source =
+            "declare const a: any;\n" +
+            "type Box = {b?: unknown};\n" +
+            "\n" +
+            "export const afterType = (a?.b as Box /*after-type*/)?.b;\n" +
+            "export const bothSides = (a?.b /*before-as*/ as Box /*after-type*/)?.b;\n" +
+            "export const doubleAssert = (a?.b as unknown /*first-type*/ as Box /*after-type*/)?.b;\n" +
+            "export const nestedParens = ((a?.b as Box /*inner-after*/) /*outer-after*/)?.b;\n" +
+            "export const mixedParenAssert = ((a?.b as unknown) /*between-paren-as*/ as Box /*after-outer*/)?.b;\n" +
+            "export const nonNullComment = (a?.b /*before-bang*/ ! as Box /*after-bang*/)?.b;\n" +
+            "export const angleAssert = (<Box>a?.b /*after-angle*/)?.b;\n" +
+            "export const lineComment = (a?.b as Box // line-after-type\n" +
+            ")?.b;\n" +
+            "export const dropInsideAs = (a?.b as /*drop-as-type*/ Box /*keep-after*/)?.b;\n" +
+            "export const plainMember = (a?.b as Box /*keep-member*/).b;\n" +
+            "export const plainCall = (a?.c as () => void /*keep-call*/)();\n";
+
+        Assert.Equal(
+            "export const afterType = a?.b /*after-type*/?.b;\n" +
+            "export const bothSides = a?.b /*before-as*/ /*after-type*/?.b;\n" +
+            "export const doubleAssert = a?.b /*first-type*/ /*after-type*/?.b;\n" +
+            "export const nestedParens = a?.b /*inner-after*/ /*outer-after*/?.b;\n" +
+            "export const mixedParenAssert = a?.b /*between-paren-as*/ /*after-outer*/?.b;\n" +
+            "export const nonNullComment = a?.b /*before-bang*/ /*after-bang*/?.b;\n" +
+            "export const angleAssert = a?.b /*after-angle*/?.b;\n" +
+            "export const lineComment = a?.b // line-after-type\n" +
+            "?.b;\n" +
+            "export const dropInsideAs = a?.b /*keep-after*/?.b;\n" +
+            "export const plainMember = (a?.b /*keep-member*/).b;\n" +
+            "export const plainCall = (a?.c /*keep-call*/)();\n",
+            Emit(source, "es2022"));
+    }
+
+    [Fact]
+    public void OptionalChainAssertionElisionPreservesCommentsAndSourceMap()
+    {
+        const string source =
+            "declare const a: any;\n" +
+            "type Box = {b?: unknown};\n" +
+            "\n" +
+            "export const afterType = (a?.b as Box /*after-type*/)?.b;\n" +
+            "export const bothSides = (a?.b /*before-as*/ as Box /*after-type*/)?.b;\n" +
+            "export const doubleAssert = (a?.b as unknown /*first-type*/ as Box /*after-type*/)?.b;\n" +
+            "export const nestedParens = ((a?.b as Box /*inner-after*/) /*outer-after*/)?.b;\n" +
+            "export const optionalCall = (a?.c as (() => void) /*after-type-call*/)?.();\n";
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "map.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+        var result = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2022"))
+            .EmitWithSourceMap(file, "map.js", "map.ts");
+
+        Assert.Equal(
+            "export const afterType = a?.b /*after-type*/?.b;\n" +
+            "export const bothSides = a?.b /*before-as*/ /*after-type*/?.b;\n" +
+            "export const doubleAssert = a?.b /*first-type*/ /*after-type*/?.b;\n" +
+            "export const nestedParens = a?.b /*inner-after*/ /*outer-after*/?.b;\n" +
+            "export const optionalCall = a?.c /*after-type-call*/?.();\n" +
+            "//# sourceMappingURL=map.js.map",
+            result.JavaScript);
+        using var document = JsonDocument.Parse(result.SourceMap);
+        Assert.Equal(
+            "AAGA,MAAM,CAAC,MAAM,SAAS,GAAI,CAAC,EAAE,CAAQ,CAAC,cAAe,EAAE,CAAC,CAAC;" +
+            "AACzD,MAAM,CAAC,MAAM,SAAS,GAAI,CAAC,EAAE,CAAC,CAAC,aAAoB,CAAC,cAAe,EAAE,CAAC,CAAC;" +
+            "AACvE,MAAM,CAAC,MAAM,YAAY,GAAI,CAAC,EAAE,CAAY,CAAC,cAAqB,CAAC,cAAe,EAAE,CAAC,CAAC;" +
+            "AACtF,MAAM,CAAC,MAAM,YAAY,GAAK,CAAC,EAAE,CAAQ,CAAC,eAAgB,CAAC,eAAgB,EAAE,CAAC,CAAC;" +
+            "AAC/E,MAAM,CAAC,MAAM,YAAY,GAAI,CAAC,EAAE,CAAiB,CAAC,mBAAoB,EAAE,EAAE,CAAC",
+            document.RootElement.GetProperty("mappings").GetString());
+    }
+
+    [Fact]
     public void LocalEnumInPrivateMemberShadowsClassAliasOnEs2022()
     {
         const string source =
