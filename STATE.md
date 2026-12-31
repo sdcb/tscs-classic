@@ -52,56 +52,52 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Current v0.6 a3 combined baseline snapshot (product version v0.5.0, 2027-01-01)
+## Current v0.6 a4 combined baseline snapshot (product version v0.5.0, 2027-01-01)
 
-- clean combined gate: gate HEAD `490d8ab` (exact item migrations `9ba1429` for2,
-  `e6fa214` ky2, `be986e8` set2, `9631bf9` def2, `9d9aff5` map2, plus relation-closure
-  repairs `a32624f` and `490d8ab`), recorded in
-  [Experiment 0231](docs/history/experiments/0231-day0101-anchor-a3-combined-gate.md). The direct
-  adjacent comparison is read-only a2 `artifacts/night/a2/runs/g2/` (`4248ff5`, 4,642 tests);
+- clean combined gate: gate HEAD `857f203` (exact current `p06-a5Prep` all4+neg3 snapshot
+  `751b683`, `testPatch` overload-arity correction `4532ae2`, EOF whitespace normalization
+  `c7340da`, and conflict-free history migration `857f203`), recorded in
+  [Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md). The direct
+  adjacent comparison is read-only a3 `artifacts/night/a3/runs/g4/` (`490d8ab`, 4,675 tests);
   the round's historical product baseline remains `30e7774` / 4,624 tests. No version or
   product-identity change
-- offline single-node Release build: restore/build exit 0; serial xUnit **4,675/4,675 passed**,
-  0 failed, 0 skipped; targeted StringMapping + CollectionConstructorInference + local-reuse
-  repair set **51/51**
-- local rebuilt Native AOT `win-x64` gate binary: **19,992,576 bytes**, SHA-256
-  `0C19A7F2DC93876D17D987BB4E0D53B215513E800C2859DB62448964D55173AA`, reporting
+- offline single-node Release build: restore/build exit 0; serial xUnit **4,720/4,720 passed**,
+  0 failed, 0 skipped; the nine sibling direct-DLL OOM probe-path failures and pre-`testPatch`
+  TS2339 failure remain only in the unaccepted `p06-a5Prep/artifacts/night/independent-full` TRX
+- local rebuilt Native AOT `win-x64` gate binary: **20,044,800 bytes**, SHA-256
+  `BB56A53CA8816D008F0C5F0F2496361D6915AB6CE0AFD48C3088CC96E5E01F37`, reporting
   `Version 0.5.0`
-- non-semantic gates: TypeNeg **49/60 Go-exact**, 0 regressions; blind105 **75 pass / 14 fail /
-  16 skip** with raw stdout **82/89 executed** (7 mismatches, 16 double-missing skips excluded),
-  exactly one adjacent change `stringmappingoverpatternliterals` fail→pass (29/29 oracle
-  diagnostics, raw stdout exact) with the other 104 cases unchanged; official949 **754 pass /
-  65 fail / 130 skip**, raw **819/819 executed**, 0 changed cases; LSP/Watch PASS; main adjacent
-  audit **33/33 PASS**
-- R6 check/emit: Vue **28→26**, Hono **39→34**, routing-controllers **0**, ts-essentials **0**;
-  exactly seven allow-listed removals (two Vue TS2345 and five Hono blocks), 0 added, 0 changed,
-  filtered stdout byte-identical, check==emit; strict v2 diagnostic failure retained, full-stdout
-  v3 authoritative; direct-Go artifacts **922/922** (461 JS + 461 maps) with 0 regressions vs a2
-- relation-closure repair: relation-time string apparent properties now freshly compose only
-  already loaded declarations and resolve requested members provisionally, loading or expanding
-  the full interface only when the member is actually declared in an augmentation. Failed broad
-  pre-check (inc 94/96), failed read-only patch, and g3 **4,673/4,675** set2 regression round are
-  retained; g4 API third generation is `Incremental` with **127/36/163** actual=statistics,
-  shadow **0**, diagnostics **136** and library equality
-- Vue six-generation diagnostics **26** each, callbacks **163 baseline then 14/14/28/28/14**,
+- non-semantic gates: TypeNeg **59/60 Go-exact**, only `056-cycle-target-index-any` remains,
+  ten verified improvements and 0 regressions; blind105 **76 pass / 13 fail / 16 skip**, raw
+  stdout **83/89 executed** (6 mismatches, 16 skips excluded), exactly one adjacent change
+  `narrowfromanywithtypepredicate` fail→pass (4/4 oracle diagnostics, raw stdout exact) with the
+  other 104 cases unchanged; official949 **754 pass / 65 fail / 130 skip**, raw **819/819**, 0
+  changes; LSP/Watch PASS; main adjacent audit **33/33 PASS**
+- R6 check/emit: Vue **26→23**, Hono **34→31**, routing-controllers **0**, ts-essentials **0**;
+  exactly six allow-listed removals (three Vue blocks and three Hono diagnostics), 0 added, 0
+  changed, filtered stdout byte-identical, check==emit; strict v2 diagnostic failure retained,
+  full-stdout v3 authoritative; direct-Go artifacts **922/922** (461 JS + 461 maps) with 0
+  regressions vs a3
+- Vue six-generation diagnostics **23** each, callbacks **163 baseline then 14/14/28/28/14**,
   reused sources **123**, shadow 0; API break/recovery diagnostics
-  **26,43,26,136,26,30,26**, callbacks **163** each, no local reuse; Hono remains **6/6** with
-  diagnostics **34,34,34,34,35,34**, cold **204** each / warm **204/63/32/12/203/203**, exact
-  library order and shadow 0. 320-step observer: default **6/345/3,477**, local **7/351/3,544**,
-  0 failed assertions
+  **23,40,23,133,23,27,23**, callbacks **163** each, no local reuse, shadow 0; Hono six-generation
+  diagnostics **31,31,31,31,32,31**, cold **204** each / warm **204/63/32/12/203/203**, exact
+  library order and shadow 0. Observer 320: default **6/345/3,477**, local **7/351/3,544**, 0
+  failed assertions
 - bounded AOT Zod **9/9** under **1536 MiB process+Job / 40 s** (including
   `usage-classic-minimal`): all exit 2 with normalized stdout exact, unchanged inputs, attached
-  Job and no timeout/OOM (worst peaks **1,153.5 MiB process / 1,154.8 MiB Job**); raw exact 0/9
-  only from Go LF vs candidate CRLF
-- stripped-directive Vue: Go **7**, candidate **33**, **7/7** location/code matches, **6/7**
-  exact blocks, **26** residual extras; frozen real replay 3 projects / 5 variants: `type-fest`
-  passes, `ky` improves **7→6** diagnostics (only TS2322 3→2; all other code counts unchanged)
-  with emit **62/62** byte-identical, `react-hook-form` stays 27 diagnostics with emit **120/120**
-  byte-identical; binaries unchanged during replay and R6 922 + new 182 = **1,104** total
-  artifacts byte-identical
-- residuals remain: TypeNeg 49/60, official949 65 failures / 130 skips, R6 Vue 26 / Hono 34,
-  blind105 14 failures / 16 skips with 7 executed raw-stdout mismatches, stripped Vue 26 extras,
-  `ky` 6 and `react-hook-form` 27 diagnostic gaps. No performance claim or speedup is made
+  Job and no timeout/OOM (worst peaks **844.3 MiB process / 845.6 MiB Job**); raw exact 0/9 only
+  from candidate CRLF
+- stripped-directive Vue: Go **7**, candidate **30**, **7/7** location/code matches, **6/7**
+  exact blocks, **23** residual extras; frozen replay 3 projects / 5 variants: `type-fest`
+  passes, `ky` retains 6 diagnostics with **62/62** byte-identical emit, `react-hook-form`
+  retains 27 with **120/120** byte-identical; binary unchanged and R6 922 + new 182 = **1,104**
+  total artifacts byte-identical
+- residuals remain: TypeNeg 056 (59/60), official949 65 failures / 130 skips, R6 Vue 23 / Hono
+  31, blind105 13 failures / 16 skips with 6 raw mismatches, stripped Vue 23 extras, `ky` 6 and
+  `react-hook-form` 27. First-audit whitelist failure and pre-Zod missing-template stop are
+  retained; migrated histories conflict-free under 0232–0242. No performance claim or speedup
+  is made
 
 ## Historical `v0.4.0` snapshot (2026-12-26)
 
