@@ -7111,29 +7111,35 @@ public sealed partial class Checker
                 else
                 {
                     var resolvedTarget = ResolveAssignmentTarget(forInTarget);
+                    var forInIndexType = GetForInIndexTypeOrString(iteratedType);
                     if (resolvedTarget.Type is not null &&
                         resolvedTarget.Type is not ErrorType &&
-                        !TypeRelations.IsAssignableTo(PrimitiveType.String, resolvedTarget.Type))
+                        !TypeRelations.IsAssignableTo(forInIndexType, resolvedTarget.Type))
                     {
                         Report(forInTarget.Span, 2405, DiagnosticMessages.Format(2405));
                     }
-                    else
+
+                    // Provenance: pinned typescript-go internal/checker/flow.go
+                    // getAssignedType/getTypeAtFlowAssignment treat a for-in reference as
+                    // assigned string, reducing a declared union through
+                    // getAssignmentReducedType even when the target check above reported 2405.
+                    var assignedFlowType = resolvedTarget.Type is null
+                        ? PrimitiveType.String
+                        : GetAssignmentReducedType(resolvedTarget.Type, PrimitiveType.String);
+                    if (resolvedTarget.Symbol is { } targetSymbol)
                     {
-                        if (resolvedTarget.Symbol is { } targetSymbol)
+                        _flow.Assigned[targetSymbol] = true;
+                        SetFlowType(_flow, targetSymbol, assignedFlowType);
+                        resetIterationTarget = state =>
                         {
-                            _flow.Assigned[targetSymbol] = true;
-                            SetFlowType(_flow, targetSymbol, PrimitiveType.String);
-                            resetIterationTarget = state =>
-                            {
-                                state.Assigned[targetSymbol] = true;
-                                SetFlowType(state, targetSymbol, PrimitiveType.String);
-                            };
-                        }
-                        else if (resolvedTarget.Path is { Root: not null } targetPath)
-                        {
-                            _flow.Paths[targetPath] = PrimitiveType.String;
-                            resetIterationTarget = state => state.Paths[targetPath] = PrimitiveType.String;
-                        }
+                            state.Assigned[targetSymbol] = true;
+                            SetFlowType(state, targetSymbol, assignedFlowType);
+                        };
+                    }
+                    else if (resolvedTarget.Path is { Root: not null } targetPath)
+                    {
+                        _flow.Paths[targetPath] = assignedFlowType;
+                        resetIterationTarget = state => state.Paths[targetPath] = assignedFlowType;
                     }
                 }
             }
@@ -7197,6 +7203,61 @@ public sealed partial class Checker
                 type is ArrayType or TupleType or ObjectType or FunctionType or ConstructorType or
                     ModuleNamespaceType or MappedType,
         };
+    }
+
+    private static TsType GetForInIndexTypeOrString(TsType iteratedType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkForInStatement
+        // checks getIndexTypeOrString(rightType); getExtractStringType reduces the index
+        // keys to string-like constituents and falls back to string when none remain.
+        var resolvedKeys = TypeOperations.ResolveKeyOf(new KeyOfType(iteratedType));
+        if (resolvedKeys is null)
+        {
+            return new KeyOfType(iteratedType);
+        }
+
+        var stringKeys = ExtractForInStringKeyType(resolvedKeys);
+        return TypeRelations.Materialize(stringKeys).IsNever
+            ? PrimitiveType.String
+            : stringKeys;
+    }
+
+    private static TsType ExtractForInStringKeyType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType)
+        {
+            var kept = new List<TsType>();
+            foreach (var member in FlattenUnionMembers(type))
+            {
+                var extracted = ExtractForInStringKeyType(member);
+                if (!TypeRelations.Materialize(extracted).IsNever)
+                {
+                    kept.Add(extracted);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
+        }
+
+        if (type.IsNever)
+        {
+            return type;
+        }
+
+        var flags = TypeFlagsClassifier.GetFlags(type);
+        if ((flags & (TypeFlags.Any | TypeFlags.StringLike)) != TypeFlags.None ||
+            TypeRelations.IsAssignableTo(type, PrimitiveType.String))
+        {
+            return type;
+        }
+
+        return PrimitiveType.Never;
     }
 
     private FlowResult CheckForOfStatement(ForOfStatementSyntax forOfStatement)
