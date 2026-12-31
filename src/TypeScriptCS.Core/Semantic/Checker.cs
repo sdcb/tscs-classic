@@ -198,6 +198,12 @@ public sealed partial class Checker
     // this parameter or class `this`), not from a contextual or assignment fallback receiver.
     private TsType? _parameterInitializerThisType;
     private int _parameterInitializerThisPolicyDepth;
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getControlFlowContainer / getFlowTypeOfReferenceEx. Parameter initializers of
+    // non-IIFE functions belong to a separate function control-flow container, so
+    // later outer bindings are deferred and captured outer variables are assumed
+    // initialized unless declared as an uninitialized mutable module-local `let`.
+    private int _deferredParameterInitializerDepth;
     // Readonly instance properties declared directly on the class whose constructor body is
     // being checked; assigning to them through `this` is allowed only there.
     private HashSet<string>? _constructorWritablePropertyNames;
@@ -4114,7 +4120,8 @@ public sealed partial class Checker
                     parameterSyntax,
                     parameter,
                     contextualParameter,
-                    environment);
+                    environment,
+                    isDeferredCapturedFlow: !isSyntacticIife);
                 BindParameterPattern(
                     parameterSyntax.Name,
                     parameterType,
@@ -10242,12 +10249,13 @@ public sealed partial class Checker
         var isTopLevelVariable = _values.TryGetValue(symbol.Name, out var topLevel) &&
             ReferenceEquals(topLevel, symbol);
         if (isTopLevelVariable &&
-            _functionNestingDepth > 0 &&
-            GetFlowAssignmentSites(symbol).Count > 0)
+            (_functionNestingDepth > 0 || _deferredParameterInitializerDepth > 0) &&
+            !IsNeverInitializedCapturedTopLevelVariable(symbol))
         {
             // Captured module/script variables are initialized at an arbitrary call site.
-            // A variable with any assignment anywhere can be read by the nested function;
-            // only a captured top-level binding with no assignment at all remains TS2454.
+            // A captured top-level binding with a definite assignment can be read by the
+            // nested function; only an uninitialized binding with no definite assignment
+            // remains TS2454. Compound/increment targets do not clear that state.
             return true;
         }
 
@@ -10258,6 +10266,35 @@ public sealed partial class Checker
 
         return false;
     }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // isMutableLocalVariableDeclaration and getFlowTypeOfReferenceEx's
+    // isNeverInitialized check. Only an unexported, uninitialized module-local `let`
+    // without a definite assignment is considered never initialized when captured.
+    private bool IsNeverInitializedCapturedTopLevelVariable(ValueSymbol symbol)
+    {
+        if (symbol.DeclarationKind != SyntaxKind.LetKeyword ||
+            symbol.VariableDeclaration is not { Initializer: null, HasExclamation: false } ||
+            (symbol.Modifiers & SyntaxModifiers.Export) != 0 ||
+            !_sourceFile.IsExternalModule)
+        {
+            return false;
+        }
+
+        return !GetFlowAssignmentSites(symbol).Any(IsDefiniteAssignmentSite);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/utilities.go
+    // getAssignmentTargetKind. Simple `=` and logical/coalescing assignments are
+    // AssignmentKindDefinite; prefix/postfix increments and arithmetic/bitwise
+    // compound assignments remain AssignmentKindCompound. ScanForEachAssignments
+    // records for-in/of targets with EqualsToken, matching Go's definite kind.
+    private static bool IsDefiniteAssignmentSite(FlowAssignmentSite site) =>
+        site.Operator is
+            SyntaxKind.EqualsToken or
+            SyntaxKind.AmpersandAmpersandEqualsToken or
+            SyntaxKind.BarBarEqualsToken or
+            SyntaxKind.QuestionQuestionEqualsToken;
 
     private static bool AllowsUnassignedValue(TsType rawType, int depth = 0)
     {
@@ -35228,7 +35265,8 @@ public sealed partial class Checker
                     arrow.Parameters[i],
                     parameters[i],
                     contextualParameter,
-                    environment);
+                    environment,
+                    isDeferredCapturedFlow: !isSyntacticIife);
                 BindParameterPattern(
                     arrow.Parameters[i].Name,
                     parameterType,
@@ -35781,7 +35819,8 @@ public sealed partial class Checker
         ParameterSyntax parameterSyntax,
         ParameterType parameter,
         ParameterType? contextualParameter,
-        IReadOnlyDictionary<string, TsType> environment)
+        IReadOnlyDictionary<string, TsType> environment,
+        bool isDeferredCapturedFlow)
     {
         if (parameterSyntax.Initializer is null)
         {
@@ -35819,10 +35858,13 @@ public sealed partial class Checker
             }
 
             TsType? initializerType = null;
-            if (ContainsUndefinedInUnion(declaredType))
+            if (ContainsUndefinedInUnion(TypeRelations.Materialize(declaredType)))
             {
-                initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
-                if (!ContainsUndefinedInUnion(initializerType))
+                initializerType = CheckParameterInitializerExpression(
+                    parameterSyntax.Initializer,
+                    contextualType: declaredType,
+                    isDeferredCapturedFlow: isDeferredCapturedFlow);
+                if (!ContainsUndefinedInUnion(TypeRelations.Materialize(initializerType)))
                 {
                     declaredType = RemoveUndefinedType(declaredType);
                 }
@@ -35830,7 +35872,10 @@ public sealed partial class Checker
 
             if (parameterSyntax.Name is IdentifierNameSyntax)
             {
-                initializerType ??= CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                initializerType ??= CheckParameterInitializerExpression(
+                    parameterSyntax.Initializer,
+                    contextualType: declaredType,
+                    isDeferredCapturedFlow: isDeferredCapturedFlow);
                 CheckParameterInitializerAssignable(
                     parameterSyntax.Initializer,
                     initializerType,
@@ -35847,8 +35892,10 @@ public sealed partial class Checker
             TsType? initializerType = null;
             if (contextualParameter.IsOptional && !contextualParameter.IsRest)
             {
-                initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
-                if (!ContainsUndefinedInUnion(initializerType))
+                initializerType = CheckParameterInitializerExpression(
+                    parameterSyntax.Initializer,
+                    isDeferredCapturedFlow: isDeferredCapturedFlow);
+                if (!ContainsUndefinedInUnion(TypeRelations.Materialize(initializerType)))
                 {
                     contextualType = RemoveUndefinedType(contextualType);
                 }
@@ -35856,7 +35903,9 @@ public sealed partial class Checker
 
             if (parameterSyntax.Name is IdentifierNameSyntax)
             {
-                initializerType ??= CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                initializerType ??= CheckParameterInitializerExpression(
+                    parameterSyntax.Initializer,
+                    isDeferredCapturedFlow: isDeferredCapturedFlow);
                 CheckParameterInitializerAssignable(
                     parameterSyntax.Initializer,
                     initializerType,
@@ -35873,23 +35922,43 @@ public sealed partial class Checker
             return parameter.Type;
         }
 
-        var inferredInitializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+        var inferredInitializerType = CheckParameterInitializerExpression(
+            parameterSyntax.Initializer,
+            isDeferredCapturedFlow: isDeferredCapturedFlow);
         return WidenInferredVariableType(parameterSyntax.Initializer, inferredInitializerType, isConst: false);
     }
 
     private string? ResolveBindingElementPropertyNameForType(BindingElementSyntax element) =>
         ResolveObjectDestructuringKey(element.PropertyName ?? element.Name).PropertyName;
 
-    private TsType CheckParameterInitializerExpression(ExpressionSyntax initializer)
+    private TsType CheckParameterInitializerExpression(
+        ExpressionSyntax initializer,
+        TsType? contextualType = null,
+        bool isDeferredCapturedFlow = false)
     {
         var previousFlow = _flow;
         _flow = previousFlow.Clone();
+        if (isDeferredCapturedFlow)
+        {
+            _deferredParameterInitializerDepth++;
+        }
+
         try
         {
-            return CheckExpression(initializer);
+            return contextualType is null
+                ? CheckExpression(initializer)
+                : CheckExpressionWithContextPropagated(
+                    initializer,
+                    contextualType,
+                    reportContextualMismatches: false).Type;
         }
         finally
         {
+            if (isDeferredCapturedFlow)
+            {
+                _deferredParameterInitializerDepth--;
+            }
+
             _flow = previousFlow;
         }
     }

@@ -8865,7 +8865,8 @@ public sealed partial class Checker
                     runtimeMethodParameters[parameterIndex],
                     methodParameters[parameterIndex],
                     contextualParameter,
-                    methodEnvironment);
+                    methodEnvironment,
+                    isDeferredCapturedFlow: true);
                 BindObjectLiteralMethodParameterPattern(
                     runtimeMethodParameters[parameterIndex].Name,
                     parameterType,

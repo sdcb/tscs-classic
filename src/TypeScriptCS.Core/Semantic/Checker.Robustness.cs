@@ -606,6 +606,14 @@ public sealed partial class Checker
 
     private bool IsBlockScopedUsedBeforeDeclaration(ValueSymbol symbol, TextSpan useSpan)
     {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // isUsedInFunctionOrInstanceProperty: a non-IIFE parameter initializer is
+        // deferred, so references to later outer block-scoped declarations are legal.
+        if (_deferredParameterInitializerDepth > 0)
+        {
+            return false;
+        }
+
         if (symbol.DeclarationKind is not (
                 SyntaxKind.LetKeyword or
                 SyntaxKind.ConstKeyword or
