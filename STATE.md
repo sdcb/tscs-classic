@@ -52,64 +52,56 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Current v0.6 night-anchor baseline snapshot (product version v0.5.0, 2026-12-31)
+## Current v0.6 a1 combined baseline snapshot (product version v0.5.0, 2027-01-01)
 
-- clean evidence anchor: `30e7774`, recorded in
-  [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md),
-  independently revalidating the actual 0211 integration against the read-only day11 `g0`
-  baseline and `d31-scopePatchD g1`. The five-file commit (`+149/-11`) is the local merge point;
-  the candidate files are byte-identical to `scopePatchD`, and the older 0211 “uncommitted”
-  wording is preserved as historical snapshot text. No version or product change was made.
-- Retained from Experiment 0208 (not rerun in this anchor): edgeFixD queryEdgeD final frozen tree **10/12** LF-normalized/diagnostic-tuple matches versus
-  the initial typeOnlyD draft **7/12** in Experiment 0206; raw byte exact **0/12** from line
-  endings. Only short-circuit `&&` left-operand TS2774 cases 07/12 remain DIFF and are retained
-  unchanged. Original unconsumed `if(f){type T=typeof f;}`, shadowing and scope/alias/recursion
-  shapes match Go; forced type-query resolution adds no unrelated error in this matrix. Vue
-  hidden-diagnostics regression class **19/19** passed with no assertion weakened
-- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,624/4,624 passed**;
-  IncrementalTargeted **63/63**
-- Bounded AOT Zod eight-case family (`classic-plus-coerce`, `-coerce-number`, `-coerce-string`,
-  `-coerce-types-only`, `classic-plus-compat`, `v4-classic-outer`, `v4-classic-schemas`,
-  `negative-interface-lazy3`) under isolated **1536 MiB process+Job / 40 s**: **8/8** exit and
-  normalized stdout exact versus fixed Go, inputs unchanged, Job attached, no timeout/OOM
-  (peak 1,148.6 MiB process / 1,149.9 MiB Job); raw exact 0/8 only from Go LF vs candidate
-  CRLF. This is bounded coverage only, not a claim that all Zod passes; outer-entry memory
-  boundary stays historically recorded
-- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day11 `g0`; candidate projection **60/60**,
-  +0/-0 diagnostics, 0 exact regressions
-- blind105: **74 pass / 15 fail / 16 skip**; candidate/oracle/status projections **105/105** vs
-  day11 `g0`, changed 0; raw stdout exact **81/89** executed, 8 mismatches, 16 double-missing
-  skips excluded, independently audited
-- official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical** vs
-  day11 `g0`, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
-- R6 check/emit: Vue **33**, Hono **39**, routing-controllers **0**, ts-essentials **0**,
-  strictly unchanged vs day11 `g0` and `scopePatchD g1` with 0 added/changed/removed;
-  direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed
-  versus both references; full-stdout comparison versus `g1` has `noNewRegressions=true`
-- Brand index / TS2300 and seven-shape/stripped-directive checks were not rerun in this anchor;
-  their Experiment 0208 evidence is retained (brand-index matrix **16/21** Go-exact; stripped
-  Vue real diagnostics 7/7 location+code with known `Ref` wording)
-- Vue incremental reuse independently reverified: real six-generation five local reuse updates
-  with callbacks **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources;
-  API break/recovery six updates each one conservative **163**-callback pass with shadow 0 and
-  diagnostics **33,50,33,141,33,37,33**; cold/warm/library equality true
-- 320-step observer: default **6/345/3,477**, local **7/351/3,544**, both passed with 0 failed
-  assertions; real Hono **6/6** passed with diagnostics **39,39,39,39,40,39**, cold callbacks
-  204 each, warm callbacks **204→63→32→12→203→203**, 47-library order equal and consistency
-  true (correcting the stale 40/41 figure previously in this snapshot)
-- local rebuilt Native AOT `win-x64` gate binary: candidate `30e7774` **19,961,856 bytes**,
-  SHA-256 `4B534F077424106CA4EBB751A8467ADF56D5EEC20A5120AA4CAA5CDED10BC0C2`, reporting
-  `Version 0.5.0`; read-only day11 `g0` reference SHA-256
-  `EC38B5E685C240E7B4FD39FD72FE6B53F8EE215CAC12DCAF1C1C150D9B712FCD`. These are local gate
-  rebuild hashes, not GitHub release assets; Experiment 0211's independently built AOT
-  `8123E6BB…C3EDBB` is retained as its own evidence
-- residuals remain: retained TS2774 short-circuit `&&` left-operand omission in queryEdgeD
-  cases 07/12 (not rerun here; see Experiments 0208–0211), TypeNeg 49/60 (11 untouched
-  mismatches), official949 65, R6 Vue 33 / Hono 39, blind105 15 failures / 16 skips with 8
-  executed raw-stdout mismatches, the pre-existing `relative-reexport-in-augmentation` TS2305
-  gap, outer-entry memory boundary historically recorded (bounded eight-case Zod family
-  verified; not all Zod passes), TS2526/TS2370/parser boundaries and the `file-order` probe;
-  no performance claim or speedup is made
+- clean combined gate: gate HEAD `ea42004` (item commits `c71fadc` lsp, `99a6726` zMem,
+  `46c6296` zRel; `ea42004` only normalized 0213's trailing newline), recorded in
+  [Experiment 0216](docs/history/experiments/0216-day1231-anchor-a1-combined-gate.md) and
+  compared against the read-only [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
+  anchor g1 at product `30e7774`. Source and test migrations are byte-identical to the read-only
+  p06-lsp/p06-zMem/p06-zRel worktrees; no item required rollback and no version or product
+  identity changed
+- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,631/4,631 passed**
+  (4,624 baseline + 7 new tests); IncrementalTargeted **63/63**; item targeted cohorts **208/208**
+  (lsp), **23/23** (zMem), **11/11** (zRel)
+- local rebuilt Native AOT `win-x64` gate binary: combined `ea42004` **19,942,912 bytes**,
+  SHA-256 `311EE63A8B43E55C5391CA1D0A3F4A8F1C32421DBEFC33D4B18F661053712277`, reporting
+  `Version 0.5.0`; previous `30e7774` anchor g1 was 19,961,856 bytes /
+  `4B534F077424106CA4EBB751A8467ADF56D5EEC20A5120AA4CAA5CDED10BC0C2`
+- non-semantic combined invariants: TypeNeg **49/60 Go-exact** (candidate projection 60/60,
+  +0/-0), blind105 **74 pass / 15 fail / 16 skip** with raw stdout **81/89 executed** (8
+  mismatches, 16 double-missing skips excluded), official949 **754 pass / 65 fail / 130 skip**
+  with raw **819/819 executed** (130 skips excluded), and R6 check/emit Vue **33**, Hono **39**,
+  routing-controllers **0**, ts-essentials **0**; all strict projections have **0 changed cases**
+  and **0 regressions** versus anchor-g1 and `scopePatchD g1`
+- R6 direct-Go artifact audit: **922/922** byte-identical artifacts (461 JS + 461 maps), 0
+  missing/extra/changed; full-stdout comparisons vs anchor-g1 and `scopePatchD g1` have
+  `noNewRegressions=true`; LSP/Watch host smokes pass; adjacent/main audit **33/33 PASS**
+- Vue incremental reuse: real six-generation five local reuse updates with callbacks
+  **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources; API break/recovery
+  six updates each one conservative **163**-callback pass with shadow 0 and diagnostics
+  **33,50,33,141,33,37,33**; cold/warm/library equality true
+- 320-step observer: default **6/345/3,477**, local **7/351/3,544**, 0 failed assertions; real
+  Hono **6/6** passed with diagnostics **39,39,39,39,40,39**, cold callbacks 204 each, warm
+  **204→63→32→12→203→203**, 47-library order equal and consistency true
+- Bounded AOT Zod **9/9** under isolated **1536 MiB process+Job / 40 s**: the eight preserved
+  cases plus `usage-classic-minimal` all exited 2 with normalized stdout exact, unchanged
+  inputs, attached Job and no timeout/OOM (peaks 1,159.0 MiB process / 1,160.3 MiB Job); raw
+  exact 0/9 only from Go LF vs candidate CRLF. This is bounded coverage only, not a claim that
+  all Zod passes
+- identity/thread/concurrency review: the zMem flat writer preserves the full canonical key
+  string and exact identity discriminators with per-call pooled buffers returned in `finally`;
+  zRel comparers keep `ReferenceEquals` equality with atomically cached identity hashes and
+  lazy probe-first polymorphic-`this` substitution; lsp captured counts are immutable and each
+  view keeps isolated concurrent fallback state. Targeted identity/thread/parallel tests and
+  the combined 4,631-test suite passed
+- retained from Experiment 0208 (not rerun in this snapshot): edgeFixD queryEdgeD **10/12**
+  with only TS2774 short-circuit `&&` cases 07/12 open, brand-index matrix **16/21**, and
+  stripped-directive Vue real diagnostics 7/7 location+code with known `Ref` wording
+- residuals remain: TypeNeg 49/60, official949 65, R6 Vue 33 / Hono 39, blind105 15 failures /
+  16 skips with 8 executed raw-stdout mismatches, the pre-existing TS2305 augmentation gap,
+  outer-entry memory boundary historically recorded, TS2526/TS2370/parser boundaries and the
+  `file-order` probe; no performance claim or speedup is made
 
 ## Historical `v0.4.0` snapshot (2026-12-26)
 
@@ -143,14 +135,16 @@ and `docs/` for architecture notes and experiment records.
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
 remain experimental. Coverage is partial: the v0.5.0 baseline gate retains TS2774 short-circuit `&&` analysis, TypeNeg 49/60, official949 65, R6 Vue 33 /
-Hono 39, blind105 15 failures / 16 skips (8 executed raw-stdout mismatches), the pre-existing TS2305 augmentation gap, outer-entry memory boundary historically recorded (bounded Zod cases verified; not all Zod passes),
+Hono 39, blind105 15 failures / 16 skips (8 executed raw-stdout mismatches), the pre-existing TS2305 augmentation gap, outer-entry memory boundary historically recorded (bounded nine-case AOT Zod family verified; not all Zod passes),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
 claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md),
-[Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md) for
-the current v0.6 night anchor baseline, and
+[Experiment 0216](docs/history/experiments/0216-day1231-anchor-a1-combined-gate.md) for the
+current v0.6 a1 combined baseline,
+[Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
+for the preceding night anchor baseline, and
 [Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md)
 for the preceding day11 product gate.
