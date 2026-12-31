@@ -7111,10 +7111,16 @@ public sealed partial class Checker
                 else
                 {
                     var resolvedTarget = ResolveAssignmentTarget(forInTarget);
-                    var forInIndexType = GetForInIndexTypeOrString(iteratedType);
+                    // getNonNullableTypeIfNeeded only removes nullishness when the RHS is
+                    // nullable; unconstrained bare type parameters remain T, whereas
+                    // T | undefined reduces through the NonNullable<T> form above.
+                    var forInIndexSourceType = ContainsNullish(rightHandSideType)
+                        ? iteratedType
+                        : rightHandSideType;
+                    var forInIndexType = GetForInIndexTypeOrString(forInIndexSourceType, out var forInIndexInputType);
                     if (resolvedTarget.Type is not null &&
                         resolvedTarget.Type is not ErrorType &&
-                        !TypeRelations.IsAssignableTo(forInIndexType, resolvedTarget.Type))
+                        !IsForInIndexTypeAssignableTo(forInIndexType, forInIndexInputType, resolvedTarget.Type))
                     {
                         Report(forInTarget.Span, 2405, DiagnosticMessages.Format(2405));
                     }
@@ -7205,59 +7211,302 @@ public sealed partial class Checker
         };
     }
 
-    private static TsType GetForInIndexTypeOrString(TsType iteratedType)
+    private TsType GetForInIndexTypeOrString(TsType iteratedType, out TsType indexType)
     {
-        // Provenance: pinned typescript-go internal/checker/checker.go checkForInStatement
-        // checks getIndexTypeOrString(rightType); getExtractStringType reduces the index
-        // keys to string-like constituents and falls back to string when none remain.
-        var resolvedKeys = TypeOperations.ResolveKeyOf(new KeyOfType(iteratedType));
-        if (resolvedKeys is null)
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getIndexTypeOrString/getExtractStringType. Without a global Extract alias the
+        // extracted index type is string; otherwise instantiate the actual global alias so
+        // deferred/generic conditional relations match the checker rather than a local filter.
+        indexType = GetForInIndexType(iteratedType);
+        if (!TryLookupGlobalType("Extract", out var extractSymbol) ||
+            extractSymbol is not TypeAliasSymbol extractAlias ||
+            extractAlias.Declaration.TypeParameters.Count != 2)
         {
-            return new KeyOfType(iteratedType);
+            return PrimitiveType.String;
         }
 
-        var stringKeys = ExtractForInStringKeyType(resolvedKeys);
-        return TypeRelations.Materialize(stringKeys).IsNever
+        var stringIndexType = extractAlias.Resolver.InstantiateTypeAlias(
+            extractAlias,
+            [indexType, PrimitiveType.String]);
+        return TypeRelations.Materialize(stringIndexType).IsNever
             ? PrimitiveType.String
-            : stringKeys;
+            : stringIndexType;
     }
 
-    private static TsType ExtractForInStringKeyType(TsType rawType)
+    private bool IsForInIndexTypeAssignableTo(TsType source, TsType extractInputType, TsType target)
     {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is UnionType)
+        var materialized = TypeRelations.Materialize(source);
+        if (target is KeyOfType targetKeyOf)
         {
-            var kept = new List<TsType>();
-            foreach (var member in FlattenUnionMembers(type))
+            var targetTarget = TypeRelations.Materialize(targetKeyOf.Target);
+            if (targetTarget is not (TypeParameterType or DeferredType))
             {
-                var extracted = ExtractForInStringKeyType(member);
-                if (!TypeRelations.Materialize(extracted).IsNever)
-                {
-                    kept.Add(extracted);
-                }
+                var targetKeys = GetForInIndexType(targetTarget);
+                return materialized is ConditionalType concreteConditional
+                    ? IsConditionalConstraintAssignable(concreteConditional, targetKeys)
+                    : TypeRelations.IsAssignableTo(materialized, targetKeys);
             }
 
-            return kept.Count switch
+            if (materialized is ConditionalType extractConditional &&
+                extractConditional.CheckType is KeyOfType &&
+                extractInputType is KeyOfType)
             {
-                0 => PrimitiveType.Never,
-                1 => kept[0],
-                _ => new UnionType(kept),
-            };
+                if (IsForInKeyOfAssignableTo(extractInputType, targetKeyOf))
+                {
+                    return true;
+                }
+
+                var extractDistributive = extractConditional.GetDistributiveConstraint();
+                return extractDistributive is not null &&
+                    !ReferenceEquals(extractDistributive, materialized) &&
+                    TypeRelations.IsAssignableTo(extractDistributive, targetKeyOf);
+            }
+
+            if (TypeRelations.IsAssignableTo(source, target))
+            {
+                return true;
+            }
+
+            return materialized is ConditionalType deferredConditional &&
+                IsConditionalConstraintAssignable(deferredConditional, target);
         }
 
-        if (type.IsNever)
+        if (TypeRelations.IsAssignableTo(source, target))
         {
-            return type;
+            return true;
         }
 
-        var flags = TypeFlagsClassifier.GetFlags(type);
-        if ((flags & (TypeFlags.Any | TypeFlags.StringLike)) != TypeFlags.None ||
-            TypeRelations.IsAssignableTo(type, PrimitiveType.String))
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // structuredTypeRelatedToWorker source TypeFlagsConditional fallback. The target-side
+        // KeyOfType fast path runs before conditional constraints in this checker's relation
+        // order, so apply the same default/distributive conditional constraints locally.
+        if (materialized is ConditionalType conditional)
         {
-            return type;
+            return IsConditionalConstraintAssignable(conditional, target);
         }
 
-        return PrimitiveType.Never;
+        if (materialized is InferenceConditionalType inferenceConditional)
+        {
+            var defaultConstraint = inferenceConditional.GetDefaultConstraint();
+            if (defaultConstraint is not null &&
+                !ReferenceEquals(defaultConstraint, materialized) &&
+                TypeRelations.IsAssignableTo(defaultConstraint, target))
+            {
+                return true;
+            }
+
+            var distributiveConstraint = inferenceConditional.GetDistributiveConstraint();
+            return distributiveConstraint is not null &&
+                !ReferenceEquals(distributiveConstraint, materialized) &&
+                TypeRelations.IsAssignableTo(distributiveConstraint, target);
+        }
+
+        return false;
+    }
+
+    private static bool IsConditionalConstraintAssignable(ConditionalType conditional, TsType target)
+    {
+        var defaultConstraint = conditional.GetDefaultConstraint();
+        if (defaultConstraint is not null &&
+            !ReferenceEquals(defaultConstraint, conditional) &&
+            TypeRelations.IsAssignableTo(defaultConstraint, target))
+        {
+            return true;
+        }
+
+        var distributiveConstraint = conditional.GetDistributiveConstraint();
+        return distributiveConstraint is not null &&
+            !ReferenceEquals(distributiveConstraint, conditional) &&
+            TypeRelations.IsAssignableTo(distributiveConstraint, target);
+    }
+
+    private static bool IsForInKeyOfAssignableTo(TsType source, KeyOfType target)
+    {
+        if (source is KeyOfType sourceKeyOf &&
+            TypeRelations.Materialize(sourceKeyOf.Target) is TypeParameterType sourceParameter &&
+            TypeRelations.Materialize(target.Target) is TypeParameterType targetParameter &&
+            ReferenceEquals(sourceParameter.Identity, targetParameter.Identity) &&
+            sourceParameter.IsNonNullAsserted != targetParameter.IsNonNullAsserted)
+        {
+            // NonNullable<T> is a substitution with distinct identity in the pinned checker;
+            // this representation keeps T's identity behind a non-null assertion marker.
+            return false;
+        }
+
+        return TypeRelations.IsAssignableTo(source, target);
+    }
+
+    private TsType GetForInIndexType(TsType rawType, int depth = 0)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx.
+        var type = TypeRelations.Materialize(rawType);
+        if (depth > 32)
+        {
+            return new KeyOfType(type, _resolver);
+        }
+
+        if (type is MappedType mapped && mapped.NameType is null)
+        {
+            return GetForInIndexType(mapped.Constraint, depth + 1);
+        }
+
+        if (ShouldDeferForInIndexType(type))
+        {
+            return new KeyOfType(type, _resolver);
+        }
+
+        switch (type)
+        {
+            case ErrorType:
+            case PrimitiveType { IsAny: true }:
+            case PrimitiveType { DisplayName: "never" }:
+                return new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+            case KeyOfType:
+                return GetForInIndexType(
+                    new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]),
+                    depth + 1);
+            case UnionType union:
+                if (union.Types.Any(static member => ShouldDeferForInIndexType(TypeRelations.Materialize(member))))
+                {
+                    return new KeyOfType(union, _resolver);
+                }
+
+                var unionKeys = new TsType[union.Types.Count];
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    unionKeys[i] = GetForInIndexType(union.Types[i], depth + 1);
+                }
+
+                return unionKeys.Length == 0
+                    ? PrimitiveType.Unknown
+                    : IntersectionType.CreateNormalized(unionKeys);
+            case IntersectionType intersection:
+                var intersectionKeys = new TsType[intersection.Types.Count];
+                for (var i = 0; i < intersection.Types.Count; i++)
+                {
+                    intersectionKeys[i] = GetForInIndexType(intersection.Types[i], depth + 1);
+                }
+
+                return intersectionKeys.Length == 0
+                    ? PrimitiveType.Never
+                    : new UnionType(intersectionKeys);
+            case PrimitiveType primitive:
+                return GetForInPrimitiveIndexType(primitive.DisplayName);
+            case LiteralType literal:
+                return GetForInPrimitiveIndexType(literal.BaseType.DisplayName);
+            case TemplateLiteralType:
+                return GetForInPrimitiveIndexType("string");
+            case EnumType:
+                return GetForInPrimitiveIndexType("number");
+            case ArrayType array:
+                return _resolver.ResolveArrayKeyOf(array) ?? PrimitiveType.Never;
+            case TupleType tuple:
+                return GetForInTupleIndexType(tuple);
+            case ObjectType obj:
+                return GetForInObjectIndexType(obj);
+            case ModuleNamespaceType moduleNamespace:
+                return GetForInNamespaceIndexType(moduleNamespace);
+            case FunctionType:
+            case ConstructorType:
+                return PrimitiveType.Never;
+            default:
+                return PrimitiveType.Never;
+        }
+    }
+
+    private static bool ShouldDeferForInIndexType(TsType type) =>
+        type is TypeParameterType or InferTypePlaceholder or ConditionalType or InferenceConditionalType or
+            IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType or DeferredType ||
+        type is MappedType { NameType: not null };
+
+    private TsType GetForInPrimitiveIndexType(string primitiveName)
+    {
+        var globalName = primitiveName switch
+        {
+            "string" => "String",
+            "number" => "Number",
+            "boolean" => "Boolean",
+            "bigint" => "BigInt",
+            "symbol" => "Symbol",
+            _ => null,
+        };
+        if (globalName is null ||
+            !TryLookupGlobalType(globalName, out var globalSymbol) ||
+            TypeRelations.Materialize(globalSymbol.Type) is not ObjectType apparentObject)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return GetForInObjectIndexType(apparentObject);
+    }
+
+    private TsType GetForInTupleIndexType(TupleType tuple)
+    {
+        var keys = new List<TsType>();
+        var elementType = tuple.ElementTypes.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => tuple.ElementTypes[0],
+            _ => new UnionType(tuple.ElementTypes),
+        };
+        if (_resolver.ResolveArrayKeyOf(new ArrayType(elementType, tuple.IsReadonly)) is { } arrayKeys)
+        {
+            keys.AddRange(arrayKeys is UnionType arrayUnion ? arrayUnion.Types : [arrayKeys]);
+        }
+
+        keys.Add(PrimitiveType.Number);
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            keys.Add(TypeOperations.StringLiteral(i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+
+        return new UnionType(keys);
+    }
+
+    private static TsType GetForInObjectIndexType(ObjectType obj)
+    {
+        var keys = new List<TsType>();
+        foreach (var property in obj.Properties)
+        {
+            if (property.CheckFlags.HasAny(CheckFlags.ContainsPrivate) ||
+                !property.CheckFlags.HasAny(CheckFlags.ContainsPublic) &&
+                property.CheckFlags.HasAny(CheckFlags.ContainsProtected))
+            {
+                continue;
+            }
+
+            keys.Add(GetObjectRestPropertyKeyType(property));
+        }
+
+        var addImplicitNumericKey = false;
+        var hasNumericIndexKey = false;
+        foreach (var signature in obj.IndexSignatures)
+        {
+            keys.Add(signature.KeyType);
+            hasNumericIndexKey |= signature.KeyType is PrimitiveType { DisplayName: "number" };
+            if (!obj.IsMaterializedMappedType && signature.KeyType is PrimitiveType { DisplayName: "string" })
+            {
+                addImplicitNumericKey = true;
+            }
+        }
+
+        if (addImplicitNumericKey && !hasNumericIndexKey)
+        {
+            keys.Add(PrimitiveType.Number);
+        }
+
+        return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
+    }
+
+    private static TsType GetForInNamespaceIndexType(ModuleNamespaceType namespaceType)
+    {
+        var exportNames = namespaceType.Target.GetNamedExportNames();
+        if (exportNames.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return new UnionType(exportNames.Select(static name => (TsType)TypeOperations.StringLiteral(name)));
     }
 
     private FlowResult CheckForOfStatement(ForOfStatementSyntax forOfStatement)
