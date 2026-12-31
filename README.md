@@ -47,36 +47,37 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Evidence snapshot from clean `6c74fe1` (`v0.5.0`), recorded in
-[Experiment 0186](docs/history/experiments/0186-day1231-anchor-lazypaird-combined-gate.md). It
-integrates the frozen lazyPairD lazy interface-member resolver and rollD historical audits
-(Experiments 0181–0185), building on the day7 gate. Rejected direct hash-key source was not
-integrated; `negative-interface-lazy3` is ordinary generic inheritance, not recursive.
-Against read-only day7 `g0`, TypeNeg, blind105, official949, R6 and the 922 direct-Go
-artifacts remain strictly unchanged; six bounded AOT Zod cases, original `classic/schemas.ts`
-and `negative-interface-lazy3` match fixed Go normalized stdout/exit with unchanged inputs.
-Real Vue six-generation reuse preserves callbacks **14/14/28/28/14**, shadow **0** and **41**
-diagnostics; API break/recovery remains one **163** checker pass with shadow 0. The `0501AA2A…5862B5FF`,
+Evidence snapshot from clean `b772a73` (`v0.5.0`), recorded in
+[Experiment 0189](docs/history/experiments/0189-day1231-anchor-jointfixd-combined-gate.md). It
+locally accepts the split expectComboD/blindPairD jointFixD changes (Experiments 0187–0188)
+and awaits independent review/user confirmation. Against read-only day8 `g0`, blind105 moves
+**70/19/16→73/16/16** and raw stdout **77/89→80/89** with exactly three fail→pass plus one
+TS2314→2315 fidelity change; R6 moves Vue **41→33**, Hono **40→39** with exact 8+1 removals;
+TypeNeg, official949 and 922 direct-Go artifacts remain strictly unchanged. AOT six Zod
+cases, original `classic/schemas.ts` and ordinary-generic `negative-interface-lazy3` match Go
+exit/normalized stdout. Real Vue six-generation reuse preserves callbacks **14/14/28/28/14**,
+shadow **0** and now **33** diagnostics; API break/recovery remains one **163** checker pass
+with shadow 0. The `0501AA2A…5862B5FF`,
 `97FDE21D…7178B45A`, `DFF752A0…89F5C6BE`, `03D72666…BD5B0AD`, `C488B633…06D454D99`,
-`6FDE0AC7…FCE39099`, `24AA1158…E3139BF`, `74D0804E…076677B6` and `51A00AF9…E82C3F3` executable hashes below are hashes of locally rebuilt gate binaries,
+`6FDE0AC7…FCE39099`, `24AA1158…E3139BF`, `74D0804E…076677B6`, `51A00AF9…E82C3F3` and `70AD50A0…E3B9953` executable hashes below are hashes of locally rebuilt gate binaries,
 **not GitHub release attachments**; in particular `0501AA2A…5862B5FF` is a local rebuild exe
 hash, not an attached GitHub asset. Released asset hashes come from the published release
 checksum manifest. No performance claim is made.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,561/4,561 passed**; IncrementalTargeted **63/63** |
-| Full Zod v4 `classic/schemas.ts` (isolated 1536 MiB process+Job, 40 s) | Go **2** / candidate **2**, **2/2 exact blocks**, normalized stdout exact; AOT bounded six-case Zod family and original `classic/schemas.ts` plus `negative-interface-lazy3` all match Go exit/normalized stdout with inputs unchanged; outer-entry memory boundary remains historically recorded, no claim that all Zod passes |
-| TypeNeg | **49/60 Go-exact**, strictly unchanged vs day7 g0: candidate projection **60/60**, +0/-0 diagnostics, 0 exact regressions |
-| Blind105 | 70 pass / 19 fail / 16 skip; strict adjacent candidate projection **105/105** vs day7 g0, oracle **105/105**, 0 changed; raw stdout exact Go **77/89 executed** (12 executed mismatches; 16 skipped excluded); 19 failures/16 skips retained |
+| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,586/4,586 passed**; IncrementalTargeted **63/63** |
+| Full Zod v4 `classic/schemas.ts` (isolated 1536 MiB process+Job, 40 s) | Go **2** / candidate **2**, **2/2 exact blocks**, normalized stdout exact; AOT bounded six-case Zod family and original `classic/schemas.ts` plus ordinary-generic `negative-interface-lazy3` all match Go exit/normalized stdout with inputs unchanged; this is bounded coverage, not that all Zod passes |
+| TypeNeg | **49/60 Go-exact**, strictly unchanged vs day8 g0: candidate projection **60/60**, +0/-0 diagnostics, 0 exact regressions |
+| Blind105 | **73 pass / 16 fail / 16 skip**; candidate projection **101/105** vs day8 g0, oracle **105/105**, status-identical **102/105**; exactly 3 fail→pass +1 TS2314→2315 fidelity change; raw stdout exact Go **80/89 executed** (9 mismatches; 16 skipped excluded); independent target audit passed |
 | Official949 | 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded) |
-| R6 check/emit | Hono **40**, Vue **41**, routing-controllers **0**, ts-essentials **0**, strictly unchanged vs day7 g0 with 0 added/changed/removed and no new TS2411/interface diagnostics; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed |
-| Vue incremental reuse | Real six-generation sequence: five `Incremental/local` updates, callbacks **14/14/28/28/14**, shadow **0**, **41** diagnostics, 123 reused sources; API break/recovery six updates each one **163**-callback conservative pass with shadow 0; seven-shape counterexample matrix all diagnostics/library equal and shadow 0 |
+| R6 check/emit | Vue **41→33**, Hono **40→39**, routing-controllers **0**, ts-essentials **0**; exact 8 Vue removals (6 TS2578 + 2 TS18046) and 1 Hono TS2352, 0 added/changed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed |
+| Vue incremental reuse | Real six-generation sequence: five `Incremental/local` updates, callbacks **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources; API break/recovery six updates each one **163**-callback conservative pass with shadow 0; seven-shape matrix all equal/shadow 0; stripped-directive Vue preserves Go's 7 real diagnostics at 7/7 location+code (6 exact, known Ref wording) |
 | 320-step incremental observer | Default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6** (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks 204→63→32→12→203→203) |
-| v0.5.0 Native AOT gate binaries | Candidate `6c74fe1`: **19,914,240 bytes**, SHA-256 `51A00AF9…E82C3F3`; adjacent day7 `g0`: SHA-256 `74D0804E…076677B6`; earlier hashes retained in STATE; all report `Version 0.5.0`; locally rebuilt gate hashes, not GitHub release attachments (`0501AA2A…5862B5FF` is explicitly a local rebuild exe hash, not a GitHub asset) |
+| v0.5.0 Native AOT gate binaries | Candidate `b772a73`: **19,939,840 bytes**, SHA-256 `70AD50A0…E3B9953`; adjacent day8 `g0`: SHA-256 `51A00AF9…E82C3F3`; earlier hashes retained in STATE; all report `Version 0.5.0`; locally rebuilt gate hashes, not GitHub release attachments (`0501AA2A…5862B5FF` is explicitly a local rebuild exe hash, not a GitHub asset) |
 
-Known residuals remain: TypeNeg 49/60 (11 untouched mismatches), official949 65, R6 Vue 41 / Hono 40, blind105 19 failures / 16 skips
-(12 executed raw-stdout mismatches), the `file-order` probe, outer-entry Zod OOM (the bounded
+Known residuals remain: TypeNeg 49/60 (11 untouched mismatches), official949 65, R6 Vue 33 / Hono 39, blind105 16 failures / 16 skips
+(9 executed raw-stdout mismatches, one TS2314→2315 fidelity change still non-exact), the `file-order` probe, outer-entry memory boundary history (the bounded
 isolated full `classic/schemas.ts` output is two diagnostics; this does not mean all Zod
 configurations pass), and TS2526/TS2370/parser boundaries. The curated, held-out, VSCode and robustness results in the
 `v0.4.0` release notes remain historical v0.4.0 evidence and were not rerun or relabeled here.
@@ -242,12 +243,12 @@ upstream.lock.json           Pinned upstream and oracle versions
   manually built `net11.0` developer projects, not released `tscs` subcommands, packages or
   AOT assets; see
   [Experimental watch, LSP and incremental tooling](#experimental-watch-lsp-and-incremental-tooling).
-- Coverage remains partial: official949 retains 65 residuals, R6 retains Vue 41 / Hono 40,
-  blind105 retains 19 failures / 16 skips and 12 executed raw-stdout mismatches, the full
+- Coverage remains partial: official949 retains 65 residuals, R6 retains Vue 33 / Hono 39,
+  blind105 retains 16 failures / 16 skips and 9 executed raw-stdout mismatches, the full
   official corpus is not exhausted, and known
-  gaps include TypeNeg 49/60, the outer-entry Zod OOM (only bounded isolated full `classic/schemas.ts` is verified; not all Zod passes), TS2526/TS2370/parser boundaries
+  gaps include TypeNeg 49/60, the historically recorded outer-entry memory boundary (bounded Zod cases verified; not all Zod passes), TS2526/TS2370/parser boundaries
   and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
-  [Experiment 0186](docs/history/experiments/0186-day1231-anchor-lazypaird-combined-gate.md).
+  [Experiment 0189](docs/history/experiments/0189-day1231-anchor-jointfixd-combined-gate.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
 - No `v0.5.0` performance gate passed: a nightly pre-bump CLI benchmark did not pass its noise
   gate. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
