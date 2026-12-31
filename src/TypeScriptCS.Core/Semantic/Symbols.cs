@@ -1,6 +1,7 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 using TypeScriptCS.StringUtil;
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -60,6 +61,81 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         public string? Key;
     }
 
+    private ref struct InstantiationKeyTextBuilder(Span<char> initial)
+    {
+        private Span<char> _chars = initial;
+        private char[]? _rented;
+        private int _length;
+
+        public void Append(char value)
+        {
+            if (_length == _chars.Length)
+            {
+                Grow(1);
+            }
+
+            _chars[_length++] = value;
+        }
+
+        public void Append(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return;
+            }
+
+            if (value.Length > _chars.Length - _length)
+            {
+                Grow(value.Length);
+            }
+
+            value.AsSpan().CopyTo(_chars[_length..]);
+            _length += value.Length;
+        }
+
+        public void Append(int value)
+        {
+            if (_chars.Length - _length < 11)
+            {
+                Grow(11);
+            }
+
+            if (!value.TryFormat(_chars[_length..], out var written, provider: CultureInfo.InvariantCulture))
+            {
+                throw new InvalidOperationException("Instantiation key integer buffer was too small.");
+            }
+
+            _length += written;
+        }
+
+        public readonly override string ToString() =>
+            _length == 0 ? string.Empty : new string(_chars[.._length]);
+
+        public void Dispose()
+        {
+            if (_rented is not null)
+            {
+                ArrayPool<char>.Shared.Return(_rented);
+                _rented = null;
+            }
+        }
+
+        private void Grow(int additional)
+        {
+            var required = checked(_length + additional);
+            var size = Math.Max(required, checked(_chars.Length * 2));
+            var rented = ArrayPool<char>.Shared.Rent(size);
+            _chars[.._length].CopyTo(rented);
+            if (_rented is not null)
+            {
+                ArrayPool<char>.Shared.Return(_rented);
+            }
+
+            _rented = rented;
+            _chars = rented;
+        }
+    }
+
     [ThreadStatic]
     private static InstantiationKeyCacheEntry[]? t_instantiationKeyCache;
 
@@ -115,18 +191,27 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return slot.Key;
         }
 
-        var builder = new System.Text.StringBuilder();
-        for (var i = 0; i < arguments.Count; i++)
+        Span<char> initial = stackalloc char[256];
+        var builder = new InstantiationKeyTextBuilder(initial);
+        string key;
+        try
         {
-            var argument = arguments[i];
-            var part = InstantiationKeyPart(argument);
-            builder.Append(part.Length);
-            builder.Append(':');
-            builder.Append(part);
-            builder.Append(';');
-        }
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var argument = arguments[i];
+                var part = InstantiationKeyPart(argument);
+                builder.Append(part.Length);
+                builder.Append(':');
+                builder.Append(part);
+                builder.Append(';');
+            }
 
-        var key = builder.ToString();
+            key = builder.ToString();
+        }
+        finally
+        {
+            builder.Dispose();
+        }
         StoreCachedArguments(slot, arguments, key);
         return key;
     }
@@ -198,7 +283,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return cached;
         }
 
-        var computed = InstantiationKeyPart(type, new List<TsType>(), 0);
+        var computed = BuildInstantiationKeyPart(type);
         if (type is not DeferredType and not ConditionalType and not InferenceConditionalType and not DistributedConditionalType)
         {
             type.InstantiationKeyCache = computed;
@@ -207,102 +292,40 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         return computed;
     }
 
-    private static string InstantiationKeyPart(TsType type, List<TsType> active, int depth)
+    private static string BuildInstantiationKeyPart(TsType type)
     {
-        if (depth > 16)
-        {
-            return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
-        }
-
-        for (var i = 0; i < active.Count; i++)
-        {
-            if (ReferenceEquals(active[i], type))
-            {
-                return "cycle#" + i;
-            }
-        }
-
-        active.Add(type);
-
+        Span<char> initial = stackalloc char[128];
+        var builder = new InstantiationKeyTextBuilder(initial);
         try
         {
-            return type switch
-            {
-                PrimitiveType primitive => "primitive:" + primitive.DisplayName,
-                LiteralType literal => literal.UniqueSymbolIdentity is { } identity
-                    ? "symbol:" + identity
-                    : "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
-                TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) =>
-                    "tp:this(" + InstantiationKeyPart(
-                        parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType,
-                        active,
-                        depth + 1) + ")",
-                TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.GetInstantiationKeyIdentity()),
-                InferTypePlaceholder infer => "infer@" + RuntimeHelpers.GetHashCode(infer.Identity),
-                EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
-                ArrayType array => (array.IsReadonly ? "roarray<" : "array<") +
-                    InstantiationKeyPart(array.ElementType, active, depth + 1) + ">",
-                TupleType tuple => "tuple:" + (tuple.AliasDisplayName ?? string.Empty) + ":" +
-                    (tuple.IsReadonly ? "r" : string.Empty) + "[" +
-                    string.Join(",", tuple.ElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1))) + "]" +
-                    (tuple.OptionalElements is null
-                        ? string.Empty
-                        : "?" + string.Concat(tuple.OptionalElements.Select(optional => optional ? "1" : "0"))) +
-                    (tuple.RestElements is null
-                        ? string.Empty
-                        : "!" + string.Concat(tuple.RestElements.Select(rest => rest ? "1" : "0"))) +
-                    (tuple.DeclaredElementTypes is null
-                        ? string.Empty
-                        : "=" + string.Join(",", tuple.DeclaredElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1)))),
-                UnionType union => "union:" + (union.AliasDisplayName ?? string.Empty) + ":[" +
-                    string.Join(",", union.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
-                IntersectionType intersection => "inter:" + (intersection.AliasDisplayName ?? string.Empty) + ":[" +
-                    string.Join(",", intersection.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
-                ObjectType obj when obj.InstantiationKeyIdentity is { } receiverIdentity =>
-                    FormatInstantiationIdentityKey(
-                        "recv",
-                        receiverIdentity.Definition,
-                        receiverIdentity.Name,
-                        receiverIdentity.Arguments,
-                        active,
-                        depth),
-                ObjectType obj when obj.GenericSymbol is { } symbol =>
-                    "iface:" + symbol.Name + "@" + RuntimeHelpers.GetHashCode(symbol) +
-                    (obj.GenericArguments is { Count: > 0 } genericArguments
-                        ? "<" + string.Join(",", genericArguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">"
-                        : string.Empty),
-                TypeAliasReference { Arguments.Count: > 0 } aliasReference =>
-                    "alias:" + aliasReference.Alias.Name + "@" + RuntimeHelpers.GetHashCode(aliasReference.Alias) + "<" +
-                    string.Join(",", aliasReference.Arguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
-                TypeAliasReference aliasReference => "alias:" + aliasReference.Alias.Name + "@" + RuntimeHelpers.GetHashCode(aliasReference.Alias),
-                ConditionalType or InferenceConditionalType => DeferredInstantiationKeyPart(type, active, depth),
-                _ => type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type),
-            };
+            AppendInstantiationKeyPart(ref builder, type, new List<TsType>(), 0);
+            return builder.ToString();
         }
         finally
         {
-            active.RemoveAt(active.Count - 1);
+            builder.Dispose();
         }
     }
 
-    private static string DeferredInstantiationKeyPart(TsType type, List<TsType> active, int depth)
+    private static void AppendSeparatedTypes(
+        ref InstantiationKeyTextBuilder builder,
+        IReadOnlyList<TsType> types,
+        List<TsType> active,
+        int depth)
     {
-        var materialized = TypeRelations.Materialize(type);
-        if (!ReferenceEquals(materialized, type) && materialized is not DeferredType)
+        for (var i = 0; i < types.Count; i++)
         {
-            return InstantiationKeyPart(materialized, active, depth + 1);
-        }
+            if (i > 0)
+            {
+                builder.Append(',');
+            }
 
-        if (type.InstantiationIdentity is { } identity)
-        {
-            return FormatInstantiationIdentityKey(
-                "inst", identity.Symbol, identity.Symbol.Name, identity.Arguments, active, depth);
+            AppendInstantiationKeyPart(ref builder, types[i], active, depth + 1);
         }
-
-        return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
     }
 
-    private static string FormatInstantiationIdentityKey(
+    private static void AppendInstantiationIdentityKey(
+        ref InstantiationKeyTextBuilder builder,
         string prefix,
         object definition,
         string name,
@@ -310,8 +333,223 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         List<TsType> active,
         int depth)
     {
-        return prefix + ":" + name + "@" + RuntimeHelpers.GetHashCode(definition) + "<" +
-            string.Join(",", arguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">";
+        builder.Append(prefix);
+        builder.Append(':');
+        builder.Append(name);
+        builder.Append('@');
+        builder.Append(RuntimeHelpers.GetHashCode(definition));
+        builder.Append('<');
+        AppendSeparatedTypes(ref builder, arguments, active, depth);
+        builder.Append('>');
+    }
+
+    private static void AppendInstantiationKeyPart(
+        ref InstantiationKeyTextBuilder builder,
+        TsType type,
+        List<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            builder.Append(type.GetType().Name);
+            builder.Append('@');
+            builder.Append(RuntimeHelpers.GetHashCode(type));
+            return;
+        }
+
+        for (var i = 0; i < active.Count; i++)
+        {
+            if (ReferenceEquals(active[i], type))
+            {
+                builder.Append("cycle#");
+                builder.Append(i);
+                return;
+            }
+        }
+
+        active.Add(type);
+        try
+        {
+            switch (type)
+            {
+                case PrimitiveType primitive:
+                    builder.Append("primitive:");
+                    builder.Append(primitive.DisplayName);
+                    break;
+                case LiteralType literal when literal.UniqueSymbolIdentity is { } identity:
+                    builder.Append("symbol:");
+                    builder.Append(identity);
+                    break;
+                case LiteralType literal:
+                    builder.Append("literal:");
+                    builder.Append(literal.BaseType.DisplayName);
+                    builder.Append(':');
+                    builder.Append(literal.Value);
+                    break;
+                case TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity):
+                    builder.Append("tp:this(");
+                    AppendInstantiationKeyPart(
+                        ref builder,
+                        parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType,
+                        active,
+                        depth + 1);
+                    builder.Append(')');
+                    break;
+                case TypeParameterType parameter:
+                    builder.Append("tp:");
+                    builder.Append(parameter.Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(parameter.GetInstantiationKeyIdentity()));
+                    break;
+                case InferTypePlaceholder infer:
+                    builder.Append("infer@");
+                    builder.Append(RuntimeHelpers.GetHashCode(infer.Identity));
+                    break;
+                case EnumType enumType:
+                    builder.Append("enum:");
+                    builder.Append(enumType.Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(enumType));
+                    break;
+                case ArrayType array:
+                    builder.Append(array.IsReadonly ? "roarray<" : "array<");
+                    AppendInstantiationKeyPart(ref builder, array.ElementType, active, depth + 1);
+                    builder.Append('>');
+                    break;
+                case TupleType tuple:
+                    builder.Append("tuple:");
+                    builder.Append(tuple.AliasDisplayName);
+                    builder.Append(':');
+                    if (tuple.IsReadonly)
+                    {
+                        builder.Append('r');
+                    }
+
+                    builder.Append('[');
+                    AppendSeparatedTypes(ref builder, tuple.ElementTypes, active, depth);
+                    builder.Append(']');
+                    if (tuple.OptionalElements is { } optionalElements)
+                    {
+                        builder.Append('?');
+                        for (var i = 0; i < optionalElements.Count; i++)
+                        {
+                            builder.Append(optionalElements[i] ? '1' : '0');
+                        }
+                    }
+
+                    if (tuple.RestElements is { } restElements)
+                    {
+                        builder.Append('!');
+                        for (var i = 0; i < restElements.Count; i++)
+                        {
+                            builder.Append(restElements[i] ? '1' : '0');
+                        }
+                    }
+
+                    if (tuple.DeclaredElementTypes is { } declaredElementTypes)
+                    {
+                        builder.Append('=');
+                        AppendSeparatedTypes(ref builder, declaredElementTypes, active, depth);
+                    }
+
+                    break;
+                case UnionType union:
+                    builder.Append("union:");
+                    builder.Append(union.AliasDisplayName);
+                    builder.Append(":[");
+                    AppendSeparatedTypes(ref builder, union.Types, active, depth);
+                    builder.Append(']');
+                    break;
+                case IntersectionType intersection:
+                    builder.Append("inter:");
+                    builder.Append(intersection.AliasDisplayName);
+                    builder.Append(":[");
+                    AppendSeparatedTypes(ref builder, intersection.Types, active, depth);
+                    builder.Append(']');
+                    break;
+                case ObjectType { InstantiationKeyIdentity: { } receiverIdentity }:
+                    AppendInstantiationIdentityKey(
+                        ref builder,
+                        "recv",
+                        receiverIdentity.Definition,
+                        receiverIdentity.Name,
+                        receiverIdentity.Arguments,
+                        active,
+                        depth);
+                    break;
+                case ObjectType { GenericSymbol: { } symbol } obj:
+                    builder.Append("iface:");
+                    builder.Append(symbol.Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(symbol));
+                    if (obj.GenericArguments is { Count: > 0 } genericArguments)
+                    {
+                        builder.Append('<');
+                        AppendSeparatedTypes(ref builder, genericArguments, active, depth);
+                        builder.Append('>');
+                    }
+
+                    break;
+                case TypeAliasReference { Arguments.Count: > 0 } aliasReference:
+                    builder.Append("alias:");
+                    builder.Append(aliasReference.Alias.Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(aliasReference.Alias));
+                    builder.Append('<');
+                    AppendSeparatedTypes(ref builder, aliasReference.Arguments, active, depth);
+                    builder.Append('>');
+                    break;
+                case TypeAliasReference aliasReference:
+                    builder.Append("alias:");
+                    builder.Append(aliasReference.Alias.Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(aliasReference.Alias));
+                    break;
+                case ConditionalType or InferenceConditionalType:
+                    AppendDeferredInstantiationKeyPart(ref builder, type, active, depth);
+                    break;
+                default:
+                    builder.Append(type.GetType().Name);
+                    builder.Append('@');
+                    builder.Append(RuntimeHelpers.GetHashCode(type));
+                    break;
+            }
+        }
+        finally
+        {
+            active.RemoveAt(active.Count - 1);
+        }
+    }
+
+    private static void AppendDeferredInstantiationKeyPart(
+        ref InstantiationKeyTextBuilder builder,
+        TsType type,
+        List<TsType> active,
+        int depth)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        if (!ReferenceEquals(materialized, type) && materialized is not DeferredType)
+        {
+            AppendInstantiationKeyPart(ref builder, materialized, active, depth + 1);
+            return;
+        }
+
+        if (type.InstantiationIdentity is { } identity)
+        {
+            AppendInstantiationIdentityKey(
+                ref builder,
+                "inst",
+                identity.Symbol,
+                identity.Symbol.Name,
+                identity.Arguments,
+                active,
+                depth);
+            return;
+        }
+
+        builder.Append(type.GetType().Name);
+        builder.Append('@');
+        builder.Append(RuntimeHelpers.GetHashCode(type));
     }
 
 }
