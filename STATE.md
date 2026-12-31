@@ -54,38 +54,40 @@ upstream-tracking commitment.
 
 ## Current v0.5.0 baseline snapshot (2026-12-31)
 
-- clean evidence anchor: `5a4f36d`, recorded in
-  [Experiment 0174](docs/history/experiments/0174-day1231-anchor-negbday-combined-gate.md),
-  integrating negBday (0172–0173) on top of the enumBday day5 gate (0169–0171); the adjacent
-  reference is the read-only local day5 `g0` baseline at `70a1b52`; a nightly pre-bump CLI
+- clean evidence anchor: `d71aa5e`, recorded in
+  [Experiment 0180](docs/history/experiments/0180-day1231-anchor-vuecombo-lsptail-combined-gate.md),
+  integrating vueComboD + lspTailD (0175–0179) on top of the day6 gate (0169–0174); the adjacent
+  reference is the read-only local day6 `g0` baseline at `5a4f36d`; a nightly pre-bump CLI
   benchmark did not pass its noise gate
-- xUnit tests: **4,546/4,546 passed**; IncrementalTargeted **63/63**
+- xUnit tests: **4,556/4,556 passed**; IncrementalTargeted **63/63**
 - Full Zod v4 `classic/schemas.ts` under isolated **1536 MiB process+Job / 40 s**: Go **2** vs
   candidate **2**, **2/2 exact blocks**, normalized stdout exact; two reductions 6/6 locations
   (5/6 exact), Over&lt;T&gt; collision 2/2 + matrix 27/27, recursive heritage positive 0/0 and
   negative 2/2, same-generic identity probes 5/5; no timeout, OOM or input mutation. This is bounded isolated coverage only:
   the separate outer-entry Zod OOM remains open and this is not a claim that all Zod passes
-- TypeNeg: **49/60 Go-exact** (up from 45/60); candidate vs day5 g0 **56/60**; only
-  `006-index-template-conflict`, `041-merged-conflicting-property-cycle`,
-  `042-merged-heritage-property-conflict` and `055-intersection-index-interface-source`
-  change, all fixed-Go-exact with exit match; 0 exact regressions, +4/-1 diagnostics,
-  independent target audit passed
-- blind105: 70 pass / 19 fail / 16 skip; strict candidate projection **105/105** vs day5 g0,
+- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day6 g0; candidate projection **60/60**,
+  +0/-0 diagnostics, 0 exact regressions
+- blind105: 70 pass / 19 fail / 16 skip; strict candidate projection **105/105** vs day6 g0,
   oracle **105/105**, 0 changed; raw stdout exact Go **77/89 executed**
   (12 mismatches; 16 skipped excluded); strict 19 failures/16 skips retained
 - official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0
   changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
 - R6 check/emit: Hono **40**, Vue **41**, routing-controllers **0**, ts-essentials **0**,
-  strictly unchanged vs day5 g0 with 0 added/changed/removed and no new TS2411/interface
+  strictly unchanged vs day6 g0 with 0 added/changed/removed and no new TS2411/interface
   diagnostics; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero
   changed/regressed
+- Vue incremental reuse: real six-generation five local reuse updates with callbacks
+  **14/14/28/28/14**, shadow **0**, **41** diagnostics, 123 reused sources; API break/recovery
+  six updates each one conservative **163**-callback pass with shadow 0; seven-shape matrix
+  diagnostics/library equal and shadow 0
 - 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
   (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks
   204→63→32→12→203→203)
-- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `5a4f36d` **19,905,024 bytes**,
-  SHA-256 `24AA115830BA9BCEA10F211084A4B2D731DE585029DC82C8A67C31607E3139BF`; adjacent day5
-  `g0` SHA-256 `6FDE0AC7BEEFA4CBBDAC9DC471B4266A71CDC504BBC48C9FB90E4948FCE39099`; earlier
-  `C488B633…06D454D99`, `e0` `03D72666…BD5B0AD`, `d0` `DFF752A0…89F5C6BE`,
+- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `d71aa5e` **19,921,408 bytes**,
+  SHA-256 `74D0804EA79D493F7BEB9E09DB746B79CF61E6E10FB4D7CC5B50DA4B076677B6`; adjacent day6
+  `g0` SHA-256 `24AA115830BA9BCEA10F211084A4B2D731DE585029DC82C8A67C31607E3139BF`; earlier
+  `6FDE0AC7…FCE39099`, `C488B633…06D454D99`, `e0` `03D72666…BD5B0AD`,
+  `d0` `DFF752A0…89F5C6BE`,
   `c0` `97FDE21D…7178B45A`, `a0`
   `0501AA2A…5862B5FF`; all report `Version 0.5.0`. These are hashes of locally rebuilt gate
   executables, **not GitHub release attachments**; in particular `0501AA2A…5862B5FF` is a
@@ -137,4 +139,4 @@ claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `med
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0174](docs/history/experiments/0174-day1231-anchor-negbday-combined-gate.md).
+[Experiment 0180](docs/history/experiments/0180-day1231-anchor-vuecombo-lsptail-combined-gate.md).
