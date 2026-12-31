@@ -21,7 +21,7 @@ hot paths, and retained only changes with a repeatable end-to-end benefit.
 Development A/B runs were performed on the Ryzen 7 5800X workstation treating it
 as a work machine, where transient process noise was high. Final performance
 numbers were therefore collected on the quieter LAN host `3800X`
-(`192.168.1.4`), whose CPU was upgraded in place and is actually an
+whose CPU was upgraded in place and is actually an
 **AMD Ryzen 9 5950X** (16 cores / 32 logical processors, fixed 3401 MHz), 128 GiB
 RAM, Windows Server 2025 Datacenter 10.0.26100. The host was idle (about 2% CPU
 before measurement) and the competitor runner completed every quiet gate at

@@ -34,7 +34,7 @@ Date: 2026-12-30 (Asia/Shanghai)
 ## Formal CLI non-regression (`speed1` and `speedFinal`)
 
 Both rounds are single independent formal CLI non-regression experiments on the 3800X machine
-(`zhoujie@192.168.1.4`), reusing the frozen `artifacts/plan-b/cli11` / `cliPrecise` protocol
+reusing the frozen `artifacts/plan-b/cli11` / `cliPrecise` protocol
 unchanged: workloads `version/medium/declarations/huge-file`, preflight 0 warmup + 1 sample,
 forward and reverse 9 warmups + 155 measured samples per direction, 120,000 ms per-run timeout,
 180,000/1,800,000 ms phase budgets, 2,048 MiB process and 4,096 MiB Job memory limits,

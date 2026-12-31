@@ -3,7 +3,7 @@
 - Date: 2026-12-31 (Asia/Shanghai), night 1231 / night12.
 - Status: **Docs-only measurement record — speedLast protocol PASS, no measurable CLI speedup or slowdown.** No product, test, baseline, or sibling evidence was changed; source conclusions and hashes were read from `../n31-speedLast/artifacts/night/speedLast/report.md` (SHA-256 `408F1A0BC849CFD3CEF2A742DC9006A75246FC0C382E0DA9D455740C4DEDEDDB`).
 - Fixed Go/oracle pins remained `typescript-go` `89d5d5b2849a0db0957065889ca58536fa6d2e4a` and `tsgo.exe` `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
-- Host identity correction: **`3800X` is only the benchmark host's computer name** (`zhoujie@192.168.1.4`); the actual CPU is **AMD Ryzen 9 5950X 16-Core Processor (16 cores / 32 logical processors)**, as corrected in Experiment 0116 and the shared evidence rollups. It is not a Ryzen 7 3800X CPU model. The measurements below are single-host descriptive/A-B observations and not a cross-host or release-wide performance claim.
+- Host identity correction: **`3800X` is only the benchmark host's computer name**; the actual CPU is **AMD Ryzen 9 5950X 16-Core Processor (16 cores / 32 logical processors)**, as corrected in Experiment 0116 and the shared evidence rollups. It is not a Ryzen 7 3800X CPU model. The measurements below are single-host descriptive/A-B observations and not a cross-host or release-wide performance claim.
 
 ## Protocol and outcomes
 

@@ -38,7 +38,7 @@ latency results**, and all numbers exclude initial session construction from the
 
 ### Hardware naming correction
 
-The shared benchmark host (SSH `zhoujie@192.168.1.4`) has **computer name `3800X`**, but its
+The shared benchmark host has **computer name `3800X`**, but its
 actual CPU is **AMD Ryzen 9 5950X 16-Core Processor, 16 cores / 32 logical processors**
 (Windows Server 2025 Datacenter 10.0.26100, .NET 11.0.1, x64, workstation GC). This is
 independently recorded in raw preflight and worker-status files inspected here:
@@ -99,7 +99,7 @@ shared evidence files were rehashed unchanged, and this task wrote nothing there
 ## Formal CLI non-regression experiments
 
 The three night-1231 formal rounds reuse the frozen `cli11` / `speedFinal` protocol on the host
-named `3800X` (actual CPU AMD Ryzen 9 5950X 16-Core Processor; `zhoujie@192.168.1.4`): four
+named `3800X` (actual CPU AMD Ryzen 9 5950X 16-Core Processor): four
 fixed Native AOT CLI workloads
 `version/medium/declarations/huge-file`; preflight 0+1; forward and reverse 9 warmups + 155
 samples per direction; 120,000 ms per-run timeout; 180,000/1,800,000 ms phase budgets; 2,048 MiB
