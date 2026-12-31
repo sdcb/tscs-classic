@@ -430,6 +430,7 @@ public sealed partial class Checker
             LiteralType => true,
             UnionType union => ShouldPreserveLiteralInUnion(union),
             TypeParameterType or DeferredType or KeyOfType or IndexedAccessType => true,
+            TypeResolver.StringMappingType => true,
             PrimitiveType { DisplayName: "unknown" } => true,
             PrimitiveType { DisplayName: "null" or "undefined" or "never" } => true,
             _ => false,
@@ -460,6 +461,7 @@ public sealed partial class Checker
             UnionType union => union.Types.Any(member => IsLiteralOfContextualType(candidate, member)),
             IntersectionType intersection => intersection.Types.Any(member => IsLiteralOfContextualType(candidate, member)),
             TypeParameterType { ActualConstraint: { } constraint } => IsLiteralOfContextualType(candidate, constraint),
+            TypeResolver.StringMappingType => candidate is LiteralType { BaseType.DisplayName: "string" },
             LiteralType contextualLiteral => candidate is LiteralType sourceLiteral &&
                 ReferenceEquals(sourceLiteral.BaseType, contextualLiteral.BaseType),
             _ => false,

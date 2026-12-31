@@ -208,6 +208,9 @@ public static class TypeFlagsClassifier
             case TemplateLiteralType:
                 flags = TypeFlags.TemplateLiteral;
                 return true;
+            case TypeResolver.StringMappingType:
+                flags = TypeFlags.StringMapping;
+                return true;
             case OpaqueType:
                 flags = TypeFlags.None;
                 return true;

@@ -8871,7 +8871,7 @@ public sealed partial class Checker
 
         return type switch
         {
-            TypeResolver.DeferredStringMappingType => PrimitiveType.String,
+            TypeResolver.StringMappingType => PrimitiveType.String,
             TemplateLiteralType => PrimitiveType.String,
             LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
             LiteralType { BaseType.DisplayName: "number" } => PrimitiveType.Number,

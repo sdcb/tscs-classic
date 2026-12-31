@@ -32233,6 +32233,7 @@ public sealed partial class Checker
         return type switch
         {
             KeyOfType or TypeParameterType or InferTypePlaceholder or DeferredType => true,
+            TypeResolver.StringMappingType stringMapping => !TemplateLiteralTypes.IsPatternLiteralType(stringMapping),
             UnionType union => union.Types.Any(member => IsGenericIndexTypeForElementAccess(member, depth + 1)),
             IntersectionType intersection => intersection.Types.Any(member => IsGenericIndexTypeForElementAccess(member, depth + 1)),
             _ => false,

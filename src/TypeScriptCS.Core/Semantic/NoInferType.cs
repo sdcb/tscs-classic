@@ -49,6 +49,7 @@ internal sealed class NoInferType(TsType inner) : TsType
         ArrayType or TupleType or FunctionType or ConstructorType or MappedType or
             NamedObjectReference or ModuleNamespaceType => true,
         TemplateLiteralType templateLiteral => !IsPatternLiteralType(templateLiteral),
+        TypeResolver.StringMappingType stringMapping => !IsPatternLiteralType(stringMapping),
         PrimitiveType or LiteralType or EnumType or ErrorType or OpaqueType => false,
         _ => true,
     };
@@ -66,6 +67,9 @@ internal sealed class NoInferType(TsType inner) : TsType
     private static bool IsPatternLiteralType(TemplateLiteralType templateLiteral) =>
         templateLiteral.Types.All(IsPatternLiteralPlaceholderType);
 
+    private static bool IsPatternLiteralType(TypeResolver.StringMappingType stringMapping) =>
+        IsPatternLiteralPlaceholderType(stringMapping.Target);
+
     private static bool IsPatternLiteralPlaceholderType(TsType type) => type switch
     {
         IntersectionType intersection => IsPatternLiteralIntersection(intersection),
@@ -73,6 +77,7 @@ internal sealed class NoInferType(TsType inner) : TsType
         PrimitiveType primitive => primitive.DisplayName is "any" or "string" or "number" or "bigint",
         LiteralType => true,
         TemplateLiteralType templateLiteral => IsPatternLiteralType(templateLiteral),
+        TypeResolver.StringMappingType stringMapping => IsPatternLiteralType(stringMapping),
         _ => false,
     };
 

@@ -873,6 +873,8 @@ internal static class TypeSubstitutionHelpers
                     return false;
                 case NoInferType noInfer:
                     return ContainsIdentity(noInfer.Inner, mapping, active, depth + 1);
+                case TypeResolver.StringMappingType stringMapping:
+                    return ContainsIdentity(stringMapping.Target, mapping, active, depth + 1);
                 case ArrayType array:
                     return ContainsIdentity(array.ElementType, mapping, active, depth + 1);
                 case TupleType tuple:
@@ -3342,6 +3344,7 @@ internal sealed class InferenceConditionalType(
                 ArrayType array => ContainsInferPlaceholder(array.ElementType, active, depth + 1),
                 TupleType tuple => tuple.ElementTypes.Any(element => ContainsInferPlaceholder(element, active, depth + 1)),
                 TemplateLiteralType template => template.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
+                TypeResolver.StringMappingType stringMapping => ContainsInferPlaceholder(stringMapping.Target, active, depth + 1),
                 UnionType union => union.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 FunctionType function => ContainsInferPlaceholder(function.ReturnType, active, depth + 1) ||
@@ -7527,16 +7530,19 @@ public sealed class TypeResolver
         else
         {
             argument = TypeRelations.Materialize(argument);
-            result = TypeOperations.ContainsUnresolved(argument)
-                ? new DeferredStringMappingType(kind, argument)
-                : ApplyStringMapping(argument, kind);
+            result = ApplyStringMapping(argument, kind);
         }
 
         return true;
     }
 
-    private static TsType ApplyStringMapping(TsType type, StringMappingKind kind)
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getStringMappingType/applyTemplateStringMapping. String mappings over concrete string
+    // literals are evaluated, while mappings over string, any, generic index types, and other
+    // mappings remain explicit StringMappingType nodes so relations and diagnostics retain them.
+    internal static TsType ApplyStringMapping(TsType rawType, StringMappingKind kind)
     {
+        var type = TypeRelations.Materialize(rawType);
         switch (type)
         {
             case LiteralType { BaseType.DisplayName: "string" } literal:
@@ -7567,6 +7573,11 @@ public sealed class TypeResolver
                 return UnionType.CreateFromResolvedTypes(
                     union.Types.Select(member => ApplyStringMapping(member, kind)).ToArray());
             case IntersectionType intersection:
+                if (TemplateLiteralTypes.IsGenericIndexType(intersection))
+                {
+                    return new StringMappingType(kind, type);
+                }
+
                 foreach (var member in intersection.Types)
                 {
                     var materializedMember = TypeRelations.Materialize(member);
@@ -7580,7 +7591,7 @@ public sealed class TypeResolver
                 return type;
             case TemplateLiteralType template:
                 var texts = template.Texts.ToArray();
-                var types = template.Types.Select(member => ApplyStringMapping(member, kind)).ToArray();
+                var types = template.Types.ToArray();
                 if (kind is StringMappingKind.Uppercase or StringMappingKind.Lowercase)
                 {
                     for (var i = 0; i < texts.Length; i++)
@@ -7589,6 +7600,11 @@ public sealed class TypeResolver
                             ? texts[i].ToUpperInvariant()
                             : texts[i].ToLowerInvariant();
                     }
+
+                    for (var i = 0; i < types.Length; i++)
+                    {
+                        types[i] = ApplyStringMapping(types[i], kind);
+                    }
                 }
                 else if (texts[0].Length > 0)
                 {
@@ -7596,9 +7612,30 @@ public sealed class TypeResolver
                         ? Capitalize(texts[0])
                         : Uncapitalize(texts[0]);
                 }
+                else
+                {
+                    types[0] = ApplyStringMapping(types[0], kind);
+                }
 
                 return TemplateLiteralTypes.Create(texts, types);
+            case StringMappingType mapping when mapping.Kind == kind:
+                return mapping;
+            case PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "string" }:
+            case StringMappingType:
+                return new StringMappingType(kind, type);
             default:
+                if (TemplateLiteralTypes.IsGenericIndexType(type))
+                {
+                    return new StringMappingType(kind, type);
+                }
+
+                if (TemplateLiteralTypes.IsPatternLiteralPlaceholderType(type))
+                {
+                    return new StringMappingType(
+                        kind,
+                        TemplateLiteralTypes.Create([string.Empty, string.Empty], [type]));
+                }
+
                 return type;
         }
     }
@@ -7609,40 +7646,25 @@ public sealed class TypeResolver
     private static string Uncapitalize(string text) =>
         text.Length == 0 ? text : char.ToLowerInvariant(text[0]) + text[1..];
 
-    internal sealed class DeferredStringMappingType(StringMappingKind kind, TsType argument) : DeferredType
+    internal sealed class StringMappingType : TsType
     {
-        public override string DisplayName => kind switch
+        public StringMappingType(StringMappingKind kind, TsType target)
         {
-            StringMappingKind.Uppercase => $"Uppercase<{argument.DisplayName}>",
-            StringMappingKind.Lowercase => $"Lowercase<{argument.DisplayName}>",
-            StringMappingKind.Capitalize => $"Capitalize<{argument.DisplayName}>",
-            _ => $"Uncapitalize<{argument.DisplayName}>",
+            Kind = kind;
+            Target = target;
+        }
+
+        public StringMappingKind Kind { get; }
+
+        public TsType Target { get; }
+
+        public override string DisplayName => Kind switch
+        {
+            StringMappingKind.Uppercase => $"Uppercase<{Target.DisplayName}>",
+            StringMappingKind.Lowercase => $"Lowercase<{Target.DisplayName}>",
+            StringMappingKind.Capitalize => $"Capitalize<{Target.DisplayName}>",
+            _ => $"Uncapitalize<{Target.DisplayName}>",
         };
-
-        internal override TsType Materialize()
-        {
-            var materialized = TypeRelations.Materialize(argument);
-            if (TypeOperations.ContainsUnresolved(materialized))
-            {
-                return this;
-            }
-
-            return ApplyStringMapping(materialized, kind);
-        }
-
-        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
-        {
-            var next = substituter.Apply(argument);
-            if (ReferenceEquals(next, argument))
-            {
-                return this;
-            }
-
-            var materialized = TypeRelations.Materialize(next);
-            return TypeOperations.ContainsUnresolved(materialized)
-                ? new DeferredStringMappingType(kind, next)
-                : ApplyStringMapping(materialized, kind);
-        }
     }
 
     private static TypeParameterType ApplyResolvedConstraint(
@@ -16431,6 +16453,7 @@ public sealed class TypeResolver
                 case NoInferType noInfer:
                     return Check(noInfer.Inner, bound, visited, depth + 1);
                 case TemplateLiteralType:
+                case StringMappingType:
                     break;
                 case DeferredType:
                 case PrimitiveType:
@@ -16485,6 +16508,8 @@ public sealed class TypeResolver
                     }
 
                     return true;
+                case StringMappingType stringMapping:
+                    return Check(stringMapping.Target, bound, visited, depth + 1);
                 case FunctionType function:
                     var (functionBound, functionVisited) = CreateBoundScope(
                         bound,

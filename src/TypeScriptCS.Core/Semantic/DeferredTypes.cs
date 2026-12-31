@@ -4162,6 +4162,7 @@ internal static class TypeOperations
             case NoInferType noInfer:
                 return ContainsUnresolved(noInfer.Inner);
             case TemplateLiteralType:
+            case TypeResolver.StringMappingType:
             case ConditionalType:
                 break;
             case DeferredType:
@@ -4296,6 +4297,8 @@ internal static class TypeOperations
                     }
 
                     return false;
+                case TypeResolver.StringMappingType stringMapping:
+                    return ContainsUnresolved(stringMapping.Target, active, baseIndex, boundTypeParameterIdentities, depth + 1);
                 case ConditionalType conditional:
                     // A conditional stays deferred when an operand still references a free type
                     // parameter (for example the mapped key K in Exclude<keyof T, K>).

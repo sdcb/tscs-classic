@@ -875,7 +875,7 @@ public sealed class UnionType : TsType
             return type switch
             {
                 PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
-                LiteralType or EnumType or TemplateLiteralType => true,
+                LiteralType or EnumType or TemplateLiteralType or TypeResolver.StringMappingType => true,
                 ArrayType or TupleType or ObjectType or FunctionType or ConstructorType or
                     ModuleNamespaceType or NamedObjectReference or MappedType => true,
                 TypeParameterType parameter => parameter.Constraint is not null &&
@@ -5510,6 +5510,12 @@ public static class TypeRelations
                 return false;
             }
 
+            if (target is TypeResolver.StringMappingType targetStringMapping &&
+                IsMemberOfStringMapping(literal, targetStringMapping, active))
+            {
+                return true;
+            }
+
             if (IsAssignableTo(literal.BaseType, target, active, out _))
             {
                 return true;
@@ -5524,6 +5530,25 @@ public static class TypeRelations
             if (source is TypeParameterType { ActualConstraint: not null } constrainedSource)
             {
                 return IsAssignableTo(constrainedSource.ActualConstraint, target, active, out failure);
+            }
+
+            if (source is TemplateLiteralType)
+            {
+                var sourceConstraint = GetBaseConstraintOfTypeForRelation(source);
+                if (sourceConstraint is not null &&
+                    !ReferenceEquals(sourceConstraint, source) &&
+                    !AreStructurallyEquivalent(sourceConstraint, source))
+                {
+                    if (IsAssignableTo(sourceConstraint, target, active, out var constraintFailure))
+                    {
+                        return true;
+                    }
+
+                    failure = constraintFailure is null
+                        ? Mismatch(source, target)
+                        : NestFailure(Mismatch(source, target), constraintFailure);
+                    return false;
+                }
             }
 
             if (source is EnumType sourceEnum &&
@@ -5689,6 +5714,58 @@ public static class TypeRelations
             }
 
             failure = TypeParameterTargetFailure(source, nakedTarget, active);
+            return false;
+        }
+
+        if (source is TypeResolver.StringMappingType sourceMapping)
+        {
+            if (target is TypeResolver.StringMappingType targetMapping)
+            {
+                if (sourceMapping.Kind != targetMapping.Kind)
+                {
+                    failure = Mismatch(source, target);
+                    return false;
+                }
+
+                if (IsAssignableTo(sourceMapping.Target, targetMapping.Target, active, out var mappingFailure))
+                {
+                    return true;
+                }
+
+                failure = mappingFailure is null
+                    ? Mismatch(source, target)
+                    : NestFailure(Mismatch(source, target), mappingFailure);
+                return false;
+            }
+
+            var sourceConstraint = GetBaseConstraintOfTypeForRelation(sourceMapping);
+            if (sourceConstraint is not null &&
+                !ReferenceEquals(sourceConstraint, sourceMapping) &&
+                !AreStructurallyEquivalent(sourceConstraint, sourceMapping))
+            {
+                if (IsAssignableTo(sourceConstraint, target, active, out var constraintFailure))
+                {
+                    return true;
+                }
+
+                failure = constraintFailure is null
+                    ? Mismatch(source, target)
+                    : NestFailure(Mismatch(source, target), constraintFailure);
+                return false;
+            }
+
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        if (target is TypeResolver.StringMappingType targetMappingForNonMappingSource)
+        {
+            if (IsMemberOfStringMapping(source, targetMappingForNonMappingSource, active))
+            {
+                return true;
+            }
+
+            failure = Mismatch(source, target);
             return false;
         }
 
@@ -7628,6 +7705,15 @@ public static class TypeRelations
             return FormatDiagnosticTypeDisplay(freshLiteral.BaseType);
         }
 
+        if (source is LiteralType { IsFresh: true } stringMappingLiteral &&
+            target is TypeResolver.StringMappingType)
+        {
+            // Provenance: pinned typescript-go relater.go typeCouldHaveTopLevelSingletonTypes
+            // follows the base constraint of an instantiable StringMapping before deciding
+            // whether a fresh literal source should be generalized for error display.
+            return FormatDiagnosticTypeDisplay(stringMappingLiteral.BaseType);
+        }
+
         if (source is FunctionType { ReturnType: LiteralType { IsFresh: true } literal } function &&
             target is not FunctionType and not ObjectType { CallSignatures.Count: > 0 })
         {
@@ -8153,6 +8239,21 @@ public static class TypeRelations
         }
 
         var explanation = $"  '{source.DisplayName}' is assignable to the constraint of type '{target.DisplayName}', but '{target.DisplayName}' could be instantiated with a different subtype of constraint '{baseConstraint.DisplayName}'.";
+        if (depth < 4 && source is TypeResolver.StringMappingType)
+        {
+            var mappingConstraint = GetBaseConstraintOfTypeForRelation(source);
+            if (mappingConstraint is not null &&
+                !IsAssignableTo(mappingConstraint, target, active, out var mappingConstraintFailure) &&
+                mappingConstraintFailure is not null)
+            {
+                return new RelationFailure(
+                    message,
+                    new[] { explanation, "    " + mappingConstraintFailure.Message }
+                        .Concat(mappingConstraintFailure.Chain.Select(static line => "    " + line))
+                        .ToArray());
+            }
+        }
+
         if (depth < 4 && source is UnionType union)
         {
             foreach (var member in union.Types)
@@ -8187,8 +8288,85 @@ public static class TypeRelations
                     ? GetBaseConstraintOfTypeForRelation(constraint, depth + 1)
                     : null,
             KeyOfType keyOf => GetBaseConstraintOfKeyOf(keyOf, depth + 1),
+            TemplateLiteralType template => GetTemplateLiteralBaseConstraint(template, depth + 1),
+            TypeResolver.StringMappingType mapping => GetStringMappingBaseConstraint(mapping, depth + 1),
             _ => type,
         };
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // computeBaseConstraint for TemplateLiteralType/StringMappingType.
+    private static TsType GetTemplateLiteralBaseConstraint(TemplateLiteralType template, int depth)
+    {
+        var constraints = new TsType[template.Types.Count];
+        for (var i = 0; i < constraints.Length; i++)
+        {
+            var constraint = GetBaseConstraintOfTypeForRelation(template.Types[i], depth + 1);
+            if (constraint is null)
+            {
+                return PrimitiveType.String;
+            }
+
+            constraints[i] = constraint;
+        }
+
+        var result = TemplateLiteralTypes.Create(template.Texts, constraints);
+        return AreStructurallyEquivalent(result, template) ? template : result;
+    }
+
+    private static TsType GetStringMappingBaseConstraint(TypeResolver.StringMappingType mapping, int depth)
+    {
+        var targetConstraint = GetBaseConstraintOfTypeForRelation(mapping.Target, depth + 1);
+        if (targetConstraint is not null && !AreStructurallyEquivalent(targetConstraint, mapping.Target))
+        {
+            return TypeResolver.ApplyStringMapping(targetConstraint, mapping.Kind);
+        }
+
+        return PrimitiveType.String;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/relater.go
+    // isMemberOfStringMapping / applyTargetStringMappingToSource.
+    internal static bool IsMemberOfStringMapping(TsType source, TsType target) =>
+        IsMemberOfStringMapping(source, target, new HashSet<ComparisonPair>());
+
+    private static bool IsMemberOfStringMapping(
+        TsType source,
+        TsType rawTarget,
+        HashSet<ComparisonPair> active)
+    {
+        var target = Materialize(rawTarget);
+        if (target.IsAny)
+        {
+            return true;
+        }
+
+        if (target is PrimitiveType { DisplayName: "string" } or TemplateLiteralType)
+        {
+            return IsAssignableTo(source, target, active, out _);
+        }
+
+        if (target is TypeResolver.StringMappingType mapping)
+        {
+            var (mapped, inner) = ApplyTargetStringMappingToSource(source, mapping);
+            return AreStructurallyEquivalent(mapped, source) &&
+                IsMemberOfStringMapping(source, inner, active);
+        }
+
+        return false;
+    }
+
+    private static (TsType Mapped, TsType Inner) ApplyTargetStringMappingToSource(
+        TsType source,
+        TypeResolver.StringMappingType target)
+    {
+        var inner = target.Target;
+        if (inner is TypeResolver.StringMappingType nested)
+        {
+            (source, inner) = ApplyTargetStringMappingToSource(source, nested);
+        }
+
+        return (TypeResolver.ApplyStringMapping(source, target.Kind), inner);
     }
 
     private static bool TryRelateEffectiveIntersectionConstraint(
@@ -9420,6 +9598,8 @@ public static class TypeRelations
                 // isPatternLiteralType: pattern templates such as `a${string}` are concrete,
                 // not generic template-literal instantiations.
                 return !TemplateLiteralTypes.IsPatternLiteralType(templateLiteral);
+            case TypeResolver.StringMappingType stringMapping:
+                return !TemplateLiteralTypes.IsPatternLiteralType(stringMapping);
             case NoInferType noInfer:
                 return IsGenericTypeForConditionalDeferral(noInfer.Inner, depth + 1);
             case UnionType union:
@@ -9571,6 +9751,7 @@ public static class TypeRelations
             IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType => true,
             ConditionalType or InferenceConditionalType or DistributedConditionalType => true,
             TemplateLiteralType templateLiteral => !TemplateLiteralTypes.IsPatternLiteralType(templateLiteral),
+            TypeResolver.StringMappingType stringMapping => !TemplateLiteralTypes.IsPatternLiteralType(stringMapping),
             NoInferType noInfer => IsGenericIndexTypeForConditionalDeferral(noInfer.Inner, depth + 1),
             UnionType union => union.Types.Any(member => IsGenericIndexTypeForConditionalDeferral(member, depth + 1)),
             IntersectionType intersection => intersection.Types.Any(member => IsGenericIndexTypeForConditionalDeferral(member, depth + 1)),
@@ -9915,6 +10096,7 @@ public static class TypeRelations
         return Materialize(rawType) switch
         {
             TypeParameterType or KeyOfType or DeferredType => true,
+            TypeResolver.StringMappingType stringMapping => !TemplateLiteralTypes.IsPatternLiteralType(stringMapping),
             UnionType union => union.Types.Any(member =>
                 IsGenericIndexTypeForRelation(member, depth + 1)),
             IntersectionType intersection => intersection.Types.Any(member =>
@@ -10523,7 +10705,7 @@ public static class TypeRelations
             PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
             LiteralType => true,
             EnumType => true,
-            TemplateLiteralType => true,
+            TemplateLiteralType or TypeResolver.StringMappingType => true,
             ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
             _ => false,
         };
@@ -16130,6 +16312,9 @@ public static class TypeRelations
                 (TemplateLiteralType l, TemplateLiteralType r) =>
                     TemplateLiteralTypes.TextsEqual(l.Texts, r.Texts) &&
                     SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
+                (TypeResolver.StringMappingType l, TypeResolver.StringMappingType r) =>
+                    l.Kind == r.Kind &&
+                    AreStructurallyEquivalent(l.Target, r.Target, active, depth + 1, ref steps),
                 (TypeAliasReference l, TypeAliasReference r) => ReferenceEquals(l.Alias, r.Alias) &&
                     SequenceEquivalent(l.Arguments, r.Arguments, active, depth + 1, ref steps),
                 (NamedObjectReference l, NamedObjectReference r) =>
@@ -16772,6 +16957,13 @@ public static class TypeRelations
                     }
 
                     return false;
+                case TypeResolver.StringMappingType stringMapping:
+                    return MayContainUnmappedTypeParameter(
+                        stringMapping.Target,
+                        targetIdentities,
+                        mapping,
+                        active,
+                        depth + 1);
                 case ArrayType array:
                     return MayContainUnmappedTypeParameter(array.ElementType, targetIdentities, mapping, active, depth + 1);
                 case TupleType tuple:
@@ -18092,6 +18284,11 @@ public static class TypeRelations
                     return templateChanged
                         ? TemplateLiteralTypes.Create(templateLiteral.Texts, substitutedTemplateTypes)
                         : templateLiteral;
+                case TypeResolver.StringMappingType stringMapping:
+                    var substitutedMappingTarget = Apply(stringMapping.Target);
+                    return ReferenceEquals(substitutedMappingTarget, stringMapping.Target)
+                        ? stringMapping
+                        : TypeResolver.ApplyStringMapping(substitutedMappingTarget, stringMapping.Kind);
                 case NoInferType noInfer:
                     return noInfer.Substitute(this);
                 case DeferredType deferred:
@@ -19049,6 +19246,10 @@ public static class TypeRelations
                 }
 
                 return true;
+            case TypeResolver.StringMappingType leftStringMapping:
+                return right is TypeResolver.StringMappingType rightStringMapping &&
+                    leftStringMapping.Kind == rightStringMapping.Kind &&
+                    AreIdenticalCore(leftStringMapping.Target, rightStringMapping.Target, context, depth + 1);
             case ArrayType leftArray:
                 return right is ArrayType rightArray &&
                     leftArray.IsReadonly == rightArray.IsReadonly &&

@@ -679,8 +679,12 @@ internal static class TemplateLiteralTypes
 {
     private const int MaxCrossProductUnionSize = 100_000;
 
-    public static bool IsPatternLiteralType(TsType type) =>
-        type is TemplateLiteralType template && template.Types.All(IsPatternLiteralPlaceholderType);
+    public static bool IsPatternLiteralType(TsType type) => type switch
+    {
+        TemplateLiteralType template => template.Types.All(IsPatternLiteralPlaceholderType),
+        TypeResolver.StringMappingType mapping => IsPatternLiteralPlaceholderType(mapping.Target),
+        _ => false,
+    };
 
     public static bool IsPatternLiteralPlaceholderType(TsType rawType)
     {
@@ -711,14 +715,20 @@ internal static class TemplateLiteralTypes
             IsPatternLiteralType(type);
     }
 
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getGenericObjectFlags combines flags from every union/intersection constituent.
     public static bool IsGenericIndexType(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
         return type switch
         {
+            UnionType union => union.Types.Any(IsGenericIndexType),
+            IntersectionType intersection => intersection.Types.Any(IsGenericIndexType),
             TypeParameterType or InferTypePlaceholder => true,
             KeyOfType or IndexedAccessType or IntersectionAwareIndexedAccess => true,
             ConditionalType or InferenceConditionalType or DistributedConditionalType => true,
+            TemplateLiteralType template => !IsPatternLiteralType(template),
+            TypeResolver.StringMappingType stringMapping => !IsPatternLiteralType(stringMapping),
             MappedType mapped => TypeOperations.ContainsUnresolved(mapped.Constraint) ||
                 (mapped.NameType is not null && TypeOperations.ContainsUnresolved(mapped.NameType)),
             _ => false,
@@ -1262,6 +1272,13 @@ internal static class TemplateLiteralTypes
             if ((targetFlags & TypeFlags.Nullable) != 0 &&
                 target is PrimitiveType nullable &&
                 value == nullable.DisplayName)
+            {
+                return true;
+            }
+
+            if ((targetFlags & TypeFlags.StringMapping) != 0 &&
+                target is TypeResolver.StringMappingType targetStringMapping &&
+                TypeRelations.IsMemberOfStringMapping(source, targetStringMapping))
             {
                 return true;
             }

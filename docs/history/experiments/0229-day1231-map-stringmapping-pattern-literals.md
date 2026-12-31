@@ -1,0 +1,31 @@
+# Experiment 0229: day1231 map StringMapping over pattern literals
+
+- Date: 2026-12-31 (Asia/Shanghai), day1231 / map.
+- Status: **Accepted draft revision migrated as part of the cumulative map2 patch into `p06-anchor`.** The generic-intersection follow-up in Experiment 0230 is included in the same cumulative source/test patch; targeted verification was rerun before the item commit, and the combined gate is Experiment 0231 (independent a3 evidence under `artifacts/night/a3/`). No push, release, tag, deployment, configuration, version change, or performance claim was made.
+- Provenance: pinned `typescript-go` commit `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; fixed main-tree oracle `tsgo.exe` 29,468,672 B, SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. The only fixed input changed by this round is the frozen blind case `blind13x6/types/stringmappingoverpatternliterals-02a172cf`.
+
+## Product change
+
+- Replaced the erasing deferred mapping path with a persistent `TypeResolver.StringMappingType` matching pinned `internal/checker/checker.go` `getStringMappingType` and `applyTemplateStringMapping`: concrete string literals evaluate, while mappings over `string`, `any`, mappings, generic index types, and pattern placeholders remain explicit types. `Uppercase<Uppercase<string>>` normalizes to `Uppercase<string>`, while differing nested mappings remain distinct.
+- Preserved mapped placeholders inside template literal types and matched Go's `Capitalize`/`Uncapitalize` template rule (leading literal text is transformed when present; otherwise the first placeholder is mapped). Updated pattern-literal classification, generic-index detection, substitution, type flags, free-parameter/inference traversal, `NoInfer`, and flow literal-base handling.
+- Added string-mapping relations following pinned `internal/checker/relater.go`: literal membership by applying target mappings and comparing the result, same-kind mapping comparison, differing-kind rejection, base-constraint fallback for templates and mappings, generic mapped-constraint error chains, and fresh-literal mismatch display generalization. All behavior is structural; no identifier, file, fixture, or diagnostic-line special case was added.
+- Added `StringMappingPatternRegressionTests` with three Facts covering positive membership/equivalence controls, negative template/raw/nested/generic/`Capitalize`/`Uncapitalize` diagnostics with exact chains, non-string pattern templates, idempotent and nested mappings, and fresh-literal success/error display.
+
+## Verification
+
+- Targeted offline single-node Release build (`-m:1 -nr:false`, shared compilation disabled): 0 warnings, 0 errors. Selected StringMapping/LogicalFalsy/TypeRelations/TypeFest/TypeFlags classes: **30/30 passed**, 0 failed, 0 skipped (`artifacts/night/map/logs/targeted-tests-final.log`, TRX retained separately).
+- Fixed-Go probe outputs, candidate outputs, and provenance are separated under `artifacts/night/map/inputs/probes/`, `artifacts/night/map/baseline/go/`, and `artifacts/night/map/outputs/`. Mapping-chain and generic-constraint probes match fixed Go after LF-normalizing the raw stdout.
+- Blind 105 with final Native AOT candidate: **75 pass / 14 fail / 16 skip** (105 total), executed non-skip raw stdout exact **82/89**, with both stdout fields present for all 89 executed cases. Per-case comparison with the read-only anchor results shows exactly one change: `blind13x6/types/stringmappingoverpatternliterals-02a172cf` fail→pass, now with 29/29 oracle diagnostics and raw stdout equal to Go (`artifacts/night/map/runs/blind105-aot/`, `comparisons/blind105-vs-anchor.json`).
+- Official 949 configuration set: **754 pass / 65 fail / 130 skip** (949 total), **819/819 executed raw stdout exact**, 0 missing fields, and **0 per-case changes** relative to the read-only anchor (`artifacts/night/map/runs/official949/`, `comparisons/official949-audit.json`).
+- TypeNeg fixed 60-case input: **49/60** diagnostic-key exact matching the pinned baseline and **0 changed cases** relative to the read-only reference (`artifacts/night/map/runs/typeNeg/`, `comparisons/typeNeg-key-audit.json`).
+- R6 check and emit with the final Native AOT candidate completed without timeout; candidate diagnostic counts are Vue **33**, Hono **39**, routing-controllers **0**, ts-essentials **0** in both variants. Full stdout line comparison against day11 shows 0 added/0 removed lines and `allFourProjectsCheckAndEmitEquivalent=true` (`runs/r6-check-aot/`, `runs/r6-emit-aot/`, `comparisons/r6-vs-day11.json`).
+- Direct-Go R6 artifact audit: **922/922 byte-identical** (461 JS + 461 maps), 0 missing/extra/changed, 0 changed from day11, 0 regressions (`comparisons/r6-artifacts-direct-go.json`).
+- Final Native AOT executable (`runs/aot-g1/publish/win-x64-aot/tscs.exe`): 19,965,952 B, SHA-256 `92735F06769CBB65254D488B6C65677BFDA2A30FDCA170D08E3F5365E67D330B`, reporting `Version 0.5.0`; built offline from the local NuGet package source with `-m:1 -nr:false --disable-parallel --disable-build-servers`.
+- Consolidated evidence: `artifacts/night/map/final/verification-summary.json`.
+
+## Rejected or superseded stages and remaining boundaries
+
+- The pre-fix baseline erased `Uppercase<string>`/`Lowercase<string>` to `string`, losing mappings in templates, relations, and error chains; it is retained as the anchor comparison, not accepted as product behavior.
+- The first relation checkpoint preserved fresh literals in display too, causing `x2 = "AbC"` to print `"AbC"` instead of Go's `string`; fixed by following Go's `typeCouldHaveTopLevelSingletonTypes` constraint path, with a permanent regression Fact.
+- An initial managed-framework R6 run (`artifacts/night/map/runs/r6-check/`) is retained as superseded evidence because the tracked R6 protocol triggered an implicit default `dotnet build` for framework-dependent candidates. All reported R6 results use the single-node offline AOT candidate; existing evidence was not modified.
+- Residual blind105 gaps (14 fail), official949 residuals (65 fail / 130 skip), TypeNeg reference gaps (11/60), and R6 known candidate diagnostic baselines (Vue 33, Hono 39) remain unchanged outside the targeted StringMapping case. No full xUnit suite was run.
