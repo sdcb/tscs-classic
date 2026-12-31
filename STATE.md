@@ -52,56 +52,59 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Current v0.6 a1 combined baseline snapshot (product version v0.5.0, 2027-01-01)
+## Current v0.6 a2 combined baseline snapshot (product version v0.5.0, 2027-01-01)
 
-- clean combined gate: gate HEAD `ea42004` (item commits `c71fadc` lsp, `99a6726` zMem,
-  `46c6296` zRel; `ea42004` only normalized 0213's trailing newline), recorded in
-  [Experiment 0216](docs/history/experiments/0216-day1231-anchor-a1-combined-gate.md) and
-  compared against the read-only [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
-  anchor g1 at product `30e7774`. Source and test migrations are byte-identical to the read-only
-  p06-lsp/p06-zMem/p06-zRel worktrees; no item required rollback and no version or product
-  identity changed
-- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,631/4,631 passed**
-  (4,624 baseline + 7 new tests); IncrementalTargeted **63/63**; item targeted cohorts **208/208**
-  (lsp), **23/23** (zMem), **11/11** (zRel)
-- local rebuilt Native AOT `win-x64` gate binary: combined `ea42004` **19,942,912 bytes**,
-  SHA-256 `311EE63A8B43E55C5391CA1D0A3F4A8F1C32421DBEFC33D4B18F661053712277`, reporting
-  `Version 0.5.0`; previous `30e7774` anchor g1 was 19,961,856 bytes /
-  `4B534F077424106CA4EBB751A8467ADF56D5EEC20A5120AA4CAA5CDED10BC0C2`
-- non-semantic combined invariants: TypeNeg **49/60 Go-exact** (candidate projection 60/60,
-  +0/-0), blind105 **74 pass / 15 fail / 16 skip** with raw stdout **81/89 executed** (8
-  mismatches, 16 double-missing skips excluded), official949 **754 pass / 65 fail / 130 skip**
-  with raw **819/819 executed** (130 skips excluded), and R6 check/emit Vue **33**, Hono **39**,
-  routing-controllers **0**, ts-essentials **0**; all strict projections have **0 changed cases**
-  and **0 regressions** versus anchor-g1 and `scopePatchD g1`
-- R6 direct-Go artifact audit: **922/922** byte-identical artifacts (461 JS + 461 maps), 0
-  missing/extra/changed; full-stdout comparisons vs anchor-g1 and `scopePatchD g1` have
-  `noNewRegressions=true`; LSP/Watch host smokes pass; adjacent/main audit **33/33 PASS**
-- Vue incremental reuse: real six-generation five local reuse updates with callbacks
-  **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources; API break/recovery
-  six updates each one conservative **163**-callback pass with shadow 0 and diagnostics
-  **33,50,33,141,33,37,33**; cold/warm/library equality true
-- 320-step observer: default **6/345/3,477**, local **7/351/3,544**, 0 failed assertions; real
-  Hono **6/6** passed with diagnostics **39,39,39,39,40,39**, cold callbacks 204 each, warm
-  **204→63→32→12→203→203**, 47-library order equal and consistency true
-- Bounded AOT Zod **9/9** under isolated **1536 MiB process+Job / 40 s**: the eight preserved
-  cases plus `usage-classic-minimal` all exited 2 with normalized stdout exact, unchanged
-  inputs, attached Job and no timeout/OOM (peaks 1,159.0 MiB process / 1,160.3 MiB Job); raw
-  exact 0/9 only from Go LF vs candidate CRLF. This is bounded coverage only, not a claim that
-  all Zod passes
-- identity/thread/concurrency review: the zMem flat writer preserves the full canonical key
-  string and exact identity discriminators with per-call pooled buffers returned in `finally`;
-  zRel comparers keep `ReferenceEquals` equality with atomically cached identity hashes and
-  lazy probe-first polymorphic-`this` substitution; lsp captured counts are immutable and each
-  view keeps isolated concurrent fallback state. Targeted identity/thread/parallel tests and
-  the combined 4,631-test suite passed
-- retained from Experiment 0208 (not rerun in this snapshot): edgeFixD queryEdgeD **10/12**
-  with only TS2774 short-circuit `&&` cases 07/12 open, brand-index matrix **16/21**, and
-  stripped-directive Vue real diagnostics 7/7 location+code with known `Ref` wording
-- residuals remain: TypeNeg 49/60, official949 65, R6 Vue 33 / Hono 39, blind105 15 failures /
+- clean combined gate: gate HEAD `4248ff5` (items `cca791d` inc, `533d340` vue,
+  `a41854a` forin, `783579d` real extension baseline docs, `8982a49` kyFix; `4248ff5` only
+  aligned two existing inc telemetry expectations), recorded in
+  [Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md). The
+  direct adjacent comparison is `a1/runs/g1` (`ea42004`, 4,631 tests); the round's historical
+  product baseline remains `30e7774` / 4,624 tests. No version or product-identity change
+- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,642/4,642 passed**
+  (4,624 historical baseline + 7 a1 tests + 11 new permanent tests); IncrementalTargeted
+  **63/63**; item targeted cohorts **96/96** inc, **58/58** Vue, **21/21** forin, **3/3** kyFix
+- local rebuilt Native AOT `win-x64` gate binary: combined `4248ff5` **19,973,120 bytes**,
+  SHA-256 `68FE517184E2A24A2F3F845D53E2245D235482EC9DD58FB221C214C6C5AF3AC1`, reporting
+  `Version 0.5.0`; previous a1 baseline was 19,942,912 bytes /
+  `311EE63A8B43E55C5391CA1D0A3F4A8F1C32421DBEFC33D4B18F661053712277`
+- combined non-semantic gates: TypeNeg **49/60 Go-exact** (candidate projection 60/60),
+  blind105 **74 pass / 15 fail / 16 skip** with raw stdout **81/89 executed** (8 mismatches,
+  16 double-missing skips excluded), official949 **754 pass / 65 fail / 130 skip** with raw
+  **819/819 executed** (130 skips excluded); all unchanged against a1; LSP/Watch PASS; main
+  adjacent audit **33/33 PASS**
+- R6 check/emit: Vue **33→28**, Hono **39**, routing-controllers **0**, ts-essentials **0**;
+  exactly five allow-listed Vue removals (`parser.ts(1044,10) TS2405`,
+  `parser.ts(1045,19) TS2454`, `cacheStatic.ts(122,13) TS2345`,
+  `transformText.ts(102,15) TS2345`, `vSlot.ts(362,11) TS2345`), 0 added, 0 changed, filtered
+  stdout byte-identical for all other content, check==emit; strict v2 comparison failure is
+  retained and independently audited; direct-Go artifacts remain **922/922** (461 JS + 461 maps)
+  with 0 regressions vs a1
+- `inc` callback verification: Vue six-generation callbacks **14/14/28/28/14**, Vue API-break
+  states **163** each, Hono cold 204 each / warm **204→63→32→12→203→203**, shadow 0 and exact
+  library/order equality; two existing Watch/LSP telemetry expectations were updated to the new
+  exact `localReuseApplied=true` behavior in `4248ff5` without changing checked/skipped/entries
+  or cold parity; the failed g1 WatchSafeEmit timing assertion passed isolated 1/1 unchanged
+- Real Vue six-generation has **28** diagnostics; API break/recovery diagnostics are
+  **28,45,28,136,28,32,28** with no local reuse; Hono remains **6/6** with diagnostics
+  **39,39,39,39,40,39**. 320-step observer: default **6/345/3,477**, local **7/351/3,544**, 0
+  failed assertions
+- Bounded AOT Zod **9/9** under **1536 MiB process+Job / 40 s** (eight preserved cases plus
+  `usage-classic-minimal`): all exit 2 with normalized stdout exact, unchanged inputs, attached
+  Job and no timeout/OOM (peaks 1,153.8 MiB process / 1,155.1 MiB Job); raw exact 0/9 only from
+  Go LF vs candidate CRLF
+- Stripped-directive Vue: Go **7**, candidate **35**, **7/7** location/code matches, **6/7**
+  exact blocks (known `useModel.ts(111,3)` `Ref` wording), **28** residual extras (down from 33);
+  frozen extension replay 3 projects / 5 variants revalidated: `type-fest` passes, `ky` retains
+  7 diagnostics with emit **62/62** byte-identical, `react-hook-form` retains 27 diagnostics with
+  emit **120/120** byte-identical; diagnostics unchanged and binaries unchanged during replay
+- Experiment 0214 corrected (`9782a22`): `key-format-equivalence.json` is verifier process
+  metadata only, not a direct zero-mismatch result; the claim is attributed to the verifier
+  report and permanent tests
+- residuals remain: TypeNeg 49/60, official949 65, R6 Vue 28 / Hono 39, blind105 15 failures /
   16 skips with 8 executed raw-stdout mismatches, the pre-existing TS2305 augmentation gap,
   outer-entry memory boundary historically recorded, TS2526/TS2370/parser boundaries and the
-  `file-order` probe; no performance claim or speedup is made
+  `file-order` probe; `ky` 7 and `react-hook-form` 27 diagnostic gaps remain intentionally
+  unsuppressed; no performance claim or speedup is made
 
 ## Historical `v0.4.0` snapshot (2026-12-26)
 
@@ -134,7 +137,7 @@ and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the v0.5.0 baseline gate retains TS2774 short-circuit `&&` analysis, TypeNeg 49/60, official949 65, R6 Vue 33 /
+remain experimental. Coverage is partial: the v0.5.0 baseline gate retains TS2774 short-circuit `&&` analysis, TypeNeg 49/60, official949 65, R6 Vue 28 /
 Hono 39, blind105 15 failures / 16 skips (8 executed raw-stdout mismatches), the pre-existing TS2305 augmentation gap, outer-entry memory boundary historically recorded (bounded nine-case AOT Zod family verified; not all Zod passes),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
@@ -142,8 +145,10 @@ claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `med
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md),
+[Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md) for the
+current v0.6 a2 combined baseline,
 [Experiment 0216](docs/history/experiments/0216-day1231-anchor-a1-combined-gate.md) for the
-current v0.6 a1 combined baseline,
+preceding a1 combined baseline,
 [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
 for the preceding night anchor baseline, and
 [Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md)
