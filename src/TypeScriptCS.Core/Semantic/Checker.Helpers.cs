@@ -178,7 +178,11 @@ public sealed partial class Checker
             ["Date"] = [("esnext", ["toTemporalInstant"])],
         };
 
-    private void ReportMissingProperty(TextSpan nameSpan, string propertyName, TsType containingType)
+    private void ReportMissingProperty(
+        TextSpan nameSpan,
+        string propertyName,
+        TsType containingType,
+        bool includeSpellingSuggestion = false)
     {
         var containingDisplayName = GetPropertyLookupDisplayName(containingType);
         if (TypeRelations.Materialize(containingType) is ReducedIntersectionNeverType reduced)
@@ -199,7 +203,289 @@ public sealed partial class Checker
             return;
         }
 
+        if (includeSpellingSuggestion)
+        {
+            var suggestion = GetSuggestedPropertyNameForNonexistentProperty(nameSpan, propertyName, containingType);
+            if (suggestion is not null)
+            {
+                Report(nameSpan, 2551, DiagnosticMessages.Format(2551, propertyName, containingDisplayName, suggestion));
+                return;
+            }
+        }
+
         Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, containingDisplayName));
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getSuggestedSymbolForNonexistentProperty gets the properties of the apparent type,
+    // filters inaccessible class members for property accesses, and runs the bounded
+    // weighted spelling search over value names.
+    private string? GetSuggestedPropertyNameForNonexistentProperty(
+        TextSpan accessSpan,
+        string propertyName,
+        TsType containingType)
+    {
+        var candidates = new List<string>();
+        CollectPropertySuggestionCandidates(
+            containingType,
+            containingType,
+            accessSpan,
+            candidates,
+            new HashSet<string>(StringComparer.Ordinal),
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        return candidates.Count == 0
+            ? null
+            : TypeResolver.GetSpellingSuggestionForOrderedCandidates(propertyName, candidates);
+    }
+
+    private void CollectPropertySuggestionCandidates(
+        TsType rawType,
+        TsType rootContainingType,
+        TextSpan accessSpan,
+        List<string> candidates,
+        HashSet<string> seen,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return;
+        }
+
+        try
+        {
+            void AddProperties(IEnumerable<TsProperty> properties)
+            {
+                foreach (var property in properties)
+                {
+                    if (property.IsSymbolKey || property.Key.Kind != TsPropertyKeyKind.String)
+                    {
+                        continue;
+                    }
+
+                    var candidate = property.Name;
+                    if (string.IsNullOrEmpty(candidate) ||
+                        candidate[0] == '"' ||
+                        candidate.StartsWith("\u00FE@", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (!IsPropertyAccessibleForSuggestion(accessSpan, rootContainingType, property) ||
+                        !seen.Add(candidate))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add(candidate);
+                }
+            }
+
+            void CollectGlobalInterface(string interfaceName, TsType typeArgument)
+            {
+                void AddInterface(InterfaceSymbol symbol)
+                {
+                    var instantiated = symbol.EffectiveTypeParameters.Count == 0
+                        ? symbol.Type
+                        : symbol.Instantiate([typeArgument]);
+                    if (instantiated is ObjectType objectType)
+                    {
+                        AddProperties(objectType.Properties);
+                    }
+                }
+
+                if (_module?.Syntax.IsExternalModule != true &&
+                    _types.TryGetValue(interfaceName, out var localType) &&
+                    localType is InterfaceSymbol localInterface)
+                {
+                    AddInterface(localInterface);
+                }
+
+                if (_libraries is not null &&
+                    _libraries.TryGetType(interfaceName, out var libraryType) &&
+                    libraryType is InterfaceSymbol libraryInterface)
+                {
+                    AddInterface(libraryInterface);
+                }
+            }
+
+            void CollectUnionOrIntersection(TsType composite, IReadOnlyList<TsType> members)
+            {
+                var memberNames = new List<string>();
+                var memberSeen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var member in members)
+                {
+                    CollectPropertySuggestionCandidates(
+                        member,
+                        rootContainingType,
+                        accessSpan,
+                        memberNames,
+                        memberSeen,
+                        active,
+                        depth + 1);
+                }
+
+                foreach (var memberName in memberNames)
+                {
+                    UnionOrIntersectionPropertyResult? resolved = composite switch
+                    {
+                        UnionType union => _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(union, memberName),
+                        IntersectionType intersection => _unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(
+                            intersection,
+                            memberName,
+                            skipObjectFunctionPropertyAugment: true),
+                        _ => null,
+                    };
+                    if (resolved is not null)
+                    {
+                        AddProperties([resolved.Property]);
+                    }
+                }
+            }
+
+            switch (type)
+            {
+                case ObjectType objectType:
+                    AddProperties(objectType.Properties);
+                    break;
+                case ArrayType array:
+                    CollectGlobalInterface(array.IsReadonly ? "ReadonlyArray" : "Array", array.ElementType);
+                    break;
+                case TupleType tuple:
+                    CollectGlobalInterface(tuple.IsReadonly ? "ReadonlyArray" : "Array", PrimitiveType.Any);
+                    break;
+                case LiteralType literal:
+                    CollectPropertySuggestionCandidates(
+                        literal.BaseType,
+                        rootContainingType,
+                        accessSpan,
+                        candidates,
+                        seen,
+                        active,
+                        depth + 1);
+                    break;
+                case PrimitiveType:
+                    CollectPropertySuggestionCandidates(
+                        GetApparentTypeOfConstraint(type),
+                        rootContainingType,
+                        accessSpan,
+                        candidates,
+                        seen,
+                        active,
+                        depth + 1);
+                    break;
+                case TypeParameterType parameter:
+                    CollectPropertySuggestionCandidates(
+                        GetApparentTypeOfTypeParameter(parameter),
+                        rootContainingType,
+                        accessSpan,
+                        candidates,
+                        seen,
+                        active,
+                        depth + 1);
+                    break;
+                case UnionType union:
+                    CollectUnionOrIntersection(union, union.Types);
+                    break;
+                case IntersectionType intersection:
+                    CollectUnionOrIntersection(intersection, intersection.Types);
+                    break;
+                case ModuleNamespaceType namespaceType:
+                    AddProperties(namespaceType.Target.GetNamespaceRuntimePropertiesIncludingMerged());
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private bool IsPropertyAccessibleForSuggestion(TextSpan accessSpan, TsType rawContainingType, TsProperty property)
+    {
+        var accessibility = GetClassMemberAccessibility(property);
+        if (accessibility == ClassMemberAccessibility.Public)
+        {
+            return true;
+        }
+
+        var receiverType = TypeRelations.Materialize(rawContainingType);
+        if (receiverType is TypeParameterType { Constraint: { } constraint })
+        {
+            receiverType = TypeRelations.Materialize(constraint);
+        }
+
+        var receiverObject = receiverType as ObjectType;
+        var declaringClass = receiverObject is null
+            ? null
+            : TypeRelations.GetDeclaringClassSymbol(_programContext, receiverObject, property);
+        var declaringBody = declaringClass?.Declaration ??
+            (property.Declaration is { } declaration ? FindPrivateIdentifierDeclaringClassBody(declaration) : null);
+        var declaringName = declaringClass?.Name ??
+            GetClassBodyName(declaringBody) ??
+            receiverObject?.Name;
+        if (declaringName is null)
+        {
+            return false;
+        }
+
+        if (accessibility == ClassMemberAccessibility.Private)
+        {
+            return IsSpanWithinClassBody(accessSpan, declaringBody, declaringClass);
+        }
+
+        if (IsSpanWithinClassBody(accessSpan, declaringBody, declaringClass))
+        {
+            return true;
+        }
+
+        var enclosingBody = FindEnclosingDerivedClassBody(declaringBody, declaringClass);
+        var enclosingClass = enclosingBody is null ? null : GetClassSymbolForBody(enclosingBody);
+        if (enclosingClass is null || receiverObject is null)
+        {
+            return false;
+        }
+
+        if (property.CheckFlags.HasAny(CheckFlags.ContainsStatic))
+        {
+            return true;
+        }
+
+        return receiverObject.GenericSymbol is ClassSymbol receiverClass &&
+            TypeRelations.IsClassDerivedFrom(receiverClass, enclosingClass);
+    }
+
+    private bool IsSpanWithinClassBody(TextSpan span, SyntaxNode? declaringBody, ClassSymbol? declaringClass)
+    {
+        if (declaringBody is not null &&
+            (_enclosingClassBodies.Any(body => ReferenceEquals(body, declaringBody)) ||
+             ReferenceEquals(_sourceFile.Source, declaringBody.Source) &&
+             span.Start >= declaringBody.Span.Start &&
+             span.End <= declaringBody.Span.End))
+        {
+            return true;
+        }
+
+        if (declaringClass is not null)
+        {
+            for (var i = _enclosingClassBodies.Count - 1; i >= 0; i--)
+            {
+                if (GetClassSymbolForBody(_enclosingClassBodies[i]) is { } bodyClass &&
+                    ReferenceEquals(bodyClass, declaringClass))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static string GetPropertyLookupDisplayName(TsType containingType)
@@ -926,6 +1212,7 @@ public sealed partial class Checker
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
                         IsClassConstructorValue = obj.IsClassConstructorValue,
+                        ClassExpressionSymbol = obj.ClassExpressionSymbol,
                     };
                     if (!context.TryAddObject(obj, widenedObject, out cachedObject))
                     {
@@ -2001,6 +2288,7 @@ public sealed partial class Checker
             IsMaterializedMappedType = obj.IsMaterializedMappedType,
             IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
             IsClassConstructorValue = obj.IsClassConstructorValue,
+            ClassExpressionSymbol = obj.ClassExpressionSymbol,
         };
         normalized = rebuilt;
         return true;
@@ -6305,6 +6593,7 @@ public sealed partial class Checker
                     obj.IndexSignatures)
                 {
                     IsClassConstructorValue = obj.IsClassConstructorValue,
+                    ClassExpressionSymbol = obj.ClassExpressionSymbol,
                 };
             }
             default:

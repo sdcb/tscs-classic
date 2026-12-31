@@ -763,6 +763,170 @@ public sealed class InterfaceSymbol : TypeSymbol
         return null;
     }
 
+    internal IReadOnlyList<FunctionType>? TryGetProvisionalCallSignatures(
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
+        var sharedThisBinding = TryGetActiveThisBinding(environment);
+        List<FunctionType>? combined = null;
+        void Append(IReadOnlyList<FunctionType>? signatures)
+        {
+            if (signatures is { Count: > 0 })
+            {
+                (combined ??= []).AddRange(signatures);
+            }
+        }
+
+        var own = _resolver.TryGetProvisionalInterfaceCallSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding,
+            includeOwn: true,
+            includeInherited: false);
+        if (own is null)
+        {
+            return null;
+        }
+
+        Append(own);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var mergedOwn = merged.Resolver.TryGetProvisionalInterfaceCallSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding,
+                    includeOwn: true,
+                    includeInherited: false);
+                if (mergedOwn is null)
+                {
+                    return null;
+                }
+
+                Append(mergedOwn);
+            }
+        }
+
+        var inherited = _resolver.TryGetProvisionalInterfaceCallSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding,
+            includeOwn: false,
+            includeInherited: true);
+        if (inherited is null)
+        {
+            return null;
+        }
+
+        Append(inherited);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var mergedInherited = merged.Resolver.TryGetProvisionalInterfaceCallSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding,
+                    includeOwn: false,
+                    includeInherited: true);
+                if (mergedInherited is null)
+                {
+                    return null;
+                }
+
+                Append(mergedInherited);
+            }
+        }
+
+        return combined is null ? Array.Empty<FunctionType>() : combined;
+    }
+
+    internal IReadOnlyList<ConstructorType>? TryGetProvisionalConstructSignatures(
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
+        var sharedThisBinding = TryGetActiveThisBinding(environment);
+        List<ConstructorType>? combined = null;
+        void Append(IReadOnlyList<ConstructorType>? signatures)
+        {
+            if (signatures is { Count: > 0 })
+            {
+                (combined ??= []).AddRange(signatures);
+            }
+        }
+
+        var own = _resolver.TryGetProvisionalInterfaceConstructSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding,
+            includeOwn: true,
+            includeInherited: false);
+        if (own is null)
+        {
+            return null;
+        }
+
+        Append(own);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var mergedOwn = merged.Resolver.TryGetProvisionalInterfaceConstructSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding,
+                    includeOwn: true,
+                    includeInherited: false);
+                if (mergedOwn is null)
+                {
+                    return null;
+                }
+
+                Append(mergedOwn);
+            }
+        }
+
+        var inherited = _resolver.TryGetProvisionalInterfaceConstructSignatures(
+            _declaration,
+            environment,
+            owner: this,
+            sharedThisBinding: sharedThisBinding,
+            includeOwn: false,
+            includeInherited: true);
+        if (inherited is null)
+        {
+            return null;
+        }
+
+        Append(inherited);
+        if (_mergedDeclarations is not null)
+        {
+            foreach (var merged in _mergedDeclarations)
+            {
+                var mergedInherited = merged.Resolver.TryGetProvisionalInterfaceConstructSignatures(
+                    merged.Declaration,
+                    environment,
+                    owner: this,
+                    sharedThisBinding: sharedThisBinding,
+                    includeOwn: false,
+                    includeInherited: true);
+                if (mergedInherited is null)
+                {
+                    return null;
+                }
+
+                Append(mergedInherited);
+            }
+        }
+
+        return combined is null ? Array.Empty<ConstructorType>() : combined;
+    }
+
     internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalIndexSignatures(
         IReadOnlyDictionary<string, TsType>? environment)
     {
@@ -869,6 +1033,42 @@ public sealed class InterfaceSymbol : TypeSymbol
         return mergedIndexSignatures;
     }
 
+    internal TsType? TryGetProvisionalKeyOfType(
+        IReadOnlyDictionary<string, TsType>? environment,
+        TypeResolver.InterfaceThisBinding? sharedThisBinding = null)
+    {
+        sharedThisBinding ??= TryGetActiveThisBinding(environment);
+        List<TsType>? keys = null;
+        foreach (var (declaration, resolver) in AllDeclarations)
+        {
+            var part = resolver.TryGetProvisionalInterfaceKeyOfType(
+                declaration,
+                environment,
+                owner: this,
+                sharedThisBinding: sharedThisBinding);
+            if (part is null)
+            {
+                return null;
+            }
+
+            if (part.IsNever)
+            {
+                continue;
+            }
+
+            if (part is UnionType union)
+            {
+                (keys ??= []).AddRange(union.Types);
+            }
+            else
+            {
+                (keys ??= []).Add(part);
+            }
+        }
+
+        return keys is null ? PrimitiveType.Never : new UnionType(keys);
+    }
+
     private static TsProperty MergeProvisionalDeclaredProperties(TsProperty primary, TsProperty additional)
     {
         var primaryMembers = new ResolvedObjectMembers([primary], [], [], []);
@@ -926,9 +1126,89 @@ public sealed class InterfaceSymbol : TypeSymbol
         }
 
         (_mergedDeclarations ??= []).Add((declaration, resolver));
+        UpdateEffectiveTypeParameters();
         _type = null;
         _instances?.Clear();
         _containsThisTypeSyntax = null;
+    }
+
+    private void UpdateEffectiveTypeParameters()
+    {
+        var declarations = new List<InterfaceDeclarationSyntax>();
+        foreach (var (declaration, _) in AllDeclarations)
+        {
+            declarations.Add(declaration);
+        }
+
+        if (declarations.Count <= 1)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // appendLocalTypeParametersOfClassOrInterfaceOrTypeAlias appends parameters in
+        // declaration order and only skips an already-seen parameter symbol name.
+        var effectiveParameters = ComputeEffectiveTypeParameters(declarations);
+
+        var matchesPrimary = effectiveParameters.Count == _declaration.TypeParameters.Count;
+        for (var i = 0; matchesPrimary && i < effectiveParameters.Count; i++)
+        {
+            var effective = effectiveParameters[i];
+            var primary = _declaration.TypeParameters[i];
+            matchesPrimary = string.Equals(
+                effective.Name.Value,
+                primary.Name.Value,
+                StringComparison.Ordinal) &&
+                ReferenceEquals(effective.Constraint, primary.Constraint) &&
+                ReferenceEquals(effective.Default, primary.Default);
+        }
+
+        _effectiveTypeParameters = matchesPrimary ? null : effectiveParameters;
+    }
+
+    internal static List<TypeParameterSyntax> ComputeEffectiveTypeParameters(
+        IEnumerable<InterfaceDeclarationSyntax> declarations)
+    {
+        var merged = new List<(TypeParameterSyntax First, TypeSyntax? Constraint, TypeSyntax? Default)>();
+        foreach (var declaration in declarations)
+        {
+            foreach (var parameter in declaration.TypeParameters)
+            {
+                var existingIndex = merged.FindIndex(existing =>
+                    string.Equals(existing.First.Name.Value, parameter.Name.Value, StringComparison.Ordinal));
+                if (existingIndex < 0)
+                {
+                    merged.Add((parameter, parameter.Constraint, parameter.Default));
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getConstraintDeclaration / getResolvedTypeParameterDefault use the first
+                // declaration of the merged parameter symbol that supplies each part.
+                var existing = merged[existingIndex];
+                existing.Constraint ??= parameter.Constraint;
+                existing.Default ??= parameter.Default;
+                merged[existingIndex] = existing;
+            }
+        }
+
+        var effectiveParameters = new List<TypeParameterSyntax>(merged.Count);
+        foreach (var (first, constraint, defaultType) in merged)
+        {
+            effectiveParameters.Add(
+                ReferenceEquals(constraint, first.Constraint) &&
+                ReferenceEquals(defaultType, first.Default)
+                    ? first
+                    : new TypeParameterSyntax(
+                        first.Source,
+                        first.Span,
+                        first.Modifiers,
+                        first.Name,
+                        constraint,
+                        defaultType));
+        }
+
+        return effectiveParameters;
     }
 
     public override TsType Type

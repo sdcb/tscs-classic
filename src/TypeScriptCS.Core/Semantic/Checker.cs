@@ -1768,6 +1768,7 @@ public sealed partial class Checker
             return;
         }
 
+        RecordClassExpressionInferredName(declaration);
         var declaredType = declaration.Type is null
             ? null
             : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
@@ -2003,6 +2004,7 @@ public sealed partial class Checker
 
         if (symbol.VariableDeclaration is { } declaration)
         {
+            RecordClassExpressionInferredName(declaration);
             var declaredType = declaration.Type is null ? null : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
             TsType? initializerType = null;
             var hadContextualError = false;
@@ -3371,6 +3373,7 @@ public sealed partial class Checker
         {
             foreach (var declaration in statement.DeclarationList.Declarations)
             {
+                RecordClassExpressionInferredName(declaration);
                 ValueSymbol? symbol = null;
                 TsType? declaredType = null;
                 var isSecondaryVarDeclaration = false;
@@ -7800,6 +7803,18 @@ public sealed partial class Checker
         return FlowResult.FallThrough(_flow.Clone());
     }
 
+    private void RecordClassExpressionInferredName(VariableDeclarationSyntax declaration)
+    {
+        if (declaration.Name is not IdentifierNameSyntax identifier ||
+            declaration.Initializer is not { } initializer ||
+            UnwrapParentheses(initializer) is not ClassExpressionSyntax { Name: null } classExpression)
+        {
+            return;
+        }
+
+        _resolver.RecordClassExpressionInferredName(classExpression, identifier.Value);
+    }
+
     private void CheckLocalVariableDeclarationList(
         VariableDeclarationListSyntax list,
         SyntaxModifiers modifiers = SyntaxModifiers.None)
@@ -7807,6 +7822,7 @@ public sealed partial class Checker
         ReportRestrictedLexicalBindingNames(list);
         foreach (var declaration in list.Declarations)
         {
+            RecordClassExpressionInferredName(declaration);
             ValueSymbol? predeclaredSymbol = null;
             if (declaration.Name is IdentifierNameSyntax predeclaredName)
             {
@@ -11019,6 +11035,7 @@ public sealed partial class Checker
             indexSignatures: source.IndexSignatures)
         {
             IsClassConstructorValue = source.IsClassConstructorValue,
+            ClassExpressionSymbol = source.ClassExpressionSymbol,
         };
 
 
@@ -11096,23 +11113,40 @@ public sealed partial class Checker
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < typeArguments.Count; i++)
         {
+            mapping[typeParameters[i].Identity] = typeArguments[i];
+        }
+
+        FillExplicitPrefixDefaults(mapping, typeParameters, typeArguments.Count);
+
+        // Provenance: pinned typescript-go internal/checker/checker.go checkTypeArguments
+        // fills missing arguments and creates one mapper for every type parameter before
+        // instantiating any constraint, so later arguments are visible to earlier constraints.
+        for (var i = 0; i < typeArguments.Count; i++)
+        {
             var parameter = typeParameters[i];
             var argument = typeArguments[i];
             if (parameter.ActualConstraint is { } constraint)
             {
                 constraint = TypeRelations.Materialize(TypeRelations.Substitute(constraint, mapping));
-                if (!TypeRelations.IsAssignableTo(argument, constraint))
+                if (!TypeRelations.TryCheckAssignable(argument, constraint, out var failure))
                 {
                     if (report)
                     {
-                        Report(span, 2344, DiagnosticMessages.Format(2344, argument.DisplayName, constraint.DisplayName));
+                        var message = DiagnosticMessages.Format(
+                            2344,
+                            TypeRelations.FormatTypeForDiagnostic(argument),
+                            TypeRelations.FormatTypeForDiagnostic(constraint));
+                        if (failure.Chain.Count > 0)
+                        {
+                            message += "\n" + string.Join("\n", failure.Chain);
+                        }
+
+                        Report(span, 2344, message);
                     }
 
                     return false;
                 }
             }
-
-            mapping[parameter.Identity] = argument;
         }
 
         return true;
@@ -11404,6 +11438,7 @@ public sealed partial class Checker
             IsBindingPatternContextualType = objectType.IsBindingPatternContextualType,
             ContainsSpread = objectType.ContainsSpread,
             IsClassConstructorValue = objectType.IsClassConstructorValue,
+            ClassExpressionSymbol = objectType.ClassExpressionSymbol,
         };
     }
 
@@ -12762,7 +12797,7 @@ public sealed partial class Checker
                        obj.GetIndexValueType(PrimitiveType.String) is null &&
                        obj.GetIndexValueType(PrimitiveType.Number) is null)))
             {
-                ReportMissingProperty(access.Name.Span, access.Name.Value, obj);
+                ReportMissingProperty(access.Name.Span, access.Name.Value, obj, includeSpellingSuggestion: true);
             }
 
             // The private-identifier check is independent of optionality and strictNullChecks.
@@ -19421,6 +19456,30 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveIntersectionTypeMembers/getSignaturesOfType. Callable members of an
+        // intersection contribute call signatures, so invoking the intersection must use
+        // those signatures for overload resolution and argument diagnostics.
+        if (!isNew && TypeRelations.Materialize(callee) is IntersectionType intersection)
+        {
+            var intersectionSignatures = new List<FunctionType>();
+            if (TryGetCallSignaturesOfType(intersection, intersectionSignatures) &&
+                intersectionSignatures.Count > 0)
+            {
+                return InvokeOverloads(
+                    intersectionSignatures,
+                    callSpan,
+                    calleeSpan,
+                    argumentExpressions,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    mismatchCode,
+                    contextualReturnType,
+                    explicitTypeArgumentSyntax);
+            }
+        }
+
         switch (callee)
         {
             case ErrorType:
@@ -19446,10 +19505,11 @@ public sealed partial class Checker
                 Report(calleeSpan, 2348, DiagnosticMessages.Format(2348, FormatConstructOnlyTypeName(constructor)));
                 return ErrorType.Instance;
             case ObjectType objectType:
-                if (!isNew && objectType.CallSignatures.Count > 0)
+                var objectCallSignatures = objectType.GetProvisionalCallSignatures();
+                if (!isNew && objectCallSignatures is { Count: > 0 })
                 {
                     return InvokeOverloads(
-                        objectType.CallSignatures,
+                        objectCallSignatures,
                         callSpan,
                         calleeSpan,
                         argumentExpressions,
@@ -19461,14 +19521,15 @@ public sealed partial class Checker
                         explicitTypeArgumentSyntax);
                 }
 
-                if (isNew && objectType.ConstructSignatures.Count > 0)
+                var objectConstructSignatures = objectType.GetProvisionalConstructSignatures();
+                if (isNew && objectConstructSignatures is { Count: > 0 })
                 {
-                    return InvokeConstructOverloads(objectType.ConstructSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
+                    return InvokeConstructOverloads(objectConstructSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
                 }
 
-                if (!isNew && objectType.ConstructSignatures.Count > 0)
+                if (!isNew && objectConstructSignatures is { Count: > 0 })
                 {
-                    var displayName = objectType.Name ?? FormatConstructOnlyTypeName(objectType.ConstructSignatures[0]);
+                    var displayName = objectType.Name ?? FormatConstructOnlyTypeName(objectConstructSignatures[0]);
                     Report(calleeSpan, 2348, DiagnosticMessages.Format(2348, displayName));
                     return ErrorType.Instance;
                 }
@@ -19483,10 +19544,19 @@ public sealed partial class Checker
                 }
 
                 // Provenance: pinned typescript-go internal/checker/checker.go
-                // resolveCallExpression / invocationErrorDetails: an optional chain still
-                // reports when the reachable non-nullish callee has no call signatures.
-                if (!isNew && isOptionalChainCall)
+                // resolveCallExpression / invocationErrorDetails reports any non-constructable
+                // call whose apparent type has no call signatures, including typed objects and
+                // predicate-narrowed `{}`. During cyclic interface resolution C# represents an
+                // unfinished member table as ProvisionalTypeList; keep the historical silent
+                // fallback there rather than turning incomplete resolution into a false TS2349.
+                if (!isNew)
                 {
+                    if (ReferenceEquals(objectType.CallSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
+                        ReferenceEquals(objectType.ConstructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    {
+                        return PrimitiveType.Any;
+                    }
+
                     Report(
                         calleeSpan,
                         2349,
@@ -24979,6 +25049,7 @@ public sealed partial class Checker
                         indexSignatures: indexSignatures)
                     {
                         IsClassConstructorValue = obj.IsClassConstructorValue,
+                        ClassExpressionSymbol = obj.ClassExpressionSymbol,
                     };
                 default:
                     return type;
@@ -28542,6 +28613,7 @@ public sealed partial class Checker
                     indexSignatures: indexSignatures)
                 {
                     IsClassConstructorValue = obj.IsClassConstructorValue,
+                    ClassExpressionSymbol = obj.ClassExpressionSymbol,
                 };
             default:
                 return source;
@@ -29586,7 +29658,7 @@ public sealed partial class Checker
                 : propertyType;
         }
 
-        ReportMissingProperty(nameSpan, propertyName, type);
+        ReportMissingProperty(nameSpan, propertyName, type, includeSpellingSuggestion: true);
         return ErrorType.Instance;
     }
 
@@ -29671,10 +29743,14 @@ public sealed partial class Checker
         if (missingMembers.Count > 0)
         {
             var missingOwner = nullishReported || nullishMembers.Length > 0 ? effectiveUnion : union;
-            var message = DiagnosticMessages.Format(2339, propertyName, missingOwner.DisplayName);
+            var suggestion = GetSuggestedPropertyNameForNonexistentProperty(nameSpan, propertyName, missingOwner);
+            var diagnosticCode = suggestion is null ? 2339 : 2551;
+            var message = suggestion is null
+                ? DiagnosticMessages.Format(2339, propertyName, missingOwner.DisplayName)
+                : DiagnosticMessages.Format(2551, propertyName, missingOwner.DisplayName, suggestion);
             message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missingMembers[0].DisplayName);
 
-            Report(nameSpan, 2339, message);
+            Report(nameSpan, diagnosticCode, message);
             return ErrorType.Instance;
         }
 
@@ -31604,7 +31680,22 @@ public sealed partial class Checker
             return moduleExportsMemberType;
         }
 
-        Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, namespaceType.DisplayName));
+        var suggestion = GetSuggestedPropertyNameForNonexistentProperty(
+            access.Name.Span,
+            access.Name.Value,
+            namespaceType);
+        if (suggestion is not null)
+        {
+            Report(
+                access.Name.Span,
+                2551,
+                DiagnosticMessages.Format(2551, access.Name.Value, namespaceType.DisplayName, suggestion));
+        }
+        else
+        {
+            Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, namespaceType.DisplayName));
+        }
+
         return ErrorType.Instance;
     }
 
@@ -33118,9 +33209,19 @@ public sealed partial class Checker
             return false;
         }
 
-        return baseType is ObjectType objectType &&
-            objectType.GetIndexValueType(PrimitiveType.String) is not null &&
-            !objectType.HasIndexSignatureFor(incompatibleIndexType);
+        if (baseType is not ObjectType objectType ||
+            objectType.GetIndexValueType(PrimitiveType.String) is null ||
+            objectType.HasIndexSignatureFor(incompatibleIndexType))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getPropertyTypeForIndexType resolves a named property before any index-signature
+        // fallback. A unique-symbol property on an interface with an inherited string index
+        // signature therefore consumes the key without TS2538.
+        return !TsPropertyKey.TryFromType(incompatibleIndexType, out var propertyKey) ||
+               objectType.GetProperty(propertyKey) is null;
     }
 
     private static bool ContainsSymbolIndexKey(TsType rawType, int depth = 0)
@@ -33274,7 +33375,9 @@ public sealed partial class Checker
         TsType indexType,
         out TsType valueType)
     {
-        if (TypeRelations.FindApplicableIndexSignature(objectType.IndexSignatures, indexType) is { } signature)
+        var indexSignatures = objectType.GetProvisionalIndexSignatures();
+        if (indexSignatures is not null &&
+            TypeRelations.FindApplicableIndexSignature(indexSignatures, indexType) is { } signature)
         {
             valueType = signature.ValueType;
             return true;
@@ -33712,8 +33815,12 @@ public sealed partial class Checker
                 contextualType);
         }
 
-        if (callee is ObjectType { ConstructSignatures.Count: > 0 } abstractCheckObject &&
-            ContainsAbstractConstructSignature(abstractCheckObject.ConstructSignatures))
+        var provisionalConstructSignatures = callee is ObjectType calleeObject
+            ? calleeObject.GetProvisionalConstructSignatures()
+            : null;
+        if (callee is ObjectType &&
+            provisionalConstructSignatures is { Count: > 0 } &&
+            ContainsAbstractConstructSignature(provisionalConstructSignatures))
         {
             return ReportAbstractNewExpression(expression);
         }
@@ -33732,7 +33839,8 @@ public sealed partial class Checker
                 out invocationArguments))
         {
             if ((hasContextualCallbackArgument || hasContextualLiteralArgument || hasContextualObjectLiteralArgument) &&
-                callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
+                ((callee is ObjectType && provisionalConstructSignatures is { Count: > 0 }) ||
+                 callee is ConstructorType))
             {
                 (checkedArgumentTypes, _) = CheckArgumentsWithContext(
                     callee,
@@ -33747,10 +33855,10 @@ public sealed partial class Checker
             }
         }
 
-        if (callee is ObjectType { ConstructSignatures.Count: > 0 } objectType)
+        if (callee is ObjectType && provisionalConstructSignatures is { Count: > 0 })
         {
             return InvokeConstructOverloads(
-                objectType.ConstructSignatures,
+                provisionalConstructSignatures,
                 expression.Span,
                 expression.Expression.Span,
                 invocationArguments,
@@ -39263,6 +39371,7 @@ public sealed partial class Checker
             IsMaterializedMappedType = source.IsMaterializedMappedType,
             IsUnknownEmptyObject = source.IsUnknownEmptyObject,
             IsClassConstructorValue = source.IsClassConstructorValue,
+            ClassExpressionSymbol = source.ClassExpressionSymbol,
         };
 
     private static void CollectProgramBindingIdentifiers(NameSyntax name, List<(string Name, TextSpan Span)> names)

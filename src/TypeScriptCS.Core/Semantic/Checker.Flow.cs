@@ -7797,7 +7797,9 @@ public sealed partial class Checker
         // and false branches (and `asserts` calls) so arbitrary property access remains valid.
         if (IsFlowAnyType(type) && IsGlobalObjectOrFunctionInstance(assertedType))
         {
-            return type;
+            // An any-dominant flow union is semantically the intrinsic any type in the
+            // pinned checker, even when flow filtering retained non-any display members.
+            return type is UnionType ? PrimitiveType.Any : type;
         }
 
         // The pinned checker substitutes a union constraint for a generic reference before
@@ -7896,7 +7898,7 @@ public sealed partial class Checker
     // directly related constituents, then intersect generic constituents whose constraints allow
     // the asserted type. If no constituent matched, fall back to the most specific assignable
     // type or a structural intersection rather than replacing the current type wholesale.
-    private static TsType NarrowTypeForTypePredicateTrue(TsType type, TsType candidate)
+    private TsType NarrowTypeForTypePredicateTrue(TsType type, TsType candidate)
     {
         type = TypeRelations.Materialize(type);
         candidate = TypeRelations.Materialize(candidate);
@@ -7949,7 +7951,7 @@ public sealed partial class Checker
         return IntersectFlowTypes(type, candidate);
     }
 
-    private static TsType MapTypePredicateCandidate(TsType type, TsType candidate)
+    private TsType MapTypePredicateCandidate(TsType type, TsType candidate)
     {
         type = TypeRelations.Materialize(type);
         if (type is not UnionType union)
@@ -7970,14 +7972,14 @@ public sealed partial class Checker
         return CombineFlowTypes(mapped);
     }
 
-    private static TsType MapTypePredicateConstituent(TsType member, TsType candidate)
+    private TsType MapTypePredicateConstituent(TsType member, TsType candidate)
     {
         member = TypeRelations.Materialize(member);
         candidate = TypeRelations.Materialize(candidate);
         return IsPredicateSubtypeOf(member, candidate) ? member : PrimitiveType.Never;
     }
 
-    private static TsType MapNonUnionTypePredicateCandidate(TsType type, TsType candidate)
+    private TsType MapNonUnionTypePredicateCandidate(TsType type, TsType candidate)
     {
         if (IsPredicateSubtypeOf(type, candidate))
         {
@@ -8028,7 +8030,7 @@ public sealed partial class Checker
     // the more specific constituent. In particular, subtype requires every optional target
     // property to be present on a named source type; this prevents a base interface from
     // replacing a richer union constituent that actually carries a predicate's properties.
-    private static bool IsPredicateSubtypeOf(TsType rawSource, TsType rawTarget)
+    private bool IsPredicateSubtypeOf(TsType rawSource, TsType rawTarget)
     {
         var source = TypeRelations.Materialize(rawSource);
         var target = TypeRelations.Materialize(rawTarget);
@@ -8053,7 +8055,17 @@ public sealed partial class Checker
             return false;
         }
 
-        if (!RequiresPredicateSourceProperties(source) || target is not ObjectType targetObject)
+        if (target is not ObjectType targetObject)
+        {
+            return true;
+        }
+
+        // Intrinsic callable/array sources expose global Object/Function members through
+        // apparent properties that are not all present in Properties. Only those built-in
+        // targets may bypass the explicit property check; arbitrary object targets still
+        // require the target's properties (including optional ones) on the source.
+        if (!RequiresPredicateSourceProperties(source) &&
+            IsGlobalObjectOrFunctionInstance(target))
         {
             return true;
         }
@@ -8076,6 +8088,10 @@ public sealed partial class Checker
             ObjectType { CallSignatures.Count: > 0 } or
             ObjectType { ConstructSignatures.Count: > 0 } or
             ArrayType or TupleType or FunctionType or ConstructorType => false,
+            // A callable/constructable member supplies the intrinsic global
+            // Function/Object surface for the entire intersection. This is only used to
+            // bypass target-property checks for those global built-in targets.
+            IntersectionType intersection => intersection.Types.All(RequiresPredicateSourceProperties),
             _ => true,
         };
 
@@ -8095,7 +8111,7 @@ public sealed partial class Checker
         };
     }
 
-    private static TsType MapInstantiablePredicateCandidate(TsType rawType, TsType candidate)
+    private TsType MapInstantiablePredicateCandidate(TsType rawType, TsType candidate)
     {
         var type = TypeRelations.Materialize(rawType);
         var members = type is UnionType union
@@ -8325,8 +8341,22 @@ public sealed partial class Checker
     // member is `any` (the same is true for `unknown`). The pinned checker canonicalizes those
     // to the intrinsic type, so predicate narrowing must inspect the classified kind rather than
     // only matching PrimitiveType instances.
-    private static bool IsFlowAnyType(TsType rawType) =>
-        (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(rawType)) & TypeFlags.Any) != TypeFlags.None;
+    private static bool IsFlowAnyType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if ((TypeFlagsClassifier.GetFlags(type) & TypeFlags.Any) != TypeFlags.None)
+        {
+            return true;
+        }
+
+        // Provenance: pinned typescript-go getUnionType collapses an any-dominant
+        // union to any. Flow filtering can retain an envelope containing any together
+        // with other constituents; type predicates must still recognize it as any so
+        // the global Object/Function no-narrowing rule is not bypassed.
+        return type is UnionType union &&
+            FlattenUnionMembers(union).Any(static member =>
+                (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(member)) & TypeFlags.Any) != TypeFlags.None);
+    }
 
     private static bool IsFlowUnknownType(TsType rawType) =>
         (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(rawType)) & TypeFlags.Unknown) != TypeFlags.None;

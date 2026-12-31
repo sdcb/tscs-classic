@@ -351,15 +351,31 @@ internal sealed class ProvisionalTypeList<T> : IReadOnlyList<T>
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
-internal sealed class TypeParameterEnvironment(
-    Dictionary<string, TsType> values,
-    IReadOnlyDictionary<string, TsType> constraints,
-    IReadOnlyList<TypeParameterSyntax>? owner = null)
-    : Dictionary<string, TsType>(values, StringComparer.Ordinal)
+internal sealed class TypeParameterEnvironment : Dictionary<string, TsType>
 {
-    public IReadOnlyDictionary<string, TsType> DeclaredConstraints { get; } = constraints;
+    public IReadOnlyDictionary<string, TsType> DeclaredConstraints { get; }
 
-    public IReadOnlyList<TypeParameterSyntax>? Owner { get; } = owner;
+    public IReadOnlyList<TypeParameterSyntax>? Owner { get; }
+
+    public TypeParameterEnvironment(
+        Dictionary<string, TsType> values,
+        IReadOnlyDictionary<string, TsType> constraints,
+        IReadOnlyList<TypeParameterSyntax>? owner = null)
+        : base(values, StringComparer.Ordinal)
+    {
+        DeclaredConstraints = constraints;
+        Owner = owner;
+    }
+
+    public TypeParameterEnvironment(
+        IReadOnlyDictionary<string, TsType> constraints,
+        IReadOnlyList<TypeParameterSyntax>? owner,
+        int capacity)
+        : base(capacity, StringComparer.Ordinal)
+    {
+        DeclaredConstraints = constraints;
+        Owner = owner;
+    }
 }
 
 internal sealed class SignatureTypeParameterEnvironment(
@@ -3423,12 +3439,37 @@ public sealed class TypeResolver
         new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
 
+    private enum ProvisionalInterfaceResolutionKind
+    {
+        IndexSignatures,
+        CallSignatures,
+        ConstructSignatures,
+        KeyOfType,
+    }
+
+    private sealed class ProvisionalInterfaceResolutionFrame(
+        ProvisionalInterfaceResolutionKind kind,
+        TypeResolver resolver,
+        InterfaceDeclarationSyntax declaration,
+        TsType?[] arguments)
+    {
+        internal ProvisionalInterfaceResolutionKind Kind { get; } = kind;
+
+        internal TypeResolver Resolver { get; } = resolver;
+
+        internal InterfaceDeclarationSyntax Declaration { get; } = declaration;
+
+        internal TsType?[] Arguments { get; } = arguments;
+    }
+
     [ThreadStatic]
-    private static HashSet<InterfaceDeclarationSyntax>? t_resolvingProvisionalIndexSignatures;
+    private static List<ProvisionalInterfaceResolutionFrame>? t_provisionalInterfaceResolutionFrames;
 
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressions = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressionStaticProperties = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
+    private readonly Dictionary<ClassExpressionSyntax, ClassSymbol> _classExpressionSymbols = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
+    private readonly Dictionary<ClassExpressionSyntax, string> _classExpressionInferredNames = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularTypeParameterDefaults = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
     private readonly Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry> _resolvedTypeParameterDefaults =
@@ -3517,6 +3558,24 @@ public sealed class TypeResolver
                 ? resolver.TryGetActiveInterfaceProperty(declaration, name, memberEnvironment)
                 : null;
         }
+
+        internal TsType? GetKeyOfType()
+        {
+            if (_owner is { } owner && _memberEnvironment is { } ownerEnvironment)
+            {
+                return owner.TryGetProvisionalKeyOfType(ownerEnvironment, _binding);
+            }
+
+            return _resolver is { } resolver &&
+                   _declaration is { } declaration &&
+                   _memberEnvironment is { } memberEnvironment
+                ? resolver.TryGetProvisionalInterfaceKeyOfType(
+                    declaration,
+                    memberEnvironment,
+                    _owner,
+                    _binding)
+                : null;
+        }
     }
 
     internal sealed class InterfaceThisBinding(InterfaceThisMembers members, TsType thisType)
@@ -3558,6 +3617,7 @@ public sealed class TypeResolver
     private readonly HashSet<TypeSyntax> _reportedInvalidTupleRestElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private readonly HashSet<TypeSyntax> _activeTupleRestElementValidations = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private readonly HashSet<ThisTypeSyntax> _reportedThisTypeAvailability = new(SyntaxIdentityComparer<ThisTypeSyntax>.Instance);
+    private int _interfaceHeritageResolutionDepth;
     private readonly Stack<IReadOnlyDictionary<string, TypeQueryBinding>> _typeQueryValueBindings = new();
     private readonly Dictionary<BindingElementSyntax, TypeQueryBinding> _typeQueryBindingsByElement =
         new(SyntaxIdentityComparer<BindingElementSyntax>.Instance);
@@ -4074,7 +4134,7 @@ public sealed class TypeResolver
         // continue after a diagnostic (for example interface method overload expansion)
         // must supply the receiver-bound `this` entry explicitly; returning the synthetic
         // type here keeps direct resolver consumers compatible with the pre-checker API.
-        return ThisType;
+        return _interfaceHeritageResolutionDepth > 0 ? ErrorType.Instance : ThisType;
     }
 
     internal static TsType CreatePolymorphicThisType(TsType constraint) =>
@@ -6117,6 +6177,9 @@ public sealed class TypeResolver
         return pushed;
     }
 
+    internal int PushDeclarationNamespaceScopes(SyntaxNode declaration) =>
+        PushDeclarationNamespace(declaration);
+
     private NamespaceScope GetOrCreateNamespacePath(IReadOnlyList<string> namespacePath)
     {
         var scope = GetOrCreateNamespace(namespacePath[0]);
@@ -8002,7 +8065,18 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
+                TsType heritageType;
+                _interfaceHeritageResolutionDepth++;
+                try
+                {
+                    heritageType = ResolveType(extended, environment);
+                }
+                finally
+                {
+                    _interfaceHeritageResolutionDepth--;
+                }
+
+                var resolvedBase = MaterializeHeritageBase(heritageType);
                 if (resolvedBase is TypeAliasReference { Alias.IsCircular: true })
                 {
                     continue;
@@ -8456,6 +8530,101 @@ public sealed class TypeResolver
             : null;
     }
 
+    private static TsType?[] GetProvisionalResolutionArguments(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
+        if (parameters.Count == 0)
+        {
+            return Array.Empty<TsType?>();
+        }
+
+        var arguments = new TsType?[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (environment is not null &&
+                environment.TryGetValue(parameters[i].Name.Value, out var supplied))
+            {
+                arguments[i] = supplied;
+            }
+            else if (environment is not null && i < environment.Count)
+            {
+                arguments[i] = environment.ElementAt(i).Value;
+            }
+        }
+
+        return arguments;
+    }
+
+    private bool TryEnterProvisionalInterfaceResolution(
+        ProvisionalInterfaceResolutionKind kind,
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        out ProvisionalInterfaceResolutionFrame frame)
+    {
+        var arguments = GetProvisionalResolutionArguments(declaration.TypeParameters, environment);
+        var frames = t_provisionalInterfaceResolutionFrames ??= [];
+        for (var frameIndex = frames.Count - 1; frameIndex >= 0; frameIndex--)
+        {
+            var existing = frames[frameIndex];
+            if (existing.Kind != kind ||
+                !ReferenceEquals(existing.Resolver, this) ||
+                !ReferenceEquals(existing.Declaration, declaration))
+            {
+                continue;
+            }
+
+            if (existing.Arguments.Length != arguments.Length)
+            {
+                continue;
+            }
+
+            var sameArguments = true;
+            for (var i = 0; i < arguments.Length; i++)
+            {
+                if (!ReferenceEquals(existing.Arguments[i], arguments[i]))
+                {
+                    sameArguments = false;
+                    break;
+                }
+            }
+
+            if (sameArguments)
+            {
+                frame = null!;
+                return false;
+            }
+
+        }
+
+        frame = new ProvisionalInterfaceResolutionFrame(kind, this, declaration, arguments);
+        frames.Add(frame);
+        return true;
+    }
+
+    private static void ExitProvisionalInterfaceResolution(ProvisionalInterfaceResolutionFrame frame)
+    {
+        var frames = t_provisionalInterfaceResolutionFrames;
+        if (frames is null)
+        {
+            return;
+        }
+
+        for (var i = frames.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(frames[i], frame))
+            {
+                frames.RemoveAt(i);
+                break;
+            }
+        }
+
+        if (frames.Count == 0)
+        {
+            t_provisionalInterfaceResolutionFrames = null;
+        }
+    }
+
     internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalInterfaceOwnIndexSignatures(
         InterfaceDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType>? environment,
@@ -8465,9 +8634,11 @@ public sealed class TypeResolver
         var effectiveEnvironment = environment ?? EmptyEnvironment;
         var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
         var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
-        var resolving = t_resolvingProvisionalIndexSignatures ??=
-            new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance);
-        if (!resolving.Add(declaration))
+        if (!TryEnterProvisionalInterfaceResolution(
+                ProvisionalInterfaceResolutionKind.IndexSignatures,
+                declaration,
+                effectiveEnvironment,
+                out var resolutionFrame))
         {
             return null;
         }
@@ -8513,7 +8684,471 @@ public sealed class TypeResolver
                 PopNamespaceScopes(pushedNamespaceScopes);
             }
 
-            resolving.Remove(declaration);
+            ExitProvisionalInterfaceResolution(resolutionFrame);
+        }
+    }
+
+    internal IReadOnlyList<FunctionType>? TryGetProvisionalInterfaceCallSignatures(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null,
+        bool includeOwn = true,
+        bool includeInherited = true)
+    {
+        if (!includeOwn && !includeInherited)
+        {
+            return Array.Empty<FunctionType>();
+        }
+
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        if (!TryEnterProvisionalInterfaceResolution(
+                ProvisionalInterfaceResolutionKind.CallSignatures,
+                declaration,
+                effectiveEnvironment,
+                out var resolutionFrame))
+        {
+            return null;
+        }
+
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
+        try
+        {
+            var binding = sharedThisBinding;
+            var memberEnvironment = activeResolution?.MemberEnvironment ??
+                CreateInterfaceMemberEnvironment(
+                    declaration,
+                    effectiveEnvironment,
+                    displayName: null,
+                    owner,
+                    ref binding,
+                    out _);
+            List<FunctionType>? signatures = null;
+            if (includeOwn)
+            {
+                List<TypeElementSyntax>? callMembers = null;
+                for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+                {
+                    if (declaration.Members[memberIndex] is CallSignatureSyntax callSignature)
+                    {
+                        (callMembers ??= []).Add(callSignature);
+                    }
+                }
+
+                if (callMembers is not null)
+                {
+                    var own = ResolveMembers(callMembers, memberEnvironment);
+                    if (own.CallSignatures.Count > 0)
+                    {
+                        (signatures ??= []).AddRange(own.CallSignatures);
+                    }
+                }
+            }
+
+            if (includeInherited && declaration.Extends.Count > 0)
+            {
+                TsType? derivedThisType = memberEnvironment.TryGetValue("this", out var existingThisType)
+                    ? existingThisType
+                    : null;
+                TsType GetDerivedThisType()
+                {
+                    if (derivedThisType is not null)
+                    {
+                        return derivedThisType;
+                    }
+
+                    var thisMembers = new InterfaceThisMembers();
+                    var constraint = CreateInterfaceThisConstraint(
+                        owner,
+                        declaration,
+                        displayName: null,
+                        effectiveEnvironment,
+                        thisMembers);
+                    var derivedBinding = new InterfaceThisBinding(
+                        thisMembers,
+                        CreatePolymorphicThisType(constraint));
+                    var environmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                    foreach (var pair in memberEnvironment)
+                    {
+                        environmentBuilder[pair.Key] = pair.Value;
+                    }
+
+                    environmentBuilder["this"] = derivedBinding.ThisType;
+                    memberEnvironment = environmentBuilder.ToImmutable();
+                    if (activeResolution is not null)
+                    {
+                        activeResolution.MemberEnvironment = memberEnvironment;
+                    }
+
+                    InitializeInterfaceThisBinding(derivedBinding, declaration, memberEnvironment, owner);
+                    owner?.RegisterActiveThisBinding(effectiveEnvironment, derivedBinding);
+                    binding = derivedBinding;
+                    return derivedThisType = derivedBinding.ThisType;
+                }
+
+                for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
+                {
+                    var extended = declaration.Extends[extendIndex];
+                    if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax or IndexedAccessTypeSyntax)
+                    {
+                        continue;
+                    }
+
+                    using var speculativeSuppression = DiagnosticBag.SuppressOnCurrentThread();
+                    var resolvedBase = MaterializeHeritageBase(
+                        ResolveTypeForGrammarCheck(extended, effectiveEnvironment));
+                    var inherited = TryGetProvisionalHeritageCallSignatures(resolvedBase);
+                    if (inherited is null)
+                    {
+                        return null;
+                    }
+
+                    for (var signatureIndex = 0; signatureIndex < inherited.Count; signatureIndex++)
+                    {
+                        var signature = inherited[signatureIndex];
+                        if (TypeRelations.ContainsPolymorphicThis(signature))
+                        {
+                            signature = (FunctionType)TypeRelations.SubstituteThisKnownAffected(
+                                signature,
+                                GetDerivedThisType());
+                        }
+
+                        (signatures ??= []).Add(signature);
+                    }
+                }
+            }
+
+            return signatures is null
+                ? Array.Empty<FunctionType>()
+                : signatures;
+        }
+        finally
+        {
+            if (pushedNamespaceScopes > 0)
+            {
+                PopNamespaceScopes(pushedNamespaceScopes);
+            }
+
+            ExitProvisionalInterfaceResolution(resolutionFrame);
+        }
+    }
+
+    internal TsType? TryGetProvisionalInterfaceKeyOfType(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null)
+    {
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        if (!TryEnterProvisionalInterfaceResolution(
+                ProvisionalInterfaceResolutionKind.KeyOfType,
+                declaration,
+                effectiveEnvironment,
+                out var resolutionFrame))
+        {
+            return null;
+        }
+
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
+        try
+        {
+            var binding = sharedThisBinding;
+            var memberEnvironment = activeResolution?.MemberEnvironment ??
+                CreateInterfaceMemberEnvironment(
+                    declaration,
+                    effectiveEnvironment,
+                    displayName: null,
+                    owner,
+                    ref binding,
+                    out _);
+            List<TsType>? keys = null;
+            var hasStringIndexSignature = false;
+
+            void AddKey(TsType keyType)
+            {
+                if (keyType is UnionType union)
+                {
+                    for (var i = 0; i < union.Types.Count; i++)
+                    {
+                        (keys ??= []).Add(union.Types[i]);
+                    }
+                }
+                else if (!keyType.IsNever)
+                {
+                    (keys ??= []).Add(keyType);
+                }
+            }
+
+            if (activeResolution?.ProvisionalProperties is { } provisionalProperties)
+            {
+                for (var propertyIndex = 0; propertyIndex < provisionalProperties.Count; propertyIndex++)
+                {
+                    AddKey(TypeOperations.GetPropertyKeyType(provisionalProperties[propertyIndex]));
+                }
+            }
+
+            for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+            {
+                switch (declaration.Members[memberIndex])
+                {
+                    case PropertySignatureSyntax property:
+                        AddDeclaredKey(property.Name, memberEnvironment, AddKey);
+                        break;
+                    case MethodSignatureSyntax method:
+                        AddDeclaredKey(method.Name, memberEnvironment, AddKey);
+                        break;
+                    case IndexSignatureSyntax indexSignature:
+                        TsType resolvedIndexKey;
+                        using (DiagnosticBag.SuppressOnCurrentThread())
+                        {
+                            resolvedIndexKey = TypeRelations.Materialize(
+                                ResolveTypeForGrammarCheck(indexSignature.KeyType, memberEnvironment));
+                        }
+
+                        AddKey(resolvedIndexKey);
+                        hasStringIndexSignature |= resolvedIndexKey is PrimitiveType { DisplayName: "string" };
+
+                        break;
+                }
+            }
+
+            for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
+            {
+                var extended = declaration.Extends[extendIndex];
+                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax or IndexedAccessTypeSyntax)
+                {
+                    continue;
+                }
+
+                using var speculativeSuppression = DiagnosticBag.SuppressOnCurrentThread();
+                var resolvedBase = MaterializeHeritageBase(
+                    ResolveTypeForGrammarCheck(extended, effectiveEnvironment));
+                if (resolvedBase is ObjectType baseType)
+                {
+                    var baseKeys = baseType.GetProvisionalKeyOfType();
+                    if (baseKeys is null)
+                    {
+                        return null;
+                    }
+
+                    AddKey(baseKeys);
+                }
+                else if (resolvedBase is IntersectionType baseIntersection)
+                {
+                    for (var partIndex = 0; partIndex < baseIntersection.Types.Count; partIndex++)
+                    {
+                        var basePart = MaterializeHeritageBase(
+                            TypeRelations.Materialize(baseIntersection.Types[partIndex]));
+                        if (basePart is not ObjectType partObject)
+                        {
+                            continue;
+                        }
+
+                        var partKeys = partObject.GetProvisionalKeyOfType();
+                        if (partKeys is null)
+                        {
+                            return null;
+                        }
+
+                        AddKey(partKeys);
+                    }
+                }
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx.
+            // A non-mapped string index signature contributes the implicit number key.
+            if (hasStringIndexSignature &&
+                (keys is null || !keys.Any(static key => key is PrimitiveType { DisplayName: "number" })))
+            {
+                (keys ??= []).Add(PrimitiveType.Number);
+            }
+
+            return keys is null ? PrimitiveType.Never : new UnionType(keys);
+        }
+        finally
+        {
+            if (pushedNamespaceScopes > 0)
+            {
+                PopNamespaceScopes(pushedNamespaceScopes);
+            }
+
+            ExitProvisionalInterfaceResolution(resolutionFrame);
+        }
+    }
+
+    private void AddDeclaredKey(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment,
+        Action<TsType> addKey)
+    {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            TsType? keyType;
+            using (DiagnosticBag.SuppressOnCurrentThread())
+            {
+                keyType = TypeRelations.Materialize(
+                    EvaluateComputedPropertyExpression(computed.Expression, environment));
+            }
+
+            if (keyType is not null && keyType is not ErrorType && !keyType.IsAny)
+            {
+                addKey(keyType);
+            }
+
+            return;
+        }
+
+        addKey(TypeOperations.StringLiteral(ResolvePropertyName(name)));
+    }
+
+    internal IReadOnlyList<ConstructorType>? TryGetProvisionalInterfaceConstructSignatures(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null,
+        bool includeOwn = true,
+        bool includeInherited = true)
+    {
+        if (!includeOwn && !includeInherited)
+        {
+            return Array.Empty<ConstructorType>();
+        }
+
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        if (!TryEnterProvisionalInterfaceResolution(
+                ProvisionalInterfaceResolutionKind.ConstructSignatures,
+                declaration,
+                effectiveEnvironment,
+                out var resolutionFrame))
+        {
+            return null;
+        }
+
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
+        try
+        {
+            var binding = sharedThisBinding;
+            var memberEnvironment = activeResolution?.MemberEnvironment ??
+                CreateInterfaceMemberEnvironment(
+                    declaration,
+                    effectiveEnvironment,
+                    displayName: null,
+                    owner,
+                    ref binding,
+                    out _);
+            List<ConstructorType>? signatures = null;
+            if (includeOwn)
+            {
+                List<TypeElementSyntax>? constructMembers = null;
+                for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+                {
+                    if (declaration.Members[memberIndex] is ConstructSignatureSyntax constructSignature)
+                    {
+                        (constructMembers ??= []).Add(constructSignature);
+                    }
+                }
+
+                if (constructMembers is not null)
+                {
+                    var own = ResolveMembers(constructMembers, memberEnvironment);
+                    if (own.ConstructSignatures.Count > 0)
+                    {
+                        (signatures ??= []).AddRange(own.ConstructSignatures);
+                    }
+                }
+            }
+
+            if (includeInherited && declaration.Extends.Count > 0)
+            {
+                TsType? derivedThisType = memberEnvironment.TryGetValue("this", out var existingThisType)
+                    ? existingThisType
+                    : null;
+                TsType GetDerivedThisType()
+                {
+                    if (derivedThisType is not null)
+                    {
+                        return derivedThisType;
+                    }
+
+                    var thisMembers = new InterfaceThisMembers();
+                    var constraint = CreateInterfaceThisConstraint(
+                        owner,
+                        declaration,
+                        displayName: null,
+                        effectiveEnvironment,
+                        thisMembers);
+                    var derivedBinding = new InterfaceThisBinding(
+                        thisMembers,
+                        CreatePolymorphicThisType(constraint));
+                    var environmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                    foreach (var pair in memberEnvironment)
+                    {
+                        environmentBuilder[pair.Key] = pair.Value;
+                    }
+
+                    environmentBuilder["this"] = derivedBinding.ThisType;
+                    memberEnvironment = environmentBuilder.ToImmutable();
+                    if (activeResolution is not null)
+                    {
+                        activeResolution.MemberEnvironment = memberEnvironment;
+                    }
+
+                    InitializeInterfaceThisBinding(derivedBinding, declaration, memberEnvironment, owner);
+                    owner?.RegisterActiveThisBinding(effectiveEnvironment, derivedBinding);
+                    binding = derivedBinding;
+                    return derivedThisType = derivedBinding.ThisType;
+                }
+
+                for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
+                {
+                    var extended = declaration.Extends[extendIndex];
+                    if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax or IndexedAccessTypeSyntax)
+                    {
+                        continue;
+                    }
+
+                    using var speculativeSuppression = DiagnosticBag.SuppressOnCurrentThread();
+                    var resolvedBase = MaterializeHeritageBase(
+                        ResolveTypeForGrammarCheck(extended, effectiveEnvironment));
+                    var inherited = TryGetProvisionalHeritageConstructSignatures(resolvedBase);
+                    if (inherited is null)
+                    {
+                        return null;
+                    }
+
+                    for (var signatureIndex = 0; signatureIndex < inherited.Count; signatureIndex++)
+                    {
+                        var signature = inherited[signatureIndex];
+                        if (TypeRelations.ContainsPolymorphicThis(signature))
+                        {
+                            signature = (ConstructorType)TypeRelations.SubstituteThisKnownAffected(
+                                signature,
+                                GetDerivedThisType());
+                        }
+
+                        (signatures ??= []).Add(signature);
+                    }
+                }
+            }
+
+            return signatures is null
+                ? Array.Empty<ConstructorType>()
+                : signatures;
+        }
+        finally
+        {
+            if (pushedNamespaceScopes > 0)
+            {
+                PopNamespaceScopes(pushedNamespaceScopes);
+            }
+
+            ExitProvisionalInterfaceResolution(resolutionFrame);
         }
     }
 
@@ -8531,9 +9166,11 @@ public sealed class TypeResolver
         var effectiveEnvironment = environment ?? EmptyEnvironment;
         var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
         var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
-        var resolving = t_resolvingProvisionalIndexSignatures ??=
-            new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance);
-        if (!resolving.Add(declaration))
+        if (!TryEnterProvisionalInterfaceResolution(
+                ProvisionalInterfaceResolutionKind.IndexSignatures,
+                declaration,
+                effectiveEnvironment,
+                out var resolutionFrame))
         {
             return null;
         }
@@ -8553,6 +9190,42 @@ public sealed class TypeResolver
             var derivedThisType = memberEnvironment.TryGetValue("this", out var memberThisType)
                 ? memberThisType
                 : null;
+            TsType GetDerivedThisType()
+            {
+                if (derivedThisType is not null)
+                {
+                    return derivedThisType;
+                }
+
+                var thisMembers = new InterfaceThisMembers();
+                var constraint = CreateInterfaceThisConstraint(
+                    owner,
+                    declaration,
+                    displayName: null,
+                    effectiveEnvironment,
+                    thisMembers);
+                var derivedBinding = new InterfaceThisBinding(
+                    thisMembers,
+                    CreatePolymorphicThisType(constraint));
+                var environmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                foreach (var pair in memberEnvironment)
+                {
+                    environmentBuilder[pair.Key] = pair.Value;
+                }
+
+                environmentBuilder["this"] = derivedBinding.ThisType;
+                memberEnvironment = environmentBuilder.ToImmutable();
+                if (activeResolution is not null)
+                {
+                    activeResolution.MemberEnvironment = memberEnvironment;
+                }
+
+                InitializeInterfaceThisBinding(derivedBinding, declaration, memberEnvironment, owner);
+                owner?.RegisterActiveThisBinding(effectiveEnvironment, derivedBinding);
+                binding = derivedBinding;
+                return derivedThisType = derivedBinding.ThisType;
+            }
+
             List<IndexSignatureType>? inherited = null;
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
@@ -8575,9 +9248,9 @@ public sealed class TypeResolver
                 {
                     var signature = signatures[signatureIndex];
                     var valueType = signature.ValueType;
-                    if (derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(valueType))
+                    if (TypeRelations.ContainsPolymorphicThis(valueType))
                     {
-                        valueType = TypeRelations.SubstituteThisKnownAffected(valueType, derivedThisType);
+                        valueType = TypeRelations.SubstituteThisKnownAffected(valueType, GetDerivedThisType());
                     }
 
                     (inherited ??= []).Add(signature with { ValueType = valueType });
@@ -8593,7 +9266,7 @@ public sealed class TypeResolver
                 PopNamespaceScopes(pushedNamespaceScopes);
             }
 
-            resolving.Remove(declaration);
+            ExitProvisionalInterfaceResolution(resolutionFrame);
         }
     }
 
@@ -8631,6 +9304,94 @@ public sealed class TypeResolver
         }
 
         return combined is null ? Array.Empty<IndexSignatureType>() : combined;
+    }
+
+    private IReadOnlyList<FunctionType>? TryGetProvisionalHeritageCallSignatures(TsType resolvedBase)
+    {
+        List<FunctionType>? combined = null;
+        bool Collect(TsType rawType)
+        {
+            var baseType = MaterializeHeritageBase(TypeRelations.Materialize(rawType));
+            switch (baseType)
+            {
+                case ObjectType baseObject:
+                    var signatures = baseObject.GetProvisionalCallSignatures();
+                    if (signatures is null)
+                    {
+                        return false;
+                    }
+
+                    if (signatures.Count > 0)
+                    {
+                        (combined ??= []).AddRange(signatures);
+                    }
+
+                    return true;
+                case FunctionType callable:
+                    (combined ??= []).Add(callable);
+                    return true;
+                case IntersectionType intersection:
+                    for (var i = 0; i < intersection.Types.Count; i++)
+                    {
+                        if (!Collect(intersection.Types[i]))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        return Collect(resolvedBase)
+            ? combined is null ? Array.Empty<FunctionType>() : combined
+            : null;
+    }
+
+    private IReadOnlyList<ConstructorType>? TryGetProvisionalHeritageConstructSignatures(TsType resolvedBase)
+    {
+        List<ConstructorType>? combined = null;
+        bool Collect(TsType rawType)
+        {
+            var baseType = MaterializeHeritageBase(TypeRelations.Materialize(rawType));
+            switch (baseType)
+            {
+                case ObjectType baseObject:
+                    var signatures = baseObject.GetProvisionalConstructSignatures();
+                    if (signatures is null)
+                    {
+                        return false;
+                    }
+
+                    if (signatures.Count > 0)
+                    {
+                        (combined ??= []).AddRange(signatures);
+                    }
+
+                    return true;
+                case ConstructorType constructable:
+                    (combined ??= []).Add(constructable);
+                    return true;
+                case IntersectionType intersection:
+                    for (var i = 0; i < intersection.Types.Count; i++)
+                    {
+                        if (!Collect(intersection.Types[i]))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        return Collect(resolvedBase)
+            ? combined is null ? Array.Empty<ConstructorType>() : combined
+            : null;
     }
 
     private List<TypeElementSyntax>? FindDeclaredMembersByKey(
@@ -8777,6 +9538,41 @@ public sealed class TypeResolver
             var derivedThisType = memberEnvironment.TryGetValue("this", out var memberThisType)
                 ? memberThisType
                 : null;
+            TsType GetDerivedThisType()
+            {
+                if (derivedThisType is not null)
+                {
+                    return derivedThisType;
+                }
+
+                var thisMembers = new InterfaceThisMembers();
+                var constraint = CreateInterfaceThisConstraint(
+                    owner,
+                    declaration,
+                    displayName: null,
+                    effectiveEnvironment,
+                    thisMembers);
+                var derivedBinding = new InterfaceThisBinding(
+                    thisMembers,
+                    CreatePolymorphicThisType(constraint));
+                var environmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                foreach (var pair in memberEnvironment)
+                {
+                    environmentBuilder[pair.Key] = pair.Value;
+                }
+
+                environmentBuilder["this"] = derivedBinding.ThisType;
+                memberEnvironment = environmentBuilder.ToImmutable();
+                if (activeResolution is not null)
+                {
+                    activeResolution.MemberEnvironment = memberEnvironment;
+                }
+
+                InitializeInterfaceThisBinding(derivedBinding, declaration, memberEnvironment, owner);
+                owner?.RegisterActiveThisBinding(effectiveEnvironment, derivedBinding);
+                binding = derivedBinding;
+                return derivedThisType = derivedBinding.ThisType;
+            }
 
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
@@ -8795,10 +9591,10 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                return derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(property.Type)
+                return TypeRelations.ContainsPolymorphicThis(property.Type)
                     ? property with
                     {
-                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, derivedThisType),
+                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, GetDerivedThisType()),
                     }
                     : property;
             }
@@ -8849,6 +9645,41 @@ public sealed class TypeResolver
             var derivedThisType = memberEnvironment.TryGetValue("this", out var memberThisType)
                 ? memberThisType
                 : null;
+            TsType GetDerivedThisType()
+            {
+                if (derivedThisType is not null)
+                {
+                    return derivedThisType;
+                }
+
+                var thisMembers = new InterfaceThisMembers();
+                var constraint = CreateInterfaceThisConstraint(
+                    owner,
+                    declaration,
+                    displayName: null,
+                    effectiveEnvironment,
+                    thisMembers);
+                var derivedBinding = new InterfaceThisBinding(
+                    thisMembers,
+                    CreatePolymorphicThisType(constraint));
+                var environmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                foreach (var pair in memberEnvironment)
+                {
+                    environmentBuilder[pair.Key] = pair.Value;
+                }
+
+                environmentBuilder["this"] = derivedBinding.ThisType;
+                memberEnvironment = environmentBuilder.ToImmutable();
+                if (activeResolution is not null)
+                {
+                    activeResolution.MemberEnvironment = memberEnvironment;
+                }
+
+                InitializeInterfaceThisBinding(derivedBinding, declaration, memberEnvironment, owner);
+                owner?.RegisterActiveThisBinding(effectiveEnvironment, derivedBinding);
+                binding = derivedBinding;
+                return derivedThisType = derivedBinding.ThisType;
+            }
 
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
@@ -8867,10 +9698,10 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                return derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(property.Type)
+                return TypeRelations.ContainsPolymorphicThis(property.Type)
                     ? property with
                     {
-                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, derivedThisType),
+                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, GetDerivedThisType()),
                     }
                     : property;
             }
@@ -9094,7 +9925,10 @@ public sealed class TypeResolver
             displayName ?? declaration.Name.Value,
             thisMembers.GetProperties,
             environment,
-            propertyLookup: thisMembers.GetProperty);
+            propertyLookup: thisMembers.GetProperty)
+        {
+            ProvisionalKeyOfTypeResolver = thisMembers.GetKeyOfType,
+        };
         IReadOnlyList<TypeParameterSyntax> parameters = owner?.EffectiveTypeParameters ?? declaration.TypeParameters;
         var arguments = new TsType[parameters.Count];
         for (var i = 0; i < parameters.Count; i++)
@@ -10039,11 +10873,74 @@ public sealed class TypeResolver
         return signatures;
     }
 
-    internal TsType ResolveClassExpressionType(
+    // Provenance: pinned typescript-go gives class expressions a class symbol for containing-
+    // class protected-member checks. Cache one synthetic symbol per expression without
+    // publishing it as GenericSymbol, since its Type would lose captured outer generic bindings.
+    internal void RecordClassExpressionInferredName(ClassExpressionSyntax expression, string inferredName)
+    {
+        if (expression.Name is null)
+        {
+            _classExpressionInferredNames.TryAdd(expression, inferredName);
+        }
+    }
+
+    private string? GetOptionalClassExpressionName(ClassExpressionSyntax expression, string? inferredName = null) =>
+        expression.Name?.Value ??
+        (_classExpressionInferredNames.TryGetValue(expression, out var recordedName) ? recordedName : null) ??
+        inferredName;
+
+    private string GetClassExpressionName(ClassExpressionSyntax expression, string? inferredName = null) =>
+        GetOptionalClassExpressionName(expression, inferredName) ?? "Anonymous class";
+
+    internal string FormatClassExpressionTypeDisplay(ObjectType objectType)
+    {
+        if (objectType.ClassExpressionSymbol is not { } symbol)
+        {
+            return objectType.DisplayName;
+        }
+
+        return FormatClassExpressionDisplayName(
+            symbol.Declaration.TypeParameters,
+            symbol.Name,
+            objectType.TypeArguments);
+    }
+
+    internal string FormatClassExpressionDisplayName(
         ClassExpressionSyntax expression,
-        IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
+        string baseName) =>
+        FormatClassExpressionDisplayName(expression.TypeParameters, baseName, typeArguments: null);
+
+    private static string FormatClassExpressionDisplayName(
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        string baseName,
+        IReadOnlyDictionary<string, TsType>? typeArguments = null)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return baseName;
+        }
+
+        var names = new string[typeParameters.Count];
+        for (var i = 0; i < names.Length; i++)
+        {
+            var parameter = typeParameters[i];
+            names[i] = typeArguments is not null && typeArguments.TryGetValue(parameter.Name.Value, out var argument)
+                ? argument.DisplayName
+                : parameter.Name.Value;
+        }
+
+        return $"{baseName}<{string.Join(", ", names)}>";
+    }
+
+    internal ClassSymbol GetOrCreateClassExpressionSymbol(
+        ClassExpressionSyntax expression,
         string? inferredName = null)
     {
+        if (_classExpressionSymbols.TryGetValue(expression, out var existing))
+        {
+            return existing;
+        }
+
         var declaration = new ClassDeclarationSyntax(
             expression.Source,
             expression.Span,
@@ -10052,6 +10949,21 @@ public sealed class TypeResolver
             expression.TypeParameters,
             expression.HeritageClauses,
             expression.Members);
+        var symbol = new ClassSymbol(
+            GetClassExpressionName(expression, inferredName),
+            declaration,
+            this);
+        _classExpressionSymbols[expression] = symbol;
+        return symbol;
+    }
+
+    internal TsType ResolveClassExpressionType(
+        ClassExpressionSyntax expression,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
+        string? inferredName = null)
+    {
+        var classSymbol = GetOrCreateClassExpressionSymbol(expression, inferredName);
+        var declaration = classSymbol.Declaration;
         var environment = CreateMethodEnvironment(outerEnvironment ?? EmptyEnvironment, expression.TypeParameters);
         ResolvedObjectMembers? resolvedMembers = null;
         ResolvedObjectMembers GetMembers()
@@ -10088,14 +11000,17 @@ public sealed class TypeResolver
 
         var arrayElementType = ResolveClassArrayElementTypeCore(declaration, environment);
         return new ObjectType(
-            expression.Name?.Value ?? inferredName,
+            GetOptionalClassExpressionName(expression, inferredName),
             () => GetMembers().Properties,
             environment,
             arrayElementType: arrayElementType,
             isArrayDerived: arrayElementType is not null,
             indexSignatureResolver: () => GetMembers().IndexSignatures,
             callSignatureResolver: () => GetMembers().CallSignatures,
-            constructSignatureResolver: () => GetMembers().ConstructSignatures);
+            constructSignatureResolver: () => GetMembers().ConstructSignatures)
+        {
+            ClassExpressionSymbol = classSymbol,
+        };
     }
 
     internal ConstructorType ResolveClassExpressionConstructor(
@@ -10115,7 +11030,7 @@ public sealed class TypeResolver
             inferredName,
             out var environment);
         var staticProperties = ResolveClassExpressionStaticProperties(expression, environment);
-        var name = expression.Name?.Value ?? inferredName ?? "Anonymous class";
+        var name = GetClassExpressionName(expression, inferredName);
         return new ObjectType(
             name,
             () => staticProperties,
@@ -10132,7 +11047,7 @@ public sealed class TypeResolver
         string? inferredName,
         out IReadOnlyDictionary<string, TsType> environment)
     {
-        var resolvedName = expression.Name?.Value ?? inferredName;
+        var resolvedName = GetOptionalClassExpressionName(expression, inferredName);
         var instanceType = ResolveClassExpressionType(expression, outerEnvironment, inferredName);
         environment = instanceType is ObjectType { TypeArguments: { } combinedEnvironment }
             ? combinedEnvironment
@@ -12941,7 +13856,7 @@ public sealed class TypeResolver
 
     public IReadOnlyList<TsProperty> ResolveObjectProperties(ObjectTypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)
     {
-        return ResolveMembers(type.Members, environment ?? EmptyEnvironment).Properties;
+        return ResolveMembers(type.Members, environment ?? EmptyEnvironment, allowThisInMemberTypes: false).Properties;
     }
 
     public TsType ResolveFunctionType(FunctionTypeSyntax function, IReadOnlyDictionary<string, TsType>? environment = null)
@@ -16007,7 +16922,17 @@ public sealed class TypeResolver
     }
 
     // Provenance: pinned typescript-go internal/core/core.go GetSpellingSuggestion.
-    private static string? GetSpellingSuggestion(string name, IEnumerable<string> candidates)
+    private static string? GetSpellingSuggestion(string name, IEnumerable<string> candidates) =>
+        GetSpellingSuggestion(name, candidates, preferFirstOnTie: false);
+
+    // Property candidates follow the pinned checker's declaration-order symbol ordering.
+    internal static string? GetSpellingSuggestionForOrderedCandidates(string name, IEnumerable<string> candidates) =>
+        GetSpellingSuggestion(name, candidates, preferFirstOnTie: true);
+
+    private static string? GetSpellingSuggestion(
+        string name,
+        IEnumerable<string> candidates,
+        bool preferFirstOnTie)
     {
         var nameRunes = name.EnumerateRunes().ToArray();
         var maximumLengthDifference = Math.Max(2, (int)(nameRunes.Length * 0.34));
@@ -16021,14 +16946,18 @@ public sealed class TypeResolver
             }
 
             var candidateRunes = candidate.EnumerateRunes().ToArray();
-            var maxLength = Math.Max(candidateRunes.Length, nameRunes.Length);
-            var minLength = Math.Min(candidateRunes.Length, nameRunes.Length);
+            // Provenance: pinned typescript-go internal/core/core.go
+            // getSpellingSuggestion compares len(candidateName) (UTF-8 bytes) with
+            // len(runeName) (runes), and uses the byte count for the short-name cutoff.
+            var candidateByteLength = Encoding.UTF8.GetByteCount(candidate);
+            var maxLength = Math.Max(candidateByteLength, nameRunes.Length);
+            var minLength = Math.Min(candidateByteLength, nameRunes.Length);
             if (maxLength - minLength > maximumLengthDifference)
             {
                 continue;
             }
 
-            if (candidateRunes.Length < 3 &&
+            if (candidateByteLength < 3 &&
                 !string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -16042,7 +16971,8 @@ public sealed class TypeResolver
 
             if (distance < bestDistance ||
                 distance == bestDistance &&
-                (bestCandidate is null || string.CompareOrdinal(candidate, bestCandidate) < 0))
+                (bestCandidate is null ||
+                 (!preferFirstOnTie && string.CompareOrdinal(candidate, bestCandidate) < 0)))
             {
                 bestDistance = distance;
                 bestCandidate = candidate;
@@ -16645,7 +17575,7 @@ public sealed class TypeResolver
                 return CreateSimpleObjectType(type, cached.Properties);
             }
 
-            var cachedMembers = ResolveMembers(type.Members, environment);
+            var cachedMembers = ResolveMembers(type.Members, environment, allowThisInMemberTypes: false);
             CheckDuplicateObjectTypeMembers(type);
             CheckObjectTypeIndexConstraints(type, cachedMembers.Properties, cachedMembers.IndexSignatures);
             var cachedResult = new ObjectType(
@@ -16664,7 +17594,7 @@ public sealed class TypeResolver
             return cachedResult;
         }
 
-        var members = ResolveMembers(type.Members, environment);
+        var members = ResolveMembers(type.Members, environment, allowThisInMemberTypes: false);
         CheckDuplicateObjectTypeMembers(type);
         CheckObjectTypeIndexConstraints(type, members.Properties, members.IndexSignatures);
         var stringIndex = members.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
@@ -18543,8 +19473,29 @@ public sealed class TypeResolver
         }
     }
 
-    private ResolvedObjectMembers ResolveMembers(IReadOnlyList<TypeElementSyntax> members, IReadOnlyDictionary<string, TsType> environment)
+    private ResolvedObjectMembers ResolveMembers(
+        IReadOnlyList<TypeElementSyntax> members,
+        IReadOnlyDictionary<string, TsType> environment,
+        bool allowThisInMemberTypes = true)
     {
+        var memberTypeEnvironment = environment;
+        if (!allowThisInMemberTypes && environment.ContainsKey("this"))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go getThisType.
+            // A type literal's member type annotations are not members of the enclosing class
+            // or interface, while computed property name expressions retain the outer context.
+            var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+            foreach (var pair in environment)
+            {
+                if (pair.Key != "this")
+                {
+                    builder[pair.Key] = pair.Value;
+                }
+            }
+
+            memberTypeEnvironment = builder.ToImmutable();
+        }
+
         List<TsProperty>? properties = null;
         List<IndexSignatureType>? indexSignatures = null;
         List<FunctionType>? callSignatures = null;
@@ -18569,7 +19520,7 @@ public sealed class TypeResolver
                             using (new DeferredAliasBoundary())
                             using (new DeferredObjectPropertyTypeBoundary())
                             {
-                                propertyType = ResolveType(property.Type, environment);
+                                propertyType = ResolveType(property.Type, memberTypeEnvironment);
                             }
                         }
                         finally
@@ -18616,7 +19567,7 @@ public sealed class TypeResolver
                         TsType getterType;
                         using (new DeferredAliasBoundary())
                         {
-                            getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
+                            getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, memberTypeEnvironment);
                         }
 
                         properties ??= new List<TsProperty>(members.Count);
@@ -18644,7 +19595,7 @@ public sealed class TypeResolver
                             {
                                 setterType = ResolveParameterWithTypeQueryBindings(
                                     method.Parameters[0],
-                                    environment,
+                                    memberTypeEnvironment,
                                     setterBindings,
                                     reportUnusedRenames: true).Type;
                             }
@@ -18705,7 +19656,7 @@ public sealed class TypeResolver
                     TsType? methodContextualThisType;
                     using (new DeferredAliasBoundary())
                     {
-                        methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
+                        methodEnvironment = CreateMethodEnvironment(memberTypeEnvironment, method.TypeParameters);
                         parameters = ResolveRuntimeParameters(
                             method.Parameters,
                             methodEnvironment,
@@ -18757,11 +19708,11 @@ public sealed class TypeResolver
                     });
                     break;
                 case IndexSignatureSyntax indexSignature:
-                    var indexKeyType = ResolveType(indexSignature.KeyType, environment);
+                    var indexKeyType = ResolveType(indexSignature.KeyType, memberTypeEnvironment);
                     ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, indexKeyType);
                     new IndexSignatureType(
                         indexKeyType,
-                        ResolveType(indexSignature.ValueType, environment),
+                        ResolveType(indexSignature.ValueType, memberTypeEnvironment),
                         (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
                         indexSignature.ParameterName.Value)
                         .AddExpandedIndexSignatures(indexSignatures ??= new List<IndexSignatureType>());
@@ -18774,7 +19725,7 @@ public sealed class TypeResolver
                     TsType? callContextualThisType;
                     using (new DeferredAliasBoundary())
                     {
-                        callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
+                        callEnvironment = CreateMethodEnvironment(memberTypeEnvironment, callSignature.TypeParameters);
                         callParameters = ResolveRuntimeParameters(
                             callSignature.Parameters,
                             callEnvironment,
@@ -18811,7 +19762,7 @@ public sealed class TypeResolver
                     TsType constructReturnType;
                     using (new DeferredAliasBoundary())
                     {
-                        constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
+                        constructEnvironment = CreateMethodEnvironment(memberTypeEnvironment, constructSignature.TypeParameters);
                         constructParameters = ResolveRuntimeParameters(
                             constructSignature.Parameters,
                             constructEnvironment,
@@ -19464,7 +20415,7 @@ public sealed class TypeResolver
 
             if (currentType is ObjectType objectType)
             {
-                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == segment);
+                var property = objectType.GetProperty(segment);
                 if (property is not null)
                 {
                     currentType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
@@ -19499,7 +20450,7 @@ public sealed class TypeResolver
                 foreach (var member in unionType.Types)
                 {
                     if (TypeRelations.Materialize(member) is ObjectType memberObject &&
-                        memberObject.Properties.FirstOrDefault(candidate => candidate.Name == segment) is { } memberProperty)
+                        memberObject.GetProperty(segment) is { } memberProperty)
                     {
                         members.Add(TypeRelations.AddOptionalPropertyUndefined(memberProperty.Type, memberProperty.IsOptional));
                     }
@@ -20921,7 +21872,8 @@ public sealed class TypeResolver
             return existing;
         }
 
-        var values = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var environment = new TypeParameterEnvironment(declaredConstraints, parameters, parameters.Count);
         var slotValues = new TsType[parameters.Count];
         Array.Fill(slotValues, ErrorType.Instance);
         var missingParameters = new List<(int Index, string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
@@ -20930,19 +21882,19 @@ public sealed class TypeResolver
             var parameter = parameters[i];
             if (suppliedArguments is not null && suppliedArguments.TryGetValue(parameter.Name.Value, out var supplied))
             {
-                values[parameter.Name.Value] = supplied;
+                environment[parameter.Name.Value] = supplied;
                 slotValues[i] = supplied;
             }
             else if (suppliedArguments is not null && i < suppliedArguments.Count)
             {
                 var suppliedValue = suppliedArguments.ElementAt(i).Value;
-                values[parameter.Name.Value] = suppliedValue;
+                environment[parameter.Name.Value] = suppliedValue;
                 slotValues[i] = suppliedValue;
             }
             else
             {
                 var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
-                values[parameter.Name.Value] = placeholder;
+                environment[parameter.Name.Value] = placeholder;
                 missingParameters.Add((i, parameter.Name.Value, parameter, placeholder));
             }
         }
@@ -20968,29 +21920,28 @@ public sealed class TypeResolver
                 }
 
                 slotValues[index] = resolvedDefault;
-                values[name] = resolvedDefault;
+                environment[name] = resolvedDefault;
             }
             else if (syntax.Constraint is not null)
             {
-                values[name] = ApplyResolvedConstraint(
+                environment[name] = ApplyResolvedConstraint(
                     placeholder,
-                    ResolveType(syntax.Constraint, values),
+                    ResolveType(syntax.Constraint, environment),
                     defaultType: null);
             }
         }
 
-        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, values);
+        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, environment);
 
-        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
             if (parameter.Constraint is not null && circularConstraints?.Contains(parameter) != true)
             {
-                declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, values);
+                declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
             }
         }
 
-        return new TypeParameterEnvironment(values, declaredConstraints, parameters);
+        return environment;
     }
 
     internal IReadOnlyDictionary<string, TsType> CreateEnvironment(
@@ -21004,7 +21955,8 @@ public sealed class TypeResolver
             return EmptyEnvironment;
         }
 
-        var values = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var environment = new TypeParameterEnvironment(declaredConstraints, parameters, parameters.Count);
         var slotValues = new TsType[parameters.Count];
         Array.Fill(slotValues, ErrorType.Instance);
         var missingParameters = new List<(int Index, string Name, TypeParameterSyntax Syntax, TypeParameterType Placeholder)>();
@@ -21013,13 +21965,13 @@ public sealed class TypeResolver
             var parameter = parameters[i];
             if (i < suppliedArguments.Count)
             {
-                values[parameter.Name.Value] = suppliedArguments[i];
+                environment[parameter.Name.Value] = suppliedArguments[i];
                 slotValues[i] = suppliedArguments[i];
             }
             else
             {
                 var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
-                values[parameter.Name.Value] = placeholder;
+                environment[parameter.Name.Value] = placeholder;
                 missingParameters.Add((i, parameter.Name.Value, parameter, placeholder));
             }
         }
@@ -21028,8 +21980,6 @@ public sealed class TypeResolver
         // constraints so recursive constraint references observe the in-progress instantiation
         // instead of rebuilding the same environment forever. The environment and its
         // declared-constraint table are populated in place after the provisional object is cached.
-        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
-        var environment = new TypeParameterEnvironment(values, declaredConstraints, parameters);
         onValuesInitialized?.Invoke(environment);
 
         foreach (var (index, name, syntax, placeholder) in missingParameters)
@@ -22584,6 +23534,7 @@ internal static class EnumLiteralWidening
                         ContainsSpread = obj.ContainsSpread,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
                         IsClassConstructorValue = obj.IsClassConstructorValue,
+                        ClassExpressionSymbol = obj.ClassExpressionSymbol,
                     };
                 }
                 finally

@@ -231,22 +231,26 @@ internal sealed class ConditionalType(
     string? displayText = null,
     string? trueDisplayText = null,
     string? falseDisplayText = null,
-    TypeParameterType? checkParameter = null) : DeferredType
+    TypeParameterType? checkParameter = null,
+    TypeRelations.TypeSubstituter[]? branchSubstituters = null) : DeferredType
 {
     private TsType? _trueType = trueType;
     private TsType? _falseType = falseType;
     private readonly Func<TsType>? _trueTypeResolver = trueTypeResolver;
     private readonly Func<TsType>? _falseTypeResolver = falseTypeResolver;
+    private TypeRelations.TypeSubstituter[]? _branchSubstituters = branchSubstituters;
 
     public TsType CheckType { get; } = checkType;
 
     public TsType ExtendsType { get; } = extendsType;
 
-    public TsType TrueType => _trueType ??= ResolveLazyBranch(_trueTypeResolver);
+    public TsType TrueType => _trueType ??= ResolveLazyBranch(_trueTypeResolver, _branchSubstituters);
 
-    public TsType FalseType => _falseType ??= ResolveLazyBranch(_falseTypeResolver);
+    public TsType FalseType => _falseType ??= ResolveLazyBranch(_falseTypeResolver, _branchSubstituters);
 
-    private static TsType ResolveLazyBranch(Func<TsType>? resolver)
+    private static TsType ResolveLazyBranch(
+        Func<TsType>? resolver,
+        TypeRelations.TypeSubstituter[]? branchSubstituters)
     {
         if (resolver is null)
         {
@@ -254,7 +258,16 @@ internal sealed class ConditionalType(
         }
 
         using var scope = TypeResolver.EnterLazyConditionalBranchResolution();
-        return resolver();
+        var resolved = resolver();
+        if (branchSubstituters is not null)
+        {
+            for (var i = 0; i < branchSubstituters.Length; i++)
+            {
+                resolved = branchSubstituters[i].Apply(resolved);
+            }
+        }
+
+        return resolved;
     }
 
     internal TsType? ResolvedTrueType => _trueType;
@@ -476,12 +489,22 @@ internal sealed class ConditionalType(
         var extendsType = substituter.Apply(ExtendsType);
         var resolvedTrueType = _trueType is null ? null : substituter.Apply(_trueType);
         var resolvedFalseType = _falseType is null ? null : substituter.Apply(_falseType);
-        Func<TsType>? trueTypeResolver = _trueType is null && _trueTypeResolver is not null
-            ? () => substituter.Apply(_trueTypeResolver())
-            : null;
-        Func<TsType>? falseTypeResolver = _falseType is null && _falseTypeResolver is not null
-            ? () => substituter.Apply(_falseTypeResolver())
-            : null;
+        var trueTypeResolver = _trueType is null ? _trueTypeResolver : null;
+        var falseTypeResolver = _falseType is null ? _falseTypeResolver : null;
+        TypeRelations.TypeSubstituter[]? branchSubstituters = null;
+        if (trueTypeResolver is not null || falseTypeResolver is not null)
+        {
+            if (_branchSubstituters is null)
+            {
+                branchSubstituters = [substituter];
+            }
+            else
+            {
+                branchSubstituters = new TypeRelations.TypeSubstituter[_branchSubstituters.Length + 1];
+                Array.Copy(_branchSubstituters, branchSubstituters, _branchSubstituters.Length);
+                branchSubstituters[^1] = substituter;
+            }
+        }
         IReadOnlyList<TsType>? distributiveArguments = null;
         var distributiveArgumentsChanged = false;
         if (DistributiveAlias is not null &&
@@ -518,7 +541,7 @@ internal sealed class ConditionalType(
 
         if (ReferenceEquals(checkType, CheckType) && ReferenceEquals(extendsType, ExtendsType) &&
             ReferenceEquals(resolvedTrueType, _trueType) && ReferenceEquals(resolvedFalseType, _falseType) &&
-            trueTypeResolver is null && falseTypeResolver is null && !distributiveArgumentsChanged)
+            branchSubstituters is null && !distributiveArgumentsChanged)
         {
             return this;
         }
@@ -534,7 +557,8 @@ internal sealed class ConditionalType(
             displayText: DisplayText,
             trueDisplayText: TrueDisplayText,
             falseDisplayText: FalseDisplayText,
-            checkParameter: CheckParameter);
+            checkParameter: CheckParameter,
+            branchSubstituters: branchSubstituters);
         substitutedConditional.DistributiveAlias = DistributiveAlias;
         substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
         substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
@@ -881,7 +905,7 @@ internal static class TypeOperations
         {
             if (ReferenceEquals(obj.Properties, ProvisionalTypeList<TsProperty>.Instance))
             {
-                return null;
+                return obj.GetProvisionalKeyOfType();
             }
 
             var keys = new List<TsType>();

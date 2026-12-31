@@ -1761,6 +1761,8 @@ public sealed class ObjectType : TsType
     /// </summary>
     internal bool IsSyntheticOverloadHolder { get; init; }
 
+    internal Func<TsType?>? ProvisionalKeyOfTypeResolver { get; init; }
+
     /// <summary>
     /// True for the constructor-side value type of a class declaration or class expression.
     /// Provenance: pinned typescript-go internal/binder/binder.go bindClassLikeDeclaration
@@ -1885,6 +1887,11 @@ public sealed class ObjectType : TsType
     }
 
     internal IReadOnlyList<TsType>? GenericArguments { get; set; }
+
+    // Lightweight lexical identity for class-expression instances. Unlike GenericSymbol,
+    // this never registers the synthetic ClassSymbol or resolves its declaration Type, which
+    // could not see type parameters captured from an outer function or class.
+    internal ClassSymbol? ClassExpressionSymbol { get; init; }
 
     // Interfaces opt into one lazily materialized resolver instead of allocating a local
     // closure and seven delegates for every instantiated ObjectType.
@@ -2089,6 +2096,57 @@ public sealed class ObjectType : TsType
             : null;
     }
 
+    internal TsType? GetProvisionalKeyOfType()
+    {
+        if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            return TypeOperations.ResolveKeyOf(new KeyOfType(this));
+        }
+
+        if (ProvisionalKeyOfTypeResolver is { } resolver)
+        {
+            return resolver();
+        }
+
+        return GenericSymbol is InterfaceSymbol interfaceSymbol
+            ? interfaceSymbol.TryGetProvisionalKeyOfType(TypeArguments)
+            : null;
+    }
+
+    /// <summary>
+    /// Returns declared call signatures while this object's full member table is being
+    /// resolved reentrantly, or null when no provisional interface table is available.
+    /// </summary>
+    internal IReadOnlyList<FunctionType>? GetProvisionalCallSignatures()
+    {
+        var signatures = CallSignatures;
+        if (!ReferenceEquals(signatures, ProvisionalTypeList<FunctionType>.Instance))
+        {
+            return signatures;
+        }
+
+        return GenericSymbol is InterfaceSymbol interfaceSymbol
+            ? interfaceSymbol.TryGetProvisionalCallSignatures(TypeArguments)
+            : null;
+    }
+
+    /// <summary>
+    /// Returns declared construct signatures while this object's full member table is being
+    /// resolved reentrantly, or null when no provisional interface table is available.
+    /// </summary>
+    internal IReadOnlyList<ConstructorType>? GetProvisionalConstructSignatures()
+    {
+        var signatures = ConstructSignatures;
+        if (!ReferenceEquals(signatures, ProvisionalTypeList<ConstructorType>.Instance))
+        {
+            return signatures;
+        }
+
+        return GenericSymbol is InterfaceSymbol interfaceSymbol
+            ? interfaceSymbol.TryGetProvisionalConstructSignatures(TypeArguments)
+            : null;
+    }
+
     private static IReadOnlyList<IndexSignatureType> NormalizeIndexSignatures(
         IReadOnlyList<IndexSignatureType> signatures)
     {
@@ -2130,7 +2188,9 @@ public sealed class ObjectType : TsType
             return resolved;
         }
 
-        if (TypeRelations.FindApplicableIndexSignature(IndexSignatures, keyType) is { } applicable)
+        var indexSignatures = GetProvisionalIndexSignatures();
+        if (indexSignatures is not null &&
+            TypeRelations.FindApplicableIndexSignature(indexSignatures, keyType) is { } applicable)
         {
             return applicable.ValueType;
         }
@@ -18028,15 +18088,52 @@ public static class TypeRelations
 
     internal sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
     {
-        private readonly Dictionary<ObjectType, ObjectType> _objects = new(TypeIdentityComparer.Instance);
-        private readonly Dictionary<FunctionType, FunctionType> _functions = new(TypeIdentityComparer.Instance);
-        private readonly Dictionary<ConstructorType, ConstructorType> _constructors = new(TypeIdentityComparer.Instance);
-        private readonly Dictionary<DeferredType, TsType> _deferred = new(TypeIdentityComparer.Instance);
-        private readonly HashSet<DeferredType> _activeDeferred = new(TypeIdentityComparer.Instance);
-        private readonly HashSet<TsType> _identityActive = new(TypeIdentityComparer.Instance);
-        private readonly HashSet<TypeInstantiationIdentity> _activeInstantiationIdentities = new(ReferenceEqualityComparer.Instance);
-        private readonly HashSet<ObjectType> _activeObjects = new(TypeIdentityComparer.Instance);
+        private Dictionary<ObjectType, ObjectType>? _objects;
+        private Dictionary<FunctionType, FunctionType>? _functions;
+        private Dictionary<ConstructorType, ConstructorType>? _constructors;
+        private Dictionary<DeferredType, TsType>? _deferred;
+        private HashSet<DeferredType>? _activeDeferred;
+        private HashSet<TsType>? _identityActive;
+        private HashSet<TypeInstantiationIdentity>? _activeInstantiationIdentities;
+        private HashSet<ObjectType>? _activeObjects;
         private Dictionary<TsType, bool>? _identityPresence;
+        private int _applyDepth;
+
+        private Dictionary<ObjectType, ObjectType> Objects =>
+            _objects ??= new Dictionary<ObjectType, ObjectType>(TypeIdentityComparer.Instance);
+
+        private Dictionary<FunctionType, FunctionType> Functions =>
+            _functions ??= new Dictionary<FunctionType, FunctionType>(TypeIdentityComparer.Instance);
+
+        private Dictionary<ConstructorType, ConstructorType> Constructors =>
+            _constructors ??= new Dictionary<ConstructorType, ConstructorType>(TypeIdentityComparer.Instance);
+
+        private Dictionary<DeferredType, TsType> Deferred =>
+            _deferred ??= new Dictionary<DeferredType, TsType>(TypeIdentityComparer.Instance);
+
+        private HashSet<DeferredType> ActiveDeferred =>
+            _activeDeferred ??= new HashSet<DeferredType>(TypeIdentityComparer.Instance);
+
+        private HashSet<TsType> IdentityActive =>
+            _identityActive ??= new HashSet<TsType>(TypeIdentityComparer.Instance);
+
+        private HashSet<TypeInstantiationIdentity> ActiveInstantiationIdentities =>
+            _activeInstantiationIdentities ??= new HashSet<TypeInstantiationIdentity>(ReferenceEqualityComparer.Instance);
+
+        private HashSet<ObjectType> ActiveObjects =>
+            _activeObjects ??= new HashSet<ObjectType>(TypeIdentityComparer.Instance);
+
+        private void ResetTransientState()
+        {
+            // Active recursion guards and the contains-identity memo only describe one
+            // substitution traversal. Result caches stay intact so repeated Apply calls on a
+            // substituter retained by a deferred branch preserve exact reference identity.
+            _activeDeferred = null;
+            _identityActive = null;
+            _activeInstantiationIdentities = null;
+            _activeObjects = null;
+            _identityPresence = null;
+        }
 
         internal TsType[] ApplyAll(IReadOnlyList<TsType> types)
         {
@@ -18045,13 +18142,25 @@ public static class TypeRelations
                 return [];
             }
 
-            var substituted = new TsType[types.Count];
-            for (var i = 0; i < substituted.Length; i++)
+            _applyDepth++;
+            try
             {
-                substituted[i] = Apply(types[i]);
-            }
+                var substituted = new TsType[types.Count];
+                for (var i = 0; i < substituted.Length; i++)
+                {
+                    substituted[i] = Apply(types[i]);
+                }
 
-            return substituted;
+                return substituted;
+            }
+            finally
+            {
+                _applyDepth--;
+                if (_applyDepth == 0)
+                {
+                    ResetTransientState();
+                }
+            }
         }
 
         /// <summary>
@@ -18123,30 +18232,43 @@ public static class TypeRelations
 
         private TsType Apply(TsType type, bool skipIdentityPresenceCheck)
         {
-            var substituted = ApplyCore(type, skipIdentityPresenceCheck);
-            if (ReferenceEquals(substituted, type) ||
-                type.InstantiationIdentity is not { } instantiationIdentity ||
-                substituted.InstantiationIdentity is not null ||
-                !CanTransferInstantiationIdentity(substituted))
-            {
-                return substituted;
-            }
-
-            if (!_activeInstantiationIdentities.Add(instantiationIdentity))
-            {
-                return substituted;
-            }
-
+            _applyDepth++;
             try
             {
-                var substitutedIdentity = instantiationIdentity.Substitute(this);
-                substituted.InstantiationIdentity = substitutedIdentity;
-                UpdateAliasDisplayName(substituted, substitutedIdentity);
-                return substituted;
+                var substituted = ApplyCore(type, skipIdentityPresenceCheck);
+                if (ReferenceEquals(substituted, type) ||
+                    type.InstantiationIdentity is not { } instantiationIdentity ||
+                    substituted.InstantiationIdentity is not null ||
+                    !CanTransferInstantiationIdentity(substituted))
+                {
+                    return substituted;
+                }
+
+                var activeInstantiationIdentities = ActiveInstantiationIdentities;
+                if (!activeInstantiationIdentities.Add(instantiationIdentity))
+                {
+                    return substituted;
+                }
+
+                try
+                {
+                    var substitutedIdentity = instantiationIdentity.Substitute(this);
+                    substituted.InstantiationIdentity = substitutedIdentity;
+                    UpdateAliasDisplayName(substituted, substitutedIdentity);
+                    return substituted;
+                }
+                finally
+                {
+                    activeInstantiationIdentities.Remove(instantiationIdentity);
+                }
             }
             finally
             {
-                _activeInstantiationIdentities.Remove(instantiationIdentity);
+                _applyDepth--;
+                if (_applyDepth == 0)
+                {
+                    ResetTransientState();
+                }
             }
         }
 
@@ -18164,7 +18286,7 @@ public static class TypeRelations
                 {
                     if (!identityPresence.TryGetValue(type, out var containsIdentity))
                     {
-                        containsIdentity = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, _identityActive, 0);
+                        containsIdentity = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, IdentityActive, 0);
                         identityPresence[type] = containsIdentity;
                     }
 
@@ -18292,12 +18414,14 @@ public static class TypeRelations
                 case NoInferType noInfer:
                     return noInfer.Substitute(this);
                 case DeferredType deferred:
-                    if (_deferred.TryGetValue(deferred, out var substitutedDeferred))
+                    var deferredCache = Deferred;
+                    if (deferredCache.TryGetValue(deferred, out var substitutedDeferred))
                     {
                         return substitutedDeferred;
                     }
 
-                    if (!_activeDeferred.Add(deferred))
+                    var activeDeferred = ActiveDeferred;
+                    if (!activeDeferred.Add(deferred))
                     {
                         // Recursive deferred types (for example an indexed access whose object
                         // recursively contains the same access) are coinductive under a finite
@@ -18309,7 +18433,7 @@ public static class TypeRelations
                     if (deferred is RecursiveAliasInstantiation recursiveSlot)
                     {
                         recursiveProvisional = new RecursiveAliasInstantiation(recursiveSlot.DisplayName);
-                        _deferred[deferred] = recursiveProvisional;
+                        deferredCache[deferred] = recursiveProvisional;
                     }
 
                     try
@@ -18320,21 +18444,21 @@ public static class TypeRelations
                         {
                             recursiveProvisional.Resolve(substitutedDeferred);
                         }
-                        _deferred[deferred] = substitutedDeferred;
+                        deferredCache[deferred] = substitutedDeferred;
                         return substitutedDeferred;
                     }
                     catch
                     {
                         if (recursiveProvisional is not null)
                         {
-                            _deferred.Remove(deferred);
+                            deferredCache.Remove(deferred);
                         }
 
                         throw;
                     }
                     finally
                     {
-                        _activeDeferred.Remove(deferred);
+                        activeDeferred.Remove(deferred);
                     }
                 case ObjectType { MappedIntersectionSource: { } sourceIntersection } obj:
                     var substitutedSource = Apply(sourceIntersection);
@@ -18478,12 +18602,14 @@ public static class TypeRelations
 
         private ObjectType ApplyObject(ObjectType obj)
         {
-            if (_objects.TryGetValue(obj, out var existing))
+            var objectCache = Objects;
+            if (objectCache.TryGetValue(obj, out var existing))
             {
                 return existing;
             }
 
-            if (!_activeObjects.Add(obj))
+            var activeObjects = ActiveObjects;
+            if (!activeObjects.Add(obj))
             {
                 // Recursive generic aliases can contain the object being substituted in their
                 // own type arguments (for example a conditional alias whose branch is one of its
@@ -18526,11 +18652,11 @@ public static class TypeRelations
                                     canonicalObject,
                                     out var preservedProxy))
                             {
-                                _objects[obj] = preservedProxy;
+                                objectCache[obj] = preservedProxy;
                                 return preservedProxy;
                             }
 
-                            _objects[obj] = canonicalObject;
+                            objectCache[obj] = canonicalObject;
                             return canonicalObject;
                         }
                     }
@@ -18666,6 +18792,7 @@ public static class TypeRelations
                     constructSignatureResolver: ResolveConstructSignatures)
                 {
                     GenericSymbol = obj.GenericSymbol,
+                    ClassExpressionSymbol = obj.ClassExpressionSymbol,
                     IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
                     InstantiationKeyIdentity = obj.InstantiationKeyIdentity,
                     IndexValueResolver = obj.IndexValueResolver,
@@ -18676,12 +18803,12 @@ public static class TypeRelations
                     IsMaterializedMappedType = obj.IsMaterializedMappedType,
                     IsClassConstructorValue = obj.IsClassConstructorValue,
                 };
-                _objects[obj] = result;
+                objectCache[obj] = result;
                 return result;
             }
             finally
             {
-                _activeObjects.Remove(obj);
+                activeObjects.Remove(obj);
             }
         }
 
@@ -18726,6 +18853,7 @@ public static class TypeRelations
                 UnresolvedMappedKeyConstraint = keyConstraint,
                 SourceMappedType = sourceProxy.SourceMappedType,
                 IsClassConstructorValue = canonicalObject.IsClassConstructorValue,
+                ClassExpressionSymbol = canonicalObject.ClassExpressionSymbol,
                 InstantiationKeyIdentity = canonicalObject.InstantiationKeyIdentity,
             };
             return true;
@@ -18733,7 +18861,8 @@ public static class TypeRelations
 
         private FunctionType ApplyFunction(FunctionType function)
         {
-            if (_functions.TryGetValue(function, out var existing))
+            var functionCache = Functions;
+            if (functionCache.TryGetValue(function, out var existing))
             {
                 return existing;
             }
@@ -18833,13 +18962,14 @@ public static class TypeRelations
                     bivariantParameters: function.BivariantParameters,
                     contextualThisType: contextualThisType)
                 : function;
-            _functions[function] = result;
+            functionCache[function] = result;
             return result;
         }
 
         private ConstructorType ApplyConstructor(ConstructorType constructor)
         {
-            if (_constructors.TryGetValue(constructor, out var existing))
+            var constructorCache = Constructors;
+            if (constructorCache.TryGetValue(constructor, out var existing))
             {
                 return existing;
             }
@@ -18915,7 +19045,7 @@ public static class TypeRelations
             var result = changed
                 ? new ConstructorType(parameters, instanceType, constructor.Name, effectiveTypeParameters, constructor.IsAbstract)
                 : constructor;
-            _constructors[constructor] = result;
+            constructorCache[constructor] = result;
             return result;
         }
     }

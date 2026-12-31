@@ -126,7 +126,7 @@ internal sealed class BundledLibraryLoader(
         new(ReferenceEqualityComparer.Instance);
     private BundledLibraryCatalog.LibraryPlan? _plan;
     private ParsedLibrary[]? _goPriorityOrderedLoaded;
-    private readonly Dictionary<string, List<LibraryQueryEvent>> _moduleQueryEvents = new(
+    private readonly Dictionary<string, ModuleQueryEventLog> _moduleQueryEvents = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _libraryFileDependencies = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _queryLoadedLibraryFiles = new(StringComparer.Ordinal);
@@ -141,6 +141,17 @@ internal sealed class BundledLibraryLoader(
         public string Key { get; } = key;
 
         public IReadOnlyList<string> CandidateFiles { get; set; } = [];
+    }
+
+    // Repeated lookups of the same library name are common while checking large generic
+    // expressions. Loaded-library attribution is reconstructed from the first occurrence of
+    // each query key in module order: later occurrences can only repeat files already emitted
+    // by the first occurrence or by an earlier query that loaded them. Keep first-occurrence
+    // order and candidate observations without retaining millions of duplicate events and keys.
+    private sealed class ModuleQueryEventLog
+    {
+        public List<LibraryQueryEvent> Events { get; } = [];
+        public HashSet<string> Keys { get; } = new(StringComparer.Ordinal);
     }
 
     internal sealed class ProgramNamespaceMergeState
@@ -223,7 +234,7 @@ internal sealed class BundledLibraryLoader(
         var copy = new Dictionary<string, IReadOnlyList<LibraryQueryObservation>>(_moduleQueryEvents.Comparer);
         foreach (var pair in _moduleQueryEvents)
         {
-            copy[pair.Key] = Array.AsReadOnly(pair.Value
+            copy[pair.Key] = Array.AsReadOnly(pair.Value.Events
                 .Select(static item => new LibraryQueryObservation(item.Key, item.CandidateFiles))
                 .ToArray());
         }
@@ -249,14 +260,17 @@ internal sealed class BundledLibraryLoader(
         LibraryQueryEvent? queryEvent = null;
         if (_currentModulePath is not null)
         {
-            if (!_moduleQueryEvents.TryGetValue(_currentModulePath, out var events))
+            if (!_moduleQueryEvents.TryGetValue(_currentModulePath, out var log))
             {
-                events = [];
-                _moduleQueryEvents.Add(_currentModulePath, events);
+                log = new ModuleQueryEventLog();
+                _moduleQueryEvents.Add(_currentModulePath, log);
             }
 
-            queryEvent = new LibraryQueryEvent(key);
-            events.Add(queryEvent);
+            if (log.Keys.Add(key))
+            {
+                queryEvent = new LibraryQueryEvent(key);
+                log.Events.Add(queryEvent);
+            }
         }
 
         return (key, queryEvent);
@@ -780,26 +794,24 @@ internal sealed class BundledLibraryLoader(
         // getLocalTypeParametersOfClassOrInterfaceOrTypeAlias and
         // getTypeParameterFromDeclarations merge parameter symbols by name; a later
         // declaration may add a default/constraint, while a distinct name adds an arity slot.
-        var baseDeclaration = declarations
-            .OrderByDescending(static item => item.Declaration.TypeParameters.Count)
-            .ThenByDescending(static item => item.Declaration.TypeParameters.Count(static parameter => parameter.Default is not null))
-            .ThenByDescending(static item => item.Declaration.TypeParameters.Count(static parameter => parameter.Constraint is not null))
-            .First();
+        var baseDeclaration = declarations[0];
         var merged = new InterfaceSymbol(baseDeclaration.Declaration, baseDeclaration.Resolver);
-        var effectiveParameters = new List<TypeParameterSyntax>(baseDeclaration.Declaration.TypeParameters);
-        foreach (var declaration in declarations)
+        var effectiveParameters = InterfaceSymbol.ComputeEffectiveTypeParameters(
+            declarations.Select(static declaration => declaration.Declaration));
+        var matchesPrimary = effectiveParameters.Count == baseDeclaration.Declaration.TypeParameters.Count;
+        for (var i = 0; matchesPrimary && i < effectiveParameters.Count; i++)
         {
-            foreach (var parameter in declaration.Declaration.TypeParameters)
-            {
-                if (!effectiveParameters.Any(existing =>
-                        string.Equals(existing.Name.Value, parameter.Name.Value, StringComparison.Ordinal)))
-                {
-                    effectiveParameters.Add(parameter);
-                }
-            }
+            var effective = effectiveParameters[i];
+            var primary = baseDeclaration.Declaration.TypeParameters[i];
+            matchesPrimary = string.Equals(
+                effective.Name.Value,
+                primary.Name.Value,
+                StringComparison.Ordinal) &&
+                ReferenceEquals(effective.Constraint, primary.Constraint) &&
+                ReferenceEquals(effective.Default, primary.Default);
         }
 
-        if (effectiveParameters.Count != baseDeclaration.Declaration.TypeParameters.Count)
+        if (!matchesPrimary)
         {
             merged.SetEffectiveTypeParameters(effectiveParameters);
         }

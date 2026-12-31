@@ -114,7 +114,7 @@ public sealed class ContextualMembersWave4Tests
                     return this.options.filter((option) => option.toFixed());
                   }
                 }
-                """, 2339, "Property 'toFixed' does not exist on type 'string'."),
+                """, 2551, "Property 'toFixed' does not exist on type 'string'. Did you mean 'fixed'?"),
             ["RejectsUnknownMemberOnStaticFactoryCallbackContext"] = ("""
                 interface RefinementCtx { addIssue(issue: unknown): void }
                 declare class Base<T> {
@@ -183,8 +183,10 @@ public sealed class ContextualMembersWave4Tests
 
         var diagnostics = CompileCheck(source);
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal(2339, diagnostic.Code);
-        Assert.Equal("Property 'toFixed' does not exist on type 'string'.", diagnostic.Message);
+        Assert.Equal(2551, diagnostic.Code);
+        Assert.Equal(
+            "Property 'toFixed' does not exist on type 'string'. Did you mean 'fixed'?",
+            diagnostic.Message);
     }
 
     [Fact]
@@ -216,8 +218,10 @@ public sealed class ContextualMembersWave4Tests
             """;
 
         var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal(2339, diagnostic.Code);
-        Assert.Equal("Property 'toFixed' does not exist on type 'string'.", diagnostic.Message);
+        Assert.Equal(2551, diagnostic.Code);
+        Assert.Equal(
+            "Property 'toFixed' does not exist on type 'string'. Did you mean 'fixed'?",
+            diagnostic.Message);
     }
 
     [Fact]

@@ -584,6 +584,39 @@ public sealed partial class Checker
             return;
         }
 
+        if (enclosingBody is ClassExpressionSyntax enclosingClassBody)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkPropertyAccessExpressionOrQualifiedName finds the enclosing derived class,
+            // then uses hasBaseType(containingType, enclosingClass) to require an actual
+            // enclosing-class or derived-class receiver. Class-expression instances carry a
+            // lightweight lexical symbol for this relation without publishing GenericSymbol.
+            if (enclosingClass is null)
+            {
+                return;
+            }
+
+            if (!HasBaseType(receiverType, enclosingClass))
+            {
+                var enclosingDisplayName = _resolver.FormatClassExpressionDisplayName(
+                    enclosingClassBody,
+                    enclosingClass.Name);
+                var receiverDisplayName = receiverObject is null
+                    ? receiverType.DisplayName
+                    : _resolver.FormatClassExpressionTypeDisplay(receiverObject);
+                Report(
+                    access.Name.Span,
+                    2446,
+                    DiagnosticMessages.Format(
+                        2446,
+                        access.Name.Value,
+                        enclosingDisplayName,
+                        receiverDisplayName));
+            }
+
+            return;
+        }
+
         if (enclosingClass is null ||
             receiverObject is null ||
             TypeRelations.Materialize(enclosingClass.Type) is not ObjectType enclosingType)
@@ -712,6 +745,11 @@ public sealed partial class Checker
 
     private ClassSymbol? GetClassSymbolForBody(SyntaxNode body)
     {
+        if (body is ClassExpressionSyntax classExpression)
+        {
+            return _resolver.GetOrCreateClassExpressionSymbol(classExpression);
+        }
+
         if (body is not ClassDeclarationSyntax declaration || declaration.Name is not { } name)
         {
             return null;
@@ -734,6 +772,54 @@ public sealed partial class Checker
         }
 
         return null;
+    }
+
+    private static bool HasBaseType(TsType rawType, ClassSymbol targetClass)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go hasBaseType.
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return Check(rawType);
+
+        bool Check(TsType candidate)
+        {
+            var type = TypeRelations.Materialize(candidate);
+            if (!active.Add(type))
+            {
+                return false;
+            }
+
+            switch (type)
+            {
+                case TypeParameterType { Constraint: { } constraint }:
+                    return Check(constraint);
+                case IntersectionType intersection:
+                    return intersection.Types.Any(Check);
+                case ObjectType objectType:
+                    if (ReferenceEquals(objectType.ClassExpressionSymbol, targetClass) ||
+                        ReferenceEquals(objectType.GenericSymbol, targetClass))
+                    {
+                        return true;
+                    }
+
+                    var baseTypes = objectType.GetBaseTypesForRelation();
+                    if (baseTypes is null)
+                    {
+                        return false;
+                    }
+
+                    foreach (var baseType in baseTypes)
+                    {
+                        if (Check(baseType))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                default:
+                    return false;
+            }
+        }
     }
 
     private SyntaxNode? FindPrivateIdentifierDeclaringClassBody(SyntaxNode memberDeclaration)
@@ -1830,6 +1916,8 @@ public sealed partial class Checker
             return;
         }
 
+        CheckInterfaceTypeParameterListsIdentical(interfaceSymbol);
+
         var pushedScopes = _resolver.PushNamespaceLookupScopes(namespaceBlock, namespacePath);
         try
         {
@@ -1952,6 +2040,8 @@ public sealed partial class Checker
                     Report(declaration.Name.Span, 2430, message);
                 }
             }
+
+            CheckInterfaceLocalIndexConstraints(interfaceSymbol, properties, indexSignatures);
         }
         finally
         {
@@ -1991,6 +2081,208 @@ public sealed partial class Checker
         return interfaceSymbol;
     }
 
+    private void CheckInterfaceTypeParameterListsIdentical(InterfaceSymbol symbol)
+    {
+        var declarations = new List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>();
+        foreach (var entry in symbol.AllDeclarations)
+        {
+            declarations.Add(entry);
+        }
+
+        if (declarations.Count <= 1)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkTypeParameterListsIdentical compares each declaration against the local
+        // type-parameter symbols merged in first-declaration order, including constraints
+        // and defaults when both declarations provide them.
+        var target = new List<(
+            string Name,
+            TypeSyntax? Constraint,
+            InterfaceDeclarationSyntax? ConstraintDeclaration,
+            TypeResolver? ConstraintResolver,
+            TypeSyntax? Default,
+            InterfaceDeclarationSyntax? DefaultDeclaration,
+            TypeResolver? DefaultResolver)>();
+        foreach (var (declaration, resolver) in declarations)
+        {
+            foreach (var parameter in declaration.TypeParameters)
+            {
+                var existingIndex = target.FindIndex(existing =>
+                    string.Equals(existing.Name, parameter.Name.Value, StringComparison.Ordinal));
+                if (existingIndex < 0)
+                {
+                    target.Add((
+                        parameter.Name.Value,
+                        parameter.Constraint,
+                        parameter.Constraint is null ? null : declaration,
+                        parameter.Constraint is null ? null : resolver,
+                        parameter.Default,
+                        parameter.Default is null ? null : declaration,
+                        parameter.Default is null ? null : resolver));
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getConstraintDeclaration / getResolvedTypeParameterDefault use the first
+                // merged declaration supplying each part, while a default on any declaration
+                // makes the parameter optional for minimum-arity calculation.
+                var existing = target[existingIndex];
+                if (existing.Constraint is null && parameter.Constraint is not null)
+                {
+                    existing.Constraint = parameter.Constraint;
+                    existing.ConstraintDeclaration = declaration;
+                    existing.ConstraintResolver = resolver;
+                }
+
+                if (existing.Default is null && parameter.Default is not null)
+                {
+                    existing.Default = parameter.Default;
+                    existing.DefaultDeclaration = declaration;
+                    existing.DefaultResolver = resolver;
+                }
+
+                target[existingIndex] = existing;
+            }
+        }
+
+        var minimum = 0;
+        for (var i = 0; i < target.Count; i++)
+        {
+            if (target[i].Default is null)
+            {
+                minimum = i + 1;
+            }
+        }
+
+        var identical = true;
+        using (DiagnosticBag.SuppressOnCurrentThread())
+        {
+            foreach (var (declaration, resolver) in declarations)
+            {
+                var parameters = declaration.TypeParameters;
+                if (parameters.Count < minimum || parameters.Count > target.Count)
+                {
+                    identical = false;
+                    break;
+                }
+
+                for (var i = 0; i < parameters.Count; i++)
+                {
+                    if (!string.Equals(
+                            parameters[i].Name.Value,
+                            target[i].Name,
+                            StringComparison.Ordinal))
+                    {
+                        identical = false;
+                        break;
+                    }
+                }
+
+                if (!identical)
+                {
+                    break;
+                }
+
+                if (parameters.Count == 0)
+                {
+                    continue;
+                }
+
+                var environment = new Dictionary<string, TsType>(StringComparer.Ordinal);
+                foreach (var parameter in parameters)
+                {
+                    environment[parameter.Name.Value] = new TypeParameterType(
+                        parameter.Name.Value,
+                        identity: parameter);
+                }
+
+                for (var i = 0; i < parameters.Count && identical; i++)
+                {
+                    var source = parameters[i];
+                    var targetEntry = target[i];
+                    if (source.Constraint is not null && targetEntry.Constraint is not null)
+                    {
+                        var sourceConstraint = ResolveInterfaceTypeParameterPart(
+                            declaration,
+                            resolver,
+                            source.Constraint,
+                            environment);
+                        var targetConstraint = ResolveInterfaceTypeParameterPart(
+                            targetEntry.ConstraintDeclaration!,
+                            targetEntry.ConstraintResolver!,
+                            targetEntry.Constraint,
+                            environment);
+                        if (!TypeRelations.AreIdentical(sourceConstraint, targetConstraint))
+                        {
+                            identical = false;
+                            break;
+                        }
+                    }
+
+                    if (source.Default is not null && targetEntry.Default is not null)
+                    {
+                        var sourceDefault = ResolveInterfaceTypeParameterPart(
+                            declaration,
+                            resolver,
+                            source.Default,
+                            environment);
+                        var targetDefault = ResolveInterfaceTypeParameterPart(
+                            targetEntry.DefaultDeclaration!,
+                            targetEntry.DefaultResolver!,
+                            targetEntry.Default,
+                            environment);
+                        if (!TypeRelations.AreIdentical(sourceDefault, targetDefault))
+                        {
+                            identical = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (!identical)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (identical)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkTypeParameterListsIdentical reports TS2428 on every conflicting declaration.
+        var message = DiagnosticMessages.Format(2428, symbol.Name);
+        foreach (var (declaration, _) in declarations)
+        {
+            _diagnostics.ReportError(declaration.Source, declaration.Name.Span, 2428, message);
+        }
+    }
+
+    private static TsType ResolveInterfaceTypeParameterPart(
+        InterfaceDeclarationSyntax declaration,
+        TypeResolver resolver,
+        TypeSyntax syntax,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var pushed = resolver.PushDeclarationNamespaceScopes(declaration);
+        try
+        {
+            return resolver.ResolveType(syntax, environment);
+        }
+        finally
+        {
+            if (pushed > 0)
+            {
+                resolver.PopNamespaceScopes(pushed);
+            }
+        }
+    }
+
     private static bool TryGetIncompatiblePropertyName(RelationFailure failure, out string propertyName)
     {
         const string prefix = "  Types of property '";
@@ -2022,6 +2314,81 @@ public sealed partial class Checker
                     _ => null,
                 };
                 if (name == propertyName)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void CheckInterfaceLocalIndexConstraints(
+        InterfaceSymbol symbol,
+        IReadOnlyList<TsProperty> properties,
+        IReadOnlyList<IndexSignatureType> indexSignatures)
+    {
+        if (properties.Count == 0 || indexSignatures.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var property in properties)
+        {
+            if (property.Declaration is not { } propertyDeclaration ||
+                !IsDeclaredInterfaceMember(symbol, propertyDeclaration))
+            {
+                continue;
+            }
+
+            var propertyKeyType = TypeOperations.GetPropertyKeyType(property);
+            foreach (var signature in indexSignatures)
+            {
+                if (!TypeRelations.IsApplicableIndexType(propertyKeyType, signature.KeyType) ||
+                    TypeRelations.IsAssignableTo(property.Type, signature.ValueType))
+                {
+                    continue;
+                }
+
+                var nameSpan = property.NameSpan ?? propertyDeclaration switch
+                {
+                    PropertySignatureSyntax propertySignature => propertySignature.Name.Span,
+                    MethodSignatureSyntax methodSignature => methodSignature.Name.Span,
+                    _ => null,
+                };
+                if (nameSpan is null)
+                {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkIndexConstraints/checkIndexConstraintForProperty reports a local
+                // property that is incompatible with an applicable inherited index signature.
+                var indexValueDisplay = signature.ValueType is TypeParameterType
+                    {
+                        Constraint: { } thisConstraint,
+                    } polymorphicThis &&
+                    ReferenceEquals(polymorphicThis.Identity, TypeResolver.ThisTypeIdentity)
+                    ? TypeRelations.FormatTypeForDiagnostic(thisConstraint)
+                    : TypeRelations.FormatTypeForDiagnostic(signature.ValueType);
+                var message = DiagnosticMessages.Format(
+                    2411,
+                    TypeRelations.FormatPropertyDisplayName(property),
+                    TypeRelations.FormatTypeForDiagnostic(property.Type),
+                    TypeRelations.FormatTypeForDiagnostic(signature.KeyType),
+                    indexValueDisplay);
+                Report(nameSpan.Value, 2411, message);
+            }
+        }
+    }
+
+    private static bool IsDeclaredInterfaceMember(InterfaceSymbol symbol, SyntaxNode declaration)
+    {
+        foreach (var (interfaceDeclaration, _) in symbol.AllDeclarations)
+        {
+            foreach (var member in interfaceDeclaration.Members)
+            {
+                if (ReferenceEquals(member, declaration))
                 {
                     return true;
                 }
