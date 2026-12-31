@@ -130,6 +130,7 @@ internal sealed class BundledLibraryLoader(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _libraryFileDependencies = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _queryLoadedLibraryFiles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<string>?> _unloadedInterfaceMembers = new(StringComparer.OrdinalIgnoreCase);
     private string? _currentModulePath;
     private string? _currentLibraryFile;
 
@@ -1252,27 +1253,44 @@ internal sealed class BundledLibraryLoader(
     internal bool TryGetLoadedType(string name, out TypeSymbol symbol)
     {
         ThrowIfInParallelReadOnlyCheck();
-        if (!_mergedTypes.ContainsKey(name))
+        var matches = new List<(InterfaceSymbol Symbol, TypeResolver Resolver)>();
+        foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
         {
-            var hasLoadedInterface = false;
-            foreach (var library in GetLoadedLibrariesInGoPriorityOrder())
+            if (library.Model.Types.TryGetValue(name, out var candidate) &&
+                candidate is InterfaceSymbol interfaceSymbol)
             {
-                if (library.Model.Types.TryGetValue(name, out var candidate) &&
-                    candidate is InterfaceSymbol)
-                {
-                    hasLoadedInterface = true;
-                    break;
-                }
-            }
-
-            if (hasLoadedInterface)
-            {
-                MergeLoadedInterfaces(name);
+                matches.Add((interfaceSymbol, library.Checker.Resolver));
             }
         }
 
-        if (_mergedTypes.TryGetValue(name, out symbol!))
+        var libraryMatchCount = matches.Count;
+        if (_programTypes.TryGetValue(name, out var loadedProgramTypes))
         {
+            foreach (var programType in loadedProgramTypes)
+            {
+                if (programType is InterfaceSymbol programInterface &&
+                    !matches.Any(match => ReferenceEquals(match.Symbol.Declaration, programInterface.Declaration)))
+                {
+                    matches.Add((programInterface, programInterface.Resolver));
+                }
+            }
+        }
+
+        if (matches.Count > 1)
+        {
+            var canonicalMatches = libraryMatchCount > 0
+                ? matches.Take(libraryMatchCount).ToArray()
+                : matches.ToArray();
+            if (MergeInterfaceSymbols(canonicalMatches, matches) is { } merged)
+            {
+                symbol = merged;
+                return true;
+            }
+        }
+
+        if (matches.Count > 0)
+        {
+            symbol = matches[0].Symbol;
             return true;
         }
 
@@ -1284,13 +1302,72 @@ internal sealed class BundledLibraryLoader(
             }
         }
 
-        if (_programTypes.TryGetValue(name, out var programTypes) && programTypes.Count > 0)
+        if (_programTypes.TryGetValue(name, out var fallbackProgramTypes) && fallbackProgramTypes.Count > 0)
         {
-            symbol = programTypes[0];
+            symbol = fallbackProgramTypes[0];
             return true;
         }
 
         symbol = null!;
+        return false;
+    }
+
+    // Relation probes may need a built-in member declared by an augmentation that has not been
+    // loaded yet. Inspect only that candidate's interface member names before deciding whether
+    // the ordinary eager type lookup is required; absent probes must not extend the closure.
+    internal bool HasUnloadedInterfaceMember(string interfaceName, string propertyName)
+    {
+        var plan = GetPlan();
+        if (!plan.DeclarationIndex.TryGetValue(interfaceName, out var candidates))
+        {
+            return false;
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (_loaded.ContainsKey(candidate))
+            {
+                continue;
+            }
+
+            var key = candidate + "\0" + interfaceName;
+            if (!_unloadedInterfaceMembers.TryGetValue(key, out var members))
+            {
+                var syntax = Parser.ParseSourceFile(
+                    SourceText.FromString(GetText(candidate), $"<bundled>/{candidate}"),
+                    new DiagnosticBag());
+                members = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var statement in syntax.Statements)
+                {
+                    if (statement is not InterfaceDeclarationSyntax declaration ||
+                        !string.Equals(declaration.Name.Value, interfaceName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    foreach (var member in declaration.Members)
+                    {
+                        switch (member)
+                        {
+                            case PropertySignatureSyntax property:
+                                members.Add(property.Name.Value);
+                                break;
+                            case MethodSignatureSyntax method:
+                                members.Add(method.Name.Value);
+                                break;
+                        }
+                    }
+                }
+
+                _unloadedInterfaceMembers[key] = members;
+            }
+
+            if (members is not null && members.Contains(propertyName))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 

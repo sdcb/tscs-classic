@@ -31328,6 +31328,15 @@ public sealed partial class Checker
             {
                 return true;
             }
+
+            if (provisionalOnly &&
+                _libraries.HasUnloadedInterfaceMember("String", propertyName) &&
+                _libraries.TryGetType("String", out libraryString) &&
+                libraryString is InterfaceSymbol deferredStringInterface &&
+                TryGetInstantiatedInterfaceProperty(deferredStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            {
+                return true;
+            }
         }
 
         if (_module?.Syntax.IsExternalModule != true &&
@@ -31346,6 +31355,15 @@ public sealed partial class Checker
             if (foundObject &&
                 libraryObject is InterfaceSymbol libraryObjectInterface &&
                 TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
+            {
+                return true;
+            }
+
+            if (provisionalOnly &&
+                _libraries.HasUnloadedInterfaceMember("Object", propertyName) &&
+                _libraries.TryGetType("Object", out libraryObject) &&
+                libraryObject is InterfaceSymbol deferredObjectInterface &&
+                TryGetInstantiatedInterfaceProperty(deferredObjectInterface, PrimitiveType.String, propertyName, out propertyType))
             {
                 return true;
             }
@@ -31436,6 +31454,17 @@ public sealed partial class Checker
                 {
                     property = null;
                 }
+
+                if (property is null)
+                {
+                    if (!InterfaceDeclaresMemberName(genericSymbol, propertyName))
+                    {
+                        propertyType = PrimitiveType.Any;
+                        return false;
+                    }
+
+                    property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+                }
             }
             else
             {
@@ -31450,6 +31479,28 @@ public sealed partial class Checker
         }
 
         propertyType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool InterfaceDeclaresMemberName(InterfaceSymbol interfaceSymbol, string name)
+    {
+        foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
+        {
+            foreach (var member in declaration.Members)
+            {
+                var matches = member switch
+                {
+                    PropertySignatureSyntax property => property.Name.Value == name,
+                    MethodSignatureSyntax method => method.Name.Value == name,
+                    _ => false,
+                };
+                if (matches)
+                {
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 
