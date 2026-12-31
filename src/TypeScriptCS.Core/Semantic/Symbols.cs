@@ -6,6 +6,24 @@ using System.Runtime.CompilerServices;
 
 namespace TypeScriptCS.Semantic;
 
+internal static class InstantiationCacheMetrics
+{
+    [ThreadStatic] private static long t_interfaceInsertions;
+    [ThreadStatic] private static long t_aliasInsertions;
+
+    internal static long InterfaceInsertions => t_interfaceInsertions;
+    internal static long AliasInsertions => t_aliasInsertions;
+
+    internal static void Reset()
+    {
+        t_interfaceInsertions = 0;
+        t_aliasInsertions = 0;
+    }
+
+    internal static void RecordInterfaceInsertion() => t_interfaceInsertions++;
+    internal static void RecordAliasInsertion() => t_aliasInsertions++;
+}
+
 public abstract class TsSymbol(string name, TextSpan span)
 {
     public string Name { get; } = name;
@@ -180,7 +198,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return cached;
         }
 
-        var computed = InstantiationKeyPart(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+        var computed = InstantiationKeyPart(type, new List<TsType>(), 0);
         if (type is not DeferredType and not ConditionalType and not InferenceConditionalType and not DistributedConditionalType)
         {
             type.InstantiationKeyCache = computed;
@@ -189,12 +207,22 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         return computed;
     }
 
-    private static string InstantiationKeyPart(TsType type, HashSet<TsType> active, int depth)
+    private static string InstantiationKeyPart(TsType type, List<TsType> active, int depth)
     {
-        if (depth > 8 || !active.Add(type))
+        if (depth > 16)
         {
             return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
         }
+
+        for (var i = 0; i < active.Count; i++)
+        {
+            if (ReferenceEquals(active[i], type))
+            {
+                return "cycle#" + i;
+            }
+        }
+
+        active.Add(type);
 
         try
         {
@@ -205,7 +233,10 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
                     ? "symbol:" + identity
                     : "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
                 TypeParameterType parameter when ReferenceEquals(parameter.Identity, TypeResolver.ThisTypeIdentity) =>
-                    "tp:this@" + RuntimeHelpers.GetHashCode(parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType),
+                    "tp:this(" + InstantiationKeyPart(
+                        parameter.Constraint ?? parameter.ActualConstraint ?? TypeResolver.ThisType,
+                        active,
+                        depth + 1) + ")",
                 TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.GetInstantiationKeyIdentity()),
                 InferTypePlaceholder infer => "infer@" + RuntimeHelpers.GetHashCode(infer.Identity),
                 EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
@@ -227,9 +258,19 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
                     string.Join(",", union.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
                 IntersectionType intersection => "inter:" + (intersection.AliasDisplayName ?? string.Empty) + ":[" +
                     string.Join(",", intersection.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
-                ObjectType obj when obj.GenericSymbol is { } symbol && obj.GenericArguments is { Count: > 0 } genericArguments =>
-                    "iface:" + symbol.Name + "@" + RuntimeHelpers.GetHashCode(symbol) + "<" +
-                    string.Join(",", genericArguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
+                ObjectType obj when obj.InstantiationKeyIdentity is { } receiverIdentity =>
+                    FormatInstantiationIdentityKey(
+                        "recv",
+                        receiverIdentity.Definition,
+                        receiverIdentity.Name,
+                        receiverIdentity.Arguments,
+                        active,
+                        depth),
+                ObjectType obj when obj.GenericSymbol is { } symbol =>
+                    "iface:" + symbol.Name + "@" + RuntimeHelpers.GetHashCode(symbol) +
+                    (obj.GenericArguments is { Count: > 0 } genericArguments
+                        ? "<" + string.Join(",", genericArguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">"
+                        : string.Empty),
                 TypeAliasReference { Arguments.Count: > 0 } aliasReference =>
                     "alias:" + aliasReference.Alias.Name + "@" + RuntimeHelpers.GetHashCode(aliasReference.Alias) + "<" +
                     string.Join(",", aliasReference.Arguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
@@ -240,11 +281,11 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         }
         finally
         {
-            active.Remove(type);
+            active.RemoveAt(active.Count - 1);
         }
     }
 
-    private static string DeferredInstantiationKeyPart(TsType type, HashSet<TsType> active, int depth)
+    private static string DeferredInstantiationKeyPart(TsType type, List<TsType> active, int depth)
     {
         var materialized = TypeRelations.Materialize(type);
         if (!ReferenceEquals(materialized, type) && materialized is not DeferredType)
@@ -252,8 +293,27 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return InstantiationKeyPart(materialized, active, depth + 1);
         }
 
+        if (type.InstantiationIdentity is { } identity)
+        {
+            return FormatInstantiationIdentityKey(
+                "inst", identity.Symbol, identity.Symbol.Name, identity.Arguments, active, depth);
+        }
+
         return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
     }
+
+    private static string FormatInstantiationIdentityKey(
+        string prefix,
+        object definition,
+        string name,
+        IReadOnlyList<TsType> arguments,
+        List<TsType> active,
+        int depth)
+    {
+        return prefix + ":" + name + "@" + RuntimeHelpers.GetHashCode(definition) + "<" +
+            string.Join(",", arguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">";
+    }
+
 }
 
 public sealed class InterfaceSymbol : TypeSymbol
@@ -639,8 +699,15 @@ public sealed class InterfaceSymbol : TypeSymbol
         {
             if (_type is null)
             {
-                _type = CreateObjectType(Name, _resolver.CreateTypeArgumentMap(EffectiveTypeParameters));
+                var environment = _resolver.CreateTypeArgumentMap(EffectiveTypeParameters);
+                _type = CreateObjectType(Name, environment);
                 _type.GenericSymbol = this;
+                var arguments = EffectiveTypeParameters
+                    .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument)
+                        ? argument
+                        : PrimitiveType.Unknown)
+                    .ToArray();
+                _type.InstantiationKeyIdentity = (this, Name, arguments);
             }
 
             return _type;
@@ -676,9 +743,11 @@ public sealed class InterfaceSymbol : TypeSymbol
                     var defaultCanonicalArguments = CanonicalArguments(defaultEnvironment);
                     defaultInstance.GenericSymbol = this;
                     defaultInstance.GenericArguments = defaultCanonicalArguments;
+                    defaultInstance.InstantiationKeyIdentity = (this, Name, defaultCanonicalArguments);
                     var instances = _instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal);
                     instances[string.Empty] = defaultInstance;
                     instances.TryAdd(BuildInstantiationKey(defaultCanonicalArguments), defaultInstance);
+                    InstantiationCacheMetrics.RecordInterfaceInsertion();
                     return defaultInstance;
                 }
                 finally
@@ -713,7 +782,9 @@ public sealed class InterfaceSymbol : TypeSymbol
                         provisional = CreateObjectType(displayName, initialEnvironment);
                         provisional.GenericSymbol = this;
                         provisional.GenericArguments = canonicalArguments;
+                        provisional.InstantiationKeyIdentity = (this, Name, canonicalArguments);
                         (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = provisional;
+                        InstantiationCacheMetrics.RecordInterfaceInsertion();
                     },
                     this);
                 return provisional!;
@@ -745,7 +816,9 @@ public sealed class InterfaceSymbol : TypeSymbol
         var fallbackInstance = CreateObjectType(fallbackDisplayName, environment);
         fallbackInstance.GenericSymbol = this;
         fallbackInstance.GenericArguments = canonicalArguments;
+        fallbackInstance.InstantiationKeyIdentity = (this, Name, canonicalArguments);
         (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[fallbackKey] = fallbackInstance;
+        InstantiationCacheMetrics.RecordInterfaceInsertion();
         return fallbackInstance;
     }
 
@@ -882,7 +955,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
             if (thisBinding is null && NeedsPolymorphicThisBinding())
             {
-                thisBinding = _resolver.CreateInterfaceThisBinding(_declaration, environment, displayName);
+                thisBinding = _resolver.CreateInterfaceThisBinding(_declaration, environment, displayName, this);
                 RegisterActiveThisBinding(environment, thisBinding);
             }
 
@@ -1601,6 +1674,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             recursiveSlot?.Resolve(result);
             Links.Instantiations ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
             Links.Instantiations[argumentsKey] = result;
+            InstantiationCacheMetrics.RecordAliasInsertion();
             return result;
         }
         finally

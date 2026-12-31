@@ -1737,6 +1737,11 @@ public sealed class ObjectType : TsType
 
     internal Dictionary<string, TsType>? RelationBoundPropertyTypes { get; set; }
 
+    // Synthetic polymorphic-this receivers are distinct ObjectType instances for each
+    // interface resolution, but keys must use the owning interface instantiation so
+    // semantically identical receivers do not create unbounded cache entries.
+    internal (object Definition, string Name, IReadOnlyList<TsType> Arguments)? InstantiationKeyIdentity { get; set; }
+
     /// <summary>
     /// Synthetic callable object holding an overloaded method/property's signatures.
     /// Its name is the property name and it is not a receiver for polymorphic <c>this</c>.
@@ -10562,6 +10567,7 @@ public static class TypeRelations
                     source.IndexSignatures)
                 {
                     IsClassConstructorValue = source.IsClassConstructorValue,
+                    InstantiationKeyIdentity = source.InstantiationKeyIdentity,
                 };
                 if (!matches.Any(candidate => IsAssignableTo(narrowed, candidate, active, out _)))
                 {
@@ -17996,6 +18002,7 @@ public static class TypeRelations
                             out var rebuiltView))
                     {
                         rebuiltView.GenericSymbol = obj.GenericSymbol;
+                        rebuiltView.InstantiationKeyIdentity = obj.InstantiationKeyIdentity;
                         if (obj.GenericArguments is { Count: > 0 } genericArguments)
                         {
                             rebuiltView.GenericArguments = genericArguments.Select(Apply).ToArray();
@@ -18312,6 +18319,7 @@ public static class TypeRelations
                 {
                     GenericSymbol = obj.GenericSymbol,
                     IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
+                    InstantiationKeyIdentity = obj.InstantiationKeyIdentity,
                     IndexValueResolver = obj.IndexValueResolver,
                     IsUnresolvedMappedProxy = obj.IsUnresolvedMappedProxy,
                     UnresolvedMappedKeyConstraint = obj.UnresolvedMappedKeyConstraint,
@@ -18370,6 +18378,7 @@ public static class TypeRelations
                 UnresolvedMappedKeyConstraint = keyConstraint,
                 SourceMappedType = sourceProxy.SourceMappedType,
                 IsClassConstructorValue = canonicalObject.IsClassConstructorValue,
+                InstantiationKeyIdentity = canonicalObject.InstantiationKeyIdentity,
             };
             return true;
         }

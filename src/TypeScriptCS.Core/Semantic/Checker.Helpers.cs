@@ -13122,6 +13122,7 @@ public sealed partial class Checker
                 MappedIntersectionSource = objectType.MappedIntersectionSource,
                 GenericSymbol = objectType.GenericSymbol,
                 GenericArguments = objectType.GenericArguments,
+                InstantiationKeyIdentity = objectType.InstantiationKeyIdentity,
                 IsClassConstructorValue = objectType.IsClassConstructorValue,
             },
             UnionType union => new UnionType(union.Types)

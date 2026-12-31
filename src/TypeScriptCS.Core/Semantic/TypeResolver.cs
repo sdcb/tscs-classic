@@ -7791,11 +7791,12 @@ public sealed class TypeResolver
                 // interface has one. Bind that derived parameter lazily for inherited members
                 // even when this declaration does not spell `this` itself.
                 var thisMembers = new InterfaceThisMembers();
-                var interfaceThisConstraint = new ObjectType(
-                    displayName ?? declaration.Name.Value,
-                    thisMembers.GetProperties,
+                var interfaceThisConstraint = CreateInterfaceThisConstraint(
+                    owner,
+                    declaration,
+                    displayName,
                     environment,
-                    propertyLookup: thisMembers.GetProperty);
+                    thisMembers);
                 var binding = new InterfaceThisBinding(
                     thisMembers,
                     CreatePolymorphicThisType(interfaceThisConstraint));
@@ -8936,7 +8937,7 @@ public sealed class TypeResolver
             !environment.ContainsKey("this") &&
             Checker.ContainsThisTypeSyntax(declaration))
         {
-            sharedThisBinding = CreateInterfaceThisBinding(declaration, environment, displayName);
+            sharedThisBinding = CreateInterfaceThisBinding(declaration, environment, displayName, owner);
             interfaceThisMembers = sharedThisBinding.Members;
             createdBinding = true;
         }
@@ -8966,17 +8967,46 @@ public sealed class TypeResolver
     internal InterfaceThisBinding CreateInterfaceThisBinding(
         InterfaceDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> environment,
-        string? displayName)
+        string? displayName,
+        InterfaceSymbol? owner = null)
     {
         var thisMembers = new InterfaceThisMembers();
-        var interfaceThisConstraint = new ObjectType(
+        var interfaceThisConstraint = CreateInterfaceThisConstraint(
+            owner,
+            declaration,
+            displayName,
+            environment,
+            thisMembers);
+        return new InterfaceThisBinding(
+            thisMembers,
+            CreatePolymorphicThisType(interfaceThisConstraint));
+    }
+
+    private ObjectType CreateInterfaceThisConstraint(
+        InterfaceSymbol? owner,
+        InterfaceDeclarationSyntax declaration,
+        string? displayName,
+        IReadOnlyDictionary<string, TsType> environment,
+        InterfaceThisMembers thisMembers)
+    {
+        var constraint = new ObjectType(
             displayName ?? declaration.Name.Value,
             thisMembers.GetProperties,
             environment,
             propertyLookup: thisMembers.GetProperty);
-        return new InterfaceThisBinding(
-            thisMembers,
-            CreatePolymorphicThisType(interfaceThisConstraint));
+        IReadOnlyList<TypeParameterSyntax> parameters = owner?.EffectiveTypeParameters ?? declaration.TypeParameters;
+        var arguments = new TsType[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            arguments[i] = environment.TryGetValue(parameters[i].Name.Value, out var argument)
+                ? argument
+                : PrimitiveType.Unknown;
+        }
+
+        object definition = owner is not null ? owner : declaration;
+        constraint.InstantiationKeyIdentity = (definition, owner?.Name ?? declaration.Name.Value, arguments);
+
+        return constraint;
     }
 
     private void InitializeInterfaceThisBinding(

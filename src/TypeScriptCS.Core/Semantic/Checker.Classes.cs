@@ -1868,7 +1868,12 @@ public sealed partial class Checker
                 isArrayDerived: interfaceType.IsArrayDerived,
                 indexSignatures: indexSignatures,
                 callSignatures: callSignatures,
-                constructSignatures: constructSignatures);
+                constructSignatures: constructSignatures)
+            {
+                GenericSymbol = interfaceType.GenericSymbol,
+                GenericArguments = interfaceType.GenericArguments,
+                InstantiationKeyIdentity = interfaceType.InstantiationKeyIdentity,
+            };
 
             foreach (var extended in declaration.Extends)
             {
