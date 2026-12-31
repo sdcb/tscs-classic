@@ -747,20 +747,22 @@ internal static class TypeSubstitutionHelpers
             return type;
         }
 
+        return ContainsIdentity(type, mapping)
+            ? TypeRelations.Substitute(type, mapping)
+            : type;
+    }
+
+    internal static bool ContainsIdentity(TsType rawType, IReadOnlyDictionary<object, TsType> mapping)
+    {
         var active = AcquireTypeSet(t_identityActivePool);
         try
         {
-            if (!ContainsIdentity(type, mapping, active, 0))
-            {
-                return type;
-            }
+            return ContainsIdentity(rawType, mapping, active, 0);
         }
         finally
         {
             ReleaseTypeSet(ref t_identityActivePool, active);
         }
-
-        return TypeRelations.Substitute(type, mapping);
     }
 
     internal static bool ContainsIdentity(TsType rawType, IReadOnlyDictionary<object, TsType> mapping, HashSet<TsType> active, int depth)
@@ -3382,7 +3384,7 @@ public sealed class TypeResolver
     private const int MaxCachedSimpleObjectTypes = 256;
     internal static readonly object ThisTypeIdentity = new();
     internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
-    private static readonly IReadOnlyDictionary<object, TsType> PolymorphicThisProbeMapping =
+    internal static readonly IReadOnlyDictionary<object, TsType> PolymorphicThisProbeMapping =
         new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
         {
             [ThisTypeIdentity] = PrimitiveType.Any,
@@ -7873,9 +7875,11 @@ public sealed class TypeResolver
                     // type with the derived interface's this argument, rebinding inherited
                     // polymorphic `this` before merging the base member table.
                     var inheritedPropertyType = baseProperty.Type;
-                    if (baseCanContainPolymorphicThis && ContainsPolymorphicThis(baseProperty.Type))
+                    if (baseCanContainPolymorphicThis && TypeRelations.ContainsPolymorphicThis(baseProperty.Type))
                     {
-                        inheritedPropertyType = TypeRelations.SubstituteThis(baseProperty.Type, GetDerivedThisType());
+                        inheritedPropertyType = TypeRelations.SubstituteThisKnownAffected(
+                            baseProperty.Type,
+                            GetDerivedThisType());
                         containsPolymorphicThis = true;
                     }
                     if (recordInheritedOrigins)
@@ -7915,9 +7919,9 @@ public sealed class TypeResolver
                     foreach (var signature in baseType.IndexSignatures)
                     {
                         var valueType = signature.ValueType;
-                        if (baseCanContainPolymorphicThis && ContainsPolymorphicThis(valueType))
+                        if (baseCanContainPolymorphicThis && TypeRelations.ContainsPolymorphicThis(valueType))
                         {
-                            valueType = TypeRelations.SubstituteThis(valueType, GetDerivedThisType());
+                            valueType = TypeRelations.SubstituteThisKnownAffected(valueType, GetDerivedThisType());
                             containsPolymorphicThis = true;
                         }
 
@@ -7931,9 +7935,11 @@ public sealed class TypeResolver
                     foreach (var signature in baseType.CallSignatures)
                     {
                         var inherited = signature;
-                        if (baseCanContainPolymorphicThis && ContainsPolymorphicThis(signature))
+                        if (baseCanContainPolymorphicThis && TypeRelations.ContainsPolymorphicThis(signature))
                         {
-                            inherited = (FunctionType)TypeRelations.SubstituteThis(signature, GetDerivedThisType());
+                            inherited = (FunctionType)TypeRelations.SubstituteThisKnownAffected(
+                                signature,
+                                GetDerivedThisType());
                             containsPolymorphicThis = true;
                         }
 
@@ -7947,9 +7953,11 @@ public sealed class TypeResolver
                     foreach (var signature in baseType.ConstructSignatures)
                     {
                         var inherited = signature;
-                        if (baseCanContainPolymorphicThis && ContainsPolymorphicThis(signature))
+                        if (baseCanContainPolymorphicThis && TypeRelations.ContainsPolymorphicThis(signature))
                         {
-                            inherited = (ConstructorType)TypeRelations.SubstituteThis(signature, GetDerivedThisType());
+                            inherited = (ConstructorType)TypeRelations.SubstituteThisKnownAffected(
+                                signature,
+                                GetDerivedThisType());
                             containsPolymorphicThis = true;
                         }
 
@@ -8545,9 +8553,9 @@ public sealed class TypeResolver
                 {
                     var signature = signatures[signatureIndex];
                     var valueType = signature.ValueType;
-                    if (derivedThisType is not null && ContainsPolymorphicThis(valueType))
+                    if (derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(valueType))
                     {
-                        valueType = TypeRelations.SubstituteThis(valueType, derivedThisType);
+                        valueType = TypeRelations.SubstituteThisKnownAffected(valueType, derivedThisType);
                     }
 
                     (inherited ??= []).Add(signature with { ValueType = valueType });
@@ -8765,8 +8773,11 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                return derivedThisType is not null && ContainsPolymorphicThis(property.Type)
-                    ? property with { Type = TypeRelations.SubstituteThis(property.Type, derivedThisType) }
+                return derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(property.Type)
+                    ? property with
+                    {
+                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, derivedThisType),
+                    }
                     : property;
             }
 
@@ -8834,8 +8845,11 @@ public sealed class TypeResolver
                     continue;
                 }
 
-                return derivedThisType is not null && ContainsPolymorphicThis(property.Type)
-                    ? property with { Type = TypeRelations.SubstituteThis(property.Type, derivedThisType) }
+                return derivedThisType is not null && TypeRelations.ContainsPolymorphicThis(property.Type)
+                    ? property with
+                    {
+                        Type = TypeRelations.SubstituteThisKnownAffected(property.Type, derivedThisType),
+                    }
                     : property;
             }
 
@@ -9087,12 +9101,6 @@ public sealed class TypeResolver
 
         binding.Members.Initialize(this, declaration, memberEnvironment, owner, binding);
         binding.Initialized = true;
-    }
-
-    private static bool ContainsPolymorphicThis(TsType type)
-    {
-        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
-        return TypeSubstitutionHelpers.ContainsIdentity(type, PolymorphicThisProbeMapping, active, 0);
     }
 
     private static bool ProvisionalPropertyNameEquals(NameSyntax syntax, string name)

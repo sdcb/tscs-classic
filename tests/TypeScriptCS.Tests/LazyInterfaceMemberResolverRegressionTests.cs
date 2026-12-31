@@ -96,6 +96,65 @@ public sealed class LazyInterfaceMemberResolverRegressionTests
     }
 
     [Fact]
+    public void InheritedPolymorphicThisMismatchKeepsDerivedReceiver()
+    {
+        const string source = """
+            interface Base {
+              clone(): this;
+            }
+
+            interface Derived extends Base {
+              label: string;
+            }
+
+            interface WrongDerived extends Base {
+              label: string;
+              extra: number;
+            }
+
+            interface Target {
+              clone(): WrongDerived;
+              label: string;
+            }
+
+            declare const derived: Derived;
+            const wrong: Target = derived;
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, strict: true));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Equal(20, diagnostic.Line);
+        Assert.Equal(7, diagnostic.Column);
+        Assert.Contains("Derived", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains("WrongDerived", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DistinctGenericThisInstantiationsReportCrossAssignmentMismatch()
+    {
+        const string source = """
+            interface Box<T> {
+              value: T;
+              clone(): this;
+            }
+
+            interface Wrap<A, B> extends Box<A> {
+              other: B;
+            }
+
+            declare const source: Wrap<string, number>;
+            const wrong: Wrap<number, string> = source;
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, strict: true));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Equal(11, diagnostic.Line);
+        Assert.Equal(7, diagnostic.Column);
+        Assert.Contains("Wrap<string, number>", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains("Wrap<number, string>", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void InheritedAndGenericInterfaceMismatchesStillProduceNegativeDiagnostics()
     {
         const string source = """

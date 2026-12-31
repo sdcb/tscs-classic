@@ -2204,7 +2204,7 @@ public sealed class ObjectType : TsType
                 return ProvisionalTypeList<TsProperty>.Instance;
             }
 
-            resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+            resolving ??= t_resolvingProperties = new HashSet<ObjectType>(TypeRelations.TypeIdentityComparer.Instance);
             resolving.Add(this);
             try
             {
@@ -2591,7 +2591,7 @@ public sealed class ObjectType : TsType
             return ProvisionalTypeList<T>.Instance;
         }
 
-        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(TypeRelations.TypeIdentityComparer.Instance);
         resolving.Add(this);
         try
         {
@@ -2625,7 +2625,7 @@ public sealed class ObjectType : TsType
             return ProvisionalTypeList<T>.Instance;
         }
 
-        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(TypeRelations.TypeIdentityComparer.Instance);
         resolving.Add(this);
         try
         {
@@ -2659,7 +2659,7 @@ public sealed class ObjectType : TsType
                 return Name;
             }
 
-            var active = t_displayingObjects ??= new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+            var active = t_displayingObjects ??= new HashSet<ObjectType>(TypeRelations.TypeIdentityComparer.Instance);
             if (!active.Add(this))
             {
                 return "{ ... }";
@@ -4489,7 +4489,7 @@ public static class TypeRelations
         var pool = t_thisIdentityActivePool;
         return pool is { Count: > 0 }
             ? pool.Pop()
-            : new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+            : new HashSet<TsType>(TypeIdentityComparer.Instance);
     }
 
     private static void ReleaseThisIdentityActiveSet(HashSet<TsType> active)
@@ -7406,7 +7406,7 @@ public static class TypeRelations
         try
         {
             var activeDeferred = t_activeDeferredMaterializations ??=
-                new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+                new HashSet<TsType>(TypeIdentityComparer.Instance);
             for (var i = 0; i < 32 && type is DeferredType or NoInferType; i++)
             {
                 TsType next;
@@ -10723,7 +10723,7 @@ public static class TypeRelations
             return TypeMapper.IsThisTypeParameter(parameter);
         }
 
-        var active = t_thisIdentityProbeActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var active = t_thisIdentityProbeActive ??= new HashSet<TsType>(TypeIdentityComparer.Instance);
         return TypeSubstitutionHelpers.ContainsIdentity(type, ThisIdentityProbe, active, 0);
     }
 
@@ -10788,7 +10788,7 @@ public static class TypeRelations
             return false;
         }
 
-        var active = t_thisOutsideIndexedActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var active = t_thisOutsideIndexedActive ??= new HashSet<TsType>(TypeIdentityComparer.Instance);
         return HasThisOutsideIndexedAccessCore(rawType, active, 0);
     }
 
@@ -17773,24 +17773,18 @@ public static class TypeRelations
         return TypeMapper.InstantiateWithMapper(type, mapper);
     }
 
-    internal static TsType SubstituteThis(TsType type, TsType receiver)
-    {
-        var mapping = CreateThisMapping(receiver);
-        var active = AcquireThisIdentityActiveSet();
-        bool affected;
-        try
-        {
-            affected = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, active, 0);
-        }
-        finally
-        {
-            ReleaseThisIdentityActiveSet(active);
-        }
+    internal static bool ContainsPolymorphicThis(TsType type) =>
+        TypeSubstitutionHelpers.ContainsIdentity(type, TypeResolver.PolymorphicThisProbeMapping);
 
-        return affected
-            ? new TypeSubstituter(mapping).ApplyKnownAffected(type)
+    internal static TsType SubstituteThis(TsType type, TsType receiver) =>
+        ContainsPolymorphicThis(type)
+            ? SubstituteThisKnownAffected(type, receiver)
             : type;
-    }
+
+    // Callers probe first so GetDerivedThisType stays lazy; a positive probe guarantees the
+    // exact ContainsIdentity traversal has already succeeded for this instance.
+    internal static TsType SubstituteThisKnownAffected(TsType type, TsType receiver) =>
+        new TypeSubstituter(CreateThisMapping(receiver)).ApplyKnownAffected(type);
 
     // HasThisOutsideIndexedAccess is only a negative gate. Apply still performs the exact
     // ContainsIdentity check because indexed-access and depth boundaries differ.
@@ -17805,14 +17799,14 @@ public static class TypeRelations
 
     internal sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
     {
-        private readonly Dictionary<ObjectType, ObjectType> _objects = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<FunctionType, FunctionType> _functions = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<ConstructorType, ConstructorType> _constructors = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<DeferredType, TsType> _deferred = new(ReferenceEqualityComparer.Instance);
-        private readonly HashSet<DeferredType> _activeDeferred = new(ReferenceEqualityComparer.Instance);
-        private readonly HashSet<TsType> _identityActive = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<ObjectType, ObjectType> _objects = new(TypeIdentityComparer.Instance);
+        private readonly Dictionary<FunctionType, FunctionType> _functions = new(TypeIdentityComparer.Instance);
+        private readonly Dictionary<ConstructorType, ConstructorType> _constructors = new(TypeIdentityComparer.Instance);
+        private readonly Dictionary<DeferredType, TsType> _deferred = new(TypeIdentityComparer.Instance);
+        private readonly HashSet<DeferredType> _activeDeferred = new(TypeIdentityComparer.Instance);
+        private readonly HashSet<TsType> _identityActive = new(TypeIdentityComparer.Instance);
         private readonly HashSet<TypeInstantiationIdentity> _activeInstantiationIdentities = new(ReferenceEqualityComparer.Instance);
-        private readonly HashSet<ObjectType> _activeObjects = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<ObjectType> _activeObjects = new(TypeIdentityComparer.Instance);
         private Dictionary<TsType, bool>? _identityPresence;
 
         internal TsType[] ApplyAll(IReadOnlyList<TsType> types)
@@ -17932,7 +17926,7 @@ public static class TypeRelations
             if (type is not TypeParameterType && type is not InferTypePlaceholder)
             {
                 var identityPresence = _identityPresence ??=
-                    new Dictionary<TsType, bool>(ReferenceEqualityComparer.Instance);
+                    new Dictionary<TsType, bool>(TypeIdentityComparer.Instance);
                 if (skipIdentityPresenceCheck)
                 {
                     identityPresence[type] = true;
@@ -20969,7 +20963,7 @@ public static class TypeRelations
         CollectComparisonKeys(
             intersection,
             constituents,
-            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            new HashSet<TsType>(TypeIdentityComparer.Instance),
             depth: 0,
             states,
             ref aliasObjects,
