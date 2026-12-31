@@ -635,6 +635,19 @@ internal static class StableExportSurface
     private static bool IsSelfContainedStableType(TypeSyntax type) => type switch
     {
         KeywordTypeSyntax => true,
+        FunctionTypeSyntax functionType =>
+            !functionType.IsConstructor &&
+            !functionType.IsAbstract &&
+            functionType.TypeParameters.Count == 0 &&
+            functionType.ReturnType is { } functionReturnType &&
+            IsSelfContainedStableType(functionReturnType) &&
+            functionType.Parameters.All(static parameter =>
+                parameter.Type is { } parameterType &&
+                parameter.Modifiers == SyntaxModifiers.None &&
+                parameter.Initializer is null &&
+                parameter.Name is IdentifierNameSyntax identifier &&
+                !string.Equals(identifier.Value, "this", StringComparison.Ordinal) &&
+                IsSelfContainedStableType(parameterType)),
         LiteralTypeSyntax { Literal: LiteralExpressionSyntax } => true,
         ArrayTypeSyntax array => IsSelfContainedStableType(array.ElementType),
         TupleTypeSyntax tuple => tuple.Elements.All(IsSelfContainedStableType),

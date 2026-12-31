@@ -712,7 +712,28 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
             }
 
-            var plan = IncrementalReusePlanner.Plan(previous.Snapshot, nextSnapshot, cancellationToken);
+            IReadOnlySet<string>? pinnedAmbientModuleSpecifiers = null;
+            if (_allowPinnedGlobalTypes)
+            {
+                var previousAmbient = IncrementalPinnedGlobalClosure.CollectAmbientModuleSpecifiers(
+                    previous.Snapshot.Observation,
+                    previous.Result.Files,
+                    PathComparer);
+                var nextAmbient = IncrementalPinnedGlobalClosure.CollectAmbientModuleSpecifiers(
+                    nextSnapshot.Observation,
+                    graphCapture.ParsedModules,
+                    PathComparer);
+                if (SetEquals(previousAmbient, nextAmbient))
+                {
+                    pinnedAmbientModuleSpecifiers = nextAmbient;
+                }
+            }
+
+            var plan = IncrementalReusePlanner.Plan(
+                previous.Snapshot,
+                nextSnapshot,
+                cancellationToken,
+                pinnedAmbientModuleSpecifiers);
             var planFallbackReasons = plan.Diagnostics.FallbackReasons.ToArray();
             var cycleOnlyFallback = plan.Decision == IncrementalReuseDecision.FullRebuild &&
                 planFallbackReasons.Length != 0 &&
@@ -815,6 +836,31 @@ internal sealed class SemanticIncrementalSession : IDisposable
             var compilationPaths = localReuse is null
                 ? new HashSet<string>(activePaths, PathComparer)
                 : new HashSet<string>(localReuse.CompilationPaths, PathComparer);
+            var zeroDependencyPinnedLocalReuse = localReuse is not null &&
+                pinnedClosureMode &&
+                localReuse.CompilationPaths.Count == 1 &&
+                IncrementalSemanticEligibility.HasNoBindingPhaseLibraryQueries(
+                    graphCapture.ParsedModules,
+                    localReuse.ChangedPath);
+            var fullBindLocalReuse = zeroDependencyPinnedLocalReuse &&
+                IncrementalSemanticEligibility.HasUnchangedIdentifierSurface(
+                    previous.Result,
+                    graphCapture.ParsedModules,
+                    localReuse!.ChangedPath);
+            if (zeroDependencyPinnedLocalReuse && !fullBindLocalReuse)
+            {
+                nextSnapshot.Dispose();
+                return FullFallback(
+                    previous,
+                    overlay,
+                    cancellationToken,
+                    SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                    planFallbackReasons,
+                    graphCapture: null,
+                    detail: "changed leaf identifier surface may alter checker library queries before selective reuse",
+                    refreshFromDisk: refreshFromDisk,
+                    shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+            }
             if (pinnedClosureMode)
             {
                 compilationPaths.UnionWith(pinnedDeclarationPaths);
@@ -826,6 +872,14 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     compilationPaths.UnionWith(pinnedSourcePaths);
                     compilationPaths.UnionWith(pinnedProjectDependencyComponents);
                 }
+            }
+            if (fullBindLocalReuse)
+            {
+                // Keep every module in the binding graph when a zero-dependency leaf is
+                // selectively rechecked. Binding the stationary full graph preserves the
+                // exact physical initial-loaded-library sequence without running checkers
+                // for skipped modules, while activePaths remains the narrow checked subset.
+                compilationPaths.UnionWith(nextSnapshot.ModulePaths);
             }
             var cacheMismatch = ValidateSkippedComponents(
                 previous,
@@ -845,6 +899,129 @@ internal sealed class SemanticIncrementalSession : IDisposable
                     detail: cacheMismatch,
                     refreshFromDisk: refreshFromDisk,
                     shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+            }
+
+            // Pre-check active-subset library accounting before entering any checker.
+            // A pinned-closure update without local reuse either compiles the full program
+            // (which the later checkpoint-shape guard would only repeat) or a source subset
+            // whose library sequence must match the prior full program exactly. Fail closed
+            // here so an invalid first checker pass is never observed as an extra callback.
+            if (localReuse is null && pinnedClosureMode)
+            {
+                var coversAllModules = compilationPaths.Count == nextSnapshot.ModulePaths.Count &&
+                    nextSnapshot.ModulePaths.All(compilationPaths.Contains);
+                var observationByPath = nextSnapshot.Observation.Graph.Modules.ToDictionary(
+                    static module => module.Path,
+                    PathComparer);
+                var hasSkippedSource = !coversAllModules && nextSnapshot.ModulePaths.Any(path =>
+                    !compilationPaths.Contains(path) &&
+                    observationByPath.TryGetValue(path, out var module) &&
+                    !module.IsDeclarationFile &&
+                    !module.IsJsonFile);
+                if (hasSkippedSource)
+                {
+                    var querySurfaceChanged = plan.DirectlyChangedModulePaths.Any(path =>
+                        !IncrementalSemanticEligibility.HasUnchangedIdentifierSurface(
+                            previous.Result,
+                            graphCapture.ParsedModules,
+                            path));
+                    if (querySurfaceChanged)
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "changed source query surface may alter active-subset loaded-library closure before selective reuse",
+                            refreshFromDisk: refreshFromDisk,
+                            shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+                    }
+
+                    var attribution = previous.LoadedLibraryAttribution;
+                    if (attribution is null)
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "loaded-library attribution unavailable before selective reuse",
+                            refreshFromDisk: refreshFromDisk,
+                            shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+                    }
+
+                    var activeQueries = new Dictionary<string, IReadOnlyList<BundledLibraryLoader.LibraryQueryObservation>>(PathComparer);
+                    foreach (var path in nextSnapshot.ModulePaths)
+                    {
+                        if (!compilationPaths.Contains(path))
+                        {
+                            continue;
+                        }
+
+                        activeQueries[path] = attribution.ModuleLibraryQueries.TryGetValue(path, out var queries)
+                            ? queries
+                            : Array.Empty<BundledLibraryLoader.LibraryQueryObservation>();
+                    }
+
+                    var expectedActiveLibraries = ReconstructLoadedLibraries(
+                        attribution.InitialLoadedLibraryFiles,
+                        activeQueries,
+                        attribution.QueryLoadedLibraryFiles,
+                        attribution.LibraryFileDependencies,
+                        nextSnapshot.ModulePaths.Where(compilationPaths.Contains));
+                    if (!StringSequenceEqual(expectedActiveLibraries, previous.Result.LoadedLibraryFiles))
+                    {
+                        nextSnapshot.Dispose();
+                        return FullFallback(
+                            previous,
+                            overlay,
+                            cancellationToken,
+                            SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                            planFallbackReasons,
+                            graphCapture: null,
+                            detail: "active subset would change loaded-library sequence before selective reuse",
+                            refreshFromDisk: refreshFromDisk,
+                            shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+                    }
+                }
+            }
+
+            if (localReuse is not null &&
+                !fullBindLocalReuse &&
+                pinnedClosureMode &&
+                pinnedAmbientModuleSpecifiers is { Count: > 0 } pinnedAmbientSpecifiers)
+            {
+                var changedObservation = nextSnapshot.Observation.Graph.Modules.FirstOrDefault(module =>
+                    PathComparer.Equals(module.Path, localReuse.ChangedPath));
+                var hasUnresolvedAmbientEdge = changedObservation is not null &&
+                    (changedObservation.Edges.Any(edge =>
+                         string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
+                         pinnedAmbientSpecifiers.Contains(edge.Specifier) &&
+                         !edge.Specifier.StartsWith("node:", StringComparison.Ordinal)) ||
+                     changedObservation.ImportTypeReferences.Any(reference =>
+                         string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
+                         pinnedAmbientSpecifiers.Contains(reference.Specifier) &&
+                         !reference.Specifier.StartsWith("node:", StringComparison.Ordinal)));
+                if (hasUnresolvedAmbientEdge)
+                {
+                    nextSnapshot.Dispose();
+                    return FullFallback(
+                        previous,
+                        overlay,
+                        cancellationToken,
+                        SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged,
+                        planFallbackReasons,
+                        graphCapture: null,
+                        detail: "residual local reuse cannot skip unresolved ambient dependency edges",
+                        refreshFromDisk: refreshFromDisk,
+                        shouldCaptureQueryIndexForSyntaxErrors: shouldCaptureQueryIndexForSyntaxErrors);
+                }
             }
 
             IReadOnlyList<string>? loadedLibrariesOverride = null;
@@ -1063,12 +1240,30 @@ internal sealed class SemanticIncrementalSession : IDisposable
 
                 var expectedCompilationFiles = localReuse is null ? compilationPaths : activePaths;
                 var exactActiveFileSet = HasExactFileSet(activeCompilation.Files, expectedCompilationFiles);
-                if (!SemanticIncrementalCheckpointGuard.IsExactShape(
-                        exactActiveFileSet,
-                        activePaths.Count,
-                        checkEntries.Project,
-                        checkEntries.BundledLibrary,
-                        checkEntries.Total))
+                var exactCheckpointShape = SemanticIncrementalCheckpointGuard.IsExactShape(
+                    exactActiveFileSet,
+                    activePaths.Count,
+                    checkEntries.Project,
+                    checkEntries.BundledLibrary,
+                    checkEntries.Total);
+                // A full pinned program compile checks every snapshot module, including
+                // pinned declaration files whose project checkpoint entries are not in
+                // activePaths (the source graph excludes pinned declarations). Accept that
+                // complete first pass instead of running the same full compile again.
+                var fullPinnedProgram =
+                    pinnedClosureMode &&
+                    localReuse is null &&
+                    exactActiveFileSet &&
+                    activePaths.Count > 0 &&
+                    compilationPaths.Count == nextSnapshot.ModulePaths.Count &&
+                    nextSnapshot.ModulePaths.All(compilationPaths.Contains) &&
+                    nextSnapshot.Observation.Graph.Modules.All(module =>
+                        module.IsDeclarationFile ||
+                        module.IsJsonFile ||
+                        activePaths.Contains(module.Path)) &&
+                    checkEntries.Total == checkEntries.Project + checkEntries.BundledLibrary &&
+                    checkEntries.Project >= activePaths.Count;
+                if (!exactCheckpointShape && !fullPinnedProgram)
                 {
                     nextSnapshot.Dispose();
                     return FullFallback(
@@ -2176,6 +2371,12 @@ internal static class IncrementalSemanticEligibility
 
         var pinnedGlobalTypes = allowPinnedGlobalTypes &&
             IsPinnedGlobalTypesPolicyEligible(snapshot.Project);
+        var pinnedAmbientModuleSpecifiers = pinnedGlobalTypes
+            ? IncrementalPinnedGlobalClosure.CollectAmbientModuleSpecifiers(
+                snapshot.Observation,
+                parsedModules,
+                PathComparer)
+            : new HashSet<string>(StringComparer.Ordinal);
         if (snapshot.Observation.Config.ConfigDiagnostics.Count != 0)
         {
             reason = "config-diagnostics";
@@ -2341,7 +2542,8 @@ internal static class IncrementalSemanticEligibility
                     !string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) &&
                     string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
                     ((!module.IsDeclarationFile &&
-                      IsPinnedNodeAmbientImport(edge.Specifier, snapshot.Project.Options)) ||
+                      (IsPinnedNodeAmbientImport(edge.Specifier, snapshot.Project.Options) ||
+                       pinnedAmbientModuleSpecifiers.Contains(edge.Specifier))) ||
                      (module.IsDeclarationFile && IsBareStaticAmbientSpecifier(edge.Specifier, edge.Kind)));
                 if (unresolvedOrDynamic && !pinnedAmbientImport)
                 {
@@ -2359,7 +2561,8 @@ internal static class IncrementalSemanticEligibility
                 var pinnedAmbientImportType = pinnedGlobalTypes &&
                     string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
                     ((!module.IsDeclarationFile &&
-                      IsPinnedNodeAmbientImport(reference.Specifier, snapshot.Project.Options)) ||
+                      (IsPinnedNodeAmbientImport(reference.Specifier, snapshot.Project.Options) ||
+                       pinnedAmbientModuleSpecifiers.Contains(reference.Specifier))) ||
                      (module.IsDeclarationFile &&
                       IsBareStaticAmbientSpecifier(reference.Specifier, "import-type")));
                 if (unresolvedImportType && !pinnedAmbientImportType)
@@ -2465,6 +2668,140 @@ internal static class IncrementalSemanticEligibility
         return true;
     }
 
+    internal static bool HasNoBindingPhaseLibraryQueries(
+        IReadOnlyList<IncrementalParsedModule> parsedModules,
+        string changedPath)
+    {
+        var parsed = parsedModules.FirstOrDefault(module =>
+            PathComparer.Equals(module.Path, changedPath));
+        if (parsed is null)
+        {
+            return false;
+        }
+
+        foreach (var statement in parsed.Syntax.Statements)
+        {
+            if (statement is ImportDeclarationSyntax or
+                ImportEqualsDeclarationSyntax or
+                ExportDeclarationSyntax or
+                ExportAssignmentSyntax or
+                NamespaceExportDeclarationSyntax or
+                ModuleDeclarationSyntax)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static bool HasUnchangedIdentifierSurface(
+        SemanticIncrementalCompilationResult previousResult,
+        IReadOnlyList<IncrementalParsedModule> parsedModules,
+        string changedPath)
+    {
+        var previous = previousResult.Files.FirstOrDefault(file =>
+            PathComparer.Equals(file.FilePath, changedPath));
+        var next = parsedModules.FirstOrDefault(module =>
+            PathComparer.Equals(module.Path, changedPath));
+        if (previous is null || next is null)
+        {
+            return false;
+        }
+
+        var previousIdentifiers = ReadIdentifierSurface(previous.Source);
+        var nextIdentifiers = ReadIdentifierSurface(next.Source);
+        if (previousIdentifiers.Count != nextIdentifiers.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < previousIdentifiers.Count; index++)
+        {
+            if (!string.Equals(previousIdentifiers[index], nextIdentifiers[index], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<string> ReadIdentifierSurface(SourceText source)
+    {
+        var identifiers = new List<string>();
+        var scanner = new Scanner(source, new DiagnosticBag());
+        while (true)
+        {
+            scanner.NextToken();
+            var token = scanner.Token;
+            if (token.Kind == SyntaxKind.EndOfFileToken)
+            {
+                break;
+            }
+
+            if (token.Kind == SyntaxKind.Identifier)
+            {
+                identifiers.Add("I:" + source.ToString(token.Span));
+            }
+            else if (token.Kind == SyntaxKind.BigIntLiteral)
+            {
+                identifiers.Add("BIGINT_LITERAL");
+            }
+            else if (token.Kind.IsKeyword() && IsQuerySensitiveKeyword(token.Kind))
+            {
+                identifiers.Add("K:" + source.ToString(token.Span));
+            }
+        }
+
+        return identifiers;
+    }
+
+    private static bool IsQuerySensitiveKeyword(SyntaxKind kind) => kind switch
+    {
+        SyntaxKind.AnyKeyword or
+        SyntaxKind.AsKeyword or
+        SyntaxKind.BooleanKeyword or
+        SyntaxKind.BreakKeyword or
+        SyntaxKind.CaseKeyword or
+        SyntaxKind.CatchKeyword or
+        SyntaxKind.ConstKeyword or
+        SyntaxKind.ContinueKeyword or
+        SyntaxKind.DebuggerKeyword or
+        SyntaxKind.DefaultKeyword or
+        SyntaxKind.DeleteKeyword or
+        SyntaxKind.DoKeyword or
+        SyntaxKind.ElseKeyword or
+        SyntaxKind.FalseKeyword or
+        SyntaxKind.FinallyKeyword or
+        SyntaxKind.ForKeyword or
+        SyntaxKind.FromKeyword or
+        SyntaxKind.IfKeyword or
+        SyntaxKind.InKeyword or
+        SyntaxKind.InstanceOfKeyword or
+        SyntaxKind.LetKeyword or
+        SyntaxKind.NeverKeyword or
+        SyntaxKind.NullKeyword or
+        SyntaxKind.NumberKeyword or
+        SyntaxKind.ObjectKeyword or
+        SyntaxKind.OfKeyword or
+        SyntaxKind.ReturnKeyword or
+        SyntaxKind.StringKeyword or
+        SyntaxKind.SwitchKeyword or
+        SyntaxKind.ThisKeyword or
+        SyntaxKind.ThrowKeyword or
+        SyntaxKind.TrueKeyword or
+        SyntaxKind.TryKeyword or
+        SyntaxKind.TypeOfKeyword or
+        SyntaxKind.UndefinedKeyword or
+        SyntaxKind.UnknownKeyword or
+        SyntaxKind.VarKeyword or
+        SyntaxKind.VoidKeyword or
+        SyntaxKind.WhileKeyword or
+        SyntaxKind.WithKeyword => false,
+        _ => true,
+    };
+
     private static bool HasSupportedExtension(string path)
     {
         var extension = Path.GetExtension(path);
@@ -2482,16 +2819,13 @@ internal static class IncrementalSemanticEligibility
 
     private static bool IsBareStaticAmbientSpecifier(string specifier, string kind)
     {
-        if (string.IsNullOrWhiteSpace(specifier) ||
-            string.Equals(kind, "dynamic-import", StringComparison.Ordinal) ||
-            specifier.StartsWith(".", StringComparison.Ordinal) ||
-            specifier.StartsWith("/", StringComparison.Ordinal) ||
-            specifier.StartsWith("\\", StringComparison.Ordinal))
+        if (string.Equals(kind, "dynamic-import", StringComparison.Ordinal) ||
+            !IncrementalPinnedGlobalClosure.IsEligibleAmbientModuleSpecifier(specifier))
         {
             return false;
         }
 
-        return specifier.Length < 2 || specifier[1] != ':';
+        return true;
     }
 
     private static bool IsAutomaticJsxRuntime(string? jsx)

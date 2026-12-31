@@ -715,6 +715,610 @@ public sealed class SemanticIncrementalLocalReuseTests
         }
     }
 
+    [Fact]
+    public async Task PinnedAmbient_ZeroDependencyLeaf_FullBindingPreservesLibraryClosureAndSkipsRealSources()
+    {
+        using var workspace = new TempWorkspace("pinned-ambient-full-bind");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["global.d.ts","external-augment.d.ts","src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write(
+            "global.d.ts",
+            "declare module \"missing-package\" {\n" +
+            "  export function walk(root: unknown): void;\n" +
+            "}\n");
+        workspace.Write(
+            "external-augment.d.ts",
+            "export {};\ndeclare module \"augment-only\" { export const value: number; }\n");
+        workspace.Write("src/dep.ts", "export const item: number = 1;\n");
+        workspace.Write(
+            "src/anchor.ts",
+            "import { item as Map } from \"./dep\";\nexport const anchor: typeof Map = Map;\n");
+        workspace.Write(
+            "src/extra.ts",
+            "import { item as Promise } from \"./dep\";\nexport const extra: number = 1;\n");
+        workspace.Write(
+            "src/ambient.ts",
+            "import { walk } from \"missing-package\";\nexport const invoke = walk;\n");
+        workspace.Write(
+            "src/cycle-a.ts",
+            "import type { CoreB } from \"./cycle-b\";\nexport interface CoreA { b: CoreB; }\n");
+        workspace.Write(
+            "src/cycle-b.ts",
+            "import type { CoreA } from \"./cycle-a\";\nexport interface CoreB { a: CoreA; }\n");
+        workspace.Write(
+            "src/leaf.ts",
+            "export function leafMap(str: string): (key: string) => boolean { return key => str.includes(key); }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { leafMap } from \"./leaf\";\nexport const consumed: boolean = leafMap(\"a\")(\"a\");\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.NotNull(baseline.LoadedLibraryAttribution);
+            Assert.NotEmpty(baseline.LoadedLibraryAttribution!.InitialLoadedLibraryFiles);
+            Assert.Contains(
+                baseline.Result.LoadedLibraryFiles,
+                static path => path.Contains("es2015.collection", StringComparison.OrdinalIgnoreCase));
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "export function leafMap(str: string): (key: string) => boolean { return key => !str.includes(key); }\n");
+            var step = await UpdateObservedAsync(
+                session,
+                baseline,
+                overlay,
+                totalFileCount: baseline.Result.Files.Count,
+                expectedChecked: ["src/leaf.ts"]);
+            snapshots.Add(step.Generation.Snapshot);
+            var updated = step.Generation;
+            Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Result.Stats.Decision);
+            Assert.True(updated.Result.Stats.LocalReuseApplied);
+            Assert.Empty(updated.Result.Stats.FallbackReasons);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.CycleDetected);
+            Assert.Equal(step.ObservedCheckEntries, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(
+                baseline.LoadedLibraryAttribution!.InitialLoadedLibraryFiles,
+                updated.LoadedLibraryAttribution!.InitialLoadedLibraryFiles);
+            Assert.Equal(
+                baseline.Result.LoadedLibraryFiles,
+                updated.Result.LoadedLibraryFiles);
+            Assert.True(FindFile(updated.Result, "src/leaf.ts").WasChecked);
+            foreach (var reused in new[]
+                     {
+                         "src/consumer.ts",
+                         "src/ambient.ts",
+                         "src/anchor.ts",
+                         "src/extra.ts",
+                         "src/dep.ts",
+                         "src/cycle-a.ts",
+                         "src/cycle-b.ts",
+                     })
+            {
+                Assert.True(FindFile(updated.Result, reused).WasReused, reused);
+            }
+
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+
+            var libraryChangeOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/leaf.ts",
+                    "export function leafMap(str: string): (key: string) => boolean { const marker: number = new BigInt64Array(1).length; return key => marker > 0 && str.includes(key); }\n");
+            var libraryObserver = new SemanticCheckEntryCounter();
+            SemanticIncrementalGeneration libraryRejected;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       libraryObserver.Observe))
+            {
+                libraryRejected = await session.UpdateForDiagnosticsAsync(
+                        baseline,
+                        libraryChangeOverlay,
+                        CancellationToken.None,
+                        libraryObserver.Observe)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            snapshots.Add(libraryRejected.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, libraryRejected.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                libraryRejected.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged));
+            Assert.Contains(
+                "identifier surface",
+                libraryRejected.Result.Stats.FallbackDetail,
+                StringComparison.Ordinal);
+            Assert.Equal(libraryObserver.Project, libraryRejected.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(
+                libraryObserver.BundledLibrary,
+                libraryRejected.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+            Assert.Equal(libraryObserver.Total, libraryRejected.Result.Stats.SemanticCheckEntryCount);
+            Assert.Equal(0, libraryRejected.Result.Stats.SkippedFileCount);
+            await AssertColdParityAsync(workspace.Root, libraryChangeOverlay, libraryRejected.Result);
+
+            var undeclaredOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/ambient.ts",
+                    "import { value } from \"augment-only\";\nexport const invoke: number = value;\n");
+            var rejected = await session.UpdateForDiagnosticsAsync(baseline, undeclaredOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(rejected.Snapshot);
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, rejected.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                rejected.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.GraphCaptureUnsupported));
+            Assert.Contains("unresolved-or-dynamic-edge", rejected.Result.Stats.FallbackDetail, StringComparison.Ordinal);
+            Assert.Equal(0, rejected.Result.Stats.SkippedFileCount);
+            await AssertColdParityAsync(workspace.Root, undeclaredOverlay, rejected.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedAmbient_ReExportThroughPinnedDeclaration_InvalidatesAmbientConsumer()
+    {
+        using var workspace = new TempWorkspace("pinned-ambient-reexport-consumer");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"],"paths":{"internal-target":["./src/target.ts"]}},"include":["global.d.ts","src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write(
+            "global.d.ts",
+            "declare module \"ambient-pkg\" {\n" +
+            "  export { value } from \"internal-target\";\n" +
+            "}\n");
+        workspace.Write("src/target.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { value } from \"ambient-pkg\";\nexport const bad: number = value;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/target.ts", "export const value: string = \"x\";\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            var diagnostic = Assert.Single(
+                updated.Result.FullDiagnostics,
+                static item => item.Code == 2322);
+            Assert.EndsWith("consumer.ts", diagnostic.FilePath, StringComparison.OrdinalIgnoreCase);
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedAmbient_RelativeReExportInsideAmbientModule_InvalidatesAmbientConsumer()
+    {
+        using var workspace = new TempWorkspace("pinned-ambient-relative-reexport");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["global.d.ts","src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write(
+            "global.d.ts",
+            "declare module \"ambient-pkg\" {\n" +
+            "  export { value } from \"./src/target\";\n" +
+            "}\n");
+        workspace.Write("src/target.ts", "export const value: number = 1;\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { value } from \"ambient-pkg\";\nexport const bad: number = value;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+            var globalPath = workspace.PathOf("global.d.ts");
+            var globalModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, globalPath, StringComparison.OrdinalIgnoreCase));
+            var relativeEdge = Assert.Single(globalModule.Edges);
+            Assert.Equal("reexport-value", relativeEdge.Kind);
+            Assert.EndsWith(
+                workspace.PathOf("src/target.ts"),
+                relativeEdge.ResolvedPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/target.ts", "export const value: string = \"x\";\n");
+            var updated = await session.UpdateForDiagnosticsAsync(baseline, overlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(updated.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Contains(
+                updated.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+            var diagnostic = Assert.Single(
+                updated.Result.FullDiagnostics,
+                static item => item.Code == 2322);
+            Assert.EndsWith("consumer.ts", diagnostic.FilePath, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedAmbient_NewSourceImport_FullFallbackDoesNotDoubleCheck()
+    {
+        using var workspace = new TempWorkspace("pinned-ambient-new-import-fallback");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["global.d.ts","src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write(
+            "global.d.ts",
+            "declare module \"missing-package\" {\n" +
+            "  export function walk(root: unknown): void;\n" +
+            "}\n");
+        workspace.Write("src/dep.ts", "export const item: number = 1;\n");
+        workspace.Write(
+            "src/extra.ts",
+            "import { item as Promise } from \"./dep\";\nexport const extra: number = 1;\n");
+        workspace.Write(
+            "src/ambient.ts",
+            "import { walk } from \"missing-package\";\nexport const invoke = walk;\n");
+        workspace.Write(
+            "src/leaf.ts",
+            "export function leafMap(str: string): (key: string) => boolean { return key => str.includes(key); }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { leafMap } from \"./leaf\";\nexport const consumed: boolean = leafMap(\"a\")(\"a\");\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var overlay = FileOverlay.Create(workspace.Root)
+                .WithFile(
+                    "src/extra.ts",
+                    "import { item as Promise } from \"./dep\";\n" +
+                    "import { walk } from \"missing-package\";\n" +
+                    "export const extra: number = 1;\n" +
+                    "export const invoke = walk;\n");
+
+            var warmObserver = new SemanticCheckEntryCounter();
+            SemanticIncrementalGeneration updated;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       warmObserver.Observe))
+            {
+                updated = await session.UpdateForDiagnosticsAsync(
+                        baseline,
+                        overlay,
+                        CancellationToken.None,
+                        warmObserver.Observe)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            snapshots.Add(updated.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, updated.Result.Stats.Decision);
+            Assert.Equal(
+                1,
+                updated.Result.Stats.GetFallbackCount(
+                    SemanticIncrementalFallbackReason.LoadedLibraryClosureChanged));
+            Assert.Contains(
+                "query surface",
+                updated.Result.Stats.FallbackDetail,
+                StringComparison.Ordinal);
+            Assert.Equal(0, updated.Result.Stats.SkippedFileCount);
+            Assert.True(updated.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(warmObserver.Project, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(
+                warmObserver.BundledLibrary,
+                updated.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+            Assert.Equal(warmObserver.Total, updated.Result.Stats.SemanticCheckEntryCount);
+
+            var coldObserver = new SemanticCheckEntryCounter();
+            ProjectSnapshotCompilation cold;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       coldObserver.Observe))
+            {
+                cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            try
+            {
+                Assert.Equal(coldObserver.Project, warmObserver.Project);
+                Assert.Equal(coldObserver.BundledLibrary, warmObserver.BundledLibrary);
+                Assert.Equal(coldObserver.Total, warmObserver.Total);
+                Assert.Equal(cold.Result.LoadedLibraryFiles, updated.Result.LoadedLibraryFiles);
+            }
+            finally
+            {
+                cold.Snapshot.Dispose();
+            }
+
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedFullProgram_ApiBreak_ChecksOnce()
+    {
+        using var workspace = new TempWorkspace("pinned-full-program-api-break");
+        WritePinnedApiFixture(workspace);
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var overlay = PinnedApiBreakOverlay(workspace);
+            var warmObserver = new SemanticCheckEntryCounter();
+            SemanticIncrementalGeneration updated;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       warmObserver.Observe))
+            {
+                updated = await session.UpdateForDiagnosticsAsync(
+                        baseline,
+                        overlay,
+                        CancellationToken.None,
+                        warmObserver.Observe)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            snapshots.Add(updated.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Result.Stats.Decision);
+            Assert.Empty(updated.Result.Stats.FallbackReasons);
+            Assert.False(updated.Result.Stats.LocalReuseApplied);
+            Assert.Equal(3, updated.Result.Stats.CheckedFileCount);
+            Assert.Equal(1, updated.Result.Stats.SkippedFileCount);
+            Assert.True(
+                updated.Result.Stats.ProjectSemanticCheckEntryCount > 3,
+                "project=" + updated.Result.Stats.ProjectSemanticCheckEntryCount +
+                ",bundled=" + updated.Result.Stats.BundledLibrarySemanticCheckEntryCount +
+                ",checked=" + updated.Result.Stats.CheckedFileCount +
+                ",skipped=" + updated.Result.Stats.SkippedFileCount);
+            Assert.True(updated.Result.Stats.SemanticCheckEntriesObserved);
+            Assert.Equal(warmObserver.Project, updated.Result.Stats.ProjectSemanticCheckEntryCount);
+            Assert.Equal(
+                warmObserver.BundledLibrary,
+                updated.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+            Assert.Equal(warmObserver.Total, updated.Result.Stats.SemanticCheckEntryCount);
+
+            var coldObserver = new SemanticCheckEntryCounter();
+            ProjectSnapshotCompilation cold;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       coldObserver.Observe))
+            {
+                cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            try
+            {
+                Assert.Equal(coldObserver.Project, warmObserver.Project);
+                Assert.Equal(coldObserver.BundledLibrary, warmObserver.BundledLibrary);
+                Assert.Equal(coldObserver.Total, warmObserver.Total);
+                Assert.Equal(cold.Result.LoadedLibraryFiles, updated.Result.LoadedLibraryFiles);
+            }
+            finally
+            {
+                cold.Snapshot.Dispose();
+            }
+
+            var diagnostic = Assert.Single(updated.Result.FullDiagnostics, static item => item.Code == 2345);
+            Assert.EndsWith("consumer.ts", diagnostic.FilePath, StringComparison.OrdinalIgnoreCase);
+            await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedFullProgram_WarmColdAndCancellationRemainConsistent()
+    {
+        using var workspace = new TempWorkspace("pinned-full-program-cancel-parity");
+        WritePinnedApiFixture(workspace);
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var overlay = PinnedApiBreakOverlay(workspace);
+
+            using var cancellation = new CancellationTokenSource();
+            var entries = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.UpdateForDiagnosticsAsync(
+                    baseline,
+                    overlay,
+                    cancellation.Token,
+                    checkpoint =>
+                    {
+                        if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
+                            Interlocked.Increment(ref entries) == 1)
+                        {
+                            cancellation.Cancel();
+                        }
+                    }));
+            Assert.True(entries >= 1);
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+            Assert.Empty(baseline.Result.DiagnosticsAdded);
+            Assert.Empty(baseline.Result.DiagnosticsRemoved);
+
+            using var preCanceled = new CancellationTokenSource();
+            preCanceled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => session.UpdateForDiagnosticsAsync(baseline, overlay, preCanceled.Token));
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+
+            var coldObserver = new SemanticCheckEntryCounter();
+            ProjectSnapshotCompilation cold;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       coldObserver.Observe))
+            {
+                cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, overlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            try
+            {
+                var warmObserver = new SemanticCheckEntryCounter();
+                SemanticIncrementalGeneration recovered;
+                using (CompilationFileSystem.Use(
+                           PhysicalFileSystem.Instance,
+                           CancellationToken.None,
+                           warmObserver.Observe))
+                {
+                    recovered = await session.UpdateForDiagnosticsAsync(
+                            baseline,
+                            overlay,
+                            CancellationToken.None,
+                            warmObserver.Observe)
+                        .WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                snapshots.Add(recovered.Snapshot);
+
+                Assert.Equal(SemanticIncrementalDecision.Incremental, recovered.Result.Stats.Decision);
+                Assert.Empty(recovered.Result.Stats.FallbackReasons);
+                Assert.True(recovered.Result.Stats.SemanticCheckEntriesObserved);
+                Assert.Equal(coldObserver.Project, warmObserver.Project);
+                Assert.Equal(coldObserver.BundledLibrary, warmObserver.BundledLibrary);
+                Assert.Equal(coldObserver.Total, warmObserver.Total);
+                Assert.Equal(warmObserver.Project, recovered.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(
+                    warmObserver.BundledLibrary,
+                    recovered.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+                Assert.Equal(warmObserver.Total, recovered.Result.Stats.SemanticCheckEntryCount);
+                Assert.Equal(cold.Result.LoadedLibraryFiles, recovered.Result.LoadedLibraryFiles);
+                await AssertColdParityAsync(workspace.Root, overlay, recovered.Result);
+            }
+            finally
+            {
+                cold.Snapshot.Dispose();
+            }
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    private static void WritePinnedApiFixture(TempWorkspace workspace)
+    {
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write("src/base.ts", "export function seed() { return \"seed\"; }\n");
+        workspace.Write(
+            "src/api.ts",
+            "import { seed } from \"./base\";\n" +
+            "export function coerce(value: string): string { void seed(); void value; return \"x\"; }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { coerce } from \"./api\";\nexport const output: string = coerce(\"x\");\n");
+    }
+
+    private static FileOverlay PinnedApiBreakOverlay(TempWorkspace workspace) =>
+        FileOverlay.Create(workspace.Root)
+            .WithFile("src/base.ts", "export function seed() { return \"updated\"; }\n")
+            .WithFile(
+                "src/api.ts",
+                "import { seed } from \"./base\";\n" +
+                "export function coerce(value: number): string { void seed(); void value; return \"x\"; }\n");
+
     private static void WriteResidualCycleFixture(TempWorkspace workspace, string config, bool includePinnedNodeProbe)
     {
         workspace.Write("tsconfig.json", config);
@@ -881,6 +1485,9 @@ public sealed class SemanticIncrementalLocalReuseTests
     [InlineData("export const value: number = 1;", true)]
     [InlineData("export let value: number | string = 1;", true)]
     [InlineData("export function add(input: number): number { return input + 1; }", true)]
+    [InlineData("export function makeMap(str: string): (key: string) => boolean { return key => str.includes(key); }", true)]
+    [InlineData("export function bad(str: string): (key: External) => boolean { return () => true; }", false)]
+    [InlineData("export function badGeneric(str: string): <T>(key: T) => boolean { return () => true; }", false)]
     [InlineData("export const value = 1;", false)]
     [InlineData("export function add(input: number) { return input + 1; }", false)]
     [InlineData("export type Value = number;", false)]

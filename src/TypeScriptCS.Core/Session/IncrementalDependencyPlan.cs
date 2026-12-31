@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Session;
 
@@ -440,6 +441,91 @@ internal static class IncrementalPinnedGlobalClosure
     }
 
     /// <summary>
+    /// Collects exact bare ambient module specifiers declared by stationary script/global
+    /// declaration files. Wildcard declarations and augmentation-shaped declarations inside
+    /// external modules are deliberately excluded so unresolved source imports remain
+    /// fail-closed unless the exact specifier is statically declared by the pinned script surface.
+    /// </summary>
+    internal static HashSet<string> CollectAmbientModuleSpecifiers(
+        SnapshotObservation observation,
+        IEnumerable<IncrementalParsedModule> parsedModules,
+        StringComparer comparer)
+    {
+        var syntaxByPath = new Dictionary<string, SourceFileSyntax>(comparer);
+        foreach (var parsed in parsedModules)
+        {
+            syntaxByPath[parsed.Path] = parsed.Syntax;
+        }
+
+        return CollectAmbientModuleSpecifiers(observation, syntaxByPath);
+    }
+
+    internal static HashSet<string> CollectAmbientModuleSpecifiers(
+        SnapshotObservation observation,
+        IEnumerable<SemanticIncrementalFileResult> files,
+        StringComparer comparer)
+    {
+        var syntaxByPath = new Dictionary<string, SourceFileSyntax>(comparer);
+        foreach (var file in files)
+        {
+            syntaxByPath[file.FilePath] = file.Syntax;
+        }
+
+        return CollectAmbientModuleSpecifiers(observation, syntaxByPath);
+    }
+
+    private static HashSet<string> CollectAmbientModuleSpecifiers(
+        SnapshotObservation observation,
+        IReadOnlyDictionary<string, SourceFileSyntax> syntaxByPath)
+    {
+        var specifiers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var module in observation.Graph.Modules)
+        {
+            if (!module.IsDeclarationFile ||
+                module.IsExternalModule ||
+                module.IsJsonFile ||
+                module.IsGeneratedLibrary ||
+                !syntaxByPath.TryGetValue(module.Path, out var syntax))
+            {
+                continue;
+            }
+
+            foreach (var statement in syntax.Statements)
+            {
+                if (statement is not ModuleDeclarationSyntax
+                    {
+                        Name: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } literal,
+                    })
+                {
+                    continue;
+                }
+
+                var specifier = literal.CookedValue;
+                if (IsEligibleAmbientModuleSpecifier(specifier))
+                {
+                    specifiers.Add(specifier);
+                }
+            }
+        }
+
+        return specifiers;
+    }
+
+    internal static bool IsEligibleAmbientModuleSpecifier(string? specifier)
+    {
+        if (string.IsNullOrWhiteSpace(specifier) ||
+            specifier.Contains('*', StringComparison.Ordinal) ||
+            specifier.StartsWith(".", StringComparison.Ordinal) ||
+            specifier.StartsWith("/", StringComparison.Ordinal) ||
+            specifier.StartsWith("\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return specifier.Length < 2 || specifier[1] != ':';
+    }
+
+    /// <summary>
     /// Finds project source modules reachable from pinned declaration dependencies and from
     /// source-level ambient/global augmenters whose target surface is pinned or cannot be
     /// proven closed. Those modules are not part of ordinary skip selection, and any change
@@ -662,26 +748,32 @@ internal static class IncrementalReusePlanner
     internal static IncrementalReusePlan Plan(
         ProjectSnapshot previous,
         ProjectSnapshot next,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? pinnedAmbientModuleSpecifiers = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(next);
         cancellationToken.ThrowIfCancellationRequested();
-        return Plan(previous.Observation, next.Observation, cancellationToken);
+        return Plan(
+            previous.Observation,
+            next.Observation,
+            cancellationToken,
+            pinnedAmbientModuleSpecifiers);
     }
 
     internal static IncrementalReusePlan Plan(
         SnapshotObservation previous,
         SnapshotObservation next,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? pinnedAmbientModuleSpecifiers = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(next);
         cancellationToken.ThrowIfCancellationRequested();
 
         var diff = SnapshotDiff.Compute(previous, next);
-        var previousGraph = BuildGraph(previous);
-        var nextGraph = BuildGraph(next);
+        var previousGraph = BuildGraph(previous, pinnedAmbientModuleSpecifiers);
+        var nextGraph = BuildGraph(next, pinnedAmbientModuleSpecifiers);
         var pinnedGlobalClosureMode =
             previous.Config.TypeDirectiveFiles.Count != 0 ||
             next.Config.TypeDirectiveFiles.Count != 0;
@@ -1023,7 +1115,9 @@ internal static class IncrementalReusePlanner
         }
     }
 
-    private static GraphBuildResult BuildGraph(SnapshotObservation observation)
+    private static GraphBuildResult BuildGraph(
+        SnapshotObservation observation,
+        IReadOnlySet<string>? pinnedAmbientModuleSpecifiers)
     {
         var excludePinnedDeclarations = observation.Config.TypeDirectiveFiles.Count != 0;
         var malformedCount = 0;
@@ -1103,6 +1197,17 @@ internal static class IncrementalReusePlanner
                     continue;
                 }
 
+                if (excludePinnedDeclarations &&
+                    !string.Equals(edge.Kind, "dynamic-import", StringComparison.Ordinal) &&
+                    string.IsNullOrWhiteSpace(edge.ResolvedPath) &&
+                    pinnedAmbientModuleSpecifiers?.Contains(edge.Specifier) == true &&
+                    IncrementalPinnedGlobalClosure.IsEligibleAmbientModuleSpecifier(edge.Specifier))
+                {
+                    // Exact bare specifiers declared by stationary script/global declarations
+                    // are ambient leaves rather than unresolved project dependencies.
+                    continue;
+                }
+
                 if (string.IsNullOrWhiteSpace(edge.ResolvedPath) ||
                     !allNodes.Contains(edge.ResolvedPath))
                 {
@@ -1135,6 +1240,14 @@ internal static class IncrementalReusePlanner
                     string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
                     reference.Specifier.StartsWith("node:", StringComparison.Ordinal) &&
                     observation.Config.PathMapping.Types.Contains("node", StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
+                if (excludePinnedDeclarations &&
+                    string.IsNullOrWhiteSpace(reference.ResolvedPath) &&
+                    pinnedAmbientModuleSpecifiers?.Contains(reference.Specifier) == true &&
+                    IncrementalPinnedGlobalClosure.IsEligibleAmbientModuleSpecifier(reference.Specifier))
                 {
                     continue;
                 }

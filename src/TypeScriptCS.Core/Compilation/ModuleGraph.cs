@@ -361,8 +361,11 @@ internal sealed class ModuleGraph
                 {
                     // Provenance: pinned typescript-go internal/parser/references.go
                     // collectModuleReferences. In a script/declaration file, a top-level
-                    // ambient module may re-export or import non-relative modules from its
-                    // block; those references belong to the containing file's file.Imports.
+                    // ambient module may re-export or import modules from its block; those
+                    // references belong to the containing file's file.Imports. Snapshot
+                    // dependency capture also resolves relative references here because the
+                    // checker resolves them and project targets must retain reverse
+                    // invalidation even though upstream file.Imports omits relative entries.
                     foreach (var ambientStatement in moduleBlock.Statements)
                     {
                         var ambientRawSpecifier = ambientStatement switch
@@ -378,8 +381,7 @@ internal sealed class ModuleGraph
                         }
 
                         var ambientSpecifier = Unquote(ambientRawSpecifier);
-                        if (string.IsNullOrEmpty(ambientSpecifier) ||
-                            IsExternalModuleNameRelative(ambientSpecifier))
+                        if (string.IsNullOrEmpty(ambientSpecifier))
                         {
                             continue;
                         }
