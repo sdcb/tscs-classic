@@ -556,6 +556,77 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
 
 public sealed class InterfaceSymbol : TypeSymbol
 {
+    internal readonly record struct EffectiveTypeParameterSource(
+        TypeParameterSyntax Parameter,
+        TypeResolver Resolver);
+
+    internal sealed class EffectiveTypeParameterList : IReadOnlyList<TypeParameterSyntax>
+    {
+        private readonly List<(
+            TypeParameterSyntax Parameter,
+            EffectiveTypeParameterSource Constraint,
+            EffectiveTypeParameterSource Default)> _items;
+
+        internal EffectiveTypeParameterList(
+            IReadOnlyList<TypeParameterSyntax> parameters,
+            TypeResolver resolver)
+        {
+            _items = new List<(
+                TypeParameterSyntax Parameter,
+                EffectiveTypeParameterSource Constraint,
+                EffectiveTypeParameterSource Default)>(parameters.Count);
+            for (var i = 0; i < parameters.Count; i++)
+            {
+                var source = new EffectiveTypeParameterSource(parameters[i], resolver);
+                _items.Add((parameters[i], source, source));
+            }
+        }
+
+        internal EffectiveTypeParameterList(
+            List<(
+                TypeParameterSyntax Parameter,
+                EffectiveTypeParameterSource Constraint,
+                EffectiveTypeParameterSource Default)> items)
+        {
+            _items = items;
+        }
+
+        public int Count => _items.Count;
+
+        public TypeParameterSyntax this[int index] => _items[index].Parameter;
+
+        internal EffectiveTypeParameterSource GetConstraintSource(int index) => _items[index].Constraint;
+
+        internal EffectiveTypeParameterSource GetDefaultSource(int index) => _items[index].Default;
+
+        internal bool TryGetConstraintSource(
+            TypeParameterSyntax parameter,
+            out EffectiveTypeParameterSource source)
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                if (ReferenceEquals(_items[i].Parameter, parameter))
+                {
+                    source = _items[i].Constraint;
+                    return true;
+                }
+            }
+
+            source = default;
+            return false;
+        }
+
+        public IEnumerator<TypeParameterSyntax> GetEnumerator()
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                yield return _items[i].Parameter;
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     [ThreadStatic]
     private static HashSet<InterfaceSymbol>? t_activeDefaultInstantiations;
 
@@ -564,7 +635,7 @@ public sealed class InterfaceSymbol : TypeSymbol
     private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedDeclarations;
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
-    private IReadOnlyList<TypeParameterSyntax>? _effectiveTypeParameters;
+    private EffectiveTypeParameterList? _effectiveTypeParameters;
     private bool? _containsThisTypeSyntax;
     private Dictionary<string, TypeResolver.InterfaceThisBinding>? _activeThisBindings;
 
@@ -1081,11 +1152,12 @@ public sealed class InterfaceSymbol : TypeSymbol
     // an effective parameter list for cases where declarations contribute different
     // parameter names (for example `interface Box<T>` plus `interface Box<U>`).
     internal IReadOnlyList<TypeParameterSyntax> EffectiveTypeParameters =>
-        _effectiveTypeParameters ?? _declaration.TypeParameters;
+        _effectiveTypeParameters ??= new EffectiveTypeParameterList(_declaration.TypeParameters, _resolver);
 
     internal void SetEffectiveTypeParameters(IReadOnlyList<TypeParameterSyntax> parameters)
     {
-        _effectiveTypeParameters = parameters;
+        _effectiveTypeParameters = parameters as EffectiveTypeParameterList ??
+            new EffectiveTypeParameterList(parameters, _resolver);
         _type = null;
         _instances?.Clear();
     }
@@ -1134,14 +1206,11 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     private void UpdateEffectiveTypeParameters()
     {
-        var declarations = new List<InterfaceDeclarationSyntax>();
-        foreach (var (declaration, _) in AllDeclarations)
-        {
-            declarations.Add(declaration);
-        }
+        var declarations = AllDeclarations.ToList();
 
         if (declarations.Count <= 1)
         {
+            _effectiveTypeParameters = null;
             return;
         }
 
@@ -1166,11 +1235,19 @@ public sealed class InterfaceSymbol : TypeSymbol
         _effectiveTypeParameters = matchesPrimary ? null : effectiveParameters;
     }
 
-    internal static List<TypeParameterSyntax> ComputeEffectiveTypeParameters(
-        IEnumerable<InterfaceDeclarationSyntax> declarations)
+    internal static EffectiveTypeParameterList ComputeEffectiveTypeParameters(
+        IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> declarations)
     {
-        var merged = new List<(TypeParameterSyntax First, TypeSyntax? Constraint, TypeSyntax? Default)>();
-        foreach (var declaration in declarations)
+        var merged = new List<(
+            TypeParameterSyntax First,
+            TypeResolver FirstResolver,
+            TypeSyntax? Constraint,
+            TypeResolver? ConstraintResolver,
+            TypeParameterSyntax? ConstraintSource,
+            TypeSyntax? Default,
+            TypeResolver? DefaultResolver,
+            TypeParameterSyntax? DefaultSource)>();
+        foreach (var (declaration, resolver) in declarations)
         {
             foreach (var parameter in declaration.TypeParameters)
             {
@@ -1178,7 +1255,15 @@ public sealed class InterfaceSymbol : TypeSymbol
                     string.Equals(existing.First.Name.Value, parameter.Name.Value, StringComparison.Ordinal));
                 if (existingIndex < 0)
                 {
-                    merged.Add((parameter, parameter.Constraint, parameter.Default));
+                    merged.Add((
+                        parameter,
+                        resolver,
+                        parameter.Constraint,
+                        parameter.Constraint is null ? null : resolver,
+                        parameter.Constraint is null ? null : parameter,
+                        parameter.Default,
+                        parameter.Default is null ? null : resolver,
+                        parameter.Default is null ? null : parameter));
                     continue;
                 }
 
@@ -1186,29 +1271,58 @@ public sealed class InterfaceSymbol : TypeSymbol
                 // getConstraintDeclaration / getResolvedTypeParameterDefault use the first
                 // declaration of the merged parameter symbol that supplies each part.
                 var existing = merged[existingIndex];
-                existing.Constraint ??= parameter.Constraint;
-                existing.Default ??= parameter.Default;
+                if (existing.Constraint is null && parameter.Constraint is not null)
+                {
+                    existing.Constraint = parameter.Constraint;
+                    existing.ConstraintResolver = resolver;
+                    existing.ConstraintSource = parameter;
+                }
+
+                if (existing.Default is null && parameter.Default is not null)
+                {
+                    existing.Default = parameter.Default;
+                    existing.DefaultResolver = resolver;
+                    existing.DefaultSource = parameter;
+                }
+
                 merged[existingIndex] = existing;
             }
         }
 
-        var effectiveParameters = new List<TypeParameterSyntax>(merged.Count);
-        foreach (var (first, constraint, defaultType) in merged)
+        var effectiveParameters = new List<(
+            TypeParameterSyntax Parameter,
+            EffectiveTypeParameterSource Constraint,
+            EffectiveTypeParameterSource Default)>(merged.Count);
+        foreach (var (first,
+                     firstResolver,
+                     constraint,
+                     constraintResolver,
+                     constraintSource,
+                     defaultType,
+                     defaultResolver,
+                     defaultSource) in merged)
         {
-            effectiveParameters.Add(
-                ReferenceEquals(constraint, first.Constraint) &&
-                ReferenceEquals(defaultType, first.Default)
-                    ? first
-                    : new TypeParameterSyntax(
-                        first.Source,
-                        first.Span,
-                        first.Modifiers,
-                        first.Name,
-                        constraint,
-                        defaultType));
+            var parameter = ReferenceEquals(constraint, first.Constraint) &&
+                            ReferenceEquals(defaultType, first.Default)
+                ? first
+                : new TypeParameterSyntax(
+                    first.Source,
+                    first.Span,
+                    first.Modifiers,
+                    first.Name,
+                    constraint,
+                    defaultType);
+            var firstSource = new EffectiveTypeParameterSource(first, firstResolver);
+            var resolvedConstraintSource = constraintSource is null
+                ? firstSource
+                : new EffectiveTypeParameterSource(constraintSource, constraintResolver!);
+            var resolvedDefaultSource = defaultSource is null
+                ? firstSource
+                : new EffectiveTypeParameterSource(defaultSource, defaultResolver!);
+            effectiveParameters.Add((parameter, resolvedConstraintSource, resolvedDefaultSource));
         }
 
-        return effectiveParameters;
+        return new EffectiveTypeParameterList(effectiveParameters);
     }
 
     public override TsType Type

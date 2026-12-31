@@ -7747,6 +7747,51 @@ public sealed class TypeResolver
         return placeholder.WithDefaultMetadata(constraint, defaultType);
     }
 
+    private (
+        TypeResolver Resolver,
+        TypeParameterSyntax Parameter) GetTypeParameterConstraintSource(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        int index)
+    {
+        if (parameters is InterfaceSymbol.EffectiveTypeParameterList effective)
+        {
+            var source = effective.GetConstraintSource(index);
+            return (source.Resolver, source.Parameter);
+        }
+
+        return (this, parameters[index]);
+    }
+
+    private (
+        TypeResolver Resolver,
+        TypeParameterSyntax Parameter) GetTypeParameterDefaultSource(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        int index)
+    {
+        if (parameters is InterfaceSymbol.EffectiveTypeParameterList effective)
+        {
+            var source = effective.GetDefaultSource(index);
+            return (source.Resolver, source.Parameter);
+        }
+
+        return (this, parameters[index]);
+    }
+
+    private TsType ResolveTypeParameterConstraint(
+        TypeResolver resolver,
+        TypeSyntax constraint,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (ReferenceEquals(resolver, this))
+        {
+            return ResolveType(constraint, environment);
+        }
+
+        return _diagnosticSuppressionDepth > 0
+            ? resolver.ResolveTypeForGrammarCheck(constraint, environment)
+            : resolver.ResolveType(constraint, environment);
+    }
+
     public IReadOnlyDictionary<string, TsType> CreateTypeArgumentMap(
         IReadOnlyList<TypeParameterSyntax> parameters,
         IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
@@ -7779,16 +7824,24 @@ public sealed class TypeResolver
             TsType? constraint = null;
             if (parameter.Constraint is not null)
             {
+                var constraintSource = GetTypeParameterConstraintSource(parameters, i);
                 using var constraintBoundary = new DeferredTypeParameterConstraintBoundary(parameter);
-                constraint = ResolveType(parameter.Constraint, builder);
+                constraint = ResolveTypeParameterConstraint(
+                    constraintSource.Resolver,
+                    parameter.Constraint,
+                    builder);
             }
 
             TsType? defaultType = null;
             if (!PreferLibraryTypes && parameter.Default is not null)
             {
+                var defaultSource = GetTypeParameterDefaultSource(parameters, i);
                 if (outerEnvironment is null || outerEnvironment.Count == 0)
                 {
-                    defaultType = ResolveDeclarationTypeParameterDefault(parameter, parameters, builder);
+                    defaultType = defaultSource.Resolver.ResolveDeclarationTypeParameterDefault(
+                        defaultSource.Parameter,
+                        parameters,
+                        builder);
                 }
                 else
                 {
@@ -7796,7 +7849,10 @@ public sealed class TypeResolver
                     // type parameters, so keep their defaults scoped to this environment.
                     localDefaultEntries ??= new Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry>(
                         SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
-                    defaultType = ResolveLocalTypeParameterDefault(parameter, builder, localDefaultEntries);
+                    defaultType = defaultSource.Resolver.ResolveLocalTypeParameterDefault(
+                        defaultSource.Parameter,
+                        builder,
+                        localDefaultEntries);
                 }
             }
 
@@ -14805,7 +14861,13 @@ public sealed class TypeResolver
             {
                 // A constraint may reference a later type parameter in the same list, whose
                 // constraint placeholder has not been populated yet during environment setup.
-                var declaredArgumentConstraint = ResolveTypeForGrammarCheck(declaredParameter.Constraint, environment);
+                var constraintResolver = typeParameters is InterfaceSymbol.EffectiveTypeParameterList effective &&
+                                         effective.TryGetConstraintSource(declaredParameter, out var source)
+                    ? source.Resolver
+                    : this;
+                var declaredArgumentConstraint = constraintResolver.ResolveTypeForGrammarCheck(
+                    declaredParameter.Constraint,
+                    environment);
                 if (declaredArgumentConstraint is not TypeParameterType unresolvedParameter ||
                     !ReferenceEquals(unresolvedParameter.Identity, declaredParameter))
                 {
@@ -21903,17 +21965,20 @@ public sealed class TypeResolver
         {
             if (syntax.Default is not null)
             {
-                var entry = GetResolvedTypeParameterDefault(syntax, parameters);
+                var defaultSource = GetTypeParameterDefaultSource(parameters, index);
+                var entry = defaultSource.Resolver.GetResolvedTypeParameterDefault(
+                    defaultSource.Parameter,
+                    parameters);
                 TsType resolvedDefault;
                 if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
                 {
-                    ReportCircularTypeParameterDefault(syntax);
+                    defaultSource.Resolver.ReportCircularTypeParameterDefault(defaultSource.Parameter);
                     resolvedDefault = PrimitiveType.Unknown;
                 }
                 else
                 {
-                    resolvedDefault = InstantiateCachedTypeParameterDefault(
-                        syntax,
+                    resolvedDefault = defaultSource.Resolver.InstantiateCachedTypeParameterDefault(
+                        defaultSource.Parameter,
                         entry,
                         parameters,
                         slotValues);
@@ -21924,20 +21989,29 @@ public sealed class TypeResolver
             }
             else if (syntax.Constraint is not null)
             {
+                var constraintSource = GetTypeParameterConstraintSource(parameters, index);
                 environment[name] = ApplyResolvedConstraint(
                     placeholder,
-                    ResolveType(syntax.Constraint, environment),
+                    ResolveTypeParameterConstraint(
+                        constraintSource.Resolver,
+                        syntax.Constraint,
+                        environment),
                     defaultType: null);
             }
         }
 
         var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, environment);
 
-        foreach (var parameter in parameters)
+        for (var i = 0; i < parameters.Count; i++)
         {
+            var parameter = parameters[i];
             if (parameter.Constraint is not null && circularConstraints?.Contains(parameter) != true)
             {
-                declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
+                var constraintSource = GetTypeParameterConstraintSource(parameters, i);
+                declaredConstraints[parameter.Name.Value] = ResolveTypeParameterConstraint(
+                    constraintSource.Resolver,
+                    parameter.Constraint,
+                    environment);
             }
         }
 
@@ -21986,17 +22060,20 @@ public sealed class TypeResolver
         {
             if (syntax.Default is not null)
             {
-                var entry = GetResolvedTypeParameterDefault(syntax, parameters);
+                var defaultSource = GetTypeParameterDefaultSource(parameters, index);
+                var entry = defaultSource.Resolver.GetResolvedTypeParameterDefault(
+                    defaultSource.Parameter,
+                    parameters);
                 TsType resolvedDefault;
                 if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
                 {
-                    ReportCircularTypeParameterDefault(syntax);
+                    defaultSource.Resolver.ReportCircularTypeParameterDefault(defaultSource.Parameter);
                     resolvedDefault = PrimitiveType.Unknown;
                 }
                 else
                 {
-                    resolvedDefault = InstantiateCachedTypeParameterDefault(
-                        syntax,
+                    resolvedDefault = defaultSource.Resolver.InstantiateCachedTypeParameterDefault(
+                        defaultSource.Parameter,
                         entry,
                         parameters,
                         slotValues);
@@ -22012,9 +22089,13 @@ public sealed class TypeResolver
                 {
                     using (new DeferredTypeParameterConstraintBoundary(syntax))
                     {
+                        var constraintSource = GetTypeParameterConstraintSource(parameters, index);
                         environment[name] = ApplyResolvedConstraint(
                             placeholder,
-                            ResolveType(syntax.Constraint, environment),
+                            ResolveTypeParameterConstraint(
+                                constraintSource.Resolver,
+                                syntax.Constraint,
+                                environment),
                             defaultType: null);
                     }
                 }
@@ -22027,8 +22108,9 @@ public sealed class TypeResolver
 
         var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, environment);
 
-        foreach (var parameter in parameters)
+        for (var i = 0; i < parameters.Count; i++)
         {
+            var parameter = parameters[i];
             // Provenance: pinned typescript-go internal/checker/checker.go
             // getResolvedBaseConstraint. Re-entering the same declaration's constraint while
             // its provisional environment is active resolves no base constraint; the outer
@@ -22041,7 +22123,11 @@ public sealed class TypeResolver
                 {
                     using (new DeferredTypeParameterConstraintBoundary(parameter))
                     {
-                        declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
+                        var constraintSource = GetTypeParameterConstraintSource(parameters, i);
+                        declaredConstraints[parameter.Name.Value] = ResolveTypeParameterConstraint(
+                            constraintSource.Resolver,
+                            parameter.Constraint,
+                            environment);
                     }
                 }
                 finally
@@ -22224,7 +22310,7 @@ public sealed class TypeResolver
             DependsOnTypeParameters = DefaultSyntaxMayReferenceParameters(parameter, parameters),
         };
         _resolvedTypeParameterDefaults[parameter] = entry;
-        var pushedScopes = PushTypeParameterDeclarationScopes(parameters);
+        var pushedScopes = PushTypeParameterDeclarationScopes(parameters, parameter);
         try
         {
             var environment = evaluationEnvironment ?? CreateDeclarationTypeParameterEnvironment(parameters);
@@ -22282,16 +22368,19 @@ public sealed class TypeResolver
 
         for (var i = suppliedArguments.Count; i < parameters.Count; i++)
         {
-            var entry = GetResolvedTypeParameterDefault(parameters[i], parameters);
+            var defaultSource = GetTypeParameterDefaultSource(parameters, i);
+            var entry = defaultSource.Resolver.GetResolvedTypeParameterDefault(
+                defaultSource.Parameter,
+                parameters);
             if (entry.State == TypeParameterDefaultState.Circular || entry.DefaultType is null)
             {
-                ReportCircularTypeParameterDefault(parameters[i]);
+                defaultSource.Resolver.ReportCircularTypeParameterDefault(defaultSource.Parameter);
                 completed[i] = PrimitiveType.Unknown;
                 continue;
             }
 
-            completed[i] = InstantiateCachedTypeParameterDefault(
-                parameters[i],
+            completed[i] = defaultSource.Resolver.InstantiateCachedTypeParameterDefault(
+                defaultSource.Parameter,
                 entry,
                 parameters,
                 completed);
@@ -22437,13 +22526,15 @@ public sealed class TypeResolver
         return builder.ToImmutable();
     }
 
-    private int PushTypeParameterDeclarationScopes(IReadOnlyList<TypeParameterSyntax> parameters)
+    private int PushTypeParameterDeclarationScopes(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        TypeParameterSyntax? primary = null)
     {
-        for (var i = 0; i < parameters.Count; i++)
+        int PushParameterScope(TypeParameterSyntax parameter)
         {
-            if (!_typeParameterDeclarationScopes.TryGetValue(parameters[i], out var scope))
+            if (!_typeParameterDeclarationScopes.TryGetValue(parameter, out var scope))
             {
-                continue;
+                return -1;
             }
 
             var chain = GetNamespaceLookupChain(scope);
@@ -22453,6 +22544,24 @@ public sealed class TypeResolver
             }
 
             return chain.Count;
+        }
+
+        if (primary is not null)
+        {
+            var primaryCount = PushParameterScope(primary);
+            if (primaryCount >= 0)
+            {
+                return primaryCount;
+            }
+        }
+
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var count = PushParameterScope(parameters[i]);
+            if (count >= 0)
+            {
+                return count;
+            }
         }
 
         return 0;

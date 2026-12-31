@@ -796,8 +796,7 @@ internal sealed class BundledLibraryLoader(
         // declaration may add a default/constraint, while a distinct name adds an arity slot.
         var baseDeclaration = declarations[0];
         var merged = new InterfaceSymbol(baseDeclaration.Declaration, baseDeclaration.Resolver);
-        var effectiveParameters = InterfaceSymbol.ComputeEffectiveTypeParameters(
-            declarations.Select(static declaration => declaration.Declaration));
+        var effectiveParameters = InterfaceSymbol.ComputeEffectiveTypeParameters(declarations);
         var matchesPrimary = effectiveParameters.Count == baseDeclaration.Declaration.TypeParameters.Count;
         for (var i = 0; matchesPrimary && i < effectiveParameters.Count; i++)
         {

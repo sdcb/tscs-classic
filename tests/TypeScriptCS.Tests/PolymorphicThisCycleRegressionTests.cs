@@ -513,6 +513,155 @@ public sealed class PolymorphicThisCycleRegressionTests
             diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
     }
 
+    [Fact]
+    public void CrossModuleAugmentationConstraintUsesDeclaringResolver()
+    {
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                type W = number;
+                export interface Box<T> { value: T }
+                """),
+            ("aug.ts", """
+                export {};
+                type W = string;
+                declare module "./node" {
+                  interface Box<T extends W> { flag: T }
+                }
+                """),
+            ("main.ts", """
+                import { Box } from "./node";
+                import "./aug";
+                type W = number;
+                declare const ok: Box<string>;
+                declare const bad: Box<number>;
+                """));
+
+        Assert.Equal(
+            [("main.ts", 5, 24, 2344)],
+            diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
+    }
+
+    [Fact]
+    public void CrossModuleAugmentationConstraintDoesNotDependOnUseSiteAlias()
+    {
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                type W = number;
+                export interface Box<T> { value: T }
+                """),
+            ("aug.ts", """
+                export {};
+                type W = string;
+                declare module "./node" {
+                  interface Box<T extends W> { flag: T }
+                }
+                """),
+            ("main.ts", """
+                import { Box } from "./node";
+                import "./aug";
+                declare const ok: Box<string>;
+                declare const bad: Box<number>;
+                """));
+
+        Assert.Equal(
+            [("main.ts", 4, 24, 2344)],
+            diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
+    }
+
+    [Fact]
+    public void CrossModuleAugmentationDefaultUsesDeclaringResolver()
+    {
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                type W = number;
+                export interface Box<T> { value: T }
+                """),
+            ("aug.ts", """
+                export {};
+                type W = string;
+                declare module "./node" {
+                  interface Box<T = W> { flag: T }
+                }
+                """),
+            ("main.ts", """
+                import { Box } from "./node";
+                import "./aug";
+                type W = number;
+                declare const box: Box;
+                const ok: string = box.flag;
+                const bad: number = box.flag;
+                """));
+
+        Assert.Equal(
+            [("main.ts", 6, 7, 2322)],
+            diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
+    }
+
+    [Fact]
+    public void CrossModuleAugmentationUsesSeparateConstraintAndDefaultResolvers()
+    {
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                type TConstraint = string | number;
+                export interface Pair<T extends TConstraint, U> { value: T; extra: U }
+                """),
+            ("aug.ts", """
+                export {};
+                type TConstraint = boolean;
+                type UDefault = string;
+                declare module "./node" {
+                  interface Pair<T, U = UDefault> { flag: T; tail: U }
+                }
+                """),
+            ("main.ts", """
+                import { Pair } from "./node";
+                import "./aug";
+                type TConstraint = boolean;
+                type UDefault = number;
+                declare const ok: Pair<string>;
+                const okTail: string = ok.tail;
+                const badTail: number = ok.tail;
+                declare const bad: Pair<boolean>;
+                """));
+
+        Assert.Equal(
+            [("main.ts", 7, 7, 2322), ("main.ts", 8, 25, 2344)],
+            diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
+    }
+
+    [Fact]
+    public void CrossModuleAugmentationEarlierConstraintAndDefaultSurviveLaterDeclaration()
+    {
+        var diagnostics = CompileProject(
+            ("node.ts", """
+                type C = string;
+                type D = number;
+                export interface Box<T extends C, U = D> { value: T; extra: U }
+                """),
+            ("aug.ts", """
+                export {};
+                type C = number;
+                type D = string;
+                declare module "./node" {
+                  interface Box<T, U> { flag: T; tail: U }
+                }
+                """),
+            ("main.ts", """
+                import { Box } from "./node";
+                import "./aug";
+                type C = boolean;
+                type D = boolean;
+                declare const ok: Box<string>;
+                const okTail: number = ok.tail;
+                const badTail: string = ok.tail;
+                declare const bad: Box<number>;
+                """));
+
+        Assert.Equal(
+            [("main.ts", 7, 7, 2322), ("main.ts", 8, 24, 2344)],
+            diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
+    }
+
     private static SemanticModel ParseAndCheck(string source)
     {
         var diagnostics = new DiagnosticBag();
