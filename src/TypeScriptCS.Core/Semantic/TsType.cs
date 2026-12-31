@@ -18311,6 +18311,7 @@ public static class TypeRelations
                     constructSignatureResolver: ResolveConstructSignatures)
                 {
                     GenericSymbol = obj.GenericSymbol,
+                    IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
                     IndexValueResolver = obj.IndexValueResolver,
                     IsUnresolvedMappedProxy = obj.IsUnresolvedMappedProxy,
                     UnresolvedMappedKeyConstraint = obj.UnresolvedMappedKeyConstraint,
