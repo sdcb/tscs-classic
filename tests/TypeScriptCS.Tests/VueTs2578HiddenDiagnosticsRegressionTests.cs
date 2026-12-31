@@ -509,4 +509,3 @@ public sealed class VueTs2578HiddenDiagnosticsRegressionTests
         Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
     }
 }
-
