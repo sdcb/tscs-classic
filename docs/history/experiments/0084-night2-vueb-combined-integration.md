@@ -6,7 +6,7 @@ Date: 2026-12-31 (Asia/Shanghai)
   and its read-only combined round
   `artifacts/night/night1/runs/round-night1-combined` (gate HEAD `7279de5`, AOT
   `E61A5D0F2F1F0FCE726C6A15A82B61947C8F9A653E93939D1576B84A37948F14`, 17,904,128 B).
-- Fixed pins: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed pins: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`, clean; main-tree oracle SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Commits: `32a85fc` vueB Core + 4-Fact regression tests; `00c56a3` night2 WarmLab

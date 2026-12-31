@@ -3,13 +3,13 @@
 - **Night13 migration:** docs-only rejection material renumbered from 0129 to 0138; the `ThreadStatic` mirror candidate in this record is withdrawn/rejected by Experiment 0139 and **no source or test change from cliDelta was integrated**; source evidence remains read-only under `../n31-cliDelta/artifacts/night/cliDelta/`; combined gate is Experiment 0141.
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree: `C:\Users\sdfly\tscs-workspaces\n31-cliDelta` on `night/n31-cliDelta`,
+- Worktree: `%USERPROFILE%\tscs-workspaces\n31-cliDelta` on `night/n31-cliDelta`,
   clean starting HEAD `d83e061` (source-equivalent to longPair candidate `063e405`; the only
   difference is the combined-gate documentation commit). No commit, push, release, version,
   deployment, cleanup, network, subagent or cross-thread-message action was performed.
-- Pinned oracle verified read-only: Go `C:\Users\sdfly\source\repos\typescript-go` HEAD
+- Pinned oracle verified read-only: Go `%USERPROFILE%\source\repos\typescript-go` HEAD
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:\Users\sdfly\source\repos\tscs\artifacts\tools\tsgo.exe` 29,468,672 B SHA-256
+  `%USERPROFILE%\source\repos\tscs\artifacts\tools\tsgo.exe` 29,468,672 B SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Status: **localized deterministic shared work; one safe single-file source candidate retained
   with deterministic contract counts, targeted tests and real-project check evidence only; no

@@ -5,7 +5,7 @@
 ## Scope and pins
 
 - Continued the uncommitted declA/declB work in `n31-declA` only; no commits, pushes, releases, version/deployment changes, network, subagents, goals, cleanup, or old-evidence edits.
-- Fixed Go `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); oracle SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
+- Fixed Go `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); oracle SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - `artifacts/night/declA/`, `artifacts/night/declB/`, and all main-tree shared inputs/results were read-only; all new inputs, Go/original baselines, candidate outputs and logs are separated under `artifacts/night/declC/`.
 
 ## Confirmed regression and repair

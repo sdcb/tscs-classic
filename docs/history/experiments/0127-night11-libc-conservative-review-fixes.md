@@ -11,9 +11,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / libC
   all user declarations are rejected and retained as evidence.
 - Base: HEAD `4cb98847206a8ec6112f151749fd00f9a6fe9e70` plus uncommitted Experiments 0124–0126.
   All prior `artifacts/night/{libStudy,libProto,libB}/` evidence remains untouched.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Independent evidence root: `artifacts/night/libC/` with `inputs/`, `probes/`,
   `observations/baselines/{pre-prototype,review-before}/`, `observations/outputs/final/`,

@@ -3,8 +3,8 @@
 - **Night13 migration:** source narrowB initial candidate record renumbered from 0129; final candidate/review evidence is Experiment 0136, integrated as `71bd464`; source artifacts remain read-only under `../n31-jwtNarrow/artifacts/night/narrowB/`; combined gate is Experiment 0141.
 - **日期：** 2026-12-31（Asia/Shanghai），night 1231 / jwtNarrow。
 - **工作树/基线：** `night/n31-jwtNarrow`，clean base `d83e061`（最新主线）。本轮源码、测试与文档均为未提交工作树改动。
-- **固定 oracle：** TypeScript-Go `C:/Users/sdfly/source/repos/typescript-go` @ `89d5d5b2849a0db0957065889ca58536fa6d2e4a`；共享 `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`。
-- **父 AOT：** `C:/Users/sdfly/tscs-workspaces/n31-integrate/artifacts/night/night11/runs/r11/publish/win-x64-aot-r11/tscs.exe` SHA-256 `6ED6F9A8E076016397D140409F35F3A8861FE68DEC2C37E0E449A75254D8D7DC`。
+- **固定 oracle：** TypeScript-Go `%USERPROFILE%/source/repos/typescript-go` @ `89d5d5b2849a0db0957065889ca58536fa6d2e4a`；共享 `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`。
+- **父 AOT：** `%USERPROFILE%/tscs-workspaces/n31-integrate/artifacts/night/night11/runs/r11/publish/win-x64-aot-r11/tscs.exe` SHA-256 `6ED6F9A8E076016397D140409F35F3A8861FE68DEC2C37E0E449A75254D8D7DC`。
 - **结论（已由 Experiment 0130 复核修正）：** 初版 local candidate 在 Hono 8 处、原 209 例与 r6 922 字节上通过，但其属性类型 `AreIdentical` 比较与未拒绝 private/protected 目标成员被 `narrowProbe` 与品牌反例否定；当前实现、最终 AOT 与门禁以 Experiment 0130 为准。
 - **复核注记：** 保留本文件作为初版候选与第一次验收的记录；0129 的 `5/5`、`54/54` 与 `61242339…14B2096` AOT 证据不重写，后续修正与最终证据位于 `artifacts/night/narrowB/` 与 Experiment 0130。
 

@@ -2,7 +2,7 @@
 
 - Date: 2026-12-31 (Asia/Shanghai), night 1231 / n31-integrate.
 - Status: **Accepted combined gate** — latency3 (`599fb55`) and records 0129–0133 (`1504cb9`) passed the complete serial gate in `artifacts/night/night12/runs/r12` at clean HEAD `1504cb902a869843a9b51a1f6354a32bf480a76e` against night11 `artifacts/night/night11/runs/r11`.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); main-tree `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Adjacent night11 AOT: `artifacts/night/night11/runs/r11/publish/win-x64-aot-r11/tscs.exe`, SHA-256 `6ED6F9A8E076016397D140409F35F3A8861FE68DEC2C37E0E449A75254D8D7DC`, 19,846,656 B.
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); main-tree `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Adjacent night11 AOT: `artifacts/night/night11/runs/r11/publish/win-x64-aot-r11/tscs.exe`, SHA-256 `6ED6F9A8E076016397D140409F35F3A8861FE68DEC2C37E0E449A75254D8D7DC`, 19,846,656 B.
 - Only `latency3` supplied product code in night12. `reportLate`, `vueNext`, `zodMini`, and `speedLast` were documentation/history only. Work stayed in `n31-integrate`; sibling trees, night1–night11 evidence, main-tree shared inputs, and official baselines were read-only. No subagents, goals, cross-thread messages, network, cleanup/deletion, push, release, version, deployment, or test weakening occurred.
 
 ## latency3 product migration (`599fb55`)

@@ -13,9 +13,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / libProto
   Experiment 0124 diagnostic documentation from the preceding libStudy round. Experiment 0124
   evidence under `artifacts/night/libStudy/` and read-only `../n31-vueInc` Experiments 0086/0087
   remain untouched.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Independent evidence root: `artifacts/night/libProto/` with `inputs/` fixtures,
   `probes/` diagnostic harnesses, `observations/baselines/before/` pre-change outputs,
@@ -116,9 +116,9 @@ Targeted xUnit runs (Release, `-m:1 -nr:false`, `--no-build` after build):
 The default CLI (`src/TypeScriptCS.Cli/bin/Release/net11.0/tscs.dll -p ... --noEmit`) and the
 fixed Go oracle were run against the read-only r6 inputs:
 
-- Vue: `C:/Users/sdfly/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/check/5c79f6d61f1e44599ad36da6d81f4ade/vue/work`
+- Vue: `%USERPROFILE%/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/check/5c79f6d61f1e44599ad36da6d81f4ade/vue/work`
   (r5b immutable commit `66fe123e…`): Go exit 0/no output; tscs exit 2 with **42 diagnostics**.
-- Hono: `C:/Users/sdfly/tscs-workspaces/n31-incA/artifacts/night/incA/inputs/hono-r6/work`
+- Hono: `%USERPROFILE%/tscs-workspaces/n31-incA/artifacts/night/incA/inputs/hono-r6/work`
   (r5b immutable commit `10314ab3…`): Go exit 0/no output; tscs exit 2 with **53 diagnostics**.
 - Normalized diagnostic lines (path prefixes removed, continuations included) are **exactly
   line-for-line and multiset identical** to the read-only r5b baseline candidate outputs:

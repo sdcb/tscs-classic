@@ -12,9 +12,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / hostInc + hostIncB
   unsupported (`TS5023`), and the experiment creates no `.tsbuildinfo` or emit output.
 - Worktree: `n31-hostInc` on `night/n31-hostInc`, starting from clean HEAD
   `4cb98847206a8ec6112f151749fd00f9a6fe9e70` (CLI `--watch` and joinedB already merged).
-- Pins: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Pins: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - No network, subagent, cross-thread message, goal, cleanup/deletion of existing results,
   commit, push, release, version, deployment or formal performance claim.

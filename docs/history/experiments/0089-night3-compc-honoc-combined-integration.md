@@ -10,9 +10,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night3
   (Experiment 0089 docs commit follows without source change). Adjacent reference was night2
   `artifacts/night/night2/runs/round2`, AOT
   `5CBC2937BA67D97B5E7EE33753205029CD38A345E2BDFC8314331EF108734A5A`.
-- Fixed inputs: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed inputs: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`; frozen runner
   `A31959A0…B8A5F`. Isolated night3 inputs: 218 files (frozen previous fixtures/legacy tools
   plus six fixed-Go guard fixtures under `inputs/generic-guard/`); pins under

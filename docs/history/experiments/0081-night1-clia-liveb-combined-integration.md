@@ -8,7 +8,7 @@ Date: 2026-12-31 (Asia/Shanghai)
   is `gateA-9e032c3` and whose AOT binary is
   `publish/win-x64-aot-round-9e032c3-baseline/tscs.exe` (17,899,008 B, SHA-256
   `0560CFCAF0417EE50DED6F3A4ED500586622E3665DFE084DE3AA3E178D6A7591`).
-- Fixed pins: Go checkout `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed pins: Go checkout `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`, clean; main-tree oracle SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Local commits before the combined gate: `4d8b5e7` cliA source (three non-Checker

@@ -2,7 +2,7 @@
 
 - Date: 2026-12-31 (Asia/Shanghai), night 1231 / n31-integrate.
 - Status: **Accepted combined gate** — `declC` (`3bfcf4d`), `libC` (`87c6f0a`), and the source experiment records (`063e405`) passed the complete serial gate in `artifacts/night/night11/runs/r11` at clean HEAD `063e405973694c049f2bf47a4b3e6c6072cfa2a2` against night10 `artifacts/night/night10/runs/r10`.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean), main-tree `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Adjacent night10 AOT: `artifacts/night/night10/runs/r10/publish/win-x64-aot-r10/tscs.exe`, SHA-256 `1C37579AC29E864C36977F7352ECF9A7B70AB837C097F74BCB2BAD2324042839`, 19,774,976 B.
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean), main-tree `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Adjacent night10 AOT: `artifacts/night/night10/runs/r10/publish/win-x64-aot-r10/tscs.exe`, SHA-256 `1C37579AC29E864C36977F7352ECF9A7B70AB837C097F74BCB2BAD2324042839`, 19,774,976 B.
 - Scope confines: work stayed in `n31-integrate`; sibling trees and night1–night10 evidence were read-only; no subagents, goals, cross-thread messages, network, cleanup, push, release, version, or deployment changes. All new evidence is isolated under ignored `artifacts/night/night11/` with separate inputs, baseline, outputs, and runs.
 
 ## declC migration (`3bfcf4d`)

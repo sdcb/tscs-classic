@@ -11,8 +11,8 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night7
 
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree / branch: `C:/Users/sdfly/tscs-workspaces/n31-moduleA` on `night/n31-moduleA`, starting clean at `c771659`; final source/test/docs changes remain uncommitted.
-- Fixed pins verified: Go `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
+- Worktree / branch: `%USERPROFILE%/tscs-workspaces/n31-moduleA` on `night/n31-moduleA`, starting clean at `c771659`; final source/test/docs changes remain uncommitted.
+- Fixed pins verified: Go `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Evidence root: `artifacts/night/moduleA/`, with separate `inputs/`, `baselines/`, `outputs/`, `logs/`, and `reports/`.
 - Boundaries: no subagent, cross-thread message, goal, cleanup, deletion of existing results, push, release, version/deployment change, network access, full xUnit, or formal performance claim. Only targeted offline builds/tests were run with single-node MSBuild `-m:1 -nr:false`.
 
@@ -75,7 +75,7 @@ Exit code, stdout hash, stderr hash, and diagnostic count matched for **4/4** pr
 
 ## Frozen 105 final independent per-case audit
 
-The frozen 105 manifest (read from `C:/Users/sdfly/source/repos/tscs/artifacts/coverage-blind-20261229-13x6/manifest.json` by absolute path) was run once after implementation and compared case-by-case with night3 `r3`:
+The frozen 105 manifest (read from `%USERPROFILE%/source/repos/tscs/artifacts/coverage-blind-20261229-13x6/manifest.json` by absolute path) was run once after implementation and compared case-by-case with night3 `r3`:
 
 - Status projection: **61 pass / 28 fail / 16 skip -> 65 pass / 24 fail / 16 skip**.
 - 105 configurations: **101 unchanged, 4 changed, 0 added, 0 removed, 0 regressions**.
