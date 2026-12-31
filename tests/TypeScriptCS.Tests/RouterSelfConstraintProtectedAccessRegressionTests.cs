@@ -168,5 +168,3 @@ public sealed class RouterSelfConstraintProtectedAccessRegressionTests
             diagnostic.Message);
     }
 }
-
-

@@ -172,5 +172,3 @@ public sealed class TypePredicateCallableRetentionRegressionTests
             TestCompiler.CompileDiagnosticsWithLineCode(source));
     }
 }
-
-

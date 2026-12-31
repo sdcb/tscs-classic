@@ -587,4 +587,3 @@ public sealed class PolymorphicThisCycleRegressionTests
         }
     }
 }
-

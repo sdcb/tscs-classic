@@ -341,5 +341,3 @@ public sealed class NarrowFromAnyTypePredicateRegressionTests
             receiverBoundary[1].Message);
     }
 }
-
-
