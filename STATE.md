@@ -52,71 +52,64 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Current v0.5.0 baseline snapshot (2026-12-31)
+## Current v0.6 night-anchor baseline snapshot (product version v0.5.0, 2026-12-31)
 
-- clean evidence anchor: `fed6f96`, recorded in
-  [Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md),
-  integrating the frozen typeOnlyD+edgeFixD tree relative to `35917f1` (Experiments 0206–0207):
-  two product files and 175 added regression-test lines, with no typeOnlyD-only tree used. The
-  adjacent reference is the read-only local day10 `g0` baseline at `5174a7d`; all full gates are
-  strictly unchanged from day10. A nightly pre-bump CLI
-  benchmark did not pass its noise gate
-- edgeFixD queryEdgeD: final frozen tree **10/12** LF-normalized/diagnostic-tuple matches versus
+- clean evidence anchor: `30e7774`, recorded in
+  [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md),
+  independently revalidating the actual 0211 integration against the read-only day11 `g0`
+  baseline and `d31-scopePatchD g1`. The five-file commit (`+149/-11`) is the local merge point;
+  the candidate files are byte-identical to `scopePatchD`, and the older 0211 “uncommitted”
+  wording is preserved as historical snapshot text. No version or product change was made.
+- Retained from Experiment 0208 (not rerun in this anchor): edgeFixD queryEdgeD final frozen tree **10/12** LF-normalized/diagnostic-tuple matches versus
   the initial typeOnlyD draft **7/12** in Experiment 0206; raw byte exact **0/12** from line
   endings. Only short-circuit `&&` left-operand TS2774 cases 07/12 remain DIFF and are retained
   unchanged. Original unconsumed `if(f){type T=typeof f;}`, shadowing and scope/alias/recursion
   shapes match Go; forced type-query resolution adds no unrelated error in this matrix. Vue
   hidden-diagnostics regression class **19/19** passed with no assertion weakened
-- xUnit tests: **4,623/4,623 passed**; IncrementalTargeted **63/63**
-- Full Zod v4 `classic/schemas.ts` under isolated **1536 MiB process+Job / 40 s**: Go **2** vs
-  candidate **2**, **2/2 exact blocks**, normalized stdout exact; two reductions 6/6 locations
-  (5/6 exact), Over&lt;T&gt; collision 2/2 + matrix 27/27, recursive heritage positive 0/0 and
-  negative 2/2, same-generic identity probes 5/5; AOT bounded six-case Zod family plus original
-  `classic/schemas.ts` and ordinary-generic `negative-interface-lazy3` all match fixed Go
-  exit/normalized stdout with unchanged inputs. This is bounded coverage only, not a claim
-  that all Zod passes; outer-entry memory boundary stays historically recorded
-- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day10 g0; candidate projection **60/60**,
+- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,624/4,624 passed**;
+  IncrementalTargeted **63/63**
+- Bounded AOT Zod eight-case family (`classic-plus-coerce`, `-coerce-number`, `-coerce-string`,
+  `-coerce-types-only`, `classic-plus-compat`, `v4-classic-outer`, `v4-classic-schemas`,
+  `negative-interface-lazy3`) under isolated **1536 MiB process+Job / 40 s**: **8/8** exit and
+  normalized stdout exact versus fixed Go, inputs unchanged, Job attached, no timeout/OOM
+  (peak 1,148.6 MiB process / 1,149.9 MiB Job); raw exact 0/8 only from Go LF vs candidate
+  CRLF. This is bounded coverage only, not a claim that all Zod passes; outer-entry memory
+  boundary stays historically recorded
+- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day11 `g0`; candidate projection **60/60**,
   +0/-0 diagnostics, 0 exact regressions
 - blind105: **74 pass / 15 fail / 16 skip**; candidate/oracle/status projections **105/105** vs
-  day10 g0, changed 0; retained day10 TS2300 improvement
-  `mergesymbolreexportedtypealiasinstantiation` (`2305,2315,2315→2300,2300`, raw stdout exact
-  **81/89**, 8 mismatches, 16 skipped excluded), independently audited
-- official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical** vs day10 g0, 0
-  changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
+  day11 `g0`, changed 0; raw stdout exact **81/89** executed, 8 mismatches, 16 double-missing
+  skips excluded, independently audited
+- official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical** vs
+  day11 `g0`, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
 - R6 check/emit: Vue **33**, Hono **39**, routing-controllers **0**, ts-essentials **0**,
-  strictly unchanged vs day10 g0 with 0 added/changed/removed; direct-Go
-  **922/922** byte-identical artifacts (461 JS + 461 maps), zero
-  changed/regressed
-- Brand index / TS2300: 21-case matrix **16/21** Go-exact retained unchanged vs day10 g0
-  (historical **12/21→16/21**, four negative cases fixed, zero regressions); five dedicated
-  TS2300 module-augmentation Facts preserved
-- Vue incremental reuse: real six-generation five local reuse updates with callbacks
-  **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources; API break/recovery
-  six updates each one conservative **163**-callback pass with shadow 0; seven-shape matrix
-  equal/shadow 0; stripped-directive Vue preserves Go's 7 real diagnostics at 7/7 location+code
-  (6 exact, known `Ref` display wording)
-- 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
-  (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks
-  204→63→32→12→203→203)
-- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `fed6f96` **19,960,832 bytes**,
-  SHA-256 `EC38B5E685C240E7B4FD39FD72FE6B53F8EE215CAC12DCAF1C1C150D9B712FCD`; adjacent day10
-  `g0` SHA-256 `11977D1803166D778DBA3F08C0D01D000FC2AF1628F977CDDEE556DAC2B07F05`; earlier
-  `70AD50A0…E3B9953`,
-  `51A00AF9…E82C3F3`, `74D0804E…076677B6`, `24AA1158…E3139BF`, `6FDE0AC7…FCE39099`, `C488B633…06D454D99`, `e0` `03D72666…BD5B0AD`,
-  `d0` `DFF752A0…89F5C6BE`,
-  `c0` `97FDE21D…7178B45A`, `a0`
-  `0501AA2A…5862B5FF`; all report `Version 0.5.0`. These are hashes of locally rebuilt gate
-  executables, **not GitHub release attachments**; in particular `0501AA2A…5862B5FF` is a
-  local rebuild exe hash, not an attached GitHub asset. GitHub release asset hashes come from
-  the published checksum manifest
-- residuals remain: TS2774 short-circuit `&&` left-operand omission in queryEdgeD cases 07/12,
-  TypeNeg 49/60 (11 untouched mismatches), official949 65, R6 Vue 33 /
-  Hono 39, blind105 15 failures / 16 skips with 8 executed raw-stdout mismatches,
-  the pre-existing `relative-reexport-in-augmentation` TS2305 gap,
-  outer-entry memory boundary historically recorded (bounded six-case Zod + `classic/schemas.ts`
-  verified; not all Zod passes), TS2526/TS2370/parser boundaries
-  and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
-  no post-`v0.4.0` performance gate or speedup is claimed
+  strictly unchanged vs day11 `g0` and `scopePatchD g1` with 0 added/changed/removed;
+  direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed
+  versus both references; full-stdout comparison versus `g1` has `noNewRegressions=true`
+- Brand index / TS2300 and seven-shape/stripped-directive checks were not rerun in this anchor;
+  their Experiment 0208 evidence is retained (brand-index matrix **16/21** Go-exact; stripped
+  Vue real diagnostics 7/7 location+code with known `Ref` wording)
+- Vue incremental reuse independently reverified: real six-generation five local reuse updates
+  with callbacks **14/14/28/28/14**, shadow **0**, **33** diagnostics, 123 reused sources;
+  API break/recovery six updates each one conservative **163**-callback pass with shadow 0 and
+  diagnostics **33,50,33,141,33,37,33**; cold/warm/library equality true
+- 320-step observer: default **6/345/3,477**, local **7/351/3,544**, both passed with 0 failed
+  assertions; real Hono **6/6** passed with diagnostics **39,39,39,39,40,39**, cold callbacks
+  204 each, warm callbacks **204→63→32→12→203→203**, 47-library order equal and consistency
+  true (correcting the stale 40/41 figure previously in this snapshot)
+- local rebuilt Native AOT `win-x64` gate binary: candidate `30e7774` **19,961,856 bytes**,
+  SHA-256 `4B534F077424106CA4EBB751A8467ADF56D5EEC20A5120AA4CAA5CDED10BC0C2`, reporting
+  `Version 0.5.0`; read-only day11 `g0` reference SHA-256
+  `EC38B5E685C240E7B4FD39FD72FE6B53F8EE215CAC12DCAF1C1C150D9B712FCD`. These are local gate
+  rebuild hashes, not GitHub release assets; Experiment 0211's independently built AOT
+  `8123E6BB…C3EDBB` is retained as its own evidence
+- residuals remain: retained TS2774 short-circuit `&&` left-operand omission in queryEdgeD
+  cases 07/12 (not rerun here; see Experiments 0208–0211), TypeNeg 49/60 (11 untouched
+  mismatches), official949 65, R6 Vue 33 / Hono 39, blind105 15 failures / 16 skips with 8
+  executed raw-stdout mismatches, the pre-existing `relative-reexport-in-augmentation` TS2305
+  gap, outer-entry memory boundary historically recorded (bounded eight-case Zod family
+  verified; not all Zod passes), TS2526/TS2370/parser boundaries and the `file-order` probe;
+  no performance claim or speedup is made
 
 ## Historical `v0.4.0` snapshot (2026-12-26)
 
@@ -156,5 +149,8 @@ gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and n
 claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
-[`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md).
+[`docs/history/index.md`](docs/history/index.md),
+[Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md) for
+the current v0.6 night anchor baseline, and
+[Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md)
+for the preceding day11 product gate.
