@@ -138,5 +138,3 @@ No formal performance claim, quiet-host completion P95 rerun, or full xUnit gate
 The unchanged per-update `ProjectLoader.Load` and graph capture noted by Experiment 0149 remain
 open, as do the known Vue/Hono diagnostic residuals. Cached counts remove repeated diagnostics
 union work but do not promise any specific wall-clock or P95 change on another host.
-
-
