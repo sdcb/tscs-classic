@@ -54,29 +54,30 @@ upstream-tracking commitment.
 
 ## Current v0.5.0 baseline snapshot (2026-12-31)
 
-- clean evidence anchor: `d0e9328`, recorded in
-  [Experiment 0154](docs/history/experiments/0154-day1231-anchor-blindb-zoddefault-combined-gate.md),
-  integrating Experiments 0151–0152 (blindB) and 0153 (zodDefault); the adjacent reference is
-  the read-only local day1 `c0` baseline at `729fba6`; a nightly pre-bump CLI benchmark did not
-  pass its noise gate
-- xUnit tests: **4,504/4,504 passed**; IncrementalTargeted **63/63**
-- blind105: 69 pass / 20 fail / 16 skip; only the three allowed day1-c0 fail-to-pass changes
-  (`controlFlowCaching`, `taggedPrimitiveNarrowing`, `esDecorators-contextualTypes`), 102/105
-  candidate projections identical; raw stdout exact Go **76/89 executed** (13 mismatches;
-  16 skipped excluded); strict 20 failures/16 skips retained
+- clean evidence anchor: `78fc694`, recorded in
+  [Experiment 0157](docs/history/experiments/0157-day1231-anchor-scopeb-combined-gate.md),
+  integrating Experiments 0155–0156 (scopeB); the adjacent reference is the read-only local
+  day2 `d0` baseline at `d0e9328`; a nightly pre-bump CLI benchmark did not pass its noise gate
+- xUnit tests: **4,515/4,515 passed**; IncrementalTargeted **63/63**
+- blind105: 69 pass / 20 fail / 16 skip; strict adjacent candidate projection **105/105**, 0
+  changed vs day2 d0; raw stdout exact Go **76/89 executed** (13 mismatches; 16 skipped
+  excluded); strict 20 failures/16 skips retained
 - official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0
   changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
-- R6 check/emit: strict Hono **45**, Vue **42**, routing-controllers **0**, ts-essentials **0**, 0
-  added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps)
+- R6 check/emit: strict Hono **40**, Vue **42**, routing-controllers **0**, ts-essentials **0**;
+  Hono check/emit **45→40**, exactly 5 removed blocks each, 0 added/changed elsewhere;
+  direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed
 - 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
-  (45/46 diagnostics; callbacks 204→63→32→12→203→203)
-- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `d0e9328` **19,864,576 bytes**,
-  SHA-256 `DFF752A0C0329F66D7862F764294D2EB7D0CF6F4EC1556C978682BFD89F5C6BE`; adjacent day1
-  `c0` SHA-256 `97FDE21DCE814B7318EB2939145F89237545387A809E5D3739C5576E7178B45A`; earlier
+  (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks
+  204→63→32→12→203→203)
+- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `78fc694` **19,867,136 bytes**,
+  SHA-256 `03D726668EE37F025347F32B83F74C0B58CC948F09AB309CA510AA292BD5B0AD`; adjacent day2
+  `d0` SHA-256 `DFF752A0C0329F66D7862F764294D2EB7D0CF6F4EC1556C978682BFD89F5C6BE`; earlier
+  day1 `c0` SHA-256 `97FDE21DCE814B7318EB2939145F89237545387A809E5D3739C5576E7178B45A`; earlier
   `a0` SHA-256 `0501AA2A57A2D95AA1986CFBC326D159FC5F446F305D62C1FE6159195862B5FF`; all report
   `Version 0.5.0`. These are hashes of locally rebuilt gate executables, **not GitHub release
   attachments**; GitHub release asset hashes come from the published checksum manifest
-- residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 20 failures / 16 skips with
+- residuals remain: official949 65, R6 Vue 42 / Hono 40, blind105 20 failures / 16 skips with
   13 executed raw-stdout mismatches,
   real Zod v4 diagnostic parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
   and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
@@ -114,11 +115,11 @@ and `docs/` for architecture notes and experiment records.
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
 remain experimental. Coverage is partial: the v0.5.0 baseline gate retains official949 65, R6 Vue 42 /
-Hono 45, blind105 20 failures / 16 skips (13 executed raw-stdout mismatches), real Zod v4 parity/termination (Experiment 0132),
+Hono 40, blind105 20 failures / 16 skips (13 executed raw-stdout mismatches), real Zod v4 parity/termination (Experiment 0132),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
 claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0154](docs/history/experiments/0154-day1231-anchor-blindb-zoddefault-combined-gate.md).
+[Experiment 0157](docs/history/experiments/0157-day1231-anchor-scopeb-combined-gate.md).
