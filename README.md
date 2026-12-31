@@ -50,8 +50,8 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 Evidence snapshot from clean `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
 recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
 The frozen r14 Native AOT binary reports `Version 0.4.0` because it predates the release version
-bump; `v0.5.0` release preparation changes version metadata and documentation only and adds no
-new full-gate or performance claim.
+bump; `v0.5.0` release preparation adds no new full-gate or performance claim, and a nightly
+pre-bump CLI benchmark did not pass its noise gate.
 
 | Gate | Result |
 | --- | --- |
@@ -83,8 +83,9 @@ fingerprints matched):
 | `huge-file` | 1.043× | 1.096× | 1.070× (+6.95%) |
 
 `medium`, `declarations` and `huge-file` are consistently slower relative to that baseline, so
-the performance hold stays in place. No `v0.5.0` quiet-host performance gate was run; this
-preview neither replaces the historical baseline above nor claims a performance pass or speedup.
+the performance hold stays in place. The nightly pre-bump CLI benchmark did not pass its noise
+gate, so no `v0.5.0` performance result is claimed; this preview neither replaces the historical
+baseline above nor claims a performance pass or speedup.
 
 ## Branding and legacy names
 
@@ -233,13 +234,13 @@ upstream.lock.json           Pinned upstream and oracle versions
   and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
   [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
-- No `v0.5.0` quiet-host performance gate was run. The historical `v0.4.0` candidate remains
-  slower than `74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by
-  bidirectional geometric mean; the performance hold remains open, and synthetic workload
-  results are not general compiler claims.
+- No `v0.5.0` performance gate passed: a nightly pre-bump CLI benchmark did not pass its noise
+  gate. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
+  `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean; the
+  performance hold remains open, and synthetic workload results are not general compiler claims.
 - The compiler tracks its pinned upstream snapshot, not the latest TypeScript nightly features.
-- NuGet packages are preview releases distributed as GitHub Release assets and mirrored to the
-  project's internal ProGet test feed, not nuget.org; their public API is not yet stable.
+- NuGet packages are preview releases distributed as GitHub Release assets, not published to
+  nuget.org; their public API is not yet stable.
 
 ## Experimental watch, LSP and incremental tooling
 

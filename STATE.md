@@ -32,7 +32,7 @@ upstream-tracking commitment.
 - `tscs` CLI (renamed from historical `tsc-cs` in v0.3.0), Native AOT publish, narrow single-project
   `-w/--watch` with safe changed-byte emit, explicit diagnostics-only
   `--watch --noEmit --incremental-local`, and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
-  packages attached to tag-driven GitHub Releases and mirrored to the internal ProGet test feed
+  packages attached to tag-driven GitHub Releases
 - source-built `net11.0` experimental hosts under `tools/`, including `tscs-lsp`, `tscs-watch`,
   the incremental observer, LSP scenarios and WarmLab; these are not packaged or released as `tscs`
 - six runnable LINQPad 9 program queries packed under `linqpad-samples/` in Core with the
@@ -56,7 +56,8 @@ upstream-tracking commitment.
 
 - clean evidence anchor: `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
   recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md);
-  the frozen r14 Native AOT reports `Version 0.4.0` because it predates the `0.5.0` version bump
+  the frozen r14 Native AOT reports `Version 0.4.0` because it predates the `0.5.0` version bump;
+  a nightly pre-bump CLI benchmark did not pass its noise gate
 - xUnit tests: **4,487/4,487 passed**; IncrementalTargeted **62/62**
 - blind105: 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0
   changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded)
@@ -70,7 +71,8 @@ upstream-tracking commitment.
   `DBEFAB72D26966AAF1567BA8AB02FE5E1D081933321C286FD303DD6ED28BDEA7`, reports `Version 0.4.0`
 - residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
   real Zod v4 diagnostic parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
-  and the `file-order` probe; no post-`v0.4.0` performance gate is claimed
+  and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
+  no post-`v0.4.0` performance gate or speedup is claimed
 
 ## Historical `v0.4.0` snapshot (2026-12-26)
 
@@ -106,8 +108,9 @@ compatibility and an unstable public NuGet API; the Watch, LSP and incremental b
 remain experimental. Coverage is partial: the frozen r14 gate retains official949 65, R6 Vue 42 /
 Hono 45, blind105 23 failures / 16 skips, real Zod v4 parity/termination (Experiment 0132),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
-gate was run; the historical `v0.4.0` candidate remains slower than `74cf97b` on `medium`
-(+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
+gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
+claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
+`declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
 [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
