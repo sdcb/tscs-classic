@@ -3561,6 +3561,19 @@ public sealed class TypeResolver
     private Dictionary<long, CachedSimpleObjectType>? _simpleObjectTypeCache;
     private readonly HashSet<SyntaxNode> _checkedTypeArgumentReferences =
         new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private readonly List<DeferredTypeArgumentConstraint> _deferredTypeArgumentConstraints = [];
+    private readonly HashSet<SyntaxNode> _enqueuedDeferredTypeArgumentConstraintNodes =
+        new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private readonly HashSet<SyntaxNode> _replayedDeferredTypeArgumentConstraintNodes =
+        new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private sealed record DeferredTypeArgumentConstraint(
+        TypeSymbol Symbol,
+        IReadOnlyList<TypeParameterSyntax> TypeParameters,
+        IReadOnlyList<TsType> Arguments,
+        IReadOnlyList<TypeSyntax> TypeArgumentSyntaxes,
+        TextSpan ReferenceSpan,
+        IReadOnlyDictionary<string, TsType>? Environment,
+        SyntaxNode ConstraintCheckNode);
     private readonly HashSet<MappedTypeSyntax> _checkedMappedTypeKeyConstraints =
         new(SyntaxIdentityComparer<MappedTypeSyntax>.Instance);
     private readonly HashSet<InferTypeSyntax> _reportedIllegalInferDeclarations =
@@ -7770,6 +7783,7 @@ public sealed class TypeResolver
             List<TsType>? resolvedBaseTypes = null;
             Dictionary<TsPropertyKey, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
             List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
+            var hasProvisionalHeritage = false;
             var recordInheritedOrigins = declaration.Extends.Count > 1;
             TsType? derivedThisType = null;
             var containsPolymorphicThis = Checker.ContainsThisTypeSyntax(declaration);
@@ -7822,6 +7836,15 @@ public sealed class TypeResolver
             void AddObjectHeritage(ObjectType baseType)
             {
                 var baseProperties = baseType.Properties;
+                if (ReferenceEquals(baseProperties, ProvisionalTypeList<TsProperty>.Instance))
+                {
+                    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                    // internal/checker/checker.go resolveObjectTypeMembers keeps structured types
+                    // unresolved while inherited members are merged. Preserve that in-progress
+                    // state so a reentrant lookup never caches a partial interface member table.
+                    hasProvisionalHeritage = true;
+                    return;
+                }
                 var baseCanContainPolymorphicThis = baseType.GenericSymbol switch
                 {
                     InterfaceSymbol baseInterface => baseInterface.ContainsThisTypeSyntax ||
@@ -7930,17 +7953,46 @@ public sealed class TypeResolver
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
                 var extended = declaration.Extends[extendIndex];
-                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax)
+                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax or IndexedAccessTypeSyntax)
                 {
                     // Provenance: pinned typescript-go internal/checker/checker.go
                     // checkInterfaceDeclaration: interface heritage must be an
                     // identifier/qualified-name with optional type arguments; parenthesized
-                    // and import-type heritage elements report TS2499 at the expression start.
+                    // and import-type and indexed-access heritage elements report TS2499 at the
+                    // expression start.
                     _diagnostics.ReportError(_source, extended.Span, 2499, DiagnosticMessages.Format(2499));
                     continue;
                 }
 
                 var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
+                if (resolvedBase is TypeAliasReference { Alias.IsCircular: true })
+                {
+                    continue;
+                }
+                if (resolvedBase is DeferredType deferredBase)
+                {
+                    if (IsProvisionalIndexedAccessHeritage(deferredBase))
+                    {
+                        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                        // internal/checker/checker.go resolveObjectTypeMembers completes recursive
+                        // structured types after in-flight heritage resolution unwinds. Preserve
+                        // the in-progress state only for an indexed access over such an object and
+                        // do not freeze a partial table; other deferred heritage remains an error.
+                        hasProvisionalHeritage = true;
+                        continue;
+                    }
+
+                    resolvedBase = MaterializeHeritageBase(deferredBase);
+                    if (resolvedBase is TypeAliasReference { Alias.IsCircular: true })
+                    {
+                        continue;
+                    }
+                    if (resolvedBase is DeferredType)
+                    {
+                        _diagnostics.ReportError(_source, extended.Span, 2312, DiagnosticMessages.Format(2312));
+                        continue;
+                    }
+                }
                 if (IsValidHeritageBaseForRelation(resolvedBase))
                 {
                     (resolvedBaseTypes ??= []).Add(resolvedBase);
@@ -8214,6 +8266,11 @@ public sealed class TypeResolver
             if (own.ConstructSignatures.Count > 0)
             {
                 (constructSignatures ??= new List<ConstructorType>(own.ConstructSignatures.Count)).AddRange(own.ConstructSignatures);
+            }
+
+            if (hasProvisionalHeritage)
+            {
+                return ResolvedObjectMembers.Provisional;
             }
 
             IReadOnlyList<TsProperty> resolvedProperties = properties is null ? own.Properties : properties;
@@ -13721,6 +13778,9 @@ public sealed class TypeResolver
             _checkedTypeArgumentReferences.Add(constraintCheckNode);
         }
 
+        var deferredConstraintCheck = false;
+        var reportedConstraintFailure = false;
+
         // Provenance: pinned typescript-go internal/checker/checker.go
         // checkTypeArgumentConstraints instantiates each constraint with a mapper from the
         // declaration's type parameters to the effective type arguments, then reports TS2344
@@ -13763,6 +13823,7 @@ public sealed class TypeResolver
 
             if (IsProvisionalOrIncompleteType(argument) || IsProvisionalOrIncompleteType(instantiatedConstraint))
             {
+                deferredConstraintCheck = true;
                 continue;
             }
 
@@ -13792,6 +13853,18 @@ public sealed class TypeResolver
                 continue;
             }
 
+            if (IsProvisionalMemberConstraintFailure(argument, relationFailure))
+            {
+                // A recursive member type can still be resolving its heritage while an outer
+                // type-reference check observes it. Do not publish a speculative TS2344 from
+                // that transient member table; replay the constraint after resolution completes.
+                if (constraintCheckNode is not null)
+                {
+                    deferredConstraintCheck = true;
+                    continue;
+                }
+            }
+
             var span = i < typeArgumentSyntaxes.Count ? typeArgumentSyntaxes[i].Span : referenceSpan;
             // Provenance: pinned typescript-go internal/checker/relater.go reportRelationError.
             // A missing-property chain suppresses the TS2344 head and leaves the missing-property
@@ -13803,6 +13876,7 @@ public sealed class TypeResolver
                     missingPropertyFailure,
                     i < typeArgumentSyntaxes.Count ? typeArgumentSyntaxes[i] : null))
             {
+                reportedConstraintFailure = true;
                 _diagnostics.ReportError(
                     _source,
                     span,
@@ -13820,7 +13894,103 @@ public sealed class TypeResolver
                 message += "\n" + string.Join("\n", chain);
             }
 
+            reportedConstraintFailure = true;
             _diagnostics.ReportError(_source, span, 2344, message);
+        }
+
+        if (deferredConstraintCheck &&
+            !reportedConstraintFailure &&
+            constraintCheckNode is not null)
+        {
+            _ = TryQueueDeferredTypeArgumentConstraint(
+                symbol,
+                typeParameters,
+                arguments,
+                typeArgumentSyntaxes,
+                referenceSpan,
+                environment,
+                constraintCheckNode);
+        }
+    }
+
+    private static bool IsProvisionalMemberConstraintFailure(TsType argument, RelationFailure? failure)
+    {
+        if (failure is not { Chain.Count: > 0 } || argument is not ObjectType objectType)
+        {
+            return false;
+        }
+
+        const string prefix = "  Types of property '";
+        var line = failure.Chain[0];
+        if (!line.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var end = line.IndexOf('\'', prefix.Length);
+        if (end <= prefix.Length)
+        {
+            return false;
+        }
+
+        var property = objectType.GetProperty(line[prefix.Length..end]);
+        if (property is null)
+        {
+            return false;
+        }
+
+        var memberType = TypeRelations.Materialize(property.Type);
+        return memberType is ObjectType memberTypeObject &&
+            !ReferenceEquals(memberTypeObject, objectType) &&
+            ReferenceEquals(memberTypeObject.Properties, ProvisionalTypeList<TsProperty>.Instance);
+    }
+
+    private bool TryQueueDeferredTypeArgumentConstraint(
+        TypeSymbol symbol,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        IReadOnlyList<TsType> arguments,
+        IReadOnlyList<TypeSyntax> typeArgumentSyntaxes,
+        TextSpan referenceSpan,
+        IReadOnlyDictionary<string, TsType>? environment,
+        SyntaxNode constraintCheckNode)
+    {
+        if (_replayedDeferredTypeArgumentConstraintNodes.Contains(constraintCheckNode) ||
+            !_enqueuedDeferredTypeArgumentConstraintNodes.Add(constraintCheckNode))
+        {
+            return false;
+        }
+
+        _deferredTypeArgumentConstraints.Add(new DeferredTypeArgumentConstraint(
+            symbol,
+            typeParameters,
+            arguments,
+            typeArgumentSyntaxes,
+            referenceSpan,
+            environment,
+            constraintCheckNode));
+        return true;
+    }
+
+    internal void FlushDeferredTypeArgumentConstraints()
+    {
+        while (_deferredTypeArgumentConstraints.Count > 0)
+        {
+            var pending = _deferredTypeArgumentConstraints.ToArray();
+            _deferredTypeArgumentConstraints.Clear();
+            _enqueuedDeferredTypeArgumentConstraintNodes.Clear();
+            foreach (var request in pending)
+            {
+                _replayedDeferredTypeArgumentConstraintNodes.Add(request.ConstraintCheckNode);
+                _checkedTypeArgumentReferences.Remove(request.ConstraintCheckNode);
+                CheckTypeArgumentConstraints(
+                    request.Symbol,
+                    request.TypeParameters,
+                    request.Arguments,
+                    request.TypeArgumentSyntaxes,
+                    request.ReferenceSpan,
+                    request.Environment,
+                    request.ConstraintCheckNode);
+            }
         }
     }
 
@@ -15994,6 +16164,50 @@ public sealed class TypeResolver
         }
 
         return materialized;
+    }
+
+    private bool IsProvisionalIndexedAccessHeritage(DeferredType deferredBase)
+    {
+        var indexedObject = deferredBase switch
+        {
+            IntersectionAwareIndexedAccess indexed => indexed.ObjectType,
+            IndexedAccessType indexed => indexed.ObjectType,
+            _ => null,
+        };
+        if (indexedObject is null)
+        {
+            return false;
+        }
+
+        if (indexedObject is TypeAliasReference { Alias.IsResolving: true })
+        {
+            return true;
+        }
+
+        var materialized = TypeRelations.Materialize(indexedObject);
+        if (materialized is TypeAliasReference { Alias.IsResolving: true })
+        {
+            return true;
+        }
+
+        if (materialized is not ObjectType objectType)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(objectType.Properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            return true;
+        }
+
+        return objectType.GenericSymbol switch
+        {
+            InterfaceSymbol interfaceSymbol =>
+                IsResolvingInterface(interfaceSymbol.Declaration) ||
+                interfaceSymbol.AllDeclarations.Any(declaration => IsResolvingInterface(declaration.Declaration)),
+            ClassSymbol classSymbol => _resolvingClasses.Contains(classSymbol.Declaration),
+            _ => false,
+        };
     }
 
     private static bool TryResolveHeritageConditional(ConditionalType conditional, out TsType resolved)

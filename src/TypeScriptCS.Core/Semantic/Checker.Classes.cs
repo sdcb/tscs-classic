@@ -1857,6 +1857,20 @@ public sealed partial class Checker
             var environment = interfaceType.TypeArguments ?? _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
             var derivedDisplay = FormatInterfaceDisplayName(declaration);
             var properties = interfaceType.Properties;
+            if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                // A recursive heritage lookup can expose one provisional table while the
+                // referenced interface is still resolving. Re-read once after that call has
+                // unwound. A persistent cycle is reported once as TS2310 rather than looping.
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // resolveBaseTypesOfInterface rejects circular bases through reportCircularBaseType.
+                properties = interfaceType.Properties;
+                if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                {
+                    Report(declaration.Name.Span, 2310, DiagnosticMessages.Format(2310, derivedDisplay));
+                    return;
+                }
+            }
             var indexSignatures = interfaceType.IndexSignatures;
             var callSignatures = interfaceType.CallSignatures;
             var constructSignatures = interfaceType.ConstructSignatures;
@@ -1878,7 +1892,7 @@ public sealed partial class Checker
             foreach (var extended in declaration.Extends)
             {
                 var baseType = TypeRelations.Materialize(_resolver.ResolveType(extended, environment));
-                if (baseType is ErrorType or PrimitiveType or LiteralType or EnumType or OpaqueType or TypeParameterType or UnionType)
+                if (baseType is ErrorType or PrimitiveType or LiteralType or EnumType or OpaqueType or TypeParameterType or UnionType or DeferredType)
                 {
                     continue;
                 }

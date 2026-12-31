@@ -554,6 +554,8 @@ public sealed partial class Checker
                 }
             }
 
+            _resolver.FlushDeferredTypeArgumentConstraints();
+
             IReadOnlySet<ExportSpecifierSyntax>? runtimeExportSpecifiers = null;
             if (_module is not null &&
                 _linkContext is not null &&
