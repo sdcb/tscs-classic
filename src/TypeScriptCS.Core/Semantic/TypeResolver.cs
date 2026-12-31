@@ -3691,6 +3691,12 @@ public sealed class TypeResolver
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go isSymbolUsedInConditionBody. The oracle traverses the
+    // condition body AST and resolves identifiers inside type queries to their value
+    // symbols. Surface those resolved query roots while the source span is still known.
+    internal Action<ValueSymbol, TextSpan>? TypeQueryValueReferenceRecorder { get; set; }
+
     internal Func<TsType, IReadOnlyList<TsType>, TextSpan, TsType>? TypeQueryInstantiator { get; set; }
 
     public Func<string, ValueSymbol?>? ProgramGlobalValueLookup { get; set; }
@@ -19222,11 +19228,13 @@ public sealed class TypeResolver
 
         if (LookupLocalValue(name) is { } localValue)
         {
+            TypeQueryValueReferenceRecorder?.Invoke(localValue, query.Span);
             return ApplyTypeArguments(ResolveValueTypeForInference(localValue));
         }
 
         if (LookupTypeQueryValue(name) is { } value)
         {
+            TypeQueryValueReferenceRecorder?.Invoke(value, query.Span);
             EnsureClassStaticMemberCache(value);
             var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
             if (value is ImportedValueSymbol imported)
@@ -19340,6 +19348,17 @@ public sealed class TypeResolver
         {
             if (TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
             {
+                var namespaceRoot = _values.GetValueOrDefault(root);
+                if (namespaceRoot is null && _libraries is not null)
+                {
+                    _libraries.TryGetValue(root, out namespaceRoot);
+                }
+
+                if (namespaceRoot is not null)
+                {
+                    TypeQueryValueReferenceRecorder?.Invoke(namespaceRoot, query.Span);
+                }
+
                 for (var i = 1; i < segments.Count; i++)
                 {
                     var segment = segments[i];
@@ -19371,7 +19390,7 @@ public sealed class TypeResolver
                 return ErrorType.Instance;
             }
 
-            if (!TryResolveTypeQueryValue(root, out currentType))
+            if (!TryResolveTypeQueryValue(root, out currentType, out var rootValue))
             {
                 if (!alreadyReported)
                 {
@@ -19379,6 +19398,11 @@ public sealed class TypeResolver
                 }
 
                 return ErrorType.Instance;
+            }
+
+            if (rootValue is not null)
+            {
+                TypeQueryValueReferenceRecorder?.Invoke(rootValue, query.Span);
             }
         }
 
@@ -19467,17 +19491,19 @@ public sealed class TypeResolver
         return currentType;
     }
 
-    private bool TryResolveTypeQueryValue(string name, out TsType type)
+    private bool TryResolveTypeQueryValue(string name, out TsType type, out ValueSymbol? symbol)
     {
         if (TryGetTypeQueryBinding(name, out var binding))
         {
             type = binding.Type;
+            symbol = null;
             return true;
         }
 
         if (LookupLocalValue(name) is { } localValue)
         {
             type = ResolveValueTypeForInference(localValue);
+            symbol = localValue;
             return true;
         }
 
@@ -19485,10 +19511,12 @@ public sealed class TypeResolver
         {
             EnsureClassStaticMemberCache(value);
             type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
+            symbol = value;
             return true;
         }
 
         type = ErrorType.Instance;
+        symbol = null;
         return false;
     }
 

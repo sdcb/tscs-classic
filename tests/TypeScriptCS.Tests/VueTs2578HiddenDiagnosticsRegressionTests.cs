@@ -189,6 +189,181 @@ public sealed class VueTs2578HiddenDiagnosticsRegressionTests
     }
 
     [Fact]
+    public void TypeQueryReferencesCountAsThenBranchUsesForTs2774()
+    {
+        const string source = """
+            declare const f: () => void
+            declare const callable: (() => void) & { nested: { g: () => void } }
+            if (f) {
+              type Direct = typeof f
+              let direct: Direct | undefined
+              void direct
+            }
+            if (f) {
+              const derived = (): typeof f => () => {}
+              void derived
+            }
+            if (f) {
+              const nested = () => {
+                type Inner = (typeof f) | null
+                let value: Inner | undefined
+                void value
+              }
+              void nested
+            }
+            if (f) {
+              function nestedFunction(): typeof f {
+                return (() => undefined) as never
+              }
+              void nestedFunction
+            }
+            if (callable) {
+              type QualifiedRoot = typeof callable.nested
+              let value: QualifiedRoot | undefined
+              void value
+            }
+            const derivedConditional = f ? ((): typeof f => () => {}) : null
+            void derivedConditional
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
+    [Fact]
+    public void TypeQueryPropertiesAndShadowedBindingsDoNotSuppressTs2774()
+    {
+        const string source = """
+            declare const f: () => void
+            declare const holder: { f: () => void }
+            if (holder.f) {
+              type Property = typeof holder.f
+              let value: Property | undefined
+              void value
+            }
+            if (f) {
+              const shadow = () => {
+                const f = (): void => {}
+                type Local = typeof f
+                let value: Local | undefined
+                void value
+                return f
+              }
+              void shadow
+            }
+            if (f) {
+              const parameter = (f: () => void) => {
+                type Param = typeof f
+                let value: Param | undefined
+                void value
+                return f
+              }
+              void parameter
+            }
+            if (f) {
+              void 0
+            } else {
+              type FalseBranch = typeof f
+              let value: FalseBranch | undefined
+              void value
+            }
+            if (f) {
+              void 0
+            }
+            function later(): typeof f {
+              return f
+            }
+            void later
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+
+        Assert.Equal(
+            [
+                (3, 5, 2774, Ts2774Message),
+                (8, 5, 2774, Ts2774Message),
+                (18, 5, 2774, Ts2774Message),
+                (27, 5, 2774, Ts2774Message),
+                (34, 5, 2774, Ts2774Message),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void LazyTypeQueriesInUnusedAliasesAndUncalledFunctionsSuppressTs2774()
+    {
+        const string source = """
+            declare const f: () => void
+            if (f) {
+              type UnusedAlias = typeof f
+            }
+            if (f) {
+              const arrow = () => {
+                type InArrow = typeof f
+              }
+              void arrow
+            }
+            if (f) {
+              function inner() {
+                type InFunction = typeof f
+              }
+              void inner
+            }
+            if (f) {
+              type UsedAlias = typeof f
+              let value: UsedAlias | undefined
+              void value
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, strict: true));
+    }
+
+    [Fact]
+    public void LazyTypeQueriesInShadowedScopesDoNotSuppressTs2774()
+    {
+        const string source = """
+            declare const f: () => void
+            declare const g: () => void
+
+            if (g) {
+              type OtherSymbol = typeof f
+            }
+
+            if (f) {
+              {
+                const f = (): void => {}
+                type ShadowedBlock = typeof f
+              }
+            }
+
+            if (f) {
+              const shadowParameter = (f: () => void) => {
+                type ShadowedParameter = typeof f
+              }
+              void shadowParameter
+            }
+
+            if (f) {
+              function shadowFunction(f: () => void) {
+                type ShadowedFunction = typeof f
+              }
+              void shadowFunction
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+
+        Assert.Equal(
+            [
+                (4, 5, 2774, Ts2774Message),
+                (8, 5, 2774, Ts2774Message),
+                (15, 5, 2774, Ts2774Message),
+                (22, 5, 2774, Ts2774Message),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
     public void CallableTruthinessUsesSymbolReferencesInsteadOfSourceText()
     {
         const string source = """

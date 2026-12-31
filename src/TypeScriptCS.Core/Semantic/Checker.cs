@@ -311,6 +311,7 @@ public sealed partial class Checker
         _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = sourceFile;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
+        _resolver.TypeQueryValueReferenceRecorder = RecordConditionTypeQueryReference;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
@@ -347,6 +348,7 @@ public sealed partial class Checker
         _resolver.QueryRecorder = _queryRecorder;
         _resolver.SourceFile = module.Syntax;
         _resolver.TypeQueryInstantiator = InstantiateTypeQueryTarget;
+        _resolver.TypeQueryValueReferenceRecorder = RecordConditionTypeQueryReference;
         _resolver.GlobalThisScriptValueLookup = LookupGlobalThisScriptValue;
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
@@ -5473,7 +5475,37 @@ public sealed partial class Checker
 
         result.Normals.AddRange(currentNormals);
         _flow = currentNormals.FirstOrDefault() ?? new FlowState { IsUnreachable = true };
+        ResolveConditionBranchTypeAliases();
         return result;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go isSymbolUsedInConditionBody traverses the true-branch
+    // AST and compares resolved identifier symbols. Local type aliases are otherwise
+    // resolved lazily after the branch recorder is popped; resolve them while the branch
+    // scope is still active so genuine same-symbol typeof roots reach the existing recorder.
+    private void ResolveConditionBranchTypeAliases()
+    {
+        if (_conditionReferenceRecorders.Count == 0 ||
+            _localTypeScopes.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var symbol in _localTypeScopes.Peek().Values)
+        {
+            if (symbol is not TypeAliasSymbol alias ||
+                alias.Links.DeclaredType is not null ||
+                alias.IsResolving)
+            {
+                continue;
+            }
+
+            var environment = _resolver.CreateTypeArgumentMap(
+                alias.Declaration.TypeParameters,
+                CurrentTypeEnvironment);
+            _ = alias.InstantiateInEnvironment(environment);
+        }
     }
 
     private void CheckUnreachableStatement(
@@ -5587,7 +5619,9 @@ public sealed partial class Checker
             conditionType);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, true);
-        var recorder = knownTruthyCondition is null ? null : BeginConditionReferenceRecording();
+        var recorder = knownTruthyCondition is null
+            ? null
+            : BeginConditionReferenceRecording(ifStatement.ThenStatement.Span);
         FlowResult thenResult;
         try
         {
@@ -5719,9 +5753,9 @@ public sealed partial class Checker
         expression is TypeAssertionExpressionSyntax or
             AsExpressionSyntax { Kind: SyntaxKind.AsExpression };
 
-    private ConditionReferenceRecorder BeginConditionReferenceRecording()
+    private ConditionReferenceRecorder BeginConditionReferenceRecording(TextSpan bodySpan)
     {
-        var recorder = new ConditionReferenceRecorder();
+        var recorder = new ConditionReferenceRecorder(bodySpan);
         _conditionReferenceRecorders.Push(recorder);
         return recorder;
     }
@@ -5741,6 +5775,23 @@ public sealed partial class Checker
         foreach (var recorder in _conditionReferenceRecorders)
         {
             recorder.Identifiers.Add(symbol);
+        }
+    }
+
+    private void RecordConditionTypeQueryReference(ValueSymbol symbol, TextSpan querySpan)
+    {
+        if (_conditionReferenceRecorders.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var recorder in _conditionReferenceRecorders)
+        {
+            if (querySpan.Start >= recorder.BodySpan.Start &&
+                querySpan.End <= recorder.BodySpan.End)
+            {
+                recorder.Identifiers.Add(symbol);
+            }
         }
     }
 
@@ -5797,8 +5848,9 @@ public sealed partial class Checker
         public ConditionReferenceChain? PropertyChain { get; } = propertyChain;
     }
 
-    private sealed class ConditionReferenceRecorder
+    private sealed class ConditionReferenceRecorder(TextSpan bodySpan)
     {
+        public TextSpan BodySpan { get; } = bodySpan;
         public HashSet<ValueSymbol> Identifiers { get; } =
             new(ReferenceEqualityComparer.Instance);
         public List<ConditionReferenceChain> PropertyChains { get; } = [];
@@ -14419,7 +14471,9 @@ public sealed partial class Checker
             conditionType);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, true);
-        var recorder = knownTruthyCondition is null ? null : BeginConditionReferenceRecording();
+        var recorder = knownTruthyCondition is null
+            ? null
+            : BeginConditionReferenceRecording(conditional.WhenTrue.Span);
         TsType trueType;
         try
         {
