@@ -47,25 +47,27 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Evidence snapshot from clean `729fba6` (`v0.5.0`), recorded in
-[Experiment 0150](docs/history/experiments/0150-day1231-anchor-coldpath-lspnext-combined-gate.md).
-It integrates Experiment 0148 (coldPath) and Experiment 0149 (lspNext) and compares strictly
-with the read-only local `anchor/runs/a0` baseline from Experiment 0147. The
-`0501AA2A…5862B5FF` and `97FDE21D…7178B45A` executable hashes below are hashes of locally
+Evidence snapshot from clean `d0e9328` (`v0.5.0`), recorded in
+[Experiment 0154](docs/history/experiments/0154-day1231-anchor-blindb-zoddefault-combined-gate.md).
+It integrates Experiments 0151–0152 (blindB) and 0153 (zodDefault) and compares with the
+read-only local day1 `c0` baseline; only the three documented blind cases move from failure to
+pass, while official949, TypeNeg and R6 are unchanged. The `0501AA2A…5862B5FF`,
+`97FDE21D…7178B45A` and `DFF752A0…89F5C6BE` executable hashes below are hashes of locally
 rebuilt gate binaries, not GitHub release attachments; released asset hashes come from the
 published release checksum manifest. A nightly pre-bump CLI benchmark did not pass its noise
 gate, and this correctness snapshot makes no performance claim.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,490/4,490 passed**; IncrementalTargeted **63/63** |
-| Blind105 | 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0 changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded) |
+| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,504/4,504 passed**; IncrementalTargeted **63/63** |
+| Blind105 | 69 pass / 20 fail / 16 skip; only three allowed fail-to-pass vs day1 c0 (controlFlowCaching, taggedPrimitiveNarrowing, esDecorators-contextualTypes), 102/105 candidate projections identical; raw stdout exact Go **76/89 executed** (13 executed mismatches; 16 skipped excluded); strict 20 failures/16 skips retained |
 | Official949 | 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded) |
 | R6 check/emit | Strict Hono **45**, Vue **42**, routing-controllers **0**, ts-essentials **0**; 0 added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps) |
 | 320-step incremental observer | Default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6** (45/46 diagnostics; callbacks 204→63→32→12→203→203) |
-| v0.5.0 Native AOT gate binaries | Candidate `729fba6`: **19,859,968 bytes**, SHA-256 `97FDE21D…7178B45A`; adjacent `a0` baseline: SHA-256 `0501AA2A…5862B5FF`; both report `Version 0.5.0` and are local rebuild hashes, not GitHub release attachments |
+| v0.5.0 Native AOT gate binaries | Candidate `d0e9328`: **19,864,576 bytes**, SHA-256 `DFF752A0…89F5C6BE`; adjacent day1 `c0`: SHA-256 `97FDE21D…7178B45A`; earlier `a0`: SHA-256 `0501AA2A…5862B5FF`; all report `Version 0.5.0` and are local rebuild hashes, not GitHub release attachments |
 
-Known residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
+Known residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 20 failures / 16 skips
+(13 executed raw-stdout mismatches),
 the `file-order` probe, real Zod v4 diagnostic parity and termination (Experiment 0132), and
 TS2526/TS2370/parser boundaries. The curated, held-out, VSCode and robustness results in the
 `v0.4.0` release notes remain historical v0.4.0 evidence and were not rerun or relabeled here.
@@ -232,10 +234,11 @@ upstream.lock.json           Pinned upstream and oracle versions
   AOT assets; see
   [Experimental watch, LSP and incremental tooling](#experimental-watch-lsp-and-incremental-tooling).
 - Coverage remains partial: official949 retains 65 residuals, R6 retains Vue 42 / Hono 45,
-  blind105 retains 23 failures / 16 skips, the full official corpus is not exhausted, and known
+  blind105 retains 20 failures / 16 skips and 13 executed raw-stdout mismatches after only the
+  three allowed fail-to-pass changes, the full official corpus is not exhausted, and known
   gaps include real Zod v4 parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
   and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
-  [Experiment 0150](docs/history/experiments/0150-day1231-anchor-coldpath-lspnext-combined-gate.md).
+  [Experiment 0154](docs/history/experiments/0154-day1231-anchor-blindb-zoddefault-combined-gate.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
 - No `v0.5.0` performance gate passed: a nightly pre-bump CLI benchmark did not pass its noise
   gate. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
