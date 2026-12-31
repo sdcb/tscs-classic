@@ -6828,6 +6828,21 @@ internal sealed partial class ModuleBinder
                         declarationSymbol,
                         null);
                     break;
+                case TypeAliasDeclarationSyntax typeAliasDeclaration:
+                    var aliasName = typeAliasDeclaration.Name.Value;
+                    var aliasIsExported = IsExported(typeAliasDeclaration.Modifiers) || !hasExportDeclarations;
+                    var aliasSymbol = new TypeAliasSymbol(typeAliasDeclaration, augmentationResolver);
+                    scopeTypes[aliasName] = aliasSymbol;
+                    if (aliasIsExported)
+                    {
+                        MergeAugmentedTypeAlias(aliasName, aliasSymbol, augmentationOrigin.Module);
+                    }
+
+                    augmentationResolver.RegisterNamespaceMember(
+                        [scopeName],
+                        aliasSymbol,
+                        null);
+                    break;
                 case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     if (IsExported(moduleDeclaration.Modifiers) || !hasExportDeclarations)
@@ -6985,6 +7000,165 @@ internal sealed partial class ModuleBinder
         _module.Types[name] = symbol;
         AddDirectExport(name, symbol, valueSymbol: null);
         return symbol;
+    }
+
+    private void MergeAugmentedTypeAlias(
+        string name,
+        TypeAliasSymbol aliasSymbol,
+        SourceModule augmentationModule)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // mergeModuleAugmentation / mergeSymbol / getExcludedSymbolFlags /
+        // reportMergeSymbolError. A module augmentation's exported type alias merges into the
+        // target module's export table; an export alias is resolved before testing the source
+        // TypeAlias exclusion mask. A value-only target therefore remains a legal merge, while
+        // any resolved type-space target reports the merge diagnostic on the source and every
+        // declaration of the target symbol. A directly declared target fails the first
+        // mergeSymbol exclusion check and remains exported; only an existing alias (or the
+        // export-star path whose augmentation export is subsequently added directly) lets the
+        // source symbol replace the export.
+        var lookup = ResolveExportCore(name, new HashSet<ExportLookupKey>());
+        var existingBinding = lookup.Status == ExportLookupStatus.Found ? lookup.Binding : null;
+        var existingType = existingBinding?.TypeSymbol is { } typeSymbol
+            ? ResolveCanonicalExportTypeSymbol(
+                typeSymbol,
+                new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance))
+            : null;
+        if (existingBinding is not null &&
+            existingType is not null &&
+            (SymbolFlagsAdapter.GetFlags(existingType) &
+             SymbolFlagsAdapter.GetExcludedSymbolFlags(SymbolFlags.TypeAlias)) != 0)
+        {
+            var flags = SymbolFlagsAdapter.GetFlags(existingType);
+            var code = flags.HasAny(SymbolFlags.Enum) ? 2567 : 2300;
+            var message = code == 2567
+                ? DiagnosticMessages.Format(2567)
+                : DiagnosticMessages.Format(2300, name);
+            augmentationModule.Diagnostics.ReportError(
+                augmentationModule.Source,
+                aliasSymbol.Span,
+                code,
+                message);
+
+            foreach (var (targetSource, targetSpan) in
+                     GetAugmentedExportConflictLocations(name, existingBinding))
+            {
+                _module.Diagnostics.ReportError(targetSource, targetSpan, code, message);
+            }
+
+            if (ShouldReplaceAugmentedConflictTarget(name))
+            {
+                _module.Types[name] = aliasSymbol;
+                DirectExports[name] = new ExportBinding(
+                    this,
+                    aliasSymbol,
+                    valueSymbol: null,
+                    isTypeOnly: false);
+            }
+
+            return;
+        }
+
+        _module.Types[name] = aliasSymbol;
+        AddDirectExport(name, aliasSymbol, existingBinding?.ValueSymbol);
+    }
+
+    private bool ShouldReplaceAugmentedConflictTarget(string name)
+    {
+        if (_directExports is not null && _directExports.TryGetValue(name, out var direct))
+        {
+            return direct.TypeSymbol is { } typeSymbol &&
+                SymbolFlagsAdapter.GetFlags(typeSymbol).HasAny(SymbolFlags.Alias);
+        }
+
+        if (_localExports is not null)
+        {
+            foreach (var localExport in _localExports)
+            {
+                if (localExport.ExportedName == name)
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (_moduleExports is not null)
+        {
+            foreach (var moduleExport in _moduleExports)
+            {
+                if (moduleExport.ExportedName == name)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // export-star resolution reports against the resolved target first, then the
+        // augmentation's own export is added directly to the module symbol.
+        return true;
+    }
+
+    private IReadOnlyList<(SourceText Source, TextSpan Span)> GetAugmentedExportConflictLocations(
+        string name,
+        ExportBinding binding)
+    {
+        if (_directExports is not null && _directExports.TryGetValue(name, out var direct))
+        {
+            return GetTypeDeclarationLocations(direct.TypeSymbol);
+        }
+
+        if (_localExports is not null)
+        {
+            foreach (var localExport in _localExports)
+            {
+                if (localExport.ExportedName == name)
+                {
+                    return [(_module.Source, localExport.Specifier.ExportedName.Span)];
+                }
+            }
+        }
+
+        if (_moduleExports is not null)
+        {
+            foreach (var moduleExport in _moduleExports)
+            {
+                if (moduleExport.ExportedName == name)
+                {
+                    return [(_module.Source, moduleExport.Specifier.ExportedName.Span)];
+                }
+            }
+        }
+
+        return GetTypeDeclarationLocations(binding.TypeSymbol);
+    }
+
+    private IReadOnlyList<(SourceText Source, TextSpan Span)> GetTypeDeclarationLocations(
+        TypeSymbol? symbol)
+    {
+        if (symbol is null)
+        {
+            return [];
+        }
+
+        switch (symbol)
+        {
+            case InterfaceSymbol interfaceSymbol:
+                return [.. interfaceSymbol.AllDeclarations.Select(static declaration =>
+                    (declaration.Declaration.Source, declaration.Declaration.Name.Span))];
+            case TypeAliasSymbol typeAliasSymbol:
+                return [(typeAliasSymbol.Declaration.Source, typeAliasSymbol.Span)];
+            case ClassSymbol classSymbol:
+                return [
+                    (classSymbol.Declaration.Source, classSymbol.Span),
+                    .. classSymbol.MergedInterfaceDeclarations.Select(static declaration =>
+                        (declaration.Source, declaration.Name.Span)),
+                ];
+            case EnumSymbol enumSymbol when enumSymbol.AllDeclarations.Count > 0:
+                return [.. enumSymbol.AllDeclarations.Select(static declaration =>
+                    (declaration.Source, declaration.Name.Span))];
+            default:
+                return [(_module.Source, symbol.Span)];
+        }
     }
 
     private ValueSymbol? FindExportValueSymbol(string name)
