@@ -45,8 +45,12 @@ Date: 2026-12-31 (Asia/Shanghai), day1231 / zMem.
   Experiment 0158 remains rejected). No relation decision or public cache contract changed.
 - A temporary verifier compared every newly written key against the retained legacy
   formatter on the real Zod reduce-v4-1848 input and full
-  classic-plus-coerce-types-only input: zero mismatches. The verifier was then removed.
-  Evidence: diagnostics/key-format-equivalence.json.
+  classic-plus-coerce-types-only input and reported zero mismatches before it was removed.
+  The retained `diagnostics/key-format-equivalence.json` is only verifier process metadata
+  (exit code, timeout/memory flags, Job attachment, peak memory, empty stderr); it does not
+  itself present a machine-readable zero-mismatch result. The zero-mismatch statement is
+  supported by the recorded verifier report above and the permanent exact-format and
+  identity regression tests below, not by treating this metadata JSON as a comparison result.
 - ZodInstantiationKeyWriterTests adds three facts: exact nested readonly/optional/rest
   tuple-array format, distinct same-named parameter identities, and a negative compile test
   proving tuple modifier differences cannot alias cached instantiations.
