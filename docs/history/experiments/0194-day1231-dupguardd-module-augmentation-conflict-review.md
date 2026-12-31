@@ -1,7 +1,7 @@
 # Experiment 0194: day1231 dupGuardD review remediation for module-augmentation type-alias conflicts
 
 Date: 2026-12-31 (Asia/Shanghai), day1231 / dupGuardD
-- Migration note: migrated from read-only sibling `d31-dupDayD`; renumbered 0187→0194 and upstream 0186→0193. Only this final TS2300 module-augmentation increment plus its five-Fact dedicated test file are integrated; blindPairD code/tests already integrated on day9 are not repeated.
+- Migration note: migrated from read-only sibling `d31-dupDayD`; renumbered 0187→0194 and upstream 0186→0193. Only this final TS2300 module-augmentation increment plus its dedicated regression file containing 7 Facts and 1 two-line Theory (9 test cases) are integrated; blindPairD code/tests already integrated on day9 are not repeated.
 
 - Status: **Accepted remediation; independently verified review fixes; uncommitted.** This
   continues the uncommitted 0193 draft on day8 `6c74fe1` (including the exact three-source and

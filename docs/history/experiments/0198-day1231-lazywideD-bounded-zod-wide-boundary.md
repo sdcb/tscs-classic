@@ -1,7 +1,7 @@
 # Experiment 0198: day1231 lazyWideD bounded Zod wide matrix and timeout boundary
 
 Date: 2026-12-31 (Asia/Shanghai), day1231 / lazyWideD
-- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0190→0198. Documentation-only bounded Zod boundary record; renumbered 0190→0198, no change to the AOT eight-case Zod gate.
+- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0190→0198. Documentation-only bounded Zod boundary record; no change to the AOT eight-case Zod gate.
 
 - Audit note: docs-only record of frozen sibling evidence
   `artifacts/night/lazyWideD/`; no product, test, tracked-document or evidence file was

@@ -1,7 +1,7 @@
 # Experiment 0195: day1231 vueRealD real Vue incremental raw observations
 
 Date: 2026-12-31 (Asia/Shanghai), day1231 / vueRealD
-- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0187→0195. Documentation-only reference observations; renumbered 0187→0195.
+- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0187→0195. Documentation-only reference observations.
 
 - Audit note: docs-only record of frozen sibling evidence `artifacts/night/vueRealD/`;
   no product, test, tracked-document or evidence file was changed, and no build or test was

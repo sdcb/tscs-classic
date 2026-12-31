@@ -39,7 +39,7 @@
 
 ## Targeted rerun and TypeNeg provenance
 
-- Reran both failed cohorts from Experiment 0181: `targeted-spread-heritage`
+- Reran both failed cohorts from Experiment 0187: `targeted-spread-heritage`
   **106/106** and `neg-cohort` **75/75**, exit 0; both named heritage tests passed.
 - TypeNeg was rerun in the fresh evidence root: **49/60** Go-exact, **60/60** identical to
   the day7 reference, +0/-0 diagnostics, zero exact regressions. The 11 non-exact cases and
@@ -76,5 +76,5 @@
 - Product behavior remains the combined jointD candidate; this experiment only corrected
   the stale expectation and added explicit TS2315/TS2314 regression coverage.
 - Historical residuals remain: TypeNeg 49/60, blind105 16 fail / 16 skip (unchanged in
-  Experiment 0181; not rerun because product source did not change), R6 Vue 33 / Hono 39,
+  Experiment 0187; not rerun because product source did not change), R6 Vue 33 / Hono 39,
   and no performance claim.

@@ -1,7 +1,7 @@
 # Experiment 0196: day1231 hostDayD real Vue watch and stdio LSP verification
 
 Date: 2026-12-31 (Asia/Shanghai), day1231 / hostDayD
-- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0188→0196. Documentation-only reference observations; renumbered 0188→0196.
+- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0188→0196. Documentation-only reference observations.
 
 - Audit note: docs-only record of frozen sibling evidence `artifacts/night/hostDayD/`;
   no product, test, tracked-document or evidence file was changed by this audit.

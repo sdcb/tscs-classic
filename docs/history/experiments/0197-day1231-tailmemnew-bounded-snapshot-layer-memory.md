@@ -1,7 +1,7 @@
 # Experiment 0197: day1231 tailMemNew bounded snapshot-layer memory observation
 
 Date: 2026-12-31 (Asia/Shanghai), day1231 / tailMemNew
-- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0189→0197. Documentation-only allocation/lifecycle observations; renumbered 0189→0197, no performance claim.
+- Migration note: migrated from read-only sibling `d31-dayProofD`; renumbered 0189→0197. Documentation-only allocation/lifecycle observations, no performance claim.
 
 - Audit note: docs-only record of frozen sibling evidence `artifacts/night/tailMemNew/`;
   no product, test, tracked-document or evidence file was changed by this audit.

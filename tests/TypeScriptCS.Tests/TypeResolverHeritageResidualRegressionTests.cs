@@ -51,6 +51,57 @@ public sealed class TypeResolverHeritageResidualRegressionTests
     }
 
     [Fact]
+    public void LocalTypeOnlyArrayPreservesInheritedGlobalArrayMembers()
+    {
+        const string source = """
+            export {};
+            interface Array<T> { custom: T; }
+            class X extends Array<string> {}
+            declare const x: X;
+            x["push"];
+            const push: string = x["push"];
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
+        Assert.Equal((6, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Type '(...items: string[]) => number' is not assignable to type 'string'.",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void ValueClassNamedArrayStillRejectsBracketArrayMemberIndex()
+    {
+        const string source = """
+            export {};
+            class Array<T> { self!: T; }
+            class X extends Array<string> {}
+            declare const x: X;
+            x["push"];
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
+        Assert.Equal((5, 1, 7053), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("Property 'push' does not exist on type 'X'.", diagnostic.Message);
+    }
+
+    [Fact]
+    public void InterfaceHeritageUsesLocalTypeOnlyArrayAndRejectsGlobalMember()
+    {
+        const string source = """
+            export {};
+            interface Array<T> { custom: T; }
+            interface X extends Array<string> {}
+            declare const x: X;
+            x["push"];
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
+        Assert.Equal((5, 1, 7053), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("Property 'push' does not exist on type 'X'.", diagnostic.Message);
+    }
+
+    [Fact]
     public void ValueConstructorWinsOverSameNamedInterfaceInClassHeritage()
     {
         const string source = """

@@ -1,7 +1,7 @@
 # Experiment 0199: day1231 finalPairD ambGuardD + dupDayD TS2300 exact combination
 
 - Date: 2026-12-31 (Asia/Shanghai), day1231 / finalPairD.
-- Migration note: migrated from read-only sibling `d31-finalPairD`; renumbered 0189→0199. Reference-only combination evidence; renumbered 0189→0199. Final anchor integration is verified independently in Experiment 0200.
+- Migration note: migrated from read-only sibling `d31-finalPairD`; renumbered 0189→0199. Reference-only combination evidence; final anchor integration is verified independently in Experiment 0200.
 - Status: **Accepted non-regressive combination; integration recommended with one
   pre-existing Go residual recorded.** All requested directed tests and gates pass, and no
   new regression against the day9 product was found. Changes remain uncommitted. No commit,
