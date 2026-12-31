@@ -5,6 +5,8 @@
   code/document HEAD `b772a73cfbce3d92e052f212091c0c3b52233edb` passed the complete serial gate
   in `artifacts/night/day9/runs/g0` against read-only day8 `runs/g0` (`4755b07`). No push,
   release, tag, version, deployment or performance claim was made.
+- Post-gate style follow-up `4cd305d` removes one EOF blank line in the migrated Vue test that
+  `git diff --check` flagged; no code or test logic changed.
 - Provenance: pinned `typescript-go` clean at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; shared `tsgo.exe` 29,468,672 B SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
