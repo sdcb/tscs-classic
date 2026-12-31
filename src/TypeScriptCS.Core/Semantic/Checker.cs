@@ -32035,6 +32035,18 @@ public sealed partial class Checker
                 union.Types.All(static member => IsSupportedImplicitAnyObjectIndexType(member));
         }
 
+        if (indexType is IntersectionType)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // isTypeAssignableToKind backs getPropertyTypeForIndexType's
+            // StringLike/NumberLike/ESSymbolLike gate. Branded primitive intersections
+            // remain assignable to their primitive constituent and must not suppress
+            // the noImplicitAny element-access diagnostic.
+            return TypeRelations.IsAssignableTo(indexType, PrimitiveType.String) ||
+                TypeRelations.IsAssignableTo(indexType, PrimitiveType.Number) ||
+                TypeRelations.IsAssignableTo(indexType, PrimitiveType.Symbol);
+        }
+
         return indexType switch
         {
             PrimitiveType { DisplayName: "string" or "number" or "symbol" } => true,
@@ -32924,6 +32936,9 @@ public sealed partial class Checker
             LiteralType { BaseType.DisplayName: "number" } => true,
             LiteralType when TypeOperations.TryGetLiteralKey(type, out var key) => IsNumericLiteralPropertyName(key),
             UnionType union => union.Types.Any(member => IsNumericIndexType(member, depth + 1)),
+            // NumberLike intersections such as branded numbers remain assignable to number,
+            // matching pinned typescript-go isTypeAssignableToKind.
+            IntersectionType => TypeRelations.IsAssignableTo(type, PrimitiveType.Number),
             TypeParameterType { Constraint: not null } parameter => IsNumericIndexType(parameter.Constraint, depth + 1),
             _ => false,
         };
