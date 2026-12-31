@@ -300,7 +300,10 @@ public sealed partial class Checker
         }
     }
 
-    private TsType CheckDecoratorExpressionWithOuterFlow(ExpressionSyntax expression, bool deferIdentifierUse = false)
+    private TsType CheckDecoratorExpressionWithOuterFlow(
+        ExpressionSyntax expression,
+        bool deferIdentifierUse = false,
+        TsType? contextualType = null)
     {
         _decoratorOuterFlowDepth++;
         if (deferIdentifierUse)
@@ -310,7 +313,15 @@ public sealed partial class Checker
 
         try
         {
-            return CheckExpression(expression);
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getContextualTypeForDecorator resolves the effective decorator call signature
+            // and uses it as the contextual type of the decorator expression.
+            return contextualType is null
+                ? CheckExpression(expression)
+                : CheckExpressionWithContextResult(
+                    expression,
+                    contextualType,
+                    reportContextualMismatches: false).Type;
         }
         finally
         {
@@ -982,12 +993,17 @@ public sealed partial class Checker
             return;
         }
 
-        ObjectType? targetType = null;
-        ObjectType? returnTargetType = null;
+        var targetType = BuildLegacyClassDecoratorTargetType(declaration, out var returnTargetType);
+        var contextualDecoratorType = new FunctionType(
+            [new ParameterType("target", targetType, isOptional: false, isRest: false)],
+            new UnionType([targetType, PrimitiveType.Void]));
         const int runtimeArguments = 1;
         foreach (var decorator in decorators)
         {
-            var decoratorExpressionType = TypeRelations.Materialize(CheckExpression(decorator.Expression));
+            var decoratorExpressionType = TypeRelations.Materialize(
+                CheckDecoratorExpressionWithOuterFlow(
+                    decorator.Expression,
+                    contextualType: contextualDecoratorType));
             if (decoratorExpressionType is ErrorType ||
                 decoratorExpressionType.IsAny ||
                 decoratorExpressionType is PrimitiveType { DisplayName: "unknown" })
@@ -1022,11 +1038,6 @@ public sealed partial class Checker
                     signatures.Select(GetDecoratorArity).ToArray(),
                     runtimeArguments);
                 continue;
-            }
-
-            if (targetType is null)
-            {
-                targetType = BuildLegacyClassDecoratorTargetType(declaration, out returnTargetType);
             }
 
             FunctionType? matchedSignature = null;
@@ -2368,8 +2379,24 @@ public sealed partial class Checker
     {
         // Provenance: pinned typescript-go internal/checker/checker.go resolveDecorator,
         // checkDecorator, getDecoratorCallSignature and getLegacyDecoratorCallSignature.
+        var contextualParameters = new ParameterType[effectiveArguments.Count];
+        for (var i = 0; i < effectiveArguments.Count; i++)
+        {
+            var parameterName = i switch
+            {
+                0 => "target",
+                1 => "context",
+                _ => "descriptor",
+            };
+            contextualParameters[i] = new ParameterType(parameterName, effectiveArguments[i], isOptional: false, isRest: false);
+        }
+
+        var contextualDecoratorType = new FunctionType(contextualParameters, expectedReturnType);
         var decoratorType = TypeRelations.Materialize(
-            CheckDecoratorExpressionWithOuterFlow(decorator.Expression, deferIdentifierUse));
+            CheckDecoratorExpressionWithOuterFlow(
+                decorator.Expression,
+                deferIdentifierUse,
+                contextualDecoratorType));
         if (decoratorType is ErrorType ||
             decoratorType.IsAny ||
             decoratorType is PrimitiveType { DisplayName: "unknown" })

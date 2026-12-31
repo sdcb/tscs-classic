@@ -8588,15 +8588,83 @@ public sealed partial class Checker
             return matches ? type : PrimitiveType.Never;
         }
 
-        return matches ? PrimitiveType.Never : type;
+        return CanBeNotTypeofKind(type, kind) ? type : PrimitiveType.Never;
     }
 
     private static bool MatchesTypeofKind(TsType type, string kind)
     {
         type = TypeRelations.Materialize(type);
+        if (type.IsNever)
+        {
+            return false;
+        }
+
+        if (TryResolveSimplifiedTypeofIntersection(type, out var simplified))
+        {
+            return MatchesTypeofKind(simplified, kind);
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            // Unconstrained type parameters retain the same unknown-like facts as
+            // narrowTypeByTypeFacts; constrained parameters adopt their constraint facts.
+            return parameter.Constraint is null || MatchesTypeofKind(parameter.Constraint, kind);
+        }
+
+        if (type is UnionType union)
+        {
+            // Provenance: pinned typescript-go getTypeFactsWorker ORs union facts.
+            return union.Types.Any(member => MatchesTypeofKind(member, kind));
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go getIntersectionTypeFacts. Primitive intersections
+            // ignore object brand constituents; equality facts are "any" for functions and
+            // "all" for the remaining typeof kinds.
+            var ignoreObjects = intersection.Types.Any(static member =>
+                TypeFlagsClassifier.IsPrimitive(TypeRelations.Materialize(member)));
+            var isFunction = kind == "function";
+            var sawConstituent = false;
+            foreach (var rawMember in intersection.Types)
+            {
+                var member = TypeRelations.Materialize(rawMember);
+                if (member is TypeParameterType { Constraint: { } constraint })
+                {
+                    member = TypeRelations.Materialize(constraint);
+                }
+
+                if (ignoreObjects && TypeFlagsClassifier.IsObject(member))
+                {
+                    continue;
+                }
+
+                var matches = member is TypeParameterType || MatchesTypeofKind(member, kind);
+                if (isFunction)
+                {
+                    if (matches)
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    sawConstituent = true;
+                    if (!matches)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return !isFunction && sawConstituent;
+        }
+
         return kind switch
         {
-            "string" => type is PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" },
+            "string" => type is PrimitiveType { DisplayName: "string" } or
+                LiteralType { BaseType.DisplayName: "string" } or TemplateLiteralType,
             "number" => type is PrimitiveType { DisplayName: "number" } or LiteralType { BaseType.DisplayName: "number" } or EnumType { IsNumeric: true },
             "boolean" => type is PrimitiveType { DisplayName: "boolean" } or LiteralType { BaseType.DisplayName: "boolean" },
             "undefined" => type is PrimitiveType { DisplayName: "undefined" or "void" },
@@ -8610,6 +8678,100 @@ public sealed partial class Checker
                 ObjectType { CallSignatures.Count: 0, ConstructSignatures.Count: 0 },
             _ => false,
         };
+    }
+
+    private static bool CanBeNotTypeofKind(TsType type, string kind)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type.IsNever)
+        {
+            return false;
+        }
+
+        if (TryResolveSimplifiedTypeofIntersection(type, out var simplified))
+        {
+            return CanBeNotTypeofKind(simplified, kind);
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            return parameter.Constraint is null || CanBeNotTypeofKind(parameter.Constraint, kind);
+        }
+
+        if (type is UnionType union)
+        {
+            return union.Types.Any(member => CanBeNotTypeofKind(member, kind));
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getIntersectionTypeFacts: NEObject is an OR fact; other typeof negation
+            // facts are AND facts. Primitive intersections ignore object brand tags.
+            var ignoreObjects = intersection.Types.Any(static member =>
+                TypeFlagsClassifier.IsPrimitive(TypeRelations.Materialize(member)));
+            var isObjectNegation = kind == "object";
+            foreach (var rawMember in intersection.Types)
+            {
+                var member = TypeRelations.Materialize(rawMember);
+                if (member is TypeParameterType { Constraint: { } constraint })
+                {
+                    member = TypeRelations.Materialize(constraint);
+                }
+
+                if (ignoreObjects && TypeFlagsClassifier.IsObject(member))
+                {
+                    continue;
+                }
+
+                var canBeNot = member is TypeParameterType || CanBeNotTypeofKind(member, kind);
+                if (isObjectNegation)
+                {
+                    if (canBeNot)
+                    {
+                        return true;
+                    }
+                }
+                else if (!canBeNot)
+                {
+                    return false;
+                }
+            }
+
+            return isObjectNegation ? false : true;
+        }
+
+        return !MatchesTypeofKind(type, kind);
+    }
+
+    private static bool TryResolveSimplifiedTypeofIntersection(TsType type, out TsType simplified)
+    {
+        simplified = type;
+        if (type is not IntersectionType)
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go getTypeFactsWorker first calls
+        // getBaseConstraintOfType on intersection/instantiable types. For example,
+        // `string & T` with `T extends string | number` has base constraint `string`,
+        // so typeof facts must use that simplified constraint rather than treating the
+        // union constraint as an unmatched constituent.
+        var baseConstraint = TypeRelations.GetBaseConstraintForTypeFacts(type);
+        if (baseConstraint is null)
+        {
+            return false;
+        }
+
+        var resolved = TypeRelations.Materialize(baseConstraint);
+        if (resolved is IntersectionType ||
+            TypeRelations.AreEquivalentForConditionalConstraint(type, resolved))
+        {
+            return false;
+        }
+
+        simplified = resolved;
+        return true;
     }
 
     private static readonly TsType BooleanTrueLiteral =

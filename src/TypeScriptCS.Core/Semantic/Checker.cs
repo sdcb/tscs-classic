@@ -2107,7 +2107,10 @@ public sealed partial class Checker
             {
                 _evolvingArraySymbols.Add(symbol);
             }
-            if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getTypeForVariableLikeDeclaration uses autoType for unannotated bindings only
+            // when noImplicitAny is enabled. Without noImplicitAny they stay ordinary any.
+            if (NoImplicitAny && declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (declaration.Initializer is null || nullishInitializedEvolvingAny))
             {
                 var isAmbientVariableDeclaration =
@@ -7306,7 +7309,10 @@ public sealed partial class Checker
             {
                 _evolvingArraySymbols.Add(symbol);
             }
-            if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getTypeForVariableLikeDeclaration gates autoType (the evolving-any source)
+            // on noImplicitAny; otherwise unannotated bindings remain ordinary any.
+            if (NoImplicitAny && declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (initializerType is null || nullishInitializedEvolvingAny))
             {
                 symbol.IsEvolvingAny = true;
