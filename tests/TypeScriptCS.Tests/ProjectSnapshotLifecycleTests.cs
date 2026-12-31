@@ -360,6 +360,73 @@ public sealed class ProjectSnapshotLifecycleTests
     }
 
     [Fact]
+    public void OverlayOnlyUpdates_KeepLayerDepthBoundedAndIsolateFallbackState()
+    {
+        using var project = new TemporaryProject();
+        project.Write("tsconfig.json", """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "noEmit": true
+              },
+              "files": ["src/main.ts"]
+            }
+            """);
+        const string originalMain = "export const value: number = 0;\n";
+        project.Write("src/main.ts", originalMain);
+        var mainPath = project.PathOf("src/main.ts");
+        var novelPath = project.PathOf("src/novel.ts");
+
+        using var initial = ProjectSnapshot.Create(project.ConfigPath);
+        Assert.Equal(1, initial.FileSystemLayerCount);
+        Assert.False(initial.FileSystem.FileExists(novelPath));
+        Assert.Equal(1, initial.FileSystemDiagnostics.NotCapturedQueryCount);
+
+        var firstOverlay = FileOverlay.Create(project.Root)
+            .WithFile("src/main.ts", "export const value: number = 1;\n");
+        using var first = initial.Update(firstOverlay);
+        Assert.Equal(2, first.FileSystemLayerCount);
+        Assert.Equal(0, first.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.Equal(
+            "export const value: number = 1;\n",
+            Encoding.UTF8.GetString(first.FileSystem.ReadAllBytes(mainPath)));
+        Assert.False(first.FileSystem.FileExists(novelPath));
+        Assert.Equal(1, first.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.Equal(1, initial.FileSystemDiagnostics.NotCapturedQueryCount);
+
+        var secondOverlay = FileOverlay.Create(project.Root)
+            .WithFile("src/main.ts", "export const value: number = 2;\n");
+        using var second = first.Update(secondOverlay);
+        Assert.Equal(2, second.FileSystemLayerCount);
+        Assert.Equal(0, second.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.Equal(1, first.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.False(second.FileSystem.FileExists(novelPath));
+        Assert.Equal(1, second.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.Equal(1, first.FileSystemDiagnostics.NotCapturedQueryCount);
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var canceledOverlay = FileOverlay.Create(project.Root)
+            .WithFile("src/main.ts", "export const value: number = 3;\n");
+        Assert.ThrowsAny<OperationCanceledException>(() => second.Update(canceledOverlay, cancellation.Token));
+        Assert.Equal(2, second.Generation);
+        Assert.Equal(2, second.FileSystemLayerCount);
+        Assert.Equal(1, second.FileSystemDiagnostics.NotCapturedQueryCount);
+
+        project.Write("src/main.ts", "export const value: number = 99;\n");
+        var refreshedCompilation = second.RefreshForDiagnostics();
+        using var refreshed = refreshedCompilation.Snapshot;
+        Assert.Equal(1, refreshed.FileSystemLayerCount);
+        Assert.Equal(0, refreshed.FileSystemDiagnostics.NotCapturedQueryCount);
+        Assert.Equal(
+            "export const value: number = 99;\n",
+            Encoding.UTF8.GetString(refreshed.FileSystem.ReadAllBytes(mainPath)));
+    }
+
+    [Fact]
     public void LeaseDelaysDisposalAndKeepsSnapshotUsableUntilLastRelease()
     {
         using var project = CreateSimpleProject();

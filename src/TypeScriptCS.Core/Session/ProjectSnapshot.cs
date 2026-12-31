@@ -268,6 +268,8 @@ public sealed class ProjectSnapshot : IDisposable
 
     public SnapshotFileSystemDiagnostics FileSystemDiagnostics => _baseFileSystem.GetDiagnostics();
 
+    internal int FileSystemLayerCount => _baseFileSystem.LayerCount;
+
     public ProjectSnapshotDiagnostics GetDiagnostics()
     {
         lock (_lifecycleGate)
@@ -1216,6 +1218,15 @@ internal sealed class RecordingFileSystem : IFileSystem
         _cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            if (_files.Count == 0 &&
+                _fileExists.Count == 0 &&
+                _directoryExists.Count == 0 &&
+                _enumeratedFiles.Count == 0 &&
+                _enumeratedDirectories.Count == 0)
+            {
+                return SnapshotFileSystem.CreateEmptyView(previous);
+            }
+
             return new SnapshotFileSystem(
                 _files,
                 _fileExists,
@@ -1243,14 +1254,24 @@ public sealed class SnapshotFileSystem : IFileSystem
 {
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly IReadOnlyDictionary<string, byte[]> EmptyFiles =
+        new ReadOnlyDictionary<string, byte[]>(new Dictionary<string, byte[]>(PathComparer));
+    private static readonly IReadOnlyDictionary<string, bool> EmptyFileExists =
+        new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(PathComparer));
+    private static readonly IReadOnlyDictionary<string, bool> EmptyDirectoryExists =
+        new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(PathComparer));
+    private static readonly IReadOnlyDictionary<string, string[]> EmptyEnumeratedFiles =
+        new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(PathComparer));
+    private static readonly IReadOnlyDictionary<string, string[]> EmptyEnumeratedDirectories =
+        new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(PathComparer));
     private readonly SnapshotFileSystem? _previous;
     private readonly IReadOnlyDictionary<string, byte[]> _files;
     private readonly IReadOnlyDictionary<string, bool> _fileExists;
     private readonly IReadOnlyDictionary<string, bool> _directoryExists;
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedFiles;
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedDirectories;
-    private readonly ConcurrentDictionary<string, SnapshotFileSystemQuery> _notCapturedQueries =
-        new(StringComparer.Ordinal);
+    private readonly bool _hasCapturedObservations;
+    private ConcurrentDictionary<string, SnapshotFileSystemQuery>? _notCapturedQueries;
     private long _notCapturedQueryCount;
 
     internal SnapshotFileSystem(
@@ -1261,7 +1282,7 @@ public sealed class SnapshotFileSystem : IFileSystem
         Dictionary<string, string[]> enumeratedDirectories,
         SnapshotFileSystem? previous = null)
     {
-        _previous = previous;
+        _previous = previous?.CapturedDataHead;
         _files = new ReadOnlyDictionary<string, byte[]>(
             files.ToDictionary(static pair => pair.Key, static pair => pair.Value.ToArray(), PathComparer));
         _fileExists = new ReadOnlyDictionary<string, bool>(new Dictionary<string, bool>(fileExists, PathComparer));
@@ -1276,6 +1297,40 @@ public sealed class SnapshotFileSystem : IFileSystem
                 static pair => pair.Key,
                 static pair => (string[])pair.Value.Clone(),
                 PathComparer));
+        _hasCapturedObservations = _files.Count != 0 ||
+            _fileExists.Count != 0 ||
+            _directoryExists.Count != 0 ||
+            _enumeratedFiles.Count != 0 ||
+            _enumeratedDirectories.Count != 0;
+    }
+
+    private SnapshotFileSystem(SnapshotFileSystem? capturedDataHead)
+    {
+        _previous = capturedDataHead;
+        _files = EmptyFiles;
+        _fileExists = EmptyFileExists;
+        _directoryExists = EmptyDirectoryExists;
+        _enumeratedFiles = EmptyEnumeratedFiles;
+        _enumeratedDirectories = EmptyEnumeratedDirectories;
+        _hasCapturedObservations = false;
+    }
+
+    internal static SnapshotFileSystem CreateEmptyView(SnapshotFileSystem? previous) =>
+        new(previous?.CapturedDataHead);
+
+    private SnapshotFileSystem? CapturedDataHead => _hasCapturedObservations ? this : _previous;
+
+    internal int LayerCount
+    {
+        get
+        {
+            var count = 0;
+            for (var layer = this; layer is not null; layer = layer._previous)
+            {
+                count++;
+            }
+            return count;
+        }
     }
 
     public int CapturedFileCount => GetDiagnostics().CapturedFileCount;
@@ -1297,8 +1352,12 @@ public sealed class SnapshotFileSystem : IFileSystem
             capturedDirectoryExists.UnionWith(layer._directoryExists.Keys);
             capturedFileEnumerations.UnionWith(layer._enumeratedFiles.Keys);
             capturedDirectoryEnumerations.UnionWith(layer._enumeratedDirectories.Keys);
-            notCapturedQueryCount += Interlocked.Read(ref layer._notCapturedQueryCount);
-            foreach (var pair in layer._notCapturedQueries)
+        }
+
+        notCapturedQueryCount = Interlocked.Read(ref _notCapturedQueryCount);
+        if (Volatile.Read(ref _notCapturedQueries) is { } notCapturedQueries)
+        {
+            foreach (var pair in notCapturedQueries)
             {
                 queries.TryAdd(pair.Key, pair.Value);
             }
@@ -1513,7 +1572,16 @@ public sealed class SnapshotFileSystem : IFileSystem
     private void RecordNotCaptured(string operation, string path)
     {
         Interlocked.Increment(ref _notCapturedQueryCount);
-        _notCapturedQueries.TryAdd(
+        var notCapturedQueries = Volatile.Read(ref _notCapturedQueries);
+        if (notCapturedQueries is null)
+        {
+            var created = new ConcurrentDictionary<string, SnapshotFileSystemQuery>(StringComparer.Ordinal);
+            notCapturedQueries = Interlocked.CompareExchange(
+                ref _notCapturedQueries,
+                created,
+                comparand: null) ?? created;
+        }
+        notCapturedQueries.TryAdd(
             operation + "\0" + path,
             new SnapshotFileSystemQuery(operation, path));
     }
