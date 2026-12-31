@@ -680,6 +680,7 @@ internal sealed class ProjectSession
                     : await CreateIncrementalOutcomeAsync(
                         request,
                         forceCreate,
+                        refreshFromDisk,
                         cts.Token).ConfigureAwait(false);
                 cts.Token.ThrowIfCancellationRequested();
                 if (!IsCurrent(request, cts))
@@ -833,6 +834,7 @@ internal sealed class ProjectSession
     private async Task<ProjectCompilationOutcome> CreateIncrementalOutcomeAsync(
         CompileRequest request,
         bool forceCreate,
+        bool refreshFromDisk,
         CancellationToken cancellationToken)
     {
         var session = _incrementalSession!;
@@ -856,7 +858,7 @@ internal sealed class ProjectSession
                     request.Overlay,
                     cancellationToken,
                     checkpointObserver: _incrementalCheckpointObserver,
-                    refreshFromDisk: true,
+                    refreshFromDisk: refreshFromDisk,
                     shouldCaptureQueryIndexForSyntaxErrors: () => ShouldCaptureQueryAnalysis(request.Sequence))
                     .ConfigureAwait(false);
             }

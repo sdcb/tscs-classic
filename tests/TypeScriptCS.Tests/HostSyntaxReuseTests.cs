@@ -389,7 +389,13 @@ public sealed class HostSyntaxReuseTests
             var generation = Assert.IsType<SemanticIncrementalGeneration>(outcome.IncrementalGeneration);
             var stats = Assert.IsType<SemanticIncrementalStats>(outcome.IncrementalStats);
             Assert.True(generation.Eligible, generation.EligibilityDetail);
-            Assert.Equal(SemanticIncrementalDecision.Incremental, stats.Decision);
+            var observedDiff = baselineOutcome.RetainedSnapshot.ComputeDiff(generation.Snapshot);
+            Assert.True(
+                stats.Decision == SemanticIncrementalDecision.Incremental,
+                "Expected incremental update; decision=" + stats.Decision +
+                ", fallbacks=" + string.Join(",", stats.FallbackReasons.Select(static item => item.Reason + ":" + item.Count)) +
+                ", diffReasons=" + string.Join(",", observedDiff.Reasons.Select(static item => item.Kind + ":" + item.Path)) +
+                ", changes=" + observedDiff.FileChanges.Count);
             Assert.Equal(2, stats.CheckedFileCount);
             Assert.Equal(2, stats.SkippedFileCount);
             Assert.True(stats.SemanticCheckEntriesObserved);
@@ -439,7 +445,8 @@ public sealed class HostSyntaxReuseTests
                     new Dictionary<string, OpenDocumentSnapshot>(),
                     new Dictionary<string, string>(),
                     [],
-                    retireAfterCompile: false);
+                    retireAfterCompile: false,
+                    refreshFromDisk: true);
                 var external = await externalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
                 Assert.Null(external.Error);
                 var externalOutcome = Assert.IsType<ProjectCompilationOutcome>(external.Outcome);
@@ -483,6 +490,326 @@ public sealed class HostSyntaxReuseTests
         Assert.Equal(1, session.IncrementalStats!.CheckedFileCount);
         Assert.Equal(3, session.IncrementalStats.SkippedFileCount);
         Assert.Equal(1, session.IncrementalStats.SemanticCheckEntryCount);
+        Assert.Equal(0, session.SyntaxReuseStats.EntryCount);
+        Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+    }
+
+    [Fact]
+    public async Task LspProjectSession_OverlayUpdatesReuseCapturedBaseWithCallbacksIsolationAndCancellation()
+    {
+        using var workspace = new TempWorkspace("host-lsp-overlay-base");
+        workspace.Write("tsconfig.json", ConfigNoEmit);
+        const string modelV1 = """
+            export interface Account {
+              id: number;
+              name: string;
+              active: boolean;
+            }
+            export const fallbackAccount: Account = { id: 1, name: "Ada", active: true };
+            """;
+        const string mainV1 = """
+            import { Account, fallbackAccount } from "./model";
+            const title = "warm";
+            const account: Account = { id: 2, name: "Grace", active: true };
+            const fallback: Account = fallbackAccount;
+            account.name;
+            fallback.name;
+            title;
+            """;
+        workspace.Write("src/model.ts", modelV1);
+        workspace.Write("src/main.ts", mainV1);
+        workspace.Write("src/standalone.ts", "export const standalone: number = 1;\n");
+
+        var modelV2 = modelV1
+            .Replace("  active: boolean;", "  active: boolean;\n  nickname: string;", StringComparison.Ordinal)
+            .Replace("active: true", "active: true, nickname: \"Ada\"", StringComparison.Ordinal);
+        Assert.NotEqual(modelV1, modelV2);
+        var mainV2 = mainV1.Replace("const title = \"warm\";", "const title = \"warm2\";", StringComparison.Ordinal);
+        var mainBroken = mainV1.Replace("account.name;", "account.;", StringComparison.Ordinal);
+        var mainStale = mainV1.Replace("const title = \"warm\";", "const title = \"stale\";", StringComparison.Ordinal);
+        var mainFinal = mainV1.Replace(
+            "const title = \"warm\";",
+            "const title = \"final\";\nconst finalMarker: number = 1;",
+            StringComparison.Ordinal);
+        var mainPath = Path.Combine(workspace.Root, "src", "main.ts");
+        var brokenPosition = FindTokenPosition(mainBroken, "account.;");
+        var brokenCompletion = new CompletionRequest(
+            mainPath,
+            brokenPosition.Line,
+            brokenPosition.Character + "account.".Length);
+        var validPosition = FindTokenPosition(mainV1, "account.name;");
+        var validCompletion = new CompletionRequest(
+            mainPath,
+            validPosition.Line,
+            validPosition.Character + "account.".Length);
+
+        var checkpoints = new ConcurrentQueue<CompilationCheckpoint>();
+        var controller = new IncrementalCheckpointController();
+        void Observe(CompilationCheckpoint checkpoint)
+        {
+            checkpoints.Enqueue(checkpoint);
+            controller.OnCheckpoint(checkpoint);
+        }
+
+        using var checkpointScope = CompilationFileSystem.Use(
+            PhysicalFileSystem.Instance,
+            CancellationToken.None,
+            Observe);
+        using var compileGate = new SemaphoreSlim(1, 1);
+        var observer = new IncrementalSessionObserver();
+        var session = new ProjectSession(
+            Path.Combine(workspace.Root, "tsconfig.json"),
+            compileGate,
+            observer.OnCompiled,
+            observer.OnFailed,
+            static _ => { },
+            incrementalDiagnostics: true,
+            incrementalCheckpointObserver: Observe,
+            enableExperimentalLocalReuse: true);
+        try
+        {
+            var baselineWaiter = observer.Expect(1);
+            session.RequestCompile(
+                FileOverlay.Empty,
+                forceCreate: true,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [],
+                retireAfterCompile: false);
+            var baseline = await baselineWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(baseline.Error);
+            var baselineOutcome = Assert.IsType<ProjectCompilationOutcome>(baseline.Outcome);
+            var baselineStats = Assert.IsType<SemanticIncrementalStats>(baselineOutcome.IncrementalStats);
+            Assert.Equal(SemanticIncrementalDecision.Baseline, baselineStats.Decision);
+            Assert.True(baselineStats.SemanticCheckEntriesObserved);
+            var baselineCallbacks = checkpoints.ToArray();
+            Assert.Equal(
+                baselineStats.SemanticCheckEntryCount,
+                baselineCallbacks.Count(static checkpoint => checkpoint == CompilationCheckpoint.SemanticCheckEntry) +
+                baselineCallbacks.Count(static checkpoint => checkpoint == CompilationCheckpoint.BundledLibrarySemanticCheckEntry));
+            Assert.Contains(baselineCallbacks, static checkpoint => checkpoint == CompilationCheckpoint.ModuleBind);
+            using var oldSnapshotLease = baselineOutcome.Snapshot.AcquireLease();
+
+            using var oldAnalysisLease = await session.AcquireAnalysisAsync(1, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.NotNull(oldAnalysisLease);
+            var oldQueriesBefore = oldAnalysisLease!.Analysis.GetDiagnostics().CompletedQueryCount;
+            var oldCallbacksBefore = checkpoints.Count;
+            var oldCompletion = await oldAnalysisLease.CompletionAsync(validCompletion)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            var oldRepeatCompletion = await oldAnalysisLease.CompletionAsync(validCompletion)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(oldCallbacksBefore, checkpoints.Count);
+            Assert.Equal(oldQueriesBefore + 2, oldAnalysisLease.Analysis.GetDiagnostics().CompletedQueryCount);
+            Assert.Contains(oldCompletion.Items, static item => item.Label == "active");
+            Assert.DoesNotContain(oldCompletion.Items, static item => item.Label == "nickname");
+            Assert.Equal(
+                oldCompletion.Items.Select(static item => item.Label),
+                oldRepeatCompletion.Items.Select(static item => item.Label));
+
+            // Warm overlay edit on the same captured base must match a cold compile and
+            // publish fresh real callbacks while a repeated completion adds no compiler work.
+            var warmOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", mainV2);
+            var callbacksBeforeWarm = checkpoints.Count;
+            var warmWaiter = observer.Expect(2);
+            session.RequestCompile(
+                warmOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [mainPath],
+                retireAfterCompile: false);
+            var warm = await warmWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(warm.Error);
+            var warmOutcome = Assert.IsType<ProjectCompilationOutcome>(warm.Outcome);
+            var warmStats = Assert.IsType<SemanticIncrementalStats>(warmOutcome.IncrementalStats);
+            var warmGeneration = Assert.IsType<SemanticIncrementalGeneration>(warmOutcome.IncrementalGeneration);
+            var warmCallbacks = checkpoints.ToArray()[callbacksBeforeWarm..];
+            Assert.Equal(SemanticIncrementalDecision.Incremental, warmStats.Decision);
+            Assert.Equal(2, warmStats.CheckedFileCount);
+            Assert.Equal(1, warmStats.SkippedFileCount);
+            Assert.True(warmStats.SemanticCheckEntriesObserved);
+            Assert.True(
+                warmCallbacks.Count(static checkpoint => checkpoint == CompilationCheckpoint.SemanticCheckEntry) >=
+                warmStats.SemanticCheckEntryCount);
+            Assert.Contains(warmCallbacks, static checkpoint => checkpoint == CompilationCheckpoint.ModuleBind);
+            await AssertIncrementalColdParityAsync(workspace.Root, warmOverlay, warmGeneration.Result);
+
+            using (var warmLease = await session.AcquireAnalysisAsync(2, CancellationToken.None)
+                       .WaitAsync(TimeSpan.FromSeconds(30)))
+            {
+                Assert.NotNull(warmLease);
+                var repeatBefore = checkpoints.Count;
+                var first = await warmLease!.CompletionAsync(validCompletion)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                var second = await warmLease.CompletionAsync(validCompletion)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Equal(repeatBefore, checkpoints.Count);
+                Assert.Contains(first.Items, static item => item.Label == "name");
+                Assert.Equal(
+                    first.Items.Select(static item => item.Label),
+                    second.Items.Select(static item => item.Label));
+            }
+
+            // An overlay-only update must use this session's captured base even when the
+            // untouched file changed on disk and no watched-files refresh was requested.
+            workspace.Write("src/model.ts", modelV2);
+            var brokenOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", mainBroken);
+            var warmCallbacksBeforeBroken = checkpoints.Count;
+            var brokenWaiter = observer.Expect(3);
+            session.RequestCompile(
+                brokenOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [mainPath],
+                retireAfterCompile: false);
+            var broken = await brokenWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(broken.Error);
+            var brokenOutcome = Assert.IsType<ProjectCompilationOutcome>(broken.Outcome);
+            var brokenStats = Assert.IsType<SemanticIncrementalStats>(brokenOutcome.IncrementalStats);
+            var brokenGeneration = Assert.IsType<SemanticIncrementalGeneration>(brokenOutcome.IncrementalGeneration);
+            var brokenCallbacks = checkpoints.ToArray()[warmCallbacksBeforeBroken..];
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, brokenStats.Decision);
+            Assert.True(
+                brokenCallbacks.Count(static checkpoint => checkpoint == CompilationCheckpoint.SemanticCheckEntry) >=
+                brokenStats.SemanticCheckEntryCount);
+            Assert.Contains(brokenCallbacks, static checkpoint => checkpoint == CompilationCheckpoint.ModuleBind);
+            using (var brokenLease = await session.AcquireAnalysisAsync(3, CancellationToken.None)
+                       .WaitAsync(TimeSpan.FromSeconds(30)))
+            {
+                Assert.NotNull(brokenLease);
+                var completion = await brokenLease!.CompletionAsync(brokenCompletion)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Contains(completion.Items, static item => item.Label == "active");
+                Assert.DoesNotContain(completion.Items, static item => item.Label == "nickname");
+            }
+
+            // Restore only the physical fixture temporarily to compare the captured-base
+            // generation with a cold compile over exactly the same inputs.
+            workspace.Write("src/model.ts", modelV1);
+            await AssertIncrementalColdParityAsync(workspace.Root, brokenOverlay, brokenGeneration.Result);
+            workspace.Write("src/model.ts", modelV2);
+
+            // A second session must cold-load disk and must not inherit session one's base.
+            using var isolationGate = new SemaphoreSlim(1, 1);
+            var isolationObserver = new IncrementalSessionObserver();
+            var isolationSession = new ProjectSession(
+                Path.Combine(workspace.Root, "tsconfig.json"),
+                isolationGate,
+                isolationObserver.OnCompiled,
+                isolationObserver.OnFailed,
+                static _ => { },
+                incrementalDiagnostics: true,
+                incrementalCheckpointObserver: Observe,
+                enableExperimentalLocalReuse: true);
+            try
+            {
+                var isolationWaiter = isolationObserver.Expect(1);
+                isolationSession.RequestCompile(
+                    FileOverlay.Empty,
+                    forceCreate: true,
+                    new Dictionary<string, OpenDocumentSnapshot>(),
+                    new Dictionary<string, string>(),
+                    [],
+                    retireAfterCompile: false);
+                var isolation = await isolationWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Null(isolation.Error);
+                using var isolationLease = await isolationSession.AcquireAnalysisAsync(1, CancellationToken.None)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.NotNull(isolationLease);
+                var isolationCompletion = await isolationLease!.CompletionAsync(validCompletion)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Contains(isolationCompletion.Items, static item => item.Label == "nickname");
+            }
+            finally
+            {
+                isolationSession.Stop();
+                await isolationSession.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            // The explicit disk-refresh path must still observe the physical model change.
+            var refreshWaiter = observer.Expect(4);
+            session.RequestCompile(
+                brokenOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [mainPath],
+                retireAfterCompile: false,
+                refreshFromDisk: true);
+            var refresh = await refreshWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(refresh.Error);
+            using (var refreshLease = await session.AcquireAnalysisAsync(4, CancellationToken.None)
+                       .WaitAsync(TimeSpan.FromSeconds(30)))
+            {
+                Assert.NotNull(refreshLease);
+                var completion = await refreshLease!.CompletionAsync(brokenCompletion)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Contains(completion.Items, static item => item.Label == "nickname");
+            }
+
+            // Cancel an in-flight overlay update at a real semantic callback and ensure only
+            // the superseding sequence publishes while prior analysis/snapshot stay stable.
+            using var release = new ManualResetEventSlim(false);
+            var blockedEntered = controller.ArmBlockOnce(release);
+            var canceledWaiter = observer.Expect(5);
+            var staleOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", mainStale);
+            session.RequestCompile(
+                staleOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [mainPath],
+                retireAfterCompile: false);
+            await blockedEntered.WaitAsync(TimeSpan.FromSeconds(30));
+            var finalWaiter = observer.Expect(6);
+            var finalOverlay = FileOverlay.Create(workspace.Root).WithFile("src/main.ts", mainFinal);
+            session.RequestCompile(
+                finalOverlay,
+                forceCreate: false,
+                new Dictionary<string, OpenDocumentSnapshot>(),
+                new Dictionary<string, string>(),
+                [mainPath],
+                retireAfterCompile: false);
+            release.Set();
+            var final = await finalWaiter.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Null(final.Error);
+            Assert.False(canceledWaiter.IsCompleted, "Canceled overlay update unexpectedly published.");
+
+            var finalMarkerPosition = FindTokenPosition(mainFinal, "finalMarker: number");
+            using (var finalLease = await session.AcquireAnalysisAsync(6, CancellationToken.None)
+                       .WaitAsync(TimeSpan.FromSeconds(30)))
+            {
+                Assert.NotNull(finalLease);
+                var hover = await finalLease!.HoverAsync(new HoverRequest(
+                        mainPath,
+                        finalMarkerPosition.Line,
+                        finalMarkerPosition.Character + 2),
+                    CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.NotNull(hover);
+                Assert.Contains("finalMarker", hover.PlainText, StringComparison.Ordinal);
+            }
+
+            var oldAgain = await oldAnalysisLease.CompletionAsync(validCompletion)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.DoesNotContain(oldAgain.Items, static item => item.Label == "nickname");
+            var oldCompiled = await oldSnapshotLease.Snapshot.CompileAsync(emit: false)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.DoesNotContain(oldCompiled.Diagnostics, static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        }
+        finally
+        {
+            session.Stop();
+            try
+            {
+                await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+
         Assert.Equal(0, session.SyntaxReuseStats.EntryCount);
         Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
     }
