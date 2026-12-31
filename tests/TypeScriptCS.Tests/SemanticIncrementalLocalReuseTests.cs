@@ -248,6 +248,264 @@ public sealed class SemanticIncrementalLocalReuseTests
     }
 
     [Fact]
+    public async Task ExperimentalLocalReuse_UnreferencedAndDirectApiChangesNarrowMultiGenerationScope()
+    {
+        using var workspace = new TempWorkspace("local-api-change-narrow");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write(
+            "src/api.ts",
+            "export function format(value: string): string { return value; }\n" +
+            "export function transform(value: number): number { return value; }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { transform } from \"./api\";\n" +
+            "export const result: number = transform(1);\n");
+        workspace.Write(
+            "src/transitive.ts",
+            "import { result } from \"./consumer\";\n" +
+            "export const finalValue: number = result + 1;\n");
+        workspace.Write("src/isolated.ts", "export const isolated: boolean = true;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        var current = baseline;
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var steps = new (string Label, FileOverlay Overlay, string[] Checked, bool ExpectError)[]
+            {
+                (
+                    "unreferenced export signature change",
+                    FileOverlay.Create(workspace.Root).WithFile(
+                        "src/api.ts",
+                        "export function format(value: string): number { return 0; }\n" +
+                        "export function transform(value: number): number { return value; }\n"),
+                    ["src/api.ts"],
+                    false),
+                (
+                    "referenced direct consumer break",
+                    FileOverlay.Create(workspace.Root).WithFile(
+                        "src/api.ts",
+                        "export function format(value: string): number { return 0; }\n" +
+                        "export function transform(value: number): string { return \"\"; }\n"),
+                    ["src/api.ts", "src/consumer.ts"],
+                    true),
+                (
+                    "referenced direct consumer recovery",
+                    FileOverlay.Create(workspace.Root).WithFile(
+                        "src/api.ts",
+                        "export function format(value: string): number { return 0; }\n" +
+                        "export function transform(value: number): number { return value; }\n"),
+                    ["src/api.ts", "src/consumer.ts"],
+                    false),
+                (
+                    "stable body after API changes",
+                    FileOverlay.Create(workspace.Root).WithFile(
+                        "src/api.ts",
+                        "export function format(value: string): number { return 1; }\n" +
+                        "export function transform(value: number): number { return value + 2; }\n"),
+                    ["src/api.ts"],
+                    false),
+            };
+
+            foreach (var stepDefinition in steps)
+            {
+                var step = await UpdateObservedAsync(
+                    session,
+                    current,
+                    stepDefinition.Overlay,
+                    totalFileCount: 4,
+                    expectedChecked: stepDefinition.Checked);
+                snapshots.Add(step.Generation.Snapshot);
+                var updated = step.Generation.Result;
+                Assert.Equal(SemanticIncrementalDecision.Incremental, updated.Stats.Decision);
+                Assert.True(updated.Stats.LocalReuseApplied, stepDefinition.Label);
+                Assert.Empty(updated.Stats.FallbackReasons);
+                Assert.Empty(updated.Stats.PlanFallbackReasons);
+                Assert.Equal(stepDefinition.Checked.Length, step.ObservedCheckEntries);
+                Assert.Equal(
+                    stepDefinition.ExpectError,
+                    FindFile(updated, "src/consumer.ts").Diagnostics.Any(static item => item.Code == 2322));
+                Assert.True(FindFile(updated, "src/transitive.ts").WasReused);
+                Assert.True(FindFile(updated, "src/isolated.ts").WasReused);
+                await AssertColdParityAsync(workspace.Root, stepDefinition.Overlay, updated);
+                current = step.Generation;
+            }
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExperimentalLocalReuse_ApiChangeInferredAndReexportPropagationFallsBackConservatively()
+    {
+        using var workspace = new TempWorkspace("local-api-change-transitive");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write(
+            "src/api.ts",
+            "export function coerce(value: string): string { return value; }\n" +
+            "export const stable: number = 1;\n");
+        workspace.Write(
+            "src/mid-value.ts",
+            "import { coerce } from \"./api\";\n" +
+            "export const forwarded = coerce;\n" +
+            "export const stableForwarded: number = 1;\n");
+        workspace.Write(
+            "src/mid-reexport.ts",
+            "export { coerce as forwarded } from \"./api\";\n" +
+            "export const stableForwarded: number = 1;\n");
+        workspace.Write(
+            "src/top-value.ts",
+            "import { forwarded } from \"./mid-value\";\n" +
+            "export const result: string = forwarded(\"x\");\n");
+        workspace.Write(
+            "src/top-reexport.ts",
+            "import { forwarded } from \"./mid-reexport\";\n" +
+            "export const result: string = forwarded(\"x\");\n");
+        workspace.Write(
+            "src/unrelated.ts",
+            "import { stable } from \"./api\";\n" +
+            "export const unrelated: number = stable;\n");
+        workspace.Write(
+            "src/leaf.ts",
+            "import { result } from \"./top-value\";\n" +
+            "export const finalValue: string = result;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var expectedChecked = new[]
+            {
+                "src/api.ts",
+                "src/mid-value.ts",
+                "src/mid-reexport.ts",
+                "src/unrelated.ts",
+                "src/top-value.ts",
+                "src/top-reexport.ts",
+                "src/leaf.ts",
+            };
+            var breakOverlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): number { return 0; }\n" +
+                "export const stable: number = 1;\n");
+            var broken = await UpdateObservedAsync(
+                session,
+                baseline,
+                breakOverlay,
+                totalFileCount: 7,
+                expectedChecked: expectedChecked);
+            snapshots.Add(broken.Generation.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, broken.Generation.Result.Stats.Decision);
+            Assert.False(broken.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(broken.Generation.Result.Stats.FallbackReasons);
+            Assert.Equal(expectedChecked.Length, broken.ObservedCheckEntries);
+            Assert.Contains(
+                FindFile(broken.Generation.Result, "src/top-value.ts").Diagnostics,
+                static item => item.Code == 2322);
+            Assert.Contains(
+                FindFile(broken.Generation.Result, "src/top-reexport.ts").Diagnostics,
+                static item => item.Code == 2322);
+            Assert.True(FindFile(broken.Generation.Result, "src/unrelated.ts").WasChecked);
+            Assert.True(FindFile(broken.Generation.Result, "src/leaf.ts").WasChecked);
+            await AssertColdParityAsync(workspace.Root, breakOverlay, broken.Generation.Result);
+
+            var restoreOverlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): string { return value; }\n" +
+                "export const stable: number = 1;\n");
+            var restored = await UpdateObservedAsync(
+                session,
+                broken.Generation,
+                restoreOverlay,
+                totalFileCount: 7,
+                expectedChecked: expectedChecked);
+            snapshots.Add(restored.Generation.Snapshot);
+            Assert.False(restored.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(restored.Generation.Result.Stats.FallbackReasons);
+            Assert.DoesNotContain(
+                FindFile(restored.Generation.Result, "src/top-value.ts").Diagnostics,
+                static item => item.Code == 2322);
+            Assert.DoesNotContain(
+                FindFile(restored.Generation.Result, "src/top-reexport.ts").Diagnostics,
+                static item => item.Code == 2322);
+            await AssertColdParityAsync(workspace.Root, restoreOverlay, restored.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExperimentalLocalReuse_ApiChangeUnsafeUnselectedDependencyFallsBackConservatively()
+    {
+        using var workspace = new TempWorkspace("local-api-change-unsafe-link");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write(
+            "src/api.ts",
+            "export function coerce(value: string): string { return value; }\n");
+        workspace.Write(
+            "src/other.ts",
+            "export interface Marker { value: number; }\n" +
+            "export function passthrough(value: number): number { return value; }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { coerce } from \"./api\";\n" +
+            "import { passthrough } from \"./other\";\n" +
+            "export const output: string = coerce(\"x\");\n" +
+            "export const numeric: number = passthrough(1);\n");
+        workspace.Write("src/isolated.ts", "export const isolated: number = 0;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var overlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): number { return 0; }\n");
+            var step = await UpdateObservedAsync(
+                session,
+                baseline,
+                overlay,
+                totalFileCount: 4,
+                expectedChecked: ["src/api.ts", "src/consumer.ts", "src/other.ts"]);
+            snapshots.Add(step.Generation.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.Incremental, step.Generation.Result.Stats.Decision);
+            Assert.False(step.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(step.Generation.Result.Stats.FallbackReasons);
+            Assert.Equal(3, step.Generation.Result.Stats.CheckedFileCount);
+            Assert.True(FindFile(step.Generation.Result, "src/isolated.ts").WasReused);
+            Assert.Contains(
+                FindFile(step.Generation.Result, "src/consumer.ts").Diagnostics,
+                static diagnostic => diagnostic.Code == 2322);
+            await AssertColdParityAsync(workspace.Root, overlay, step.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExperimentalLocalReuse_DefaultSessionDoesNotEnableSelectiveComponentSkip()
     {
         using var workspace = new TempWorkspace("local-default-off");
@@ -1376,6 +1634,156 @@ public sealed class SemanticIncrementalLocalReuseTests
         }
     }
 
+    [Fact]
+    public async Task ExperimentalLocalReuse_ApiChangeScopeCancellationPinnedLibrariesAndShadowGuard()
+    {
+        using var workspace = new TempWorkspace("local-api-change-pinned-cancel");
+        workspace.Write("tsconfig.json", PinnedConfig);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write(
+            "node_modules/@types/node/index.d.ts",
+            "/// <reference lib=\"es2020\" />\nexport {};\n");
+        workspace.Write(
+            "src/api.ts",
+            "export function coerce(value: string): string { return value; }\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import { coerce } from \"./api\";\n" +
+            "export const output: string = coerce(\"x\");\n");
+        workspace.Write("src/isolated.ts", "export const isolated: number = 1;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root).WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            var breakOverlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): number { return 0; }\n");
+
+            using var cancellation = new CancellationTokenSource();
+            var entries = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.UpdateForDiagnosticsAsync(
+                    baseline,
+                    breakOverlay,
+                    cancellation.Token,
+                    checkpoint =>
+                    {
+                        if (CompilationCheckpointKinds.IsSemanticCheckEntry(checkpoint) &&
+                            Interlocked.Increment(ref entries) == 1)
+                        {
+                            cancellation.Cancel();
+                        }
+                    }));
+            Assert.True(entries >= 1);
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+            Assert.Empty(baseline.Result.DiagnosticsAdded);
+            Assert.Empty(baseline.Result.DiagnosticsRemoved);
+
+            using var preCanceled = new CancellationTokenSource();
+            preCanceled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.UpdateForDiagnosticsAsync(baseline, breakOverlay, preCanceled.Token));
+            Assert.Null(CompilationFileSystem.CurrentSyntaxCache);
+
+            var coldObserver = new SemanticCheckEntryCounter();
+            ProjectSnapshotCompilation cold;
+            using (CompilationFileSystem.Use(
+                       PhysicalFileSystem.Instance,
+                       CancellationToken.None,
+                       coldObserver.Observe))
+            {
+                cold = await ProjectSnapshot.CreateForDiagnosticsAsync(workspace.Root, breakOverlay)
+                    .WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            SemanticIncrementalGeneration recovered;
+            try
+            {
+                var warmObserver = new SemanticCheckEntryCounter();
+                using (CompilationFileSystem.Use(
+                           PhysicalFileSystem.Instance,
+                           CancellationToken.None,
+                           warmObserver.Observe))
+                {
+                    recovered = await session.UpdateForDiagnosticsAsync(
+                            baseline,
+                            breakOverlay,
+                            CancellationToken.None,
+                            warmObserver.Observe)
+                        .WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                snapshots.Add(recovered.Snapshot);
+
+                Assert.Equal(SemanticIncrementalDecision.Incremental, recovered.Result.Stats.Decision);
+                Assert.True(recovered.Result.Stats.LocalReuseApplied);
+                Assert.Empty(recovered.Result.Stats.FallbackReasons);
+                Assert.Equal(2, recovered.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(warmObserver.Project, recovered.Result.Stats.ProjectSemanticCheckEntryCount);
+                Assert.Equal(
+                    warmObserver.BundledLibrary,
+                    recovered.Result.Stats.BundledLibrarySemanticCheckEntryCount);
+                Assert.Equal(warmObserver.Total, recovered.Result.Stats.SemanticCheckEntryCount);
+                Assert.True(warmObserver.Total > 0);
+                Assert.Equal(cold.Result.LoadedLibraryFiles, recovered.Result.LoadedLibraryFiles);
+                Assert.True(FindFile(recovered.Result, "src/api.ts").WasChecked);
+                Assert.True(FindFile(recovered.Result, "src/consumer.ts").WasChecked);
+                Assert.True(FindFile(recovered.Result, "src/isolated.ts").WasReused);
+                Assert.Contains(
+                    FindFile(recovered.Result, "src/consumer.ts").Diagnostics,
+                    static diagnostic => diagnostic.Code == 2322);
+                await AssertColdParityAsync(workspace.Root, breakOverlay, recovered.Result);
+            }
+            finally
+            {
+                cold.Snapshot.Dispose();
+            }
+
+            var restoreOverlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): string { return value; }\n");
+            var restored = await UpdateObservedAsync(
+                session,
+                recovered,
+                restoreOverlay,
+                totalFileCount: recovered.Snapshot.ModulePaths.Count,
+                expectedChecked: ["src/api.ts", "src/consumer.ts"]);
+            snapshots.Add(restored.Generation.Snapshot);
+            Assert.True(restored.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(restored.Generation.Result.Stats.FallbackReasons);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, restored.Generation.Result.LoadedLibraryFiles);
+            Assert.True(FindFile(restored.Generation.Result, "src/isolated.ts").WasReused);
+            await AssertColdParityAsync(workspace.Root, restoreOverlay, restored.Generation.Result);
+
+            var stableBodyOverlay = FileOverlay.Create(workspace.Root).WithFile(
+                "src/api.ts",
+                "export function coerce(value: string): string { return value + \"\"; }\n");
+            var stable = await UpdateObservedAsync(
+                session,
+                restored.Generation,
+                stableBodyOverlay,
+                totalFileCount: restored.Generation.Snapshot.ModulePaths.Count,
+                expectedChecked: ["src/api.ts"]);
+            snapshots.Add(stable.Generation.Snapshot);
+            Assert.True(stable.Generation.Result.Stats.LocalReuseApplied);
+            Assert.Empty(stable.Generation.Result.Stats.FallbackReasons);
+            Assert.True(FindFile(stable.Generation.Result, "src/consumer.ts").WasReused);
+            Assert.Equal(baseline.Result.LoadedLibraryFiles, stable.Generation.Result.LoadedLibraryFiles);
+            await AssertColdParityAsync(workspace.Root, stableBodyOverlay, stable.Generation.Result);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
     private static void WritePinnedApiFixture(TempWorkspace workspace)
     {
         workspace.Write(
@@ -1704,7 +2112,13 @@ public sealed class SemanticIncrementalLocalReuseTests
             ",fallbacks=" + string.Join(",", next.Result.Stats.FallbackReasons.Select(static item => item.Reason + ":" + item.Count)) +
             ",planFallbacks=" + string.Join(",", next.Result.Stats.PlanFallbackReasons.Select(static item => item.Reason + ":" + item.Count)) +
             ",detail=" + next.Result.Stats.FallbackDetail);
-        Assert.Equal(observer.Project, next.Result.Stats.ProjectSemanticCheckEntryCount);
+        Assert.True(
+            observer.Project == next.Result.Stats.ProjectSemanticCheckEntryCount,
+            "observer=" + observer.Project +
+            ",stats=" + next.Result.Stats.ProjectSemanticCheckEntryCount +
+            ",fallbacks=" + string.Join(",", next.Result.Stats.FallbackReasons.Select(static item => item.Reason + ":" + item.Count)) +
+            ",planFallbacks=" + string.Join(",", next.Result.Stats.PlanFallbackReasons.Select(static item => item.Reason + ":" + item.Count)) +
+            ",detail=" + next.Result.Stats.FallbackDetail);
         Assert.Equal(
             next.Result.Stats.SemanticCheckEntryCount,
             next.Result.Stats.ProjectSemanticCheckEntryCount + next.Result.Stats.BundledLibrarySemanticCheckEntryCount);

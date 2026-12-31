@@ -51,39 +51,67 @@ internal static class IncrementalLocalReusePlanner
 
         var dependents = plan.Graph.GetDependents(changedPath);
         var stableExportSurface = false;
+        var checkedPaths = new List<string> { changedPath };
         if (dependents.Count != 0)
         {
             var previousFile = previousResult.Files.FirstOrDefault(file =>
                 PathComparer.Equals(file.FilePath, changedPath));
             if (previousFile is null ||
                 !StableExportSurface.TryBuild(previousFile.Source, previousFile.Syntax, out var previousSurface) ||
-                !StableExportSurface.TryBuild(nextModule.Source, nextModule.Syntax, out var nextSurface) ||
-                !StringSequenceEqual(
-                    previousSurface.Select(static item => item.Signature),
-                    nextSurface.Select(static item => item.Signature)))
+                !StableExportSurface.TryBuild(nextModule.Source, nextModule.Syntax, out var nextSurface))
             {
                 return null;
             }
 
-            stableExportSurface = true;
-        }
-
-        if (!AreImportsSafeForLinkOnlyDependencies(
-                changedPath,
-                nextModule.Syntax,
-                nextSnapshot.Observation,
-                nextByPath))
-        {
-            return null;
-        }
-
-        var compilationSet = new HashSet<string>(PathComparer) { changedPath };
-        var queue = new Queue<string>();
-        foreach (var dependency in plan.Graph.GetDependencies(changedPath))
-        {
-            if (compilationSet.Add(dependency))
+            if (StringSequenceEqual(
+                    previousSurface.Select(static item => item.Signature),
+                    nextSurface.Select(static item => item.Signature)))
             {
-                queue.Enqueue(dependency);
+                stableExportSurface = true;
+            }
+            else
+            {
+                var affectedDependents = IncrementalApiChangeScope.FindAffectedDependents(
+                    nextModules,
+                    nextSnapshot,
+                    plan,
+                    changedPath,
+                    previousSurface,
+                    nextSurface);
+                if (affectedDependents is null)
+                {
+                    return null;
+                }
+
+                checkedPaths.AddRange(affectedDependents);
+            }
+        }
+
+        var checkedSet = new HashSet<string>(checkedPaths, PathComparer);
+        foreach (var path in checkedPaths)
+        {
+            if (!nextByPath.TryGetValue(path, out var checkedModule) ||
+                !AreImportsSafeForLinkOnlyDependencies(
+                    path,
+                    checkedModule.Syntax,
+                    nextSnapshot.Observation,
+                    nextByPath,
+                    checkedSet))
+            {
+                return null;
+            }
+        }
+
+        var compilationSet = new HashSet<string>(checkedSet, PathComparer);
+        var queue = new Queue<string>();
+        foreach (var path in checkedSet)
+        {
+            foreach (var dependency in plan.Graph.GetDependencies(path))
+            {
+                if (compilationSet.Add(dependency))
+                {
+                    queue.Enqueue(dependency);
+                }
             }
         }
 
@@ -108,9 +136,12 @@ internal static class IncrementalLocalReusePlanner
         var compilationPaths = nextSnapshot.ModulePaths
             .Where(compilationSet.Contains)
             .ToArray();
+        var orderedCheckedPaths = nextSnapshot.ModulePaths
+            .Where(checkedSet.Contains)
+            .ToArray();
         return new IncrementalLocalReuseCandidate(
             changedPath,
-            [changedPath],
+            Array.AsReadOnly(orderedCheckedPaths),
             Array.AsReadOnly(compilationPaths),
             stableExportSurface);
     }
@@ -264,7 +295,8 @@ internal static class IncrementalLocalReusePlanner
         string changedPath,
         SourceFileSyntax syntax,
         SnapshotObservation observation,
-        IReadOnlyDictionary<string, IncrementalParsedModule> nextByPath)
+        IReadOnlyDictionary<string, IncrementalParsedModule> nextByPath,
+        IReadOnlySet<string>? checkedTargets = null)
     {
         var moduleObservation = observation.Graph.Modules.FirstOrDefault(module =>
             PathComparer.Equals(module.Path, changedPath));
@@ -281,9 +313,7 @@ internal static class IncrementalLocalReusePlanner
                 case ImportDeclarationSyntax import:
                     if (import.HasParseError ||
                         import.IsDeferred ||
-                        import.ImportAttributes is not null ||
-                        import.DefaultImport is not null ||
-                        import.NamespaceImport is not null)
+                        import.ImportAttributes is not null)
                     {
                         return false;
                     }
@@ -299,7 +329,18 @@ internal static class IncrementalLocalReusePlanner
                     var edge = matchingEdges[0];
                     mappedEdges++;
                     if (edge.Kind is not ("import-value" or "import-type-only") ||
-                        string.IsNullOrWhiteSpace(edge.ResolvedPath) ||
+                        string.IsNullOrWhiteSpace(edge.ResolvedPath))
+                    {
+                        return false;
+                    }
+
+                    if (checkedTargets?.Contains(edge.ResolvedPath) == true)
+                    {
+                        break;
+                    }
+
+                    if (import.DefaultImport is not null ||
+                        import.NamespaceImport is not null ||
                         !nextByPath.TryGetValue(edge.ResolvedPath, out var targetModule) ||
                         !StableExportSurface.TryBuild(targetModule.Source, targetModule.Syntax, out var targetSurface))
                     {
@@ -318,6 +359,35 @@ internal static class IncrementalLocalReusePlanner
                     }
 
                     break;
+                case ExportDeclarationSyntax export:
+                    if (export.HasParseError)
+                    {
+                        return false;
+                    }
+
+                    if (export.ModuleSpecifier is null)
+                    {
+                        break;
+                    }
+
+                    var matchingExportEdges = moduleObservation.Edges
+                        .Where(edge => edge.SpanStart >= export.Span.Start && edge.SpanStart < export.Span.End)
+                        .ToArray();
+                    if (matchingExportEdges.Length != 1)
+                    {
+                        return false;
+                    }
+
+                    var exportEdge = matchingExportEdges[0];
+                    mappedEdges++;
+                    if (exportEdge.Kind is not ("reexport-value" or "reexport-type-only") ||
+                        string.IsNullOrWhiteSpace(exportEdge.ResolvedPath) ||
+                        checkedTargets?.Contains(exportEdge.ResolvedPath) != true)
+                    {
+                        return false;
+                    }
+
+                    break;
                 case ImportEqualsDeclarationSyntax:
                     return false;
             }
@@ -325,7 +395,7 @@ internal static class IncrementalLocalReusePlanner
 
         return mappedEdges == moduleObservation.Edges.Count &&
                moduleObservation.Edges.All(static edge =>
-                   edge.Kind is "import-value" or "import-type-only");
+                   edge.Kind is "import-value" or "import-type-only" or "reexport-value" or "reexport-type-only");
     }
 
     private static bool StringSequenceEqual(IEnumerable<string> left, IEnumerable<string> right)
