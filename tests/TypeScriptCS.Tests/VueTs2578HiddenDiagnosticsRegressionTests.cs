@@ -364,6 +364,62 @@ public sealed class VueTs2578HiddenDiagnosticsRegressionTests
     }
 
     [Fact]
+    public void LazyTypeQueriesInBlockInterfacesAndSwitchAliasesUseSymbolIdentity()
+    {
+        const string source = """
+            declare const f: () => void
+            if (f) {
+              switch (0) {
+                case 0:
+                  type UnusedSwitch = typeof f
+                  break
+              }
+            }
+            if (f) {
+              interface UnusedInterface { value: typeof f }
+            }
+            declare const g: () => void
+            if (g) {
+              switch (0) {
+                case 0:
+                  type OtherSymbol = typeof f
+                  break
+              }
+              interface OtherInterface { value: typeof f }
+            }
+            if (f) {
+              const f = (): void => {}
+              interface ShadowedInterface { value: typeof f }
+            }
+            if (f) {
+              switch (0) {
+                case 0:
+                  const f = (): void => {}
+                  type ShadowedSwitch = typeof f
+                  break
+              }
+            }
+            if (f) {
+              switch (true) {
+                case true:
+                  type UnusedTrueSwitch = typeof f
+                  break
+              }
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, strict: true);
+
+        Assert.Equal(
+            [
+                (13, 5, 2774, Ts2774Message),
+                (21, 5, 2774, Ts2774Message),
+                (25, 5, 2774, Ts2774Message),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
     public void CallableTruthinessUsesSymbolReferencesInsteadOfSourceText()
     {
         const string source = """

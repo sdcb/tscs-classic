@@ -286,6 +286,7 @@ public sealed partial class Checker
                 _flow.PreserveNarrowingWhenUnreachable = !hasDefault;
             }
 
+            ResolveConditionBranchSwitchTypeDeclarations(statement);
             return result;
         }
         finally
@@ -515,6 +516,7 @@ public sealed partial class Checker
             }
 
             _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            ResolveConditionBranchSwitchTypeDeclarations(statement);
             return result;
         }
         finally

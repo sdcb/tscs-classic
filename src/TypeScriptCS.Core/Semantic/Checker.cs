@@ -5481,9 +5481,9 @@ public sealed partial class Checker
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go isSymbolUsedInConditionBody traverses the true-branch
-    // AST and compares resolved identifier symbols. Local type aliases are otherwise
-    // resolved lazily after the branch recorder is popped; resolve them while the branch
-    // scope is still active so genuine same-symbol typeof roots reach the existing recorder.
+    // AST and compares resolved identifier symbols. Local type aliases and interfaces are
+    // otherwise resolved lazily after the branch recorder is popped; resolve them while the
+    // branch scope is still active so genuine same-symbol typeof roots reach the recorder.
     private void ResolveConditionBranchTypeAliases()
     {
         if (_conditionReferenceRecorders.Count == 0 ||
@@ -5494,17 +5494,67 @@ public sealed partial class Checker
 
         foreach (var symbol in _localTypeScopes.Peek().Values)
         {
-            if (symbol is not TypeAliasSymbol alias ||
-                alias.Links.DeclaredType is not null ||
-                alias.IsResolving)
+            switch (symbol)
             {
-                continue;
+                case TypeAliasSymbol alias
+                    when alias.Links.DeclaredType is null && !alias.IsResolving:
+                    var aliasEnvironment = _resolver.CreateTypeArgumentMap(
+                        alias.Declaration.TypeParameters,
+                        CurrentTypeEnvironment);
+                    _ = alias.InstantiateInEnvironment(aliasEnvironment);
+                    break;
+                case InterfaceSymbol interfaceSymbol:
+                    foreach (var (declaration, resolver) in interfaceSymbol.AllDeclarations)
+                    {
+                        var interfaceEnvironment = resolver.CreateTypeArgumentMap(
+                            declaration.TypeParameters,
+                            CurrentTypeEnvironment);
+                        _ = resolver.ResolveInterfaceMembers(
+                            declaration,
+                            interfaceEnvironment,
+                            owner: interfaceSymbol).Properties;
+                    }
+                    break;
             }
+        }
+    }
 
-            var environment = _resolver.CreateTypeArgumentMap(
-                alias.Declaration.TypeParameters,
-                CurrentTypeEnvironment);
-            _ = alias.InstantiateInEnvironment(environment);
+    // Provenance: pinned typescript-go internal/checker/checker.go isSymbolUsedInConditionBody.
+    // Switch-clause type declarations share the switch lexical scope and are not registered
+    // in a block type scope. Resolve direct clause declarations while that value scope and the
+    // condition recorder are still active so typeof references are matched by symbol identity.
+    private void ResolveConditionBranchSwitchTypeDeclarations(SwitchStatementSyntax statement)
+    {
+        if (_conditionReferenceRecorders.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var clause in statement.Clauses)
+        {
+            foreach (var child in clause.Statements)
+            {
+                switch (child)
+                {
+                    case TypeAliasDeclarationSyntax aliasDeclaration:
+                        var alias = new TypeAliasSymbol(aliasDeclaration, _resolver);
+                        var aliasEnvironment = _resolver.CreateTypeArgumentMap(
+                            aliasDeclaration.TypeParameters,
+                            CurrentTypeEnvironment);
+                        _ = alias.InstantiateInEnvironment(aliasEnvironment);
+                        break;
+                    case InterfaceDeclarationSyntax interfaceDeclaration:
+                        var interfaceSymbol = new InterfaceSymbol(interfaceDeclaration, _resolver);
+                        var interfaceEnvironment = _resolver.CreateTypeArgumentMap(
+                            interfaceDeclaration.TypeParameters,
+                            CurrentTypeEnvironment);
+                        _ = _resolver.ResolveInterfaceMembers(
+                            interfaceDeclaration,
+                            interfaceEnvironment,
+                            owner: interfaceSymbol).Properties;
+                        break;
+                }
+            }
         }
     }
 
