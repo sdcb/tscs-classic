@@ -177,7 +177,7 @@ public sealed class WatchIncrementalModeTests
         Assert.Contains("exit=2 diagnostics=1", changedCleanSurfaceHeader);
         Assert.Contains("decision=Incremental", changedCleanSurfaceHeader);
         Assert.Contains("checked=2,skipped=3,entries=2,observed=true", changedCleanSurfaceHeader);
-        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=false", changedCleanSurfaceHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=true", changedCleanSurfaceHeader);
         Assert.Contains("TS2345", SnapshotBlock(watch.Stdout, 3));
         await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 3);
 
@@ -189,7 +189,7 @@ public sealed class WatchIncrementalModeTests
         var recoveryHeader = SnapshotHeader(watch.Stdout, 4);
         Assert.Contains("exit=0 diagnostics=0", recoveryHeader);
         Assert.Contains("checked=2,skipped=3,entries=2,observed=true", recoveryHeader);
-        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=false", recoveryHeader);
+        Assert.Contains("localReuse=experimental-enabled,localReuseApplied=true", recoveryHeader);
         await AssertWatchSnapshotMatchesColdAsync(workspace.Root, watch, 4);
 
         workspace.Write(

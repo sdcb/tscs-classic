@@ -366,7 +366,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             "skipped=3",
             "entries=2",
             "observed=true",
-            "localReuseApplied=false");
+            "localReuseApplied=true");
         output.WriteLine(exportChangeLine);
         await AssertColdDiagnosticsMatchAsync(
             server,
@@ -418,7 +418,7 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             "skipped=3",
             "entries=2",
             "observed=true",
-            "localReuseApplied=false");
+            "localReuseApplied=true");
         output.WriteLine(exportRevertLine);
         await AssertColdDiagnosticsMatchAsync(
             server,
