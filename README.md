@@ -55,7 +55,7 @@ source-validation results, not checks of a downloaded archive.
 
 | Check | v0.5.0 | v0.6.0 local validation |
 | --- | ---: | ---: |
-| Unit tests | 4,487 | 4,720 |
+| Unit tests | 4,487 | 4,725 |
 | TypeNeg (60 cases) | not reported | 59/60 |
 | Blind105 pass/fail/skip; raw stdout | 66/23/16; 73/89 | 76/13/16; 83/89 |
 | Official949 pass/fail/skip; raw stdout | 754/65/130; 819/819 | 754/65/130; 819/819 |
@@ -67,10 +67,11 @@ discrepancies despite 819/819 raw matches, and Blind105 has 13 failures and 6 ra
 Vue and Hono are frozen real-project checks; routing-controllers and ts-essentials remain at
 zero residual diagnostics. The release adds diagnostics-only Vue local reuse under
 `tscs --watch --noEmit --incremental-local`, improves type relations and control-flow checking
-across generic `this`, mapped/template-literal/lazy interface types, narrowing, `for...in`,
-string-like `+`, assertions and loaded-library interfaces. Bounded Native AOT Zod validation
+across generic `this`, cross-module augmentation constraint/default provenance,
+mapped/template-literal/lazy interface types, narrowing, `for...in`, string-like `+`,
+assertions and loaded-library interfaces. Bounded Native AOT Zod validation
 passes **9/9** cases under **1536 MiB process and Job limits / 40 s** with worst peaks of
-**844.3 MiB process / 845.6 MiB Job**; this is not full Zod coverage. `tscs-lsp` remains
+**845.0 MiB process / 846.3 MiB Job**; this is not full Zod coverage. `tscs-lsp` remains
 source-built only, and `tscs --watch` remains a one-project changed-byte emitter without
 `tsc --incremental`, `--build` or `.tsbuildinfo`.
 
@@ -145,8 +146,8 @@ In a Linux or macOS shell:
 
 ### .NET tool and class library packages
 
-`Sdcb.TypeScriptCS.Core` and `Sdcb.TypeScriptCS.Cli` are distributed as release assets on GitHub
-Releases, **not on nuget.org**. Download `Sdcb.TypeScriptCS.Core.0.6.0.nupkg` and
+`Sdcb.TypeScriptCS.Core` and `Sdcb.TypeScriptCS.Cli` are NuGet packages distributed as release
+assets on GitHub Releases and are **not published to nuget.org**. Download `Sdcb.TypeScriptCS.Core.0.6.0.nupkg` and
 `Sdcb.TypeScriptCS.Cli.0.6.0.nupkg` (plus their symbol packages) into a local `packages` folder
 and use that folder as a package source.
 

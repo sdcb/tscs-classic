@@ -8,8 +8,8 @@ Open-source preview (`v0.6.0`) of tsc# (`tscs`), an independent C#/.NET implemen
 the TypeScript compiler. The project compares behavior against one pinned Go oracle and explores
 the practical .NET Native AOT performance frontier. No numeric parity target and no
 upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; earlier
-post-release night-shift gates are separate evidence and are not part of that tag. The v0.6.0
-behavioral snapshot is the a4 combined gate below.
+post-release night-shift gates are separate evidence and are not part of that tag. The final
+v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
 
 ## Frozen inputs
 
@@ -56,7 +56,44 @@ behavioral snapshot is the a4 combined gate below.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## v0.6.0 verification snapshot (a4 gate, 2027-01-01)
+## v0.6.0 final verification snapshot (rc6 gate, 2027-01-01)
+
+- final release candidate gate: clean HEAD `0b1120d` (six-line `0.6.0` version commit `794bddd`
+  plus accepted cross-module augmentation resolver fix and five tests in `0b1120d`), recorded in
+  [Experiment 0248](docs/history/experiments/0248-day0101-anchor-rc6-v060-final-gate.md). The
+  rc6 `Version 0.6.0` candidate is compared strictly against read-only a4 g1 `857f203`; rc6-g1's
+  wrong-reference failure, rc6-g2's initial TypeNeg expectation failure, and the pre-Zod missing
+  template stop remain preserved in ignored rc6 evidence
+- offline single-node Release build: restore/build exit 0; serial xUnit **4,725/4,725 passed**,
+  0 failed, 0 skipped (a4's 4,720 plus five scopeFix Facts). Native AOT `win-x64`:
+  **20,064,768 bytes**, SHA-256
+  `FE7002D0753E420C0352D0E35FDBF5352FBE8266670B66062D3D74FB0431DC02`, reporting
+  `Version 0.6.0`; this local gate hash is not a GitHub release attachment
+- strict zero change vs a4: TypeNeg **59/60** with zero case changes; blind105 **76 pass / 13 fail
+  / 16 skip**, raw stdout **83/89**, all 105 projections identical; official949 **754/65/130**,
+  raw **819/819**, all 949 identical; R6 Vue **23** / Hono **31** / routing-controllers **0** /
+  ts-essentials **0**, 0 added/changed/removed, check==emit and **922/922** direct-Go artifacts
+- Vue six generations keep **23** diagnostics, callbacks **163 baseline then 14/14/28/28/14**,
+  123 reused sources and shadow 0; API diagnostics remain **23,40,23,133,23,27,23**, callbacks
+  **163** each, no local reuse, shadow 0; Hono diagnostics **31,31,31,31,32,31**, cold **204**
+  each / warm **204/63/32/12/203/203**, library order and shadow 0. Observer 320: default
+  **6/345/3,477**, local **7/351/3,544**, 0 failed assertions
+- bounded AOT Zod **9/9** under **1536 MiB process+Job / 40 s**, including
+  `usage-classic-minimal`; all exit 2 with normalized stdout exact, Job attached, inputs
+  unchanged, no timeout/OOM. Worst peaks are **845.0 MiB process / 846.3 MiB Job**; raw exact is
+  0/9 only from candidate CRLF
+- stripped-directive Vue remains Go **7** / candidate **30** / **23** residual extras; frozen
+  real replay keeps `ky` **6** with **62/62** artifacts and `react-hook-form` **27** with
+  **120/120**; R6 922 + new 182 = **1,104** byte-identical artifacts; LSP/Watch host smokes pass
+- scopeFix: `InterfaceSymbol` and `TypeResolver` retain each merged constraint/default syntax
+  with its declaration resolver, fixing colliding-use-site-alias false TS2344/TS2322/default
+  behavior; five permanent Facts raise the class to **25/25**. Independent `scopeAgain` twelve
+  cases: exit codes **12/12**, LF-normalized stdout **12/12**, raw **8/12** (four line-ending-only
+  differences), **7** corrected vs a4, 0 regressions. The old boundary remains: a declaration-site
+  TS2344 for an invalid augmentation default violating the merged constraint is still not emitted,
+  while Go's usage-site diagnostics now match
+
+## Historical v0.6.0 a4 behavioral snapshot (2027-01-01)
 
 - release and night-shift baselines are distinct: the published `v0.5.0` release baseline at tag
   `72f6fe7` records **4,487** unit tests, Blind105 **66/23/16** (executed raw stdout **73/89**),
@@ -143,11 +180,12 @@ and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the v0.6.0 a4 validation snapshot retains TS2774
+remain experimental. Coverage is partial: the final v0.6.0 rc6 validation snapshot retains TS2774
 short-circuit `&&` analysis, TypeNeg **59/60** (only `056-cycle-target-index-any`), Official949
 **754/65/130**, R6 Vue **23** / Hono **31**, Blind105 **13 failures / 16 skips** with **6**
 executed raw-stdout mismatches, stripped-directive Vue **23** extra diagnostics, `ky` **6** and
-`react-hook-form` **27**, the pre-existing TS2305 augmentation gap, the historically recorded
+`react-hook-form` **27**, the scopeFix invalid-augmentation-default declaration-site TS2344 gap,
+the pre-existing TS2305 augmentation gap, the historically recorded
 outer-entry memory boundary (bounded nine-case AOT Zod family verified; not all Zod passes),
 TS2526/TS2370/parser boundaries and the `file-order` probe. The published `v0.5.0` release
 baseline at `72f6fe7` is different: 4,487 tests, Blind105 66/23/16, Official949 754/65/130,
@@ -157,8 +195,10 @@ benchmark did not pass the noise gate. The historical `v0.4.0` candidate remains
 `74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by
 bidirectional geometric mean, so the performance hold stays open and `v0.6.0` is a preview
 milestone rather than a parity claim. See [`docs/history/index.md`](docs/history/index.md),
-[Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md) for the
-current a4 combined snapshot, [Experiment 0231](docs/history/experiments/0231-day0101-anchor-a3-combined-gate.md)
+[Experiment 0248](docs/history/experiments/0248-day0101-anchor-rc6-v060-final-gate.md) for the
+final rc6 snapshot, [Experiment 0247](docs/history/experiments/0247-night0101-scopefix-cross-module-augmentation-resolver.md)
+for scopeFix, [Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md)
+for the preceding a4 combined snapshot, [Experiment 0231](docs/history/experiments/0231-day0101-anchor-a3-combined-gate.md)
 for the preceding a3 gate, [Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md)
 for a2, [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
 for the night anchor, and
