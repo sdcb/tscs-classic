@@ -54,36 +54,39 @@ upstream-tracking commitment.
 
 ## Current v0.5.0 baseline snapshot (2026-12-31)
 
-- clean evidence anchor: `72ccb99`, recorded in
-  [Experiment 0168](docs/history/experiments/0168-day1231-anchor-zkeyb-zrelb-combined-gate.md),
-  integrating zKeyB (0158–0161), zRelB (0162–0163) and coldPairD/zFull records (0164–0167);
-  the adjacent reference is the read-only local day3 `e0` baseline at `78fc694`; a nightly
-  pre-bump CLI benchmark did not pass its noise gate
-- xUnit tests: **4,527/4,527 passed**; IncrementalTargeted **63/63**
+- clean evidence anchor: `70a1b52`, recorded in
+  [Experiment 0171](docs/history/experiments/0171-day1231-anchor-enumbday-combined-gate.md),
+  integrating enumMap/enumBday (0169–0170) on top of the day4 zKeyB/zRelB stability gate
+  (0158–0168); the adjacent reference is the read-only local day4 `f0` baseline at `72ccb99`;
+  a nightly pre-bump CLI benchmark did not pass its noise gate
+- xUnit tests: **4,540/4,540 passed**; IncrementalTargeted **63/63**
 - Full Zod v4 `classic/schemas.ts` under isolated **1536 MiB process+Job / 40 s**: Go **2** vs
   candidate **2**, **2/2 exact blocks**, normalized stdout exact; two reductions 6/6 locations
   (5/6 exact), Over&lt;T&gt; collision 2/2 + matrix 27/27, recursive heritage positive 0/0 and
-  negative 2/2; no timeout, OOM or input mutation
-- blind105: 69 pass / 20 fail / 16 skip; strict adjacent candidate projection **105/105**, 0
-  changed vs day3 e0; raw stdout exact Go **76/89 executed** (13 mismatches; 16 skipped
-  excluded); strict 20 failures/16 skips retained
+  negative 2/2; no timeout, OOM or input mutation. This is bounded isolated coverage only:
+  the separate outer-entry Zod OOM remains open and this is not a claim that all Zod passes
+- blind105: 70 pass / 19 fail / 16 skip; only `numericEnumMappedType` fail→pass; candidate
+  projection **104/105** vs day4 f0, oracle **105/105**; raw stdout exact Go **77/89 executed**
+  (12 mismatches; 16 skipped excluded); strict 19 failures/16 skips retained
 - official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0
   changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
-- R6 check/emit: strict Hono **40**, Vue **42**, routing-controllers **0**, ts-essentials **0**,
-  strictly unchanged vs day3 e0; direct-Go **922/922** byte-identical artifacts (461 JS +
-  461 maps), zero changed/regressed
+- R6 check/emit: Hono **40** unchanged, Vue **42→41** (exactly one old Vue TS2353 removed per
+  check/emit, 0 added/changed), routing-controllers **0**, ts-essentials **0**; direct-Go
+  **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed vs day4 f0
 - 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
   (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks
   204→63→32→12→203→203)
-- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `72ccb99` **19,880,960 bytes**,
-  SHA-256 `C488B63307156C96F16FD681BC7DA359FE89B8C66FB14854652C70B06D454D99`; adjacent day3
-  `e0` SHA-256 `03D726668EE37F025347F32B83F74C0B58CC948F09AB309CA510AA292BD5B0AD`; earlier
-  `d0` `DFF752A0…89F5C6BE`, `c0` `97FDE21D…7178B45A`, `a0` `0501AA2A…5862B5FF`; all report
-  `Version 0.5.0`. These are hashes of locally rebuilt gate executables, **not GitHub release
-  attachments**; GitHub release asset hashes come from the published checksum manifest
-- residuals remain: official949 65, R6 Vue 42 / Hono 40, blind105 20 failures / 16 skips with
-  13 executed raw-stdout mismatches,
-  real Zod v4 diagnostic parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
+- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `70a1b52` **19,895,808 bytes**,
+  SHA-256 `6FDE0AC7BEEFA4CBBDAC9DC471B4266A71CDC504BBC48C9FB90E4948FCE39099`; adjacent day4
+  `f0` SHA-256 `C488B63307156C96F16FD681BC7DA359FE89B8C66FB14854652C70B06D454D99`; earlier
+  `e0` `03D72666…BD5B0AD`, `d0` `DFF752A0…89F5C6BE`, `c0` `97FDE21D…7178B45A`, `a0`
+  `0501AA2A…5862B5FF`; all report `Version 0.5.0`. These are hashes of locally rebuilt gate
+  executables, **not GitHub release attachments**; in particular `0501AA2A…5862B5FF` is a
+  local rebuild exe hash, not an attached GitHub asset. GitHub release asset hashes come from
+  the published checksum manifest
+- residuals remain: official949 65, R6 Vue 41 / Hono 40, blind105 19 failures / 16 skips with
+  12 executed raw-stdout mismatches, outer-entry Zod OOM (only bounded isolated full
+  `classic/schemas.ts` is verified; not all Zod passes), TS2526/TS2370/parser boundaries
   and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
   no post-`v0.4.0` performance gate or speedup is claimed
 
@@ -118,12 +121,12 @@ and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the v0.5.0 baseline gate retains official949 65, R6 Vue 42 /
-Hono 40, blind105 20 failures / 16 skips (13 executed raw-stdout mismatches), real Zod v4 parity/termination (Experiment 0132),
+remain experimental. Coverage is partial: the v0.5.0 baseline gate retains official949 65, R6 Vue 41 /
+Hono 40, blind105 19 failures / 16 skips (12 executed raw-stdout mismatches), outer-entry Zod OOM (bounded isolated full `classic/schemas.ts` verified; not all Zod passes),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
 claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0168](docs/history/experiments/0168-day1231-anchor-zkeyb-zrelb-combined-gate.md).
+[Experiment 0171](docs/history/experiments/0171-day1231-anchor-enumbday-combined-gate.md).
