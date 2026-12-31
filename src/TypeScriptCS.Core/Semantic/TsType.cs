@@ -3966,6 +3966,15 @@ public static class TypeRelations
     }
 
     [ThreadStatic]
+    private static Func<string, TsType?>? t_stringApparentPropertyResolver;
+
+    internal static Func<string, TsType?>? StringApparentPropertyResolver
+    {
+        get => t_stringApparentPropertyResolver;
+        set => t_stringApparentPropertyResolver = value;
+    }
+
+    [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
     internal sealed class GenericVarianceCacheEntry
@@ -11167,6 +11176,7 @@ public static class TypeRelations
 
             sourceProperties ??= source.Properties;
             if (FindPropertyByKey(source, sourceProperties, targetProperty.Key) is null &&
+                !TryGetStringApparentPropertyTypeForRelation(source, targetProperty, out _) &&
                 !TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
             {
                 missingCount++;
@@ -11188,6 +11198,7 @@ public static class TypeRelations
                 var targetProperty = targetProperties[i];
                 if (targetProperty.IsOptional ||
                     FindPropertyByKey(source, sourceProperties!, targetProperty.Key) is not null ||
+                    TryGetStringApparentPropertyTypeForRelation(source, targetProperty, out _) ||
                     TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
                 {
                     continue;
@@ -11402,12 +11413,18 @@ public static class TypeRelations
             TsType sourcePropertyTypeBound;
             if (sourceProperty is null)
             {
-                if (!TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out var syntheticPropertyType))
+                if (TryGetStringApparentPropertyTypeForRelation(source, targetProperty, out var stringApparentPropertyType))
+                {
+                    sourcePropertyTypeBound = stringApparentPropertyType;
+                }
+                else if (TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out var syntheticPropertyType))
+                {
+                    sourcePropertyTypeBound = syntheticPropertyType;
+                }
+                else
                 {
                     continue;
                 }
-
-                sourcePropertyTypeBound = syntheticPropertyType;
             }
             else
             {
@@ -12940,6 +12957,26 @@ public static class TypeRelations
                 propertyType = PrimitiveType.Any;
                 return false;
         }
+    }
+
+    private static bool TryGetStringApparentPropertyTypeForRelation(
+        ObjectType source,
+        TsProperty targetProperty,
+        out TsType propertyType)
+    {
+        // Provenance: pinned typescript-go internal/checker/relater.go resolves primitive
+        // apparent members through the active checker's merged global String/Object
+        // interfaces. Only the synthetic primitive `string` apparent type participates so
+        // ordinary interfaces named String keep their own property tables.
+        if (ReferenceEquals(source, t_stringApparentType.Value) &&
+            t_stringApparentPropertyResolver?.Invoke(targetProperty.Name) is { } resolvedPropertyType)
+        {
+            propertyType = resolvedPropertyType;
+            return true;
+        }
+
+        propertyType = null!;
+        return false;
     }
 
     private static bool TryGetFunctionLikeSyntheticPropertyType(

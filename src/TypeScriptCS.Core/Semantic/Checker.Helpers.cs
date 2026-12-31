@@ -1072,6 +1072,54 @@ public sealed partial class Checker
         };
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkExpressionForMutableLocation -> getWidenedLiteralLikeTypeForContextualType.
+    // Array/tuple literal elements are mutable locations: when the element contextual
+    // type does not preserve literals, unique symbols widen to `symbol` alongside fresh
+    // literal widening.
+    private static TsType WidenMutableArrayElementType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(WidenMutableLiteralType(rawType));
+        return type switch
+        {
+            LiteralType { BaseType.DisplayName: "symbol", UniqueSymbolIdentity: not null } => PrimitiveType.Symbol,
+            UnionType union => WidenUniqueSymbolUnion(union),
+            _ => type,
+        };
+    }
+
+    private static TsType WidenUniqueSymbolUnion(UnionType union)
+    {
+        var changed = false;
+        var members = new TsType[union.Types.Count];
+        for (var i = 0; i < union.Types.Count; i++)
+        {
+            var member = TypeRelations.Materialize(union.Types[i]);
+            members[i] = member is LiteralType { BaseType.DisplayName: "symbol", UniqueSymbolIdentity: not null }
+                ? PrimitiveType.Symbol
+                : union.Types[i];
+            changed |= !ReferenceEquals(members[i], union.Types[i]);
+        }
+
+        if (!changed)
+        {
+            return union;
+        }
+
+        var widened = CreateCollapsedUnion(members);
+        if (widened is UnionType widenedUnion)
+        {
+            widenedUnion.AliasDisplayName = union.AliasDisplayName;
+        }
+
+        return widened;
+    }
+
+    private static TsType WidenContextualArrayElementType(ExpressionSyntax element, TsType rawType) =>
+        IsMutableLocationTypeAssertion(element)
+            ? WidenMutableLiteralType(rawType)
+            : WidenMutableArrayElementType(rawType);
+
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // getRegularTypeOfLiteralType / checkExpressionForMutableLocation. Object
     // properties asserted `as const` retain their literal values as regular
@@ -2330,7 +2378,7 @@ public sealed partial class Checker
                     var contextualElementType = inConstContext
                         ? elementResult.Type
                         : !ShouldPreserveLiteralInMutableLocation(elementContext)
-                        ? WidenMutableLiteralType(elementResult.Type)
+                        ? WidenContextualArrayElementType(element, elementResult.Type)
                         : elementResult.Type;
                     elementTypes.Add(contextualElementType);
                     if (elementResult.HadError)
@@ -2390,7 +2438,7 @@ public sealed partial class Checker
                     var contextualElementType = inConstContext
                         ? elementResult.Type
                         : !ShouldPreserveLiteralInMutableLocation(arrayContext.ElementType)
-                        ? WidenMutableLiteralType(elementResult.Type)
+                        ? WidenContextualArrayElementType(element, elementResult.Type)
                         : elementResult.Type;
                     elementTypes.Add(contextualElementType);
                     if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, arrayContext.ElementType))

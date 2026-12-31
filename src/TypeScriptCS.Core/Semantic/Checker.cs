@@ -377,10 +377,12 @@ public sealed partial class Checker
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
         var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
+        var previousStringApparentPropertyResolver = TypeRelations.StringApparentPropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
         TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
+        TypeRelations.StringApparentPropertyResolver = ResolveStringApparentPropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -392,6 +394,7 @@ public sealed partial class Checker
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
             TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
+            TypeRelations.StringApparentPropertyResolver = previousStringApparentPropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -518,10 +521,12 @@ public sealed partial class Checker
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
         var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
+        var previousStringApparentPropertyResolver = TypeRelations.StringApparentPropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
         TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
+        TypeRelations.StringApparentPropertyResolver = ResolveStringApparentPropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -590,6 +595,7 @@ public sealed partial class Checker
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
             TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
+            TypeRelations.StringApparentPropertyResolver = previousStringApparentPropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -5802,6 +5808,13 @@ public sealed partial class Checker
     private static bool IsTypeAssertionExpression(ExpressionSyntax expression) =>
         expression is TypeAssertionExpressionSyntax or
             AsExpressionSyntax { Kind: SyntaxKind.AsExpression };
+
+    // Provenance: pinned typescript-go internal/checker/utilities.go isTypeAssertion
+    // skips parentheses and recognizes only TypeAssertionExpression and AsExpression.
+    // checkExpressionForMutableLocation returns the asserted type before applying
+    // unique-symbol widening, while `satisfies` stays on the mutable widening path.
+    private static bool IsMutableLocationTypeAssertion(ExpressionSyntax expression) =>
+        IsTypeAssertionExpression(UnwrapParentheses(expression));
 
     private ConditionReferenceRecorder BeginConditionReferenceRecording(TextSpan bodySpan)
     {
@@ -11141,7 +11154,16 @@ public sealed partial class Checker
             }
 
             freshObjectLiterals[i] = ClassifyFreshObjectLiteralArrayElement(element);
-            elementTypes[i] = WidenType(CheckExpression(element));
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkExpressionForMutableLocation widens unique symbols to `symbol` in
+            // uncontextualized mutable array elements (fresh literals already widen in
+            // WidenType; contextual array checking handles preservation separately).
+            // Type assertion elements keep the baseline checked/widened type
+            // unchanged, matching the isTypeAssertion early return.
+            var checkedElementType = CheckExpression(element);
+            elementTypes[i] = IsMutableLocationTypeAssertion(element)
+                ? WidenType(checkedElementType)
+                : WidenMutableArrayElementType(WidenType(checkedElementType));
         }
 
         if (inConstContext)
@@ -31139,6 +31161,9 @@ public sealed partial class Checker
             ? propertyType
             : null;
 
+    private TsType? ResolveStringApparentPropertyTypeForRelation(string propertyName) =>
+        TryGetStringWrapperPropertyType(propertyName, out var propertyType) ? propertyType : null;
+
     private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
     {
         if (_module?.Syntax.IsExternalModule != true &&
@@ -31206,47 +31231,22 @@ public sealed partial class Checker
 
     private bool TryGetStringPropertyType(string propertyName, out TsType propertyType)
     {
-        if (propertyName == "length")
+        if (TryGetStringWrapperPropertyType(propertyName, out propertyType))
         {
-            propertyType = PrimitiveType.Number;
             return true;
         }
 
         var hasWrapperInterface = false;
         if (_module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("String", out var localString) &&
-            localString is InterfaceSymbol localStringInterface)
+            localString is InterfaceSymbol)
         {
             hasWrapperInterface = true;
-            if (TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
-            {
-                return true;
-            }
         }
 
-        if (_libraries is not null && _libraries.TryGetType("String", out var libraryString))
+        if (_libraries is not null && _libraries.TryGetType("String", out _))
         {
             hasWrapperInterface = true;
-            if (libraryString is InterfaceSymbol libraryStringInterface &&
-                TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
-            {
-                return true;
-            }
-        }
-
-        if (_module?.Syntax.IsExternalModule != true &&
-            _types.TryGetValue("Object", out var localObject) &&
-            localObject is InterfaceSymbol localObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
-        {
-            return true;
-        }
-
-        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
-            libraryObject is InterfaceSymbol libraryObjectInterface &&
-            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
-        {
-            return true;
         }
 
         if (hasWrapperInterface || _types.ContainsKey("Object") || _libraries is not null && _libraries.TryGetType("Object", out _))
@@ -31257,6 +31257,50 @@ public sealed partial class Checker
 
         propertyType = PrimitiveType.Any;
         return true;
+    }
+
+    private bool TryGetStringWrapperPropertyType(string propertyName, out TsType propertyType)
+    {
+        if (propertyName == "length")
+        {
+            propertyType = PrimitiveType.Number;
+            return true;
+        }
+
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue("String", out var localString) &&
+            localString is InterfaceSymbol localStringInterface &&
+            TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null &&
+            _libraries.TryGetType("String", out var libraryString) &&
+            libraryString is InterfaceSymbol libraryStringInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_module?.Syntax.IsExternalModule != true &&
+            _types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null &&
+            _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return false;
     }
 
     private bool TryGetPrimitiveWrapperPropertyType(
