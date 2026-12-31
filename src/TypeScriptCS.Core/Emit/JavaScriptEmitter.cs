@@ -4116,7 +4116,8 @@ public sealed partial class JavaScriptEmitter
     private void WriteExpression(
         ExpressionSyntax expression,
         bool needsValue = true,
-        bool parenthesizePrivateUpdateResult = true)
+        bool parenthesizePrivateUpdateResult = true,
+        bool allowOptionalChainForAssertion = false)
     {
         if (expression is IdentifierExpressionSyntax or LiteralExpressionSyntax &&
             _sourceMap is null &&
@@ -4342,8 +4343,14 @@ public sealed partial class JavaScriptEmitter
                     out var assertionBase,
                     out var innermostAsAssertion);
 
+                // Provenance: pinned typescript-go internal/printer/printer.go
+                // emitPropertyAccessExpression requests OperatorPrecedenceOptionalChain when the
+                // outer access is part of an optional chain, while plain member/call receivers
+                // request OperatorPrecedenceMember. An erased optional-chain receiver therefore
+                // keeps parentheses only in the member context.
                 if (unwrappedAssertion &&
                     (HasMemberPrecedenceForAssertionParentheses(assertionBase) ||
+                     (allowOptionalChainForAssertion && IsOptionalChainParticipant(assertionBase)) ||
                      assertionBase is PrefixUnaryExpressionSyntax ||
                      ExpressionEmitsLoweredConditional(assertionBase)))
                 {
@@ -4624,7 +4631,8 @@ public sealed partial class JavaScriptEmitter
                     WriteExpressionForContext(
                         call.Expression,
                         parenthesizeLoweredConditional: true,
-                        requireMemberPrecedenceForAssertion: true);
+                        requireMemberPrecedenceForAssertion: true,
+                        allowOptionalChainForAssertion: IsOptionalChainParticipant(call));
                 }
 
                 WriteCallOpening(call);
@@ -4652,7 +4660,8 @@ public sealed partial class JavaScriptEmitter
                     WriteExpressionForContext(
                         access.Expression,
                         parenthesizeLoweredConditional: true,
-                        requireMemberPrecedenceForAssertion: true);
+                        requireMemberPrecedenceForAssertion: true,
+                        allowOptionalChainForAssertion: IsOptionalChainParticipant(access));
                     WritePropertyAccessTail(access);
                 }
 
@@ -4666,7 +4675,8 @@ public sealed partial class JavaScriptEmitter
                 WriteExpressionForContext(
                     element.Expression,
                     parenthesizeLoweredConditional: true,
-                    requireMemberPrecedenceForAssertion: true);
+                    requireMemberPrecedenceForAssertion: true,
+                    allowOptionalChainForAssertion: IsOptionalChainParticipant(element));
                 WriteElementAccessOpening(element);
                 WriteExpression(element.ArgumentExpression);
                 _writer.Write(']');
@@ -5887,7 +5897,8 @@ public sealed partial class JavaScriptEmitter
         WriteExpressionForContext(
             nodes[^1].Expression,
             parenthesizeLoweredConditional: true,
-            requireMemberPrecedenceForAssertion: true);
+            requireMemberPrecedenceForAssertion: true,
+            allowOptionalChainForAssertion: IsOptionalChainParticipant(nodes[^1]));
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             var node = nodes[i];
@@ -5939,7 +5950,8 @@ public sealed partial class JavaScriptEmitter
         WriteExpressionForContext(
             nodes[^1].Expression,
             parenthesizeLoweredConditional: true,
-            requireMemberPrecedenceForAssertion: true);
+            requireMemberPrecedenceForAssertion: true,
+            allowOptionalChainForAssertion: IsOptionalChainParticipant(nodes[^1]));
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             WritePropertyAccessTail(nodes[i]);

@@ -635,7 +635,8 @@ public sealed partial class JavaScriptEmitter
         bool parenthesizeLoweredConditional,
         bool needsValue = true,
         bool parenthesizePrivateUpdateResult = true,
-        bool requireMemberPrecedenceForAssertion = false)
+        bool requireMemberPrecedenceForAssertion = false,
+        bool allowOptionalChainForAssertion = false)
     {
         if (parenthesizeLoweredConditional && ExpressionEmitsLoweredConditional(expression))
         {
@@ -658,7 +659,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult);
+        WriteExpression(expression, needsValue, parenthesizePrivateUpdateResult, allowOptionalChainForAssertion);
     }
 
     private void WriteLegacy2020Ir(Legacy2020Ir expression, bool needsValue = true)

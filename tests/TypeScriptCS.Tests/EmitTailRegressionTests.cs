@@ -273,6 +273,35 @@ public sealed class EmitTailRegressionTests
     }
 
     [Fact]
+    public void AssertionParenthesesElideForOptionalChainButRemainForPlainMemberAndCall()
+    {
+        const string source =
+            "declare const a: any;\n" +
+            "type Box = {b?: any};\n" +
+            "export const optionalAccess = (a?.b as Box)?.b;\n" +
+            "export const plainAccess = (a?.b as Box).b;\n" +
+            "export const nestedOptionalAccess = ((a?.b as Box))?.b;\n" +
+            "export const optionalCall = (a?.c as (() => void) | undefined)?.();\n" +
+            "export const plainCall = (a?.c as () => void)();\n" +
+            "export const doubleAssertion = (a?.b as unknown as {bytes?: unknown})?.b;\n" +
+            "export function typeofOptional() {\n" +
+            "    return typeof (a?.b as unknown as {bytes?: unknown})?.bytes === 'function';\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export const optionalAccess = a?.b?.b;\n" +
+            "export const plainAccess = (a?.b).b;\n" +
+            "export const nestedOptionalAccess = a?.b?.b;\n" +
+            "export const optionalCall = a?.c?.();\n" +
+            "export const plainCall = (a?.c)();\n" +
+            "export const doubleAssertion = a?.b?.b;\n" +
+            "export function typeofOptional() {\n" +
+            "    return typeof a?.b?.bytes === 'function';\n" +
+            "}\n",
+            Emit(source, "es2022"));
+    }
+
+    [Fact]
     public void LocalEnumInPrivateMemberShadowsClassAliasOnEs2022()
     {
         const string source =
