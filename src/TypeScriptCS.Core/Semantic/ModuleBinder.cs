@@ -702,6 +702,7 @@ internal sealed class ModuleLinkContext
                 {
                     ImpliedNodeFormat = ModuleFormat.CommonJs,
                     IsAmbientContext = true,
+                    IsSyntheticAmbientModule = true,
                 };
                 var checker = new Checker(ambientModule, this, libraries);
                 ambientModule.Checker = checker;
@@ -1145,6 +1146,17 @@ internal sealed class ModuleLinkContext
             }
 
             var specifier = ModuleGraph.Unquote(rawSpecifier);
+            // Provenance: pinned typescript-go internal/parser/references.go collectModuleReferences.
+            // A script ambient module block does not add relative static import/re-export names to
+            // the containing file's module references, so the oracle never resolves those edges.
+            // Relative import() type queries remain AST dependencies of the declaring file and are
+            // resolved separately by Checker.ResolveImportTypeModule.
+            if (ModuleGraph.IsExternalModuleNameRelative(specifier))
+            {
+                ReportRelativeAmbientModuleReference(ambientModule, statement, statementOrigins);
+                continue;
+            }
+
             var originFilePath = statementOrigins.TryGetValue(statement, out var statementOrigin)
                 ? statementOrigin
                 : ambientModule.FilePath;
@@ -1160,6 +1172,30 @@ internal sealed class ModuleLinkContext
                 resolution,
                 statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
         }
+    }
+
+    private void ReportRelativeAmbientModuleReference(
+        SourceModule ambientModule,
+        StatementSyntax statement,
+        IReadOnlyDictionary<StatementSyntax, string> statementOrigins)
+    {
+        var diagnostics = ambientModule.Diagnostics;
+        var source = statement.Source;
+        if (statementOrigins.TryGetValue(statement, out var originPath) &&
+            _modules.TryGetValue(originPath, out var originModule))
+        {
+            if (originModule.Syntax.IsExternalModule)
+            {
+                // Provenance: pinned typescript-go internal/checker/utilities.go
+                // isTopLevelInExternalModuleAugmentation suppresses TS2439 in augmentations.
+                return;
+            }
+
+            diagnostics = originModule.Diagnostics;
+            source = originModule.Source;
+        }
+
+        diagnostics.ReportError(source, statement.Span, 2439, DiagnosticMessages.Format(2439));
     }
 
     private sealed class AmbientModuleBuilder(string name, SourceText source)
@@ -3127,6 +3163,11 @@ internal sealed partial class ModuleBinder
             ValidateImportAttributes(import, import.ImportAttributes);
             if (!_module.Edges.TryGetValue(import, out var edge))
             {
+                if (IsUnresolvedSyntheticAmbientRelative(import.ModuleSpecifier))
+                {
+                    BindUnresolvedSyntheticAmbientImports(import);
+                }
+
                 continue;
             }
 
@@ -3423,8 +3464,18 @@ internal sealed partial class ModuleBinder
             return;
         }
 
-        if (importEquals.ModuleReference is not ExternalModuleReferenceSyntax || !_module.Edges.TryGetValue(importEquals, out var edge))
+        if (importEquals.ModuleReference is not ExternalModuleReferenceSyntax ||
+            !_module.Edges.TryGetValue(importEquals, out var edge))
         {
+            if (importEquals.ModuleReference is ExternalModuleReferenceSyntax
+                {
+                    Expression: LiteralExpressionSyntax missingLiteral,
+                } &&
+                IsUnresolvedSyntheticAmbientRelative(missingLiteral.Text))
+            {
+                BindUnresolvedSyntheticAmbientImportEquals(importEquals, missingLiteral.Text);
+            }
+
             return;
         }
 
@@ -4597,6 +4648,19 @@ internal sealed partial class ModuleBinder
 
             if (statement is ImportEqualsDeclarationSyntax importEquals && IsExported(importEquals.Modifiers))
             {
+                if (importEquals.ModuleReference is ExternalModuleReferenceSyntax
+                    {
+                        Expression: LiteralExpressionSyntax missingLiteral,
+                    } &&
+                    IsUnresolvedSyntheticAmbientRelative(missingLiteral.Text))
+                {
+                    AddUnknownSyntheticAmbientExport(
+                        importEquals.Name.Value,
+                        importEquals.Name.Span,
+                        importEquals.IsTypeOnly);
+                    continue;
+                }
+
                 if (_module.Values.TryGetValue(importEquals.Name.Value, out var valueSymbol))
                 {
                     DirectExports[importEquals.Name.Value] = new ExportBinding(
@@ -4639,6 +4703,11 @@ internal sealed partial class ModuleBinder
 
             if (!_module.Edges.TryGetValue(export, out var edge))
             {
+                if (IsUnresolvedSyntheticAmbientRelative(export.ModuleSpecifier))
+                {
+                    BindUnresolvedSyntheticAmbientExports(export);
+                }
+
                 continue;
             }
 
@@ -6345,6 +6414,146 @@ internal sealed partial class ModuleBinder
             };
             RegisterImportedValue(symbol);
         }
+    }
+
+    private void BindUnresolvedSyntheticAmbientImports(ImportDeclarationSyntax import)
+    {
+        var diagnostic = CreateMissingAmbientImportDiagnostic(import, import.ModuleSpecifier);
+        if (diagnostic is null)
+        {
+            BindMissingModuleImports(import);
+            return;
+        }
+
+        if (import.DefaultImport is { } defaultImport)
+        {
+            BindDeferredMissingErrorBinding(
+                defaultImport.Value,
+                defaultImport.Span,
+                import.IsTypeOnly,
+                diagnostic);
+        }
+
+        var namedImports = import.NamedImports;
+        for (var i = 0; i < namedImports.Count; i++)
+        {
+            var specifier = namedImports[i];
+            BindDeferredMissingErrorBinding(
+                specifier.LocalName.Value,
+                specifier.LocalName.Span,
+                import.IsTypeOnly || specifier.IsTypeOnly,
+                diagnostic);
+        }
+
+        if (import.NamespaceImport is { } namespaceImport)
+        {
+            RegisterImportedValue(new NamespaceValueSymbol(
+                null,
+                namespaceImport.Value,
+                namespaceImport.Span,
+                import.IsTypeOnly)
+            {
+                MissingModuleDiagnostic = diagnostic,
+            });
+        }
+    }
+
+    private void BindUnresolvedSyntheticAmbientImportEquals(
+        ImportEqualsDeclarationSyntax importEquals,
+        string rawSpecifier)
+    {
+        var diagnostic = CreateMissingAmbientImportDiagnostic(importEquals, rawSpecifier);
+        if (diagnostic is null)
+        {
+            return;
+        }
+
+        RegisterImportedValue(new NamespaceValueSymbol(
+            null,
+            importEquals.Name.Value,
+            importEquals.Name.Span,
+            importEquals.IsTypeOnly)
+        {
+            MissingModuleDiagnostic = diagnostic,
+        });
+    }
+
+    private void BindDeferredMissingErrorBinding(
+        string localName,
+        TextSpan span,
+        bool isTypeOnly,
+        DeferredMissingModuleDiagnostic diagnostic)
+    {
+        RegisterImportedAlias(
+            new MissingModuleTypeSymbol(localName, span, diagnostic),
+            new ImportedValueSymbol(this, null, localName, localName, span, isTypeOnly)
+            {
+                Issue = ImportedValueIssue.Missing,
+                MissingModuleDiagnostic = diagnostic,
+            });
+    }
+
+    private DeferredMissingModuleDiagnostic? CreateMissingAmbientImportDiagnostic(
+        StatementSyntax statement,
+        string rawSpecifier)
+    {
+        var originDiagnostics = Context.GetSourceDiagnostics(statement.Source);
+        if (originDiagnostics is null)
+        {
+            return null;
+        }
+
+        return new DeferredMissingModuleDiagnostic(
+            originDiagnostics,
+            statement.Source,
+            ModuleGraph.FindSpecifierSpan(statement, rawSpecifier),
+            ModuleGraph.Unquote(rawSpecifier));
+    }
+
+    private bool IsUnresolvedSyntheticAmbientRelative(string? rawSpecifier)
+    {
+        if (!_module.IsSyntheticAmbientModule || string.IsNullOrEmpty(rawSpecifier))
+        {
+            return false;
+        }
+
+        return ModuleGraph.IsExternalModuleNameRelative(ModuleGraph.Unquote(rawSpecifier));
+    }
+
+    private void BindUnresolvedSyntheticAmbientExports(ExportDeclarationSyntax export)
+    {
+        // Provenance: pinned typescript-go internal/binder/binder.go binds named re-export
+        // aliases before module resolution and internal/checker/checker.go resolves their target
+        // to unknownSymbol when collectModuleReferences omitted the relative ambient edge.
+        if (export.NamespaceExport is { } namespaceExport)
+        {
+            AddUnknownSyntheticAmbientExport(
+                GetModuleExportName(namespaceExport),
+                namespaceExport.Span,
+                export.IsTypeOnly);
+            return;
+        }
+
+        var namedExports = export.NamedExports;
+        for (var i = 0; i < namedExports.Count; i++)
+        {
+            var specifier = namedExports[i];
+            AddUnknownSyntheticAmbientExport(
+                GetModuleExportName(specifier.ExportedName),
+                specifier.ExportedName.Span,
+                export.IsTypeOnly || specifier.IsTypeOnly);
+        }
+    }
+
+    private void AddUnknownSyntheticAmbientExport(string exportName, TextSpan span, bool isTypeOnly)
+    {
+        var typeSymbol = new ErrorTypeSymbol(exportName, span);
+        var valueSymbol = new ValueSymbol(exportName, span)
+        {
+            Type = ErrorType.Instance,
+            IsTypeResolved = true,
+        };
+        AddDirectExport(exportName, typeSymbol, valueSymbol, isTypeOnly);
     }
 
     private void BindErrorBinding(string localName, TextSpan span, bool isTypeOnly)

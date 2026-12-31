@@ -1958,6 +1958,7 @@ public sealed partial class Checker
 
         if (symbol is NamespaceValueSymbol namespaceSymbol)
         {
+            namespaceSymbol.MissingModuleDiagnostic?.ReportOnce();
             symbol.Type = namespaceSymbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
             return;
         }
@@ -2747,6 +2748,7 @@ public sealed partial class Checker
         {
             imported.Issue = ImportedValueIssue.Missing;
             imported.Type = ErrorType.Instance;
+            imported.MissingModuleDiagnostic?.ReportOnce();
             return;
         }
 
@@ -2857,6 +2859,7 @@ public sealed partial class Checker
             default:
                 imported.Issue = ImportedValueIssue.Missing;
                 imported.Type = ErrorType.Instance;
+                imported.MissingModuleDiagnostic?.ReportOnce();
                 break;
         }
     }

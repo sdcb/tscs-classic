@@ -1132,7 +1132,7 @@ internal sealed class ModuleGraph
         return baseName.Contains('.');
     }
 
-    private static bool IsExternalModuleNameRelative(string specifier) =>
+    internal static bool IsExternalModuleNameRelative(string specifier) =>
         specifier is "." or ".." ||
         specifier.StartsWith("./", StringComparison.Ordinal) ||
         specifier.StartsWith("../", StringComparison.Ordinal) ||

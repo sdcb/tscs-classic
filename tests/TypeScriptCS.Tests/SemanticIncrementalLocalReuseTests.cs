@@ -984,10 +984,96 @@ public sealed class SemanticIncrementalLocalReuseTests
                 updated.Result.Stats.PlanFallbackReasons,
                 static item => item.Reason == IncrementalFallbackReason.GlobalScope);
             await AssertColdParityAsync(workspace.Root, overlay, updated.Result);
+            // Provenance: pinned typescript-go collectModuleReferences omits relative static
+            // ambient edges, so the imported alias remains unknown and the target type change
+            // produces no diagnostic.
+            Assert.Empty(updated.Result.FullDiagnostics);
+        }
+        finally
+        {
+            foreach (var snapshot in snapshots)
+            {
+                snapshot.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PinnedAmbient_RelativeImportQueryInsideAmbientModule_ReportsTs2322AndRecovers()
+    {
+        using var workspace = new TempWorkspace("pinned-ambient-relative-import-query");
+        workspace.Write(
+            "tsconfig.json",
+            """
+            {"compilerOptions":{"strict":true,"noEmit":true,"target":"es2022","module":"es2020","moduleResolution":"bundler","skipLibCheck":true,"types":["node"]},"include":["global.d.ts","src/**/*.ts"]}
+            """);
+        workspace.Write(
+            "node_modules/@types/node/package.json",
+            "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}\n");
+        workspace.Write("node_modules/@types/node/index.d.ts", "export {};\n");
+        workspace.Write(
+            "global.d.ts",
+            "declare module \"ambient-query\" {\n" +
+            "  export type Copy = import(\"./src/target\").Value;\n" +
+            "}\n");
+        workspace.Write("src/target.ts", "export type Value = number;\n");
+        workspace.Write(
+            "src/consumer.ts",
+            "import type { Copy } from \"ambient-query\";\nexport const bad: Copy = 1;\n");
+
+        using var session = new SemanticIncrementalSession(enableExperimentalLocalReuse: true);
+        var baseline = await session.CreateForDiagnosticsAsync(workspace.Root)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+        var snapshots = new List<ProjectSnapshot> { baseline.Snapshot };
+        try
+        {
+            Assert.True(baseline.Eligible, baseline.EligibilityDetail);
+            Assert.Empty(baseline.Result.FullDiagnostics);
+            var globalPath = workspace.PathOf("global.d.ts");
+            var globalModule = Assert.Single(
+                baseline.Snapshot.Observation.Graph.Modules,
+                module => string.Equals(module.Path, globalPath, StringComparison.OrdinalIgnoreCase));
+            Assert.NotEmpty(globalModule.ImportTypeReferences);
+            foreach (var importType in globalModule.ImportTypeReferences)
+            {
+                Assert.Equal("./src/target", importType.Specifier);
+                Assert.EndsWith(
+                    workspace.PathOf("src/target.ts"),
+                    importType.ResolvedPath,
+                    StringComparison.OrdinalIgnoreCase);
+            }
+
+            var breakOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/target.ts", "export type Value = string;\n");
+            var broken = await session.UpdateForDiagnosticsAsync(baseline, breakOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(broken.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, broken.Result.Stats.Decision);
+            Assert.Contains(
+                broken.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            await AssertColdParityAsync(workspace.Root, breakOverlay, broken.Result);
             var diagnostic = Assert.Single(
-                updated.Result.FullDiagnostics,
+                broken.Result.FullDiagnostics,
                 static item => item.Code == 2322);
             Assert.EndsWith("consumer.ts", diagnostic.FilePath, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(
+                "Type 'number' is not assignable to type 'string'.",
+                diagnostic.Message);
+
+            var recoveryOverlay = FileOverlay.Create(workspace.Root)
+                .WithFile("src/target.ts", "export type Value = number;\n");
+            var recovered = await session.UpdateForDiagnosticsAsync(broken, recoveryOverlay)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            snapshots.Add(recovered.Snapshot);
+
+            Assert.Equal(SemanticIncrementalDecision.FullRebuild, recovered.Result.Stats.Decision);
+            Assert.Contains(
+                recovered.Result.Stats.PlanFallbackReasons,
+                static item => item.Reason == IncrementalFallbackReason.GlobalScope);
+            await AssertColdParityAsync(workspace.Root, recoveryOverlay, recovered.Result);
+            Assert.Empty(recovered.Result.FullDiagnostics);
         }
         finally
         {

@@ -54,8 +54,11 @@ public sealed partial class Checker
 
         var specifier = literal.CookedValue;
         _importTypeModuleResolver ??= new ModuleResolver(_linkContext.Options);
+        // Provenance: pinned typescript-go internal/checker/checker.go resolveExternalModule.
+        // Import-type queries resolve relative to the source file containing the syntax node,
+        // including when merged script ambient modules use a synthetic binder file path.
         var resolution = _importTypeModuleResolver.Resolve(
-            _module.FilePath,
+            importType.Source.FilePath,
             specifier,
             GetImportTypeResolutionMode(importType.Attributes));
         var resolvedBinder = resolution is not null

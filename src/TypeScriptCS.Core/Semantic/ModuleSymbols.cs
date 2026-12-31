@@ -103,6 +103,11 @@ internal sealed class SourceModule(
     public bool IsAmbientContext { get; init; } = IsDeclarationPath(filePath);
 
     /// <summary>
+    /// True for the synthetic module assembled from script-level ambient module blocks.
+    /// </summary>
+    public bool IsSyntheticAmbientModule { get; init; }
+
+    /// <summary>
     /// True when the container has explicit export declarations or export assignments.
     /// A declaration-only ambient container without them treats declarations as exports.
     /// </summary>
@@ -225,6 +230,45 @@ internal sealed class ErrorTypeSymbol(string name, TextSpan span) : TypeSymbol(n
     public override TsType Type => ErrorType.Instance;
 }
 
+// Provenance: pinned typescript-go internal/checker/checker.go resolveExternalModule.
+// A relative ambient-module alias omitted by collectModuleReferences remains bound, and
+// reports TS2307 at its module specifier when resolution is first demanded by a use.
+internal sealed class DeferredMissingModuleDiagnostic(
+    DiagnosticBag diagnostics,
+    SourceText source,
+    TextSpan span,
+    string specifier)
+{
+    private bool _reported;
+
+    public void ReportOnce()
+    {
+        if (_reported)
+        {
+            return;
+        }
+
+        _reported = true;
+        diagnostics.ReportError(source, span, 2307, DiagnosticMessages.Format(2307, specifier));
+    }
+}
+
+internal sealed class MissingModuleTypeSymbol(
+    string name,
+    TextSpan span,
+    DeferredMissingModuleDiagnostic diagnostic)
+    : TypeSymbol(name, span)
+{
+    public override TsType Type
+    {
+        get
+        {
+            diagnostic.ReportOnce();
+            return ErrorType.Instance;
+        }
+    }
+}
+
 internal sealed class AnyTypeSymbol(string name, TextSpan span) : TypeSymbol(name, span)
 {
     public override TsType Type => PrimitiveType.Any;
@@ -302,6 +346,8 @@ internal sealed class ImportedValueSymbol(
 
     public ImportedValueIssue Issue { get; set; }
 
+    public DeferredMissingModuleDiagnostic? MissingModuleDiagnostic { get; set; }
+
     public bool UseSyntheticDefault { get; set; }
 
     /// <summary>
@@ -322,6 +368,8 @@ internal sealed class NamespaceValueSymbol(
     public ModuleBinder? Target { get; } = target;
 
     public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public DeferredMissingModuleDiagnostic? MissingModuleDiagnostic { get; set; }
 
     public ModuleNamespaceType? NamespaceType { get; } = target is null ? null : new ModuleNamespaceType(target, isTypeOnlyImport);
 }
