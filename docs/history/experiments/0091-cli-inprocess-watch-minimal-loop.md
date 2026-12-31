@@ -13,9 +13,9 @@ Date: 2026-12-30 (Asia/Shanghai)
 
 - Worktree / branch: `n31-hostA` / `night/n31-hostA` (fifth-priority task).
 - Starting HEAD: `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
-- Fixed Go checkout: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed Go checkout: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: wire the official `tscs` CLI to the existing standalone Watch host in-process with a
   narrow project-only, safe-emit contract. No Core compiler semantics, version/deployment
@@ -44,7 +44,7 @@ Date: 2026-12-30 (Asia/Shanghai)
 
 ## Verification
 
-- Offline single-node Release test-project build (`--source C:/Users/sdfly/.nuget/packages`,
+- Offline single-node Release test-project build (`--source %USERPROFILE%/.nuget/packages`,
   `-m:1 -nr:false -p:UseSharedCompilation=false`): **0 warnings / 0 errors**.
 - New `CliWatchIntegrationTests` **3/3**: parser/help/error/exit-code surface, real process edits
   with `noEmitOnError` suppression and rollback, unchanged output timestamps/bytes, and

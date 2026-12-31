@@ -11,12 +11,12 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night6
 
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree: `C:/Users/sdfly/tscs-workspaces/n31-offAsync`, branch
+- Worktree: `%USERPROFILE%/tscs-workspaces/n31-offAsync`, branch
   `night/n31-offAsync`, starting HEAD `d1deb05` (source base `98c90a1`). Changes remain
   uncommitted.
-- Fixed pins verified: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed pins verified: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Evidence root: `artifacts/night/offAsync/`, with separate `inputs/`, `baselines/`,
   `outputs/`, `reports/`, and `scripts/`. Read-only baselines remain at the absolute

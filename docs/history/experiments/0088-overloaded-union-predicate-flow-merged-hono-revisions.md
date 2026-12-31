@@ -3,7 +3,7 @@
 Date: 2026-12-31 (Asia/Shanghai), night 1231 / night3
 
 - Status: **Accepted final honoC candidate; integrated into n31-integrate as `769f5b5`.** The three source records in `../n31-honoA` were numbered 0079, 0080 and 0081, colliding with this tree's night1 records 0079–0081; per the night3 instruction they are consolidated here as one numbered record with all failed/rejected revisions and corrections preserved below.
-- Source starting state: `../n31-honoA` on `night/n31-honoA`, uncommitted final honoC working tree on int12 `9e032c3`; fixed Go `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; read-only oracle `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Integration base was night2 `d1deb05` (after vueB), with compC committed first as `03d3f7f`.
+- Source starting state: `../n31-honoA` on `night/n31-honoA`, uncommitted final honoC working tree on int12 `9e032c3`; fixed Go `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; read-only oracle `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Integration base was night2 `d1deb05` (after vueB), with compC committed first as `03d3f7f`.
 - Night3 integration: exact source diff for `Checker.Flow.cs`, `Checker.Helpers.cs` and `Checker.cs` applied without conflict on top of compC; the three added test files are byte-identical to the source (SHA-256 `3D2F8C836EABF366571F15B22D0FEFF7289927126DDDCA18C4913EC9BE7B6ED8` ArrayEveryOverloadFlowRegressionTests.cs, `B0D1D18E6C3C7EAD7525BF542E9AE4AD7490C3F1F6CB94EF5C60D430FD70A785` OverloadedUnionPredicateFlowRegressionTests.cs, `CB53D995D1804CBE73D0A17F3DEF5C1E33161421D092D3B55FD8C5CC4F092A4E` UnionTypePredicateFlowRegressionTests.cs), committed as `769f5b5` after `8969df1` allowed the `artifacts/night/night3` WarmLab evidence root. The source records' rejected r1 Vue regression, honoB union-predicate HOLD and final honoC overloaded-union matching correction are retained in full below; none of the sibling evidence was modified.
 - Independent night3 targeted evidence: offline single-node Release build 0 warnings / 0 errors; original 80-case cohort **80/80** TRX `artifacts/night/night3/runs/targeted-honoC/original-80/targeted.trx` SHA-256 `9BA343C6A94F3A64FE9EA31AF534EF040215BC77F942A951D1C639BF6749DD0B`; supplemental 53-case cohort **53/53** TRX `artifacts/night/night3/runs/targeted-honoC/supplemental-53/targeted.trx` SHA-256 `A75FF53E62189DE06DC10008DCF07CB83009CF7BFAA9109AA9612289D1DD948F`; new overloaded/union regression cohort **7/7** TRX `artifacts/night/night3/runs/targeted-honoC/new-overload-union-7/targeted.trx` SHA-256 `619783165325CB1125343D8A73B30D48261B50B45F4C1FF86815D0AACC2FA100`.
 - Fixed Go positive/negative guards: six source fixtures (old positive/negative, union positive/negative, overloaded-union positive/negative) were copied read-only into `artifacts/night/night3/inputs/generic-guard/`; the candidate-vs-Go exact exit/stdout check is run after the combined AOT publishes and recorded under `artifacts/night/night3/runs/r3/guards/` and summarized in Experiment 0089.
@@ -13,12 +13,12 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night3
 
 Date: 2026-12-30/31 (Asia/Shanghai), night 1231
 
-- Worktree / branch: `C:\Users\sdfly\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
+- Worktree / branch: `%USERPROFILE%\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
 - Starting baseline: `9e032c3e547948f8b0c65ef8a324b553076e8e4c` (Experiment 0078,
   int12 final); baseline AOT `DED7B3C6113A4E45D245917C0AEDFC5DB0B6B9104FC052FD6745FE21FEE6D791`.
-- Fixed Go: `C:\Users\sdfly\source\repos\typescript-go` at
+- Fixed Go: `%USERPROFILE%\source\repos\typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:\Users\sdfly\source\repos\tscs\artifacts\tools\tsgo.exe` SHA-256
+  `%USERPROFILE%\source\repos\tscs\artifacts\tools\tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: one generic-overload common-cause fix, focused tests, fixed Go guards, one final AOT
   publish, and four-project r6 check/emit audits. No full xUnit, commit, push, release, version,
@@ -113,13 +113,13 @@ claim the full serial xUnit gate, frozen 105, official 949, Linux CI, or perform
 
 Date: 2026-12-30/31 (Asia/Shanghai), night 1231
 
-- Worktree / branch: `C:\Users\sdfly\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
+- Worktree / branch: `%USERPROFILE%\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
 - Starting state: uncommitted Experiment 0079 candidate (`Checker.Flow.cs`, six Array.every
   regression Facts, 0079 record/index, old `artifacts/night/honoA/` evidence) on top of int12
   `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
-- Fixed Go: `C:\Users\sdfly\source\repos\typescript-go` @
+- Fixed Go: `%USERPROFILE%\source\repos\typescript-go` @
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:\Users\sdfly\source\repos\tscs\artifacts\tools\tsgo.exe`,
+  `%USERPROFILE%\source\repos\tscs\artifacts\tools\tsgo.exe`,
   SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: reproduce and repair the independent-review union-predicate HOLD, add positive/negative
   regression coverage, then rerun the original focused cohorts, fixed-Go guards, AOT, r6
@@ -206,11 +206,11 @@ gate boundaries remain unchanged; no full-suite or performance claim is made.
 
 Date: 2026-12-30/31 (Asia/Shanghai), night 1231
 
-- Worktree / branch: `C:\Users\sdfly\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
+- Worktree / branch: `%USERPROFILE%\tscs-workspaces\n31-honoA` on `night/n31-honoA`.
 - Starting state: uncommitted Experiments 0079/0080 (`Checker.Flow.cs`, `Checker.Helpers.cs`,
   two regression groups, records/index, read-only `artifacts/night/honoA` and `/honoB`) on
   int12 `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
-- Fixed Go: `C:\Users\sdfly\source\repos\typescript-go` @
+- Fixed Go: `%USERPROFILE%\source\repos\typescript-go` @
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: reproduce the independent review HOLD with four-way measurements, align callable-union

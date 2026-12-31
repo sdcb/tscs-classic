@@ -6,9 +6,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / thisCond
 - Status: **Accepted isolated candidate (uncommitted).** Starting HEAD is `aa447d1` in
   `n31-thisCond`; no integration, commit, push, release, version, deployment or performance
   claim is made.
-- Provenance: fixed Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Provenance: fixed Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: the `this-in-conditional-variance` probe from `../n31-zodFix/artifacts/night/zodMini`
   and the conditional/nested-generic legal-position boundary. The rejected deferred-binding

@@ -13,7 +13,7 @@ Date: 2026-12-31 (Asia/Shanghai)
 
 - Starting base: `d1deb05` (`night/n31-offRest`, clean at session start).
 - Fixed pins: typescript-go `89d5d5b2849a0db0957065889ca58536fa6d2e4a`;
-  main-tree oracle `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe`
+  main-tree oracle `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe`
   SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: official held-out `heldout-v8/types/objectrest-010decf9`, one of the three remaining
   real official-949 candidate mismatches recorded by `../n31-officialA`.

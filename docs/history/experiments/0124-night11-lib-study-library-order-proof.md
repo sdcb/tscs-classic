@@ -15,9 +15,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / libStudy
 - Read-only inputs used: `../n31-vueInc` Experiments 0086 (`vueIncB`) and 0087 (`vueLeaf`),
   plus the accepted joinedB record in this worktree's Experiment 0099 and leafB provenance in
   `../n31-leafA` Experiment 0081. No sibling or old evidence path was written.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5` (rechecked).
 - Independent ignored evidence root: `artifacts/night/libStudy/` with fixture inputs under
   `inputs/`, diagnostic-only probe code under `probes/`, cold/candidate/active/oracle outputs

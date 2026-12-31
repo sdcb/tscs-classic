@@ -3,20 +3,20 @@
 Date: 2026-12-31 (Asia/Shanghai), night 1231 / evidenceN
 - Night8 migration: historical evidence record renumbered as Experiment 0116 without product change; original read-only evidence remains under `../n31-evidenceN/artifacts/night/{evidenceN,evidence2}/`; immutable copies with verified `SHA256SUMS.txt` are preserved under `artifacts/night/night8/evidenceN/` and `artifacts/night/night8/evidence2/`; combined acceptance is Experiment 0117.
 
-- Worktree: `C:/Users/sdfly/tscs-workspaces/n31-evidenceN`, branch
+- Worktree: `%USERPROFILE%/tscs-workspaces/n31-evidenceN`, branch
   `night/n31-evidenceN`, base `886a39eb70f959af0c69784f3f1b2725b4b00dc3`.
 - Status: **historical documentation-and-evidence record only, assigned Experiment 0116; no product change.** No product source, test, build, profiling, new timing sample, network, commit,
   push, version, deployment or cleanup action was performed for this record.
-- Pinned oracle: `C:/Users/sdfly/source/repos/typescript-go` at clean
+- Pinned oracle: `%USERPROFILE%/source/repos/typescript-go` at clean
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree `tsgo.exe`
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` is 29,468,672 B with SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` is 29,468,672 B with SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: read-only verification of the six night-1231 sibling evidence roots
   `../n31-speedN/artifacts/night/speedN`, `../n31-speedPair/artifacts/night/speedPair`,
   `../n31-watchPair/artifacts/night/watchPair`, `../n31-warmN/artifacts/night/warmN` and
   `../n31-memN/artifacts/night/memN`, plus the continuation probe
   `../n31-honoPerf/artifacts/night/honoPerf` and the named main-tree shared evidence at absolute
-  paths under `C:/Users/sdfly/source/repos/tscs/artifacts/day/{speedFinal,warmMem}`.
+  paths under `%USERPROFILE%/source/repos/tscs/artifacts/day/{speedFinal,warmMem}`.
 - Independent evidence layout: first pass under
   `artifacts/night/night8/evidenceN/{inputs,baselines,outputs}/` and continuation hardware/Hono evidence
   under `artifacts/night/night8/evidence2/{inputs,baselines,outputs}/`, each with `SHA256SUMS.txt`; raw
@@ -125,7 +125,7 @@ restarted and no sample was added.
 
 Folded candidate/baseline ratios; values below 1.0 favor the candidate. CI is the 95% paired
 bootstrap interval for that single run. The `speedFinal` column is pre-existing main-tree
-evidence (`C:/Users/sdfly/source/repos/tscs/artifacts/day/speedFinal`), verified here only as a
+evidence (`%USERPROFILE%/source/repos/tscs/artifacts/day/speedFinal`), verified here only as a
 descriptive reference; it is a separate `int8 / dawn3` experiment and is not a new night-1231
 paired result.
 

@@ -11,13 +11,13 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night6
 
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree: `C:/Users/sdfly/tscs-workspaces/n31-officialA`, branch
+- Worktree: `%USERPROFILE%/tscs-workspaces/n31-officialA`, branch
   `night/n31-officialA`, starting uncommitted candidate on HEAD `0f25abb`.
   Experiment 0082 is retained unchanged as the pre-review record.
 - Fixed pins rechecked: Go
-  `C:/Users/sdfly/source/repos/typescript-go` at
+  `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Independent evidence root: `artifacts/night/offB/` with separate
   `inputs/`, `baselines/`, `outputs/`, `logs/`, and `reports/`.

@@ -15,7 +15,7 @@ Date: 2026-12-30/31 (Asia/Shanghai; night1231 leafA)
 - Worktree / branch: `n31-leafA` on `night/n31-leafA`, starting HEAD
   `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
 - Fixed Go `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Read-only shared input: `../n31-incA/artifacts/night/incA/inputs/hono-r6/work` (copied to
   `artifacts/night/leafA/inputs/hono-r6/work`); edit sequence

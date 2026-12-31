@@ -3,7 +3,7 @@
 - **Night13 migration:** docs-only HOLD/rejection record renumbered from 0130 to 0139; source references below to 0129/0130 mean migrated Experiments 0138/0139; the saved ThreadStatic mirror patch is evidence only and must never be integrated; source artifacts remain read-only under `../n31-cliDelta/artifacts/night/deltaEdge/`; combined gate is Experiment 0141.
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree: `C:\Users\sdfly\tscs-workspaces\n31-cliDelta` on `night/n31-cliDelta`,
+- Worktree: `%USERPROFILE%\tscs-workspaces\n31-cliDelta` on `night/n31-cliDelta`,
   starting HEAD `d83e061`. Fixed oracle unchanged and verified read-only: Go
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a` and main-tree `tsgo.exe` 29,468,672 B SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.

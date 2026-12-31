@@ -11,15 +11,15 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night6
 
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Worktree: `C:/Users/sdfly/tscs-workspaces/n31-officialA`, branch
+- Worktree: `%USERPROFILE%/tscs-workspaces/n31-officialA`, branch
   `night/n31-officialA`, starting HEAD `0f25abb`. Changes remain uncommitted.
 - Read-only baseline:
-  `C:/Users/sdfly/tscs-workspaces/n31-integrate/artifacts/night/gateA/runs/round-9e032c3-baseline`
+  `%USERPROFILE%/tscs-workspaces/n31-integrate/artifacts/night/gateA/runs/round-9e032c3-baseline`
   (original files and scripts were not modified).
 - Fixed pins verified: Go
-  `C:/Users/sdfly/source/repos/typescript-go` at
+  `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Evidence root: `artifacts/night/officialA/`, with separate
   `inputs/`, `baselines/`, `outputs/`, `logs/`, and `reports/`.

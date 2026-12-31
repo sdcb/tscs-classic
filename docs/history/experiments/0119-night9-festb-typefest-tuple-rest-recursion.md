@@ -3,7 +3,7 @@
 - **Night9 migration：** 已按 `8c54d63` 合入 night9；源证据 `../n31-typeFest/artifacts/night/{festB,typeFest}/` 与 `../n31-declA/` 保持只读，night9 独立受限进程与定向证据见 `artifacts/night/night9/festB/`，组合门禁见 Experiment 0120。
 - **日期：** 2026-12-31（Asia/Shanghai）
 - **工作树/基线：** `night/n31-typeFest`，clean base `b72d898`；本轮修改保留为未提交工作树改动。
-- **固定 oracle：** TypeScript-Go `C:/Users/sdfly/source/repos/typescript-go` @ `89d5d5b2849a0db0957065889ca58536fa6d2e4a`；共享 `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`。
+- **固定 oracle：** TypeScript-Go `%USERPROFILE%/source/repos/typescript-go` @ `89d5d5b2849a0db0957065889ca58536fa6d2e4a`；共享 `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`。
 - **结论：** **Accepted（night9 合并为 `8c54d63`；经 festB 独立审查补正缓存身份回归后成立）**。主线复现旧 declA 的 type-fest 失控递归；最小化为 6 行可执行 `.d.ts` 后完成算法修复，完整 type-fest 由 21 秒级 OOM/超时恢复为秒级完成，诊断集合与固定 Go 完全一致。
 
 ## 复现与归因

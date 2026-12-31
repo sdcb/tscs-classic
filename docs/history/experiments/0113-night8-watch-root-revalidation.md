@@ -8,9 +8,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night5 (`watchRace`)
   regressions and a CLI shared-engine regression, and preserves the existing 700 ms idle window.
 - Worktree / branch: `n31-watchRace` / `night/n31-watchRace`; starting HEAD
   `886a39eb70f959af0c69784f3f1b2725b4b00dc3`.
-- Fixed Go checkout: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed Go checkout: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 
 ## Incident and investigation

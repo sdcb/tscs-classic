@@ -13,7 +13,7 @@ Date: 2026-12-31 (Asia/Shanghai)
 
 - Starting HEAD: `d1deb059f66cb352f38a79e770796481024bea91` (Experiment 0084 closeout),
   clean worktree. Candidate changes remain uncommitted in `n31-offEnum`.
-- Fixed pins: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed pins: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Failure-cluster input: `../n31-officialA/artifacts/night/officialA/reports/failure-clusters-v2.json`,

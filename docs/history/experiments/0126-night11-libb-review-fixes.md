@@ -12,9 +12,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / libB
   top-level call/construct signature groups.
 - Base: HEAD `4cb98847206a8ec6112f151749fd00f9a6fe9e70` plus preserved Experiments 0124/0125.
   Experiments 0124/0125 and their `artifacts/night/{libStudy,libProto}/` evidence remain untouched.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Independent evidence root: `artifacts/night/libB/` with `inputs/`, `probes/`,
   `observations/baselines/{pre-prototype,review-before}/`, staged outputs, oracle manifests,

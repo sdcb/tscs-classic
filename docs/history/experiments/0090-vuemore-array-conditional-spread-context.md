@@ -15,14 +15,14 @@ Date: 2026-12-31 (Asia/Shanghai)
 - Status: accepted diagnostic candidate on uncommitted `night/n31-vueMore` from
   `0f25abb`; no commit, push, release, version, deployment, network, cleanup, or
   modification of existing evidence.
-- Fixed pins: Go checkout `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed pins: Go checkout `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Shared r6 inputs were read only from the main-tree absolute paths
-  `C:/Users/sdfly/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/check/5c79f6d61f1e44599ad36da6d81f4ade`
+  `%USERPROFILE%/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/check/5c79f6d61f1e44599ad36da6d81f4ade`
   and
-  `C:/Users/sdfly/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/emit/d89b7bef384e48e1a4e83a3d365bed8b`,
+  `%USERPROFILE%/source/repos/tscs/artifacts/real-projects/runs/20261225-r6/emit/d89b7bef384e48e1a4e83a3d365bed8b`,
   then materialized without `out/` under `artifacts/night/vueMore/inputs/r6/`.
 
 ## Scope and change

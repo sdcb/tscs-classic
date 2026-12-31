@@ -3,7 +3,7 @@
 Date: 2026-12-31 (Asia/Shanghai), night 1231 / night9
 
 - Status: **Accepted combined gate.** Authoritative clean round `artifacts/night/night9/runs/r9` exited 0 on clean HEAD `1dc4dfaec2148e9cb64913efd55a38adb1d72c05` against adjacent night8 `artifacts/night/night8/runs/r8` AOT `18CDB7C14B60B077EB72BA0FCFA388412916F77AE403640AC304FA0D3C33E0D1` (19,583,488 B). Starting HEAD was `91a8efb` (night8 final docs).
-- Provenance: fixed Go `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Inputs, baselines, probes and outputs stay under `artifacts/night/night9/`; night1-night8 and sibling trees were read-only.
+- Provenance: fixed Go `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Inputs, baselines, probes and outputs stay under `artifacts/night/night9/`; night1-night8 and sibling trees were read-only.
 - Scope: compJoin prepared same-generation graph reuse plus demand-gated real-LSP query capture/accounting, and festB conditional tuple-rest recursion stability with cache-key identity correction. hostIncB/raceB and joinedB behavior remain present.
 - Boundaries: no subagent, cross-thread message, goal, network, cleanup/deletion, old-evidence rewrite, sibling write, push, release, version change, deployment change or project special case; source/doc edits used `apply_patch`; builds/tests used offline package source and single-node MSBuild `-m:1 -nr:false`.
 

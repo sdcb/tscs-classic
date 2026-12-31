@@ -5,9 +5,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / thisB
 
 - Status: **Accepted follow-up to uncommitted Experiment 0123.** Starting HEAD remains
   `aa447d1`; this record preserves 0123 and supersedes only its grammar-boundary candidate.
-- Provenance: fixed Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Provenance: fixed Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 
 ## Reproduced review boundaries

@@ -7,9 +7,9 @@
   `Checker.Check()` callback. It delivers no Vue source skip and no performance claim.
 - Worktree: `n31-vueProof` on `night/n31-vueProof`, starting HEAD
   `d83e061d0042891535741791ae7cf7021e452567` (clean; mainline with libC).
-- Fixed oracle rechecked read-only: `C:/Users/sdfly/source/repos/typescript-go` commit
+- Fixed oracle rechecked read-only: `%USERPROFILE%/source/repos/typescript-go` commit
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Read-only inputs: sibling `../n31-vueNext/artifacts/night/vueNext/` (especially
   `comparison-baseline-vs-libC.json`, `libC-vue`, `libC-hono`, and `IncrementalVueProbe`),

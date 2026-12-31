@@ -14,9 +14,9 @@ Date: 2026-12-30 night 1231 (Asia/Shanghai)
 - Worktree / branch: `n31-hostA` / `night/n31-hostA`; review/fix pass over the uncommitted
   [Experiment 0091](0091-cli-inprocess-watch-minimal-loop.md) candidate.
 - Starting HEAD: `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
-- Fixed Go checkout: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed Go checkout: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 
 ## HOLD review and real-AOT counterexamples

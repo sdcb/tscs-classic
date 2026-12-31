@@ -13,8 +13,8 @@ Date: 2026-12-31 (Asia/Shanghai; night1231 vueInc)
 
 - Worktree / branch: `n31-vueInc` on `night/n31-vueInc`, starting HEAD
   `d1deb05` (night2 vueB integrated; Vue baseline 45 diagnostics / Hono 59).
-- Fixed Go oracle checked read-only: `C:/Users/sdfly/source/repos/typescript-go` commit
-  `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe`
+- Fixed Go oracle checked read-only: `%USERPROFILE%/source/repos/typescript-go` commit
+  `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe`
   SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Independent evidence root: `artifacts/night/vueInc/`, with sequence inputs under
   `inputs/`, cold baselines under each observation's `baselines/`, and warm outputs under

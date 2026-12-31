@@ -15,7 +15,7 @@ Date: 2026-12-30 (Asia/Shanghai)
 - Worktree: `n31-compA` on branch `night/n31-compA`, starting clean at `9e032c3e547948f8b0c65ef8a324b553076e8e4c`.
   Pinned behavioral oracle: `../typescript-go` HEAD
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean) and read-only main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`, 29,468,672 B.
 - Status: **accepted local optimization candidate; uncommitted working-tree change.** No push,
   release, version, deployment, network, full xUnit or formal performance claim. Development-host

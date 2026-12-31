@@ -9,9 +9,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / night6
   docs commit follows without source change). Adjacent reference: night5
   `artifacts/night/night5/runs/r5b`, AOT
   `084960DA69ADF4FB368B5356BE4FE4DE461E5C3CFD1271866E172C7BAB3E062D`.
-- Fixed inputs: Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed inputs: Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. Isolated night6
   inputs: 212 frozen fixtures/legacy tools; pins set xUnit minimum **4,421**, official949
   stdout exact Go minimum **949**, R6 Vue **42** / Hono **53** / routing 0 / ts-essentials 0.

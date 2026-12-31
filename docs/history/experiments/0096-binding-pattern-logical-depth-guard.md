@@ -18,9 +18,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / deepCI
   TS1109 expectation are unchanged; no test was weakened.
 - Base: clean `night/n31-deepCI` at
   `c771659c2d4010ba53a488d34f0a076c19095770`.
-- Fixed oracle: `C:/Users/sdfly/source/repos/typescript-go` at
+- Fixed oracle: `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle executable
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Product diff: `src/TypeScriptCS.Core/Syntax/Parser.cs` and
   `tests/TypeScriptCS.Tests/ParserDeepRecursionWaveTests.cs` only. Evidence and the stack

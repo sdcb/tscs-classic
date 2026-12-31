@@ -3,7 +3,7 @@
 Date: 2026-12-31 (Asia/Shanghai)
 - Night10 migration: **Accepted and integrated as `572efb7`** on top of current mainline `IFileSystem.cs`; compJoin `QueryIndexRecovery`/`UseQueryIndexRecovery`/`SemanticCheckEntryCounter` changes remain intact. Source evidence stays read-only under `../n31-cliA/artifacts/night/{cliA,speedB}/`; independent night10 measurement and Hono/observer evidence is under `artifacts/night/night10/{measurement,compJoin}/`; combined gate is Experiment 0122. Experiment 0079 was already integrated in night1 and is not migrated again; rejected 0082 is retained only as the rejection summary in this record.
 
-- Worktree: `C:\Users\sdfly\tscs-workspaces\n31-cliA` on `night/n31-cliA`, base
+- Worktree: `%USERPROFILE%\tscs-workspaces\n31-cliA` on `night/n31-cliA`, base
   `9e032c3e547948f8b0c65ef8a324b553076e8e4c`; preserves cliA Experiment 0079, the original
   speedDesign artifacts, and does not rewrite old evidence.
 - Pinned oracle verified read-only: Go

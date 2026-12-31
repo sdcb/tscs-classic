@@ -2,7 +2,7 @@
 
 Date: 2026-12-31 (Asia/Shanghai)
 
-- Source worktree: `C:\Users\sdfly\tscs-workspaces\n31-liveA` on `night/n31-liveA`,
+- Source worktree: `%USERPROFILE%\tscs-workspaces\n31-liveA` on `night/n31-liveA`,
   base `9e032c3e547948f8b0c65ef8a324b553076e8e4c`; the uncommitted `liveB` overlay was
   migrated into `night/n31-integrate` as local commit `91211fd` (12 files under
   `tools/LspWarmLab`, +3,492/−108, including four new files).
@@ -11,7 +11,7 @@ Date: 2026-12-31 (Asia/Shanghai)
   The default `two-module` command, `artifacts/day` default, path-escape rejection,
   `tools/LspScenarios`, product LSP/Watch/Core code, version and deployment configuration
   are unchanged.
-- Pins: fixed Go `C:/Users/sdfly/source/repos/typescript-go` at
+- Pins: fixed Go `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; read-only main-tree oracle
   `artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.

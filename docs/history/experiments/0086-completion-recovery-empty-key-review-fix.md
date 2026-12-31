@@ -16,7 +16,7 @@ Date: 2026-12-30 (Asia/Shanghai)
   `9e032c3e547948f8b0c65ef8a324b553076e8e4c`; this is a compB follow-up to the uncommitted
   compA Experiment 0079. Pinned oracle remains `../typescript-go` HEAD
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean) and read-only main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`, 29,468,672 B.
 - Status: **0079 first-round candidate held by independent review; corrected local candidate
   accepted in this record (uncommitted).** The 0079 record and compA evidence were preserved

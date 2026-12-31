@@ -4,9 +4,9 @@
 Date: 2026-12-31 (Asia/Shanghai), night 1231 / reportPerf
 
 - Status: **Documentation-only evidence archive.** The `longPair` formal verdict is **FAIL**; the independent `jwtVerify` disposition for `jwtE` is **HOLD**. Neither result is softened here, and no product fix or performance win is claimed.
-- Provenance: fixed Go `C:/Users/sdfly/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); shared oracle `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe`, 29,468,672 B, SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
+- Provenance: fixed Go `%USERPROFILE%/source/repos/typescript-go` at `89d5d5b2849a0db0957065889ca58536fa6d2e4a` (clean); shared oracle `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe`, 29,468,672 B, SHA-256 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Edit boundary: `night/n31-reportLate` already contained the uncommitted Experiment 0122 `reportLate` document and its index entry. Both were left unchanged. This task added only this English history record and one index row, numbered `0134` in its source tree to continue that tree's then-latest Experiment `0133`; night13 migrated it as Experiment 0137 without repeating the earlier reportLate 0122 record. No build, test, profiling, network access, full xUnit, commit, push, release, version/deployment edit, cleanup/deletion, subagent, cross-thread message, or goal was performed.
-- Read-only evidence roots: `C:/Users/sdfly/tscs-workspaces/n31-longPair/artifacts/night/longPair/`, `C:/Users/sdfly/tscs-workspaces/n31-jwtA/artifacts/night/jwtE/`, and `C:/Users/sdfly/tscs-workspaces/n31-jwtTest/artifacts/night/jwtVerify/`. Key hashes were recomputed, and both evidence manifests were replayed read-only.
+- Read-only evidence roots: `%USERPROFILE%/tscs-workspaces/n31-longPair/artifacts/night/longPair/`, `%USERPROFILE%/tscs-workspaces/n31-jwtA/artifacts/night/jwtE/`, and `%USERPROFILE%/tscs-workspaces/n31-jwtTest/artifacts/night/jwtVerify/`. Key hashes were recomputed, and both evidence manifests were replayed read-only.
 
 ## 1. longPair: dawn3 versus night11 r11 bidirectional CLI non-regression
 
@@ -76,7 +76,7 @@ This is a single-host, single-run, cumulative **dawn3 → night11 r11** CLI comp
 
 ### Workspace isolation and candidate state
 
-`jwtE` is an isolated, uncommitted candidate in `C:/Users/sdfly/tscs-workspaces/n31-jwtA` on `night/n31-jwtA`, whose HEAD remains the night3 base `c771659c2d4010ba53a488d34f0a076c19095770`. Its worktree contains uncommitted Checker source edits, tests, and untracked history files, including `0119-jwtE-strict-subtype-regression-overhead-fix.md`; the AOT is retained under ignored `artifacts/night/jwtE/`. The `n31-integrate` mainline contains neither that jwtE history document nor a jwt artifact directory. Therefore **jwtE was not integrated into mainline** and remains preserved only in the independent workspace.
+`jwtE` is an isolated, uncommitted candidate in `%USERPROFILE%/tscs-workspaces/n31-jwtA` on `night/n31-jwtA`, whose HEAD remains the night3 base `c771659c2d4010ba53a488d34f0a076c19095770`. Its worktree contains uncommitted Checker source edits, tests, and untracked history files, including `0119-jwtE-strict-subtype-regression-overhead-fix.md`; the AOT is retained under ignored `artifacts/night/jwtE/`. The `n31-integrate` mainline contains neither that jwtE history document nor a jwt artifact directory. Therefore **jwtE was not integrated into mainline** and remains preserved only in the independent workspace.
 
 `jwtE`'s own final summary records `allGatesPass=true` for its candidate matrix: 179 cases, candidate exact 147 versus parent 55, 92 fixed-exact, 0 new regressions, targeted TRXs 13/13, 5/5, 108/108, and 140/140, plus its r6/guard checks. That self-assessment is not the acceptance decision: independent `jwtVerify` revalidation found reproducible counterexamples outside that pass claim and recorded **HOLD**.
 
@@ -86,9 +86,9 @@ Independent verification ran three fixed Native AOT executables with `--noEmit -
 
 | Role | Path / identity | SHA-256 |
 | --- | --- | --- |
-| Fixed Go oracle | `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` | `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5` |
-| Parent AOT (night3 r3) | `C:/Users/sdfly/tscs-workspaces/n31-integrate/artifacts/night/night3/runs/r3/publish/win-x64-aot-r3/tscs.exe`, 17,917,440 B | `DD2C7ADB070375C01B5986208BEB7A7E5A65E7E012F07767FBDC2699B3621C6D` |
-| `jwtE` candidate AOT | `C:/Users/sdfly/tscs-workspaces/n31-jwtA/artifacts/night/jwtE/runs/round1/publish/win-x64-aot-jwtE-r1/tscs.exe`, 17,941,504 B | `669B0EA2C551837BD2522CD104DFCD476E69B4377B404D817074AA51B0C762E0` |
+| Fixed Go oracle | `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` | `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5` |
+| Parent AOT (night3 r3) | `%USERPROFILE%/tscs-workspaces/n31-integrate/artifacts/night/night3/runs/r3/publish/win-x64-aot-r3/tscs.exe`, 17,917,440 B | `DD2C7ADB070375C01B5986208BEB7A7E5A65E7E012F07767FBDC2699B3621C6D` |
+| `jwtE` candidate AOT | `%USERPROFILE%/tscs-workspaces/n31-jwtA/artifacts/night/jwtE/runs/round1/publish/win-x64-aot-jwtE-r1/tscs.exe`, 17,941,504 B | `669B0EA2C551837BD2522CD104DFCD476E69B4377B404D817074AA51B0C762E0` |
 
 `run-v1` covered 13 prior blockers plus 12 new probes = 25 cases: candidate exact **17/25**, parent exact **5/25**, timeouts 0. All 11 prior changed/new regressions and both Fibonacci DAG blockers were exact to Go (13/13 blockers); four new probes were also exact. `followup-v1` minimized the newly discovered divergences in five cases: candidate exact **0/5**, parent exact **0/5**, timeouts 0. The full `SHA256SUMS.txt` replayed **362/362 files, 0 missing/mismatched** (`EBB1D9E7207A34D3E2B4E4444ED912574C6D7B3E7B0FACAA0B2BEC50FA8BC475`).
 

@@ -6,7 +6,7 @@ Date: 2026-12-30 (Asia/Shanghai)
 - Renumbering provenance: this is the read-only vueA candidate originally numbered 0079 in the source worktree; it is renumbered to 0082 here because tree-local Experiments 0079–0081 are already assigned. The candidate files were migrated with the vueB fixes as local commit `32a85fc`; final night2 evidence is recorded in Experiment 0084.
 - Starting base: `9e032c3e547948f8b0c65ef8a324b553076e8e4c` (int12 realFinal).
 - Fixed Go commit: `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; main-tree oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Scope: one r6 Vue common cause, targeted tests, AOT publish, four-project check/emit
   position audit and direct-Go 922-artifact audit. No subagent, network, push, release,

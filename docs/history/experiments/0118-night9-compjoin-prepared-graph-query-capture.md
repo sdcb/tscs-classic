@@ -8,9 +8,9 @@ Date: 2026-12-31 (Asia/Shanghai), night 1231 / compJoin
   cleanup/deletion, old-evidence rewrite, full xUnit run, or formal performance claim was made.
 - Base: clean mainline `night/n31-compJoin` at
   `4cb98847206a8ec6112f151749fd00f9a6fe9e70` (`4cb9884`). Fixed oracle context: Go
-  `C:/Users/sdfly/source/repos/typescript-go` at
+  `%USERPROFILE%/source/repos/typescript-go` at
   `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; read-only main-tree
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Read-only candidates: `../n31-completion2` (completion2 Experiment 0090) and
   `../n31-protocolA` (protocolA Experiments 0091–0092 / protoB). Both were based on older

@@ -16,7 +16,7 @@ Date: 2026-12-31 (Asia/Shanghai; night1231 joinedA)
   `9e032c3e547948f8b0c65ef8a324b553076e8e4c` plus the previously replayed leafA
   Experiment 0080 prototype and nine StressA adversarial probe Facts.
 - Fixed Go `89d5d5b2849a0db0957065889ca58536fa6d2e4a`; oracle
-  `C:/Users/sdfly/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
+  `%USERPROFILE%/source/repos/tscs/artifacts/tools/tsgo.exe` SHA-256
   `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
 - Read-only inputs: `../n31-incA` cumulative incD (`0079`, incB `0080`, incC `0081`,
   incD `0082`) and `../n31-leafA` leafB (`0080`, `0081`). Prior evidence under
