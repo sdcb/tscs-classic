@@ -54,26 +54,28 @@ upstream-tracking commitment.
 
 ## Current v0.5.0 baseline snapshot (2026-12-31)
 
-- clean evidence anchor: `d71aa5e`, recorded in
-  [Experiment 0180](docs/history/experiments/0180-day1231-anchor-vuecombo-lsptail-combined-gate.md),
-  integrating vueComboD + lspTailD (0175–0179) on top of the day6 gate (0169–0174); the adjacent
-  reference is the read-only local day6 `g0` baseline at `5a4f36d`; a nightly pre-bump CLI
+- clean evidence anchor: `6c74fe1`, recorded in
+  [Experiment 0186](docs/history/experiments/0186-day1231-anchor-lazypaird-combined-gate.md),
+  integrating lazyPairD + rollD records (0181–0185) on top of the day7 gate (0175–0180); the
+  adjacent reference is the read-only local day7 `g0` baseline at `d71aa5e`; a nightly pre-bump CLI
   benchmark did not pass its noise gate
-- xUnit tests: **4,556/4,556 passed**; IncrementalTargeted **63/63**
+- xUnit tests: **4,561/4,561 passed**; IncrementalTargeted **63/63**
 - Full Zod v4 `classic/schemas.ts` under isolated **1536 MiB process+Job / 40 s**: Go **2** vs
   candidate **2**, **2/2 exact blocks**, normalized stdout exact; two reductions 6/6 locations
   (5/6 exact), Over&lt;T&gt; collision 2/2 + matrix 27/27, recursive heritage positive 0/0 and
-  negative 2/2, same-generic identity probes 5/5; no timeout, OOM or input mutation. This is bounded isolated coverage only:
-  the separate outer-entry Zod OOM remains open and this is not a claim that all Zod passes
-- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day6 g0; candidate projection **60/60**,
+  negative 2/2, same-generic identity probes 5/5; AOT bounded six-case Zod family plus original
+  `classic/schemas.ts` and ordinary-generic `negative-interface-lazy3` all match fixed Go
+  exit/normalized stdout with unchanged inputs. This is bounded coverage only, not a claim
+  that all Zod passes; outer-entry memory boundary stays historically recorded
+- TypeNeg: **49/60 Go-exact**, strictly unchanged vs day7 g0; candidate projection **60/60**,
   +0/-0 diagnostics, 0 exact regressions
-- blind105: 70 pass / 19 fail / 16 skip; strict candidate projection **105/105** vs day6 g0,
+- blind105: 70 pass / 19 fail / 16 skip; strict candidate projection **105/105** vs day7 g0,
   oracle **105/105**, 0 changed; raw stdout exact Go **77/89 executed**
   (12 mismatches; 16 skipped excluded); strict 19 failures/16 skips retained
 - official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0
   changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
 - R6 check/emit: Hono **40**, Vue **41**, routing-controllers **0**, ts-essentials **0**,
-  strictly unchanged vs day6 g0 with 0 added/changed/removed and no new TS2411/interface
+  strictly unchanged vs day7 g0 with 0 added/changed/removed and no new TS2411/interface
   diagnostics; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero
   changed/regressed
 - Vue incremental reuse: real six-generation five local reuse updates with callbacks
@@ -83,10 +85,10 @@ upstream-tracking commitment.
 - 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
   (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks
   204→63→32→12→203→203)
-- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `d71aa5e` **19,921,408 bytes**,
-  SHA-256 `74D0804EA79D493F7BEB9E09DB746B79CF61E6E10FB4D7CC5B50DA4B076677B6`; adjacent day6
-  `g0` SHA-256 `24AA115830BA9BCEA10F211084A4B2D731DE585029DC82C8A67C31607E3139BF`; earlier
-  `6FDE0AC7…FCE39099`, `C488B633…06D454D99`, `e0` `03D72666…BD5B0AD`,
+- local rebuilt v0.5.0 Native AOT `win-x64` gate binaries: candidate `6c74fe1` **19,914,240 bytes**,
+  SHA-256 `51A00AF9D0F6ADC1C9C580A732BE7F73A7A0D83CE742D79B62571E7C7E82C3F3`; adjacent day7
+  `g0` SHA-256 `74D0804EA79D493F7BEB9E09DB746B79CF61E6E10FB4D7CC5B50DA4B076677B6`; earlier
+  `24AA1158…E3139BF`, `6FDE0AC7…FCE39099`, `C488B633…06D454D99`, `e0` `03D72666…BD5B0AD`,
   `d0` `DFF752A0…89F5C6BE`,
   `c0` `97FDE21D…7178B45A`, `a0`
   `0501AA2A…5862B5FF`; all report `Version 0.5.0`. These are hashes of locally rebuilt gate
@@ -95,8 +97,8 @@ upstream-tracking commitment.
   the published checksum manifest
 - residuals remain: TypeNeg 49/60 (11 untouched mismatches), official949 65, R6 Vue 41 /
   Hono 40, blind105 19 failures / 16 skips with 12 executed raw-stdout mismatches,
-  outer-entry Zod OOM (only bounded isolated full
-  `classic/schemas.ts` is verified; not all Zod passes), TS2526/TS2370/parser boundaries
+  outer-entry memory boundary historically recorded (bounded six-case Zod + `classic/schemas.ts`
+  verified; not all Zod passes), TS2526/TS2370/parser boundaries
   and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
   no post-`v0.4.0` performance gate or speedup is claimed
 
@@ -132,11 +134,11 @@ and `docs/` for architecture notes and experiment records.
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
 remain experimental. Coverage is partial: the v0.5.0 baseline gate retains TypeNeg 49/60, official949 65, R6 Vue 41 /
-Hono 40, blind105 19 failures / 16 skips (12 executed raw-stdout mismatches), outer-entry Zod OOM (bounded isolated full `classic/schemas.ts` verified; not all Zod passes),
+Hono 40, blind105 19 failures / 16 skips (12 executed raw-stdout mismatches), outer-entry memory boundary historically recorded (bounded Zod cases verified; not all Zod passes),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
 claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0180](docs/history/experiments/0180-day1231-anchor-vuecombo-lsptail-combined-gate.md).
+[Experiment 0186](docs/history/experiments/0186-day1231-anchor-lazypaird-combined-gate.md).
