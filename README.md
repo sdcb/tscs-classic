@@ -47,25 +47,26 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Evidence snapshot from clean `78fc694` (`v0.5.0`), recorded in
-[Experiment 0157](docs/history/experiments/0157-day1231-anchor-scopeb-combined-gate.md). It
-integrates Experiments 0155–0156 (scopeB: named function-expression scope, namespace heritage
-lookup chain and bundled prefix) and compares with the read-only local day2 `d0` baseline;
-blind105, official949 and TypeNeg remain unchanged, while R6 Hono moves **45→40** through five
-exact check/emit removals with no other project change. The `0501AA2A…5862B5FF`,
-`97FDE21D…7178B45A`, `DFF752A0…89F5C6BE` and `03D72666…BD5B0AD` executable hashes below are
-hashes of locally rebuilt gate binaries, not GitHub release attachments; released asset hashes
-come from the published release checksum manifest. A nightly pre-bump CLI benchmark did not
-pass its noise gate, and this correctness snapshot makes no performance claim.
+Evidence snapshot from clean `72ccb99` (`v0.5.0`), recorded in
+[Experiment 0168](docs/history/experiments/0168-day1231-anchor-zkeyb-zrelb-combined-gate.md). It
+integrates the zKeyB canonical-instantiation/overload-holder identity fix and zRelB final
+recursive-heritage stability work (Experiments 0158–0163), and preserves coldPairD's formal
+noise-gate FAIL and zFullB/zFullC independent verification records (0164–0167) without taking
+source from zFullD. Against read-only day3 `e0`, blind105, official949, TypeNeg and R6 remain
+strictly unchanged. The `0501AA2A…5862B5FF`, `97FDE21D…7178B45A`, `DFF752A0…89F5C6BE`,
+`03D72666…BD5B0AD` and `C488B633…06D454D99` executable hashes below are hashes of locally
+rebuilt gate binaries, not GitHub release attachments; released asset hashes come from the
+published release checksum manifest. No performance claim is made.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,515/4,515 passed**; IncrementalTargeted **63/63** |
-| Blind105 | 69 pass / 20 fail / 16 skip; strict adjacent candidate projection **105/105**, 0 changed vs day2 d0; raw stdout exact Go **76/89 executed** (13 executed mismatches; 16 skipped excluded); strict 20 failures/16 skips retained |
+| Unit tests in the combined v0.5.0 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,527/4,527 passed**; IncrementalTargeted **63/63** |
+| Full Zod v4 `classic/schemas.ts` (isolated 1536 MiB process+Job, 40 s) | Go **2** / candidate **2**, **2/2 exact blocks**, normalized stdout exact; two reductions 6/6 locations (5/6 exact due known TS2552/TS2304 wording), Over&lt;T&gt; collision 2/2 and matrix 27/27, recursive heritage positive 0/0 + negative 2/2 |
+| Blind105 | 69 pass / 20 fail / 16 skip; strict adjacent candidate projection **105/105**, 0 changed vs day3 e0; raw stdout exact Go **76/89 executed** (13 executed mismatches; 16 skipped excluded); strict 20 failures/16 skips retained |
 | Official949 | 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded) |
-| R6 check/emit | Strict Hono **40**, Vue **42**, routing-controllers **0**, ts-essentials **0**; Hono check/emit **45→40** with exactly 5 removed blocks each and 0 added/changed elsewhere; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed |
+| R6 check/emit | Strict Hono **40**, Vue **42**, routing-controllers **0**, ts-essentials **0**, strictly unchanged vs day3 e0; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps), zero changed/regressed |
 | 320-step incremental observer | Default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6** (warm diagnostics 40,40,40,40,41,40; 47-library order equal; callbacks 204→63→32→12→203→203) |
-| v0.5.0 Native AOT gate binaries | Candidate `78fc694`: **19,867,136 bytes**, SHA-256 `03D72666…BD5B0AD`; adjacent day2 `d0`: SHA-256 `DFF752A0…89F5C6BE`; earlier day1 `c0`: SHA-256 `97FDE21D…7178B45A`; earlier `a0`: SHA-256 `0501AA2A…5862B5FF`; all report `Version 0.5.0` and are local rebuild hashes, not GitHub release attachments |
+| v0.5.0 Native AOT gate binaries | Candidate `72ccb99`: **19,880,960 bytes**, SHA-256 `C488B633…06D454D99`; adjacent day3 `e0`: SHA-256 `03D72666…BD5B0AD`; earlier `d0`/`c0`/`a0` hashes retained in STATE; all report `Version 0.5.0` and are local rebuild hashes, not GitHub release attachments |
 
 Known residuals remain: official949 65, R6 Vue 42 / Hono 40, blind105 20 failures / 16 skips
 (13 executed raw-stdout mismatches),
@@ -235,11 +236,11 @@ upstream.lock.json           Pinned upstream and oracle versions
   AOT assets; see
   [Experimental watch, LSP and incremental tooling](#experimental-watch-lsp-and-incremental-tooling).
 - Coverage remains partial: official949 retains 65 residuals, R6 retains Vue 42 / Hono 40,
-  blind105 retains 20 failures / 16 skips and 13 executed raw-stdout mismatches after only the
-  three allowed fail-to-pass changes, the full official corpus is not exhausted, and known
+  blind105 retains 20 failures / 16 skips and 13 executed raw-stdout mismatches, the full
+  official corpus is not exhausted, and known
   gaps include real Zod v4 parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
   and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
-  [Experiment 0157](docs/history/experiments/0157-day1231-anchor-scopeb-combined-gate.md).
+  [Experiment 0168](docs/history/experiments/0168-day1231-anchor-zkeyb-zrelb-combined-gate.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
 - No `v0.5.0` performance gate passed: a nightly pre-bump CLI benchmark did not pass its noise
   gate. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
