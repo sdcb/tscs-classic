@@ -9408,7 +9408,8 @@ public sealed class TypeResolver
                                     baseProperty.FirstDeclaration ?? baseProperty.Declaration,
                                 key: existing.Key,
                                 isSymbolKey: existing.IsSymbolKey,
-                                symbolKeyType: existing.SymbolKeyType);
+                                symbolKeyType: existing.SymbolKeyType,
+                                computedNameType: existing.ComputedNameType);
                             continue;
                         }
                     }
@@ -9427,7 +9428,8 @@ public sealed class TypeResolver
                         firstDeclaration: baseProperty.FirstDeclaration ?? baseProperty.Declaration,
                         key: baseProperty.Key,
                         isSymbolKey: baseProperty.IsSymbolKey,
-                        symbolKeyType: baseProperty.SymbolKeyType);
+                        symbolKeyType: baseProperty.SymbolKeyType,
+                        computedNameType: baseProperty.ComputedNameType);
                 }
 
                 if (baseType.IndexSignatures.Count > 0)
@@ -9573,7 +9575,8 @@ public sealed class TypeResolver
                             propertyEnvironment,
                             propertyName,
                             out var propertyIsSymbolKey,
-                            out var propertySymbolKeyType);
+                            out var propertySymbolKeyType,
+                            out var propertyComputedNameType);
                         AddOrReplaceProperty(
                             properties,
                             propertyName,
@@ -9587,7 +9590,8 @@ public sealed class TypeResolver
                             declaration: property,
                             key: propertyKey,
                             isSymbolKey: propertyIsSymbolKey,
-                            symbolKeyType: propertySymbolKeyType);
+                            symbolKeyType: propertySymbolKeyType,
+                            computedNameType: propertyComputedNameType);
                         RecordOwnProperty(propertyKey);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
@@ -9624,7 +9628,8 @@ public sealed class TypeResolver
                             methodEnvironment,
                             methodName,
                             out var methodIsSymbolKey,
-                            out var methodSymbolKeyType);
+                            out var methodSymbolKeyType,
+                            out var methodComputedNameType);
                         AddOrReplaceProperty(
                             properties,
                             methodName,
@@ -9643,7 +9648,8 @@ public sealed class TypeResolver
                             declaration: method,
                             key: methodKey,
                             isSymbolKey: methodIsSymbolKey,
-                            symbolKeyType: methodSymbolKeyType);
+                            symbolKeyType: methodSymbolKeyType,
+                            computedNameType: methodComputedNameType);
                         RecordOwnProperty(methodKey);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
@@ -9655,7 +9661,8 @@ public sealed class TypeResolver
                             environment,
                             getterName,
                             out var getterIsSymbolKey,
-                            out var getterSymbolKeyType);
+                            out var getterSymbolKeyType,
+                            out var getterComputedNameType);
                         var hasInstanceSetter = declaration.Members
                             .OfType<SetAccessorDeclarationSyntax>()
                             .Any(setter =>
@@ -9690,7 +9697,8 @@ public sealed class TypeResolver
                             firstDeclaration: existingGetterFirstDeclaration,
                             key: getterKey,
                             isSymbolKey: getterIsSymbolKey,
-                            symbolKeyType: getterSymbolKeyType);
+                            symbolKeyType: getterSymbolKeyType,
+                            computedNameType: getterComputedNameType);
                         RecordOwnProperty(getterKey);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
@@ -9710,7 +9718,8 @@ public sealed class TypeResolver
                             environment,
                             setterName,
                             out var setterIsSymbolKey,
-                            out var setterSymbolKeyType);
+                            out var setterSymbolKeyType,
+                            out var setterComputedNameType);
                         var hasExistingProperty = false;
                         if (properties is not null)
                         {
@@ -9741,6 +9750,7 @@ public sealed class TypeResolver
                             {
                                 Key = setterKey,
                                 SymbolKeyType = setterSymbolKeyType,
+                                ComputedNameType = setterComputedNameType,
                             });
                             RecordOwnProperty(setterKey);
                         }
@@ -10138,7 +10148,8 @@ public sealed class TypeResolver
                         environment,
                         propertyStaticName,
                         out var propertyStaticIsSymbol,
-                        out var propertyStaticKeyType);
+                        out var propertyStaticKeyType,
+                        out var propertyStaticComputedNameType);
                     SetClassExpressionStaticProperty(properties, new TsProperty(
                         propertyStaticName,
                         propertyType,
@@ -10152,6 +10163,7 @@ public sealed class TypeResolver
                     {
                         Key = propertyStaticKey,
                         SymbolKeyType = propertyStaticKeyType,
+                        ComputedNameType = propertyStaticComputedNameType,
                     });
                     break;
                 case MethodDeclarationSyntax method
@@ -10192,7 +10204,8 @@ public sealed class TypeResolver
                         environment,
                         methodStaticName,
                         out var methodStaticIsSymbol,
-                        out var methodStaticKeyType);
+                        out var methodStaticKeyType,
+                        out var methodStaticComputedNameType);
                     SetClassExpressionStaticProperty(properties, new TsProperty(
                         methodStaticName,
                         new FunctionType(
@@ -10212,6 +10225,7 @@ public sealed class TypeResolver
                     {
                         Key = methodStaticKey,
                         SymbolKeyType = methodStaticKeyType,
+                        ComputedNameType = methodStaticComputedNameType,
                     });
                     break;
                 case GetAccessorDeclarationSyntax getter
@@ -10222,7 +10236,8 @@ public sealed class TypeResolver
                         environment,
                         getterName,
                         out var getterIsSymbol,
-                        out var getterKeyType);
+                        out var getterKeyType,
+                        out var getterComputedNameType);
                     var getterType = getter.ReturnType is not null
                         ? ResolveType(getter.ReturnType, environment)
                         : getter.Body is not null
@@ -10266,6 +10281,7 @@ public sealed class TypeResolver
                     {
                         Key = getterKey,
                         SymbolKeyType = getterKeyType,
+                        ComputedNameType = getterComputedNameType,
                     });
                     break;
             }
@@ -15344,7 +15360,8 @@ public sealed class TypeResolver
         SyntaxNode? firstDeclaration = null,
         TsPropertyKey? key = null,
         bool isSymbolKey = false,
-        TsType? symbolKeyType = null)
+        TsType? symbolKeyType = null,
+        TsType? computedNameType = null)
     {
         var propertyKey = key ?? (isSymbolKey ? TsPropertyKey.Symbol(name) : TsPropertyKey.Named(name));
         var index = FindPropertyIndex(properties, propertyKey);
@@ -15364,6 +15381,7 @@ public sealed class TypeResolver
         {
             Key = propertyKey,
             SymbolKeyType = symbolKeyType,
+            ComputedNameType = computedNameType,
         };
         if (index >= 0)
         {
@@ -21726,8 +21744,24 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType> environment,
         string resolvedName,
         out bool isSymbolKey,
-        out TsType? symbolKeyType)
+        out TsType? symbolKeyType) =>
+        ResolveClassMemberKey(
+            name,
+            environment,
+            resolvedName,
+            out isSymbolKey,
+            out symbolKeyType,
+            out _);
+
+    internal TsPropertyKey ResolveClassMemberKey(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment,
+        string resolvedName,
+        out bool isSymbolKey,
+        out TsType? symbolKeyType,
+        out TsType? computedNameType)
     {
+        computedNameType = null;
         if (name is not ComputedPropertyNameSyntax computed)
         {
             isSymbolKey = false;
@@ -21736,6 +21770,7 @@ public sealed class TypeResolver
         }
 
         var keyType = EvaluateComputedPropertyExpression(computed.Expression, environment);
+        computedNameType = TypeRelations.Materialize(keyType);
         return ResolvePropertyKey(name, keyType, resolvedName, out isSymbolKey, out symbolKeyType);
     }
 

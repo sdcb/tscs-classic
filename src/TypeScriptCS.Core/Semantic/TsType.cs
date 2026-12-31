@@ -335,7 +335,11 @@ internal readonly record struct TsPropertyKey(TsPropertyKeyKind Kind, string Val
 
             if (literal.BaseType.DisplayName is "string" or "number")
             {
-                key = Named(TypeOperations.Unquote(literal.UnderlyingValue ?? literal.Value));
+                var propertyName = literal.BaseType.DisplayName == "number"
+                    ? TemplateLiteralFormatting.FormatNumberLiteral(
+                        literal.UnderlyingValue ?? literal.Value)
+                    : TypeOperations.Unquote(literal.UnderlyingValue ?? literal.Value);
+                key = Named(propertyName);
                 return true;
             }
         }
@@ -1676,6 +1680,14 @@ public sealed record TsProperty(
             _keyStorage = new KeyStorage(key, value);
         }
     }
+
+    /// <summary>
+    /// Evaluated type of a computed property name when the property originates from a class
+    /// member. Provenance: pinned typescript-go internal/checker/checker.go lateBindMember /
+    /// hasLateBindableIndexSignature; the fallback checker uses this to distinguish resolved
+    /// late-bound members from genuinely missing index accesses.
+    /// </summary>
+    internal TsType? ComputedNameType { get; init; }
 }
 
 public sealed record IndexSignatureType(

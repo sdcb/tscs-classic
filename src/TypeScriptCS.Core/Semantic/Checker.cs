@@ -190,6 +190,7 @@ public sealed partial class Checker
     private ValueSymbol? _evolvingArrayOperationTargetSymbol;
     private HashSet<ValueSymbol>? _forInRightHandSideSymbols;
     private FlowState _flow = new();
+    private readonly Stack<ConditionReferenceRecorder> _conditionReferenceRecorders = new();
     private TsType? _currentThisType;
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // tryGetThisTypeAtEx / isInParameterInitializerBeforeContainingFunction. Nested arrows
@@ -5568,10 +5569,27 @@ public sealed partial class Checker
     private FlowResult CheckIfStatement(IfStatementSyntax ifStatement)
     {
         _flow = _flow.Clone();
-        CheckTruthinessCondition(ifStatement.Condition);
+        var conditionType = CheckTruthinessCondition(ifStatement.Condition);
+        var knownTruthyCondition = CreateKnownTruthyCallableCondition(
+            ifStatement.Condition,
+            conditionType);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, true);
-        var thenResult = CheckStatement(ifStatement.ThenStatement);
+        var recorder = knownTruthyCondition is null ? null : BeginConditionReferenceRecording();
+        FlowResult thenResult;
+        try
+        {
+            thenResult = CheckStatement(ifStatement.ThenStatement);
+        }
+        finally
+        {
+            if (recorder is not null)
+            {
+                EndConditionReferenceRecording(recorder);
+            }
+        }
+
+        ReportTestingKnownTruthyCallable(knownTruthyCondition, recorder);
         FlowResult elseResult;
         if (ifStatement.ElseStatement is not null)
         {
@@ -5595,6 +5613,209 @@ public sealed partial class Checker
         var type = CheckExpression(condition);
         ReportVoidTruthiness(type, condition);
         return type;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType /
+    // checkTestingKnownTruthyType. Report an always-truthy callable used as a condition when
+    // its symbol/receiver chain is not referenced by the true branch. Branch references are
+    // recorded from resolved expressions rather than scanned from source text.
+    private KnownTruthyCallableCondition? CreateKnownTruthyCallableCondition(
+        ExpressionSyntax rawCondition,
+        TsType conditionType)
+    {
+        if (!StrictNullChecks)
+        {
+            return null;
+        }
+
+        var condition = UnwrapParentheses(rawCondition);
+        if (condition is BinaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.BarBarToken or SyntaxKind.QuestionQuestionToken,
+            })
+        {
+            return null;
+        }
+
+        // Provenance: pinned isPropertyExpressionCast checks isTypeAssertion after skipping
+        // parentheses; satisfies is not an assertion expression.
+        if (condition is PropertyAccessExpressionSyntax { Expression: var receiver } &&
+            IsTypeAssertionExpression(UnwrapParentheses(receiver)))
+        {
+            return null;
+        }
+
+        var type = TypeRelations.Materialize(conditionType);
+        if (type is ErrorType or PrimitiveType { DisplayName: "any" or "unknown" })
+        {
+            return null;
+        }
+
+        var facts = GetTruthinessFacts(type);
+        if (!facts.CanBeTruthy || facts.CanBeFalsy)
+        {
+            return null;
+        }
+
+        var signatures = new List<FunctionType>();
+        if (!TryGetCallSignaturesOfType(type, signatures) || signatures.Count == 0)
+        {
+            return null;
+        }
+
+        switch (condition)
+        {
+            case IdentifierExpressionSyntax identifier:
+                return TryLookupValueIncludingGlobals(identifier.Value, out var symbol)
+                    ? new KnownTruthyCallableCondition(condition, false, symbol, null)
+                    : null;
+            case PropertyAccessExpressionSyntax access:
+                return new KnownTruthyCallableCondition(
+                    condition,
+                    true,
+                    null,
+                    TryCreateConditionReferenceChain(access));
+            default:
+                return null;
+        }
+    }
+
+    private void ReportTestingKnownTruthyCallable(
+        KnownTruthyCallableCondition? condition,
+        ConditionReferenceRecorder? recorder)
+    {
+        if (condition is null)
+        {
+            return;
+        }
+
+        var isUsed = condition.IsPropertyAccess
+            ? condition.PropertyChain is { } testedChain &&
+              recorder is not null &&
+              recorder.PropertyChains.Any(chain => chain.Matches(testedChain))
+            : condition.TestedSymbol is { } testedSymbol &&
+              recorder is not null &&
+              recorder.Identifiers.Contains(testedSymbol);
+        if (!isUsed)
+        {
+            Report(condition.Location.Span, 2774, DiagnosticMessages.Format(2774));
+        }
+    }
+
+    private static bool IsTypeAssertionExpression(ExpressionSyntax expression) =>
+        expression is TypeAssertionExpressionSyntax or
+            AsExpressionSyntax { Kind: SyntaxKind.AsExpression };
+
+    private ConditionReferenceRecorder BeginConditionReferenceRecording()
+    {
+        var recorder = new ConditionReferenceRecorder();
+        _conditionReferenceRecorders.Push(recorder);
+        return recorder;
+    }
+
+    private void EndConditionReferenceRecording(ConditionReferenceRecorder recorder)
+    {
+        _ = _conditionReferenceRecorders.Pop();
+    }
+
+    private void RecordConditionIdentifierReference(ValueSymbol symbol)
+    {
+        if (_conditionReferenceRecorders.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var recorder in _conditionReferenceRecorders)
+        {
+            recorder.Identifiers.Add(symbol);
+        }
+    }
+
+    private void RecordConditionPropertyAccess(PropertyAccessExpressionSyntax access)
+    {
+        if (_conditionReferenceRecorders.Count == 0 ||
+            TryCreateConditionReferenceChain(access) is not { } chain)
+        {
+            return;
+        }
+
+        foreach (var recorder in _conditionReferenceRecorders)
+        {
+            recorder.PropertyChains.Add(chain);
+        }
+    }
+
+    private ConditionReferenceChain? TryCreateConditionReferenceChain(ExpressionSyntax expression)
+    {
+        var properties = new List<string>();
+        var current = expression;
+        while (true)
+        {
+            switch (current)
+            {
+                case PropertyAccessExpressionSyntax access:
+                    properties.Add(access.Name.Value);
+                    current = access.Expression;
+                    continue;
+                case CallExpressionSyntax call:
+                    current = call.Expression;
+                    continue;
+                case IdentifierExpressionSyntax identifier:
+                    return TryLookupValueIncludingGlobals(identifier.Value, out var symbol)
+                        ? new ConditionReferenceChain(false, symbol, properties.ToArray())
+                        : null;
+                case ThisExpressionSyntax:
+                    return new ConditionReferenceChain(true, null, properties.ToArray());
+                default:
+                    return null;
+            }
+        }
+    }
+
+    private sealed class KnownTruthyCallableCondition(
+        ExpressionSyntax location,
+        bool isPropertyAccess,
+        ValueSymbol? testedSymbol,
+        ConditionReferenceChain? propertyChain)
+    {
+        public ExpressionSyntax Location { get; } = location;
+        public bool IsPropertyAccess { get; } = isPropertyAccess;
+        public ValueSymbol? TestedSymbol { get; } = testedSymbol;
+        public ConditionReferenceChain? PropertyChain { get; } = propertyChain;
+    }
+
+    private sealed class ConditionReferenceRecorder
+    {
+        public HashSet<ValueSymbol> Identifiers { get; } =
+            new(ReferenceEqualityComparer.Instance);
+        public List<ConditionReferenceChain> PropertyChains { get; } = [];
+    }
+
+    private readonly record struct ConditionReferenceChain(
+        bool IsThis,
+        ValueSymbol? Symbol,
+        string[] PropertyNames)
+    {
+        public bool Matches(ConditionReferenceChain other)
+        {
+            if (IsThis != other.IsThis ||
+                !IsThis && !ReferenceEquals(Symbol, other.Symbol) ||
+                PropertyNames.Length != other.PropertyNames.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < PropertyNames.Length; i++)
+            {
+                if (!string.Equals(PropertyNames[i], other.PropertyNames[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
     }
 
     private FlowState NarrowCheckerStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
@@ -8190,6 +8411,7 @@ public sealed partial class Checker
 
         if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
+            RecordConditionIdentifierReference(symbol);
             if (_forInRightHandSideSymbols?.Contains(symbol) == true)
             {
                 // The loop initializer has not been checked yet while its right-hand side is
@@ -9740,11 +9962,19 @@ public sealed partial class Checker
     private static TsType GetAssignmentReducedType(TsType declaredType, TsType assignedType)
     {
         assignedType = TypeRelations.Materialize(assignedType);
-        if (assignedType.IsAny || assignedType.IsNever)
+        if (assignedType.IsNever)
         {
-            // Preserve the existing any/never assignment flow; explicitly typed declaration
-            // initializers already override an any initializer with their declared type.
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getAssignmentReducedType only short-circuits never. An assigned any still reduces
+            // against the declared union constituents, preserving that declared union.
             return assignedType;
+        }
+
+        if (assignedType.IsAny)
+        {
+            // Pinned getAssignmentReducedType keeps every union constituent because any is
+            // assignable to each constituent; non-union declared types likewise remain declared.
+            return declaredType;
         }
 
         if (TypeRelations.Materialize(declaredType) is not UnionType)
@@ -14171,12 +14401,29 @@ public sealed partial class Checker
 
     private TsType CheckConditionalExpression(ConditionalExpressionSyntax conditional, TsType? contextualType = null)
     {
-        CheckTruthinessCondition(conditional.Condition);
+        var conditionType = CheckTruthinessCondition(conditional.Condition);
+        var knownTruthyCondition = CreateKnownTruthyCallableCondition(
+            conditional.Condition,
+            conditionType);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, true);
-        var trueType = contextualType is null
-            ? CheckExpression(conditional.WhenTrue)
-            : CheckExpressionWithContextPropagated(conditional.WhenTrue, contextualType).Type;
+        var recorder = knownTruthyCondition is null ? null : BeginConditionReferenceRecording();
+        TsType trueType;
+        try
+        {
+            trueType = contextualType is null
+                ? CheckExpression(conditional.WhenTrue)
+                : CheckExpressionWithContextPropagated(conditional.WhenTrue, contextualType).Type;
+        }
+        finally
+        {
+            if (recorder is not null)
+            {
+                EndConditionReferenceRecording(recorder);
+            }
+        }
+
+        ReportTestingKnownTruthyCallable(knownTruthyCondition, recorder);
         var trueExit = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, false);
         var falseContext = contextualType;
@@ -20453,8 +20700,13 @@ public sealed partial class Checker
             var definiteObjectConstraintMismatch =
                 constraint is PrimitiveType { DisplayName: "object" } &&
                 ContainsDefinitelyNonObjectType(inferredType);
+            var emptyObjectConstraintMismatch =
+                IsEmptyAnonymousObjectType(constraint) &&
+                StrictNullChecks &&
+                ContainsNullish(inferredType);
             var validateConstraint = recordLikeConstraint ||
                 definiteObjectConstraintMismatch ||
+                emptyObjectConstraintMismatch ||
                 IsLiteralLikeConstraint(constraint) &&
                 (!recordLikeOnly || !ContainsAnyTypeParameterIdentityCore(
                     inferredType,
@@ -28405,6 +28657,7 @@ public sealed partial class Checker
 
     private TsType CheckPropertyAccessWithBase(PropertyAccessExpressionSyntax access, TsType expressionType)
     {
+        RecordConditionPropertyAccess(access);
         if (_queryRecorder is not null && expressionType is ModuleNamespaceType)
         {
             // Namespace-member resolution is not represented in the query index. Record this
@@ -30925,7 +31178,8 @@ public sealed partial class Checker
                 indexType,
                 access.Span,
                 isAssignmentTarget: false,
-                indexSpan: access.ArgumentExpression.Span);
+                indexSpan: access.ArgumentExpression.Span,
+                indexExpression: access.ArgumentExpression);
             return validatedType is ErrorType ? validatedType : narrowedPathType;
         }
 
@@ -30958,7 +31212,8 @@ public sealed partial class Checker
             indexType,
             access.Span,
             isAssignmentTarget: false,
-            indexSpan: access.ArgumentExpression.Span);
+            indexSpan: access.ArgumentExpression.Span,
+            indexExpression: access.ArgumentExpression);
         return hasFlowPath && flowPath.Property is not null
             ? NarrowUnionByDescendantFlowPaths(resolvedType, flowPath)
             : resolvedType;
@@ -31545,6 +31800,7 @@ public sealed partial class Checker
         TextSpan span,
         bool isAssignmentTarget,
         TextSpan? indexSpan = null,
+        ExpressionSyntax? indexExpression = null,
         bool includeIndexSignatureUndefined = false)
     {
         var baseType = TypeRelations.Materialize(rawBaseType);
@@ -31565,15 +31821,18 @@ public sealed partial class Checker
 
         if (NoImplicitAny &&
             indexSpan is { } fallbackSpan &&
-            ContainsAnyType(elementType) &&
-            IsStringIndexExpressionType(indexType) &&
-            TryGetNumericOnlyIndexFallback(baseType, indexType))
+            TryReportImplicitAnyElementAccess(
+                baseType,
+                indexType,
+                elementType,
+                usedIndexSignatureFallback,
+                span,
+                fallbackSpan,
+                indexExpression))
         {
-            // Provenance: pinned typescript-go internal/checker/checker.go
-            // getPropertyTypeForIndexType reports TS7015 when a string index expression
-            // reaches the implicit-any fallback on a type with a numeric index signature
-            // but no string index signature while noImplicitAny is enabled.
-            Report(fallbackSpan, 7015, DiagnosticMessages.Format(7015));
+            // Pinned getPropertyTypeForIndexType returns nil after reporting the missing index,
+            // so the enclosing element access falls back to any rather than the element type.
+            return PrimitiveType.Any;
         }
 
         if ((!isAssignmentTarget || includeIndexSignatureUndefined) && usedIndexSignatureFallback)
@@ -31648,7 +31907,462 @@ public sealed partial class Checker
             hasNumericIndex |= IndexSignatureKeyTypeContains(signature.KeyType, "number");
         }
 
+        if (!hasNumericIndex && TypeRelations.Materialize(baseType) is ObjectType objectType)
+        {
+            hasNumericIndex = objectType.Properties.Any(static property =>
+                GetLateBoundClassComputedIndexKeyType(property) is PrimitiveType
+                {
+                    DisplayName: "number",
+                });
+        }
+
         return hasNumericIndex;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getPropertyTypeForIndexType fallback under noImplicitAny.
+    private bool TryReportImplicitAnyElementAccess(
+        TsType baseType,
+        TsType indexType,
+        TsType elementType,
+        bool usedIndexSignatureFallback,
+        TextSpan accessSpan,
+        TextSpan indexSpan,
+        ExpressionSyntax? indexExpression)
+    {
+        var missing = IsMissingElementAccessForImplicitAny(
+            baseType,
+            indexType,
+            elementType,
+            usedIndexSignatureFallback,
+            indexExpression);
+        if (!missing)
+        {
+            return false;
+        }
+
+        if (TryGetNumericOnlyIndexFallback(baseType, indexType))
+        {
+            Report(indexSpan, 7015, DiagnosticMessages.Format(7015));
+            return true;
+        }
+
+        var outer = DiagnosticMessages.Format(
+            7053,
+            GetImplicitAnyIndexDisplayType(indexType, indexExpression),
+            baseType.DisplayName);
+        var detail = FormatImplicitAnyIndexDetail(baseType, indexType, indexExpression);
+        Report(accessSpan, 7053, detail is null ? outer : outer + "\n  " + detail);
+        return true;
+    }
+
+    private bool IsMissingElementAccessForImplicitAny(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        TsType rawElementType,
+        bool usedIndexSignatureFallback,
+        ExpressionSyntax? indexExpression)
+    {
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (indexType is ErrorType ||
+            indexType is PrimitiveType { IsAny: true } ||
+            indexType is PrimitiveType { IsNever: true } ||
+            indexType is PrimitiveType { DisplayName: "unknown" } ||
+            IsGenericIndexTypeForElementAccess(indexType))
+        {
+            return false;
+        }
+
+        if (TryGetIncompatibleStringIndexKeyType(baseType, indexType, out _))
+        {
+            // Preserve the dedicated TS2538 path for symbol-like keys that reach a string
+            // index signature rather than flattening it into the implicit-any fallback.
+            return false;
+        }
+
+        return baseType switch
+        {
+            ObjectType objectType when
+                !objectType.OriginatesFromObjectLiteral &&
+                objectType.SourceMappedType is null &&
+                !objectType.IsMaterializedMappedType &&
+                !(objectType.DisplayName == "Function" &&
+                  IsUniqueSymbolIndexType(indexType, indexExpression)) &&
+                IsSupportedImplicitAnyObjectIndexType(indexType) =>
+                !usedIndexSignatureFallback &&
+                TypeRelations.Materialize(rawElementType) is PrimitiveType { IsAny: true } &&
+                !IsObjectElementIndexResolved(objectType, indexType, indexExpression),
+            ArrayType arrayType => !IsArrayElementIndexResolved(arrayType, indexType),
+            _ => false,
+        };
+    }
+
+    private bool IsUniqueSymbolIndexType(
+        TsType rawIndexType,
+        ExpressionSyntax? indexExpression)
+    {
+        var indexType = GetNormalizedImplicitAnyIndexType(rawIndexType);
+        if (indexType is LiteralType
+            {
+                BaseType.DisplayName: "symbol",
+                UniqueSymbolIdentity: not null,
+            })
+        {
+            return true;
+        }
+
+        return indexType is PrimitiveType { DisplayName: "symbol" } &&
+            indexExpression is not null &&
+            IsWellKnownSymbolPropertyExpression(indexExpression);
+    }
+
+    private static bool IsSupportedImplicitAnyObjectIndexType(TsType rawIndexType)
+    {
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (indexType is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(static member => IsSupportedImplicitAnyObjectIndexType(member));
+        }
+
+        return indexType switch
+        {
+            PrimitiveType { DisplayName: "string" or "number" or "symbol" } => true,
+            LiteralType { BaseType.DisplayName: "string" } literal =>
+                literal.Value.StartsWith("'", StringComparison.Ordinal) ||
+                literal.Value.StartsWith("\"", StringComparison.Ordinal),
+            LiteralType { BaseType.DisplayName: "number" } literal =>
+                double.TryParse(
+                    literal.Value,
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out _),
+            LiteralType { BaseType.DisplayName: "symbol", UniqueSymbolIdentity: not null } => true,
+            _ => false,
+        };
+    }
+
+    private bool IsObjectElementIndexResolved(
+        ObjectType objectType,
+        TsType rawIndexType,
+        ExpressionSyntax? indexExpression = null)
+    {
+        if (ReferenceEquals(objectType.Properties, ProvisionalTypeList<TsProperty>.Instance) ||
+            ReferenceEquals(objectType.IndexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+        {
+            // A provisional heritage/member table is not evidence of a missing index.
+            return true;
+        }
+
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (indexType is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(member => IsObjectElementIndexResolved(objectType, member, indexExpression));
+        }
+
+        if (TsPropertyKey.TryFromType(indexType, out var directKey) &&
+            objectType.GetProperty(directKey) is not null)
+        {
+            return true;
+        }
+
+        if (TypeOperations.TryGetLiteralKey(indexType, out var keyName) &&
+            objectType.GetProperty(TsPropertyKey.Named(keyName)) is not null)
+        {
+            return true;
+        }
+
+        if (objectType.ArrayElementType is not null && IsNumericIndexType(indexType))
+        {
+            return true;
+        }
+
+        if (indexExpression is not null &&
+            IsWellKnownSymbolPropertyExpression(indexExpression) &&
+            GetWellKnownSymbolPropertyName(indexExpression) is { } symbolPropertyName &&
+            objectType.Properties.Any(property =>
+                property.IsSymbolKey &&
+                string.Equals(property.Name, symbolPropertyName, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        var signatures = GetIndexSignaturesForReadonlyCheck(objectType);
+        if (signatures.Count > 0 &&
+            TypeRelations.FindApplicableIndexSignature(signatures, indexType) is not null)
+        {
+            return true;
+        }
+
+        if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitive &&
+            objectType.GetIndexValueType(primitive) is not null)
+        {
+            return true;
+        }
+
+        return objectType.IndexValueType is not null ||
+            HasMatchingLateBoundClassComputedMember(objectType, indexType);
+    }
+
+    private static string? GetWellKnownSymbolPropertyName(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression is PropertyAccessExpressionSyntax
+        {
+            Expression: IdentifierExpressionSyntax { Value: "Symbol" },
+            Name: IdentifierNameSyntax memberName,
+        }
+            ? "[Symbol." + memberName.Value + "]"
+            : null;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // isLateBindableName / lateBindMember / hasLateBindableIndexSignature /
+    // getIndexInfosOfIndexSymbol. Class members with an entity-name computed key are late-bound
+    // to a named property when the key evaluates to a literal/unique-symbol property name, or
+    // contribute an implicit numeric/symbol/string late index signature otherwise.
+    private static bool HasMatchingLateBoundClassComputedMember(
+        ObjectType objectType,
+        TsType indexType)
+    {
+        foreach (var property in objectType.Properties)
+        {
+            if (property.ComputedNameType is not { } rawComputedType ||
+                GetComputedPropertyName(property.Declaration) is not { } computed ||
+                !IsLateBindableEntityNameExpression(computed.Expression))
+            {
+                continue;
+            }
+
+            var computedType = TypeRelations.Materialize(rawComputedType);
+            if (computedType is ErrorType)
+            {
+                continue;
+            }
+
+            if (TsPropertyKey.TryFromType(computedType, out var lateBoundKey))
+            {
+                if (TsPropertyKey.TryFromType(indexType, out var requestedKey) &&
+                    lateBoundKey == requestedKey)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (GetLateBoundClassComputedIndexKeyType(property) is { } lateIndexKey &&
+                TypeRelations.IsApplicableIndexType(indexType, lateIndexKey))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static PrimitiveType? GetLateBoundClassComputedIndexKeyType(TsProperty property)
+    {
+        if (property.ComputedNameType is not { } rawComputedType ||
+            GetComputedPropertyName(property.Declaration) is not { } computed ||
+            !IsLateBindableEntityNameExpression(computed.Expression))
+        {
+            return null;
+        }
+
+        var computedType = TypeRelations.Materialize(rawComputedType);
+        if (computedType is ErrorType || TsPropertyKey.TryFromType(computedType, out _) ||
+            !TypeRelations.IsAssignableTo(computedType, StringNumberSymbolType))
+        {
+            return null;
+        }
+
+        return TypeRelations.IsAssignableTo(computedType, PrimitiveType.Number)
+            ? PrimitiveType.Number
+            : TypeRelations.IsAssignableTo(computedType, PrimitiveType.Symbol)
+                ? PrimitiveType.Symbol
+                : PrimitiveType.String;
+    }
+
+    private static ComputedPropertyNameSyntax? GetComputedPropertyName(SyntaxNode? declaration) =>
+        declaration switch
+        {
+            PropertyDeclarationSyntax property => property.Name as ComputedPropertyNameSyntax,
+            MethodDeclarationSyntax method => method.Name as ComputedPropertyNameSyntax,
+            GetAccessorDeclarationSyntax getter => getter.Name as ComputedPropertyNameSyntax,
+            SetAccessorDeclarationSyntax setter => setter.Name as ComputedPropertyNameSyntax,
+            _ => null,
+        };
+
+    private static bool IsLateBindableEntityNameExpression(ExpressionSyntax expression) =>
+        expression is IdentifierExpressionSyntax ||
+        expression is PropertyAccessExpressionSyntax access &&
+        IsLateBindableEntityNameExpression(access.Expression);
+
+    private bool IsArrayElementIndexResolved(ArrayType arrayType, TsType rawIndexType)
+    {
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (indexType is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(member => IsArrayElementIndexResolved(arrayType, member));
+        }
+
+        if (TypeRelations.FindApplicableIndexSignature(
+                GetIndexSignaturesForReadonlyCheck(arrayType),
+                indexType) is not null)
+        {
+            return true;
+        }
+
+        if (TypeOperations.TryGetLiteralKey(indexType, out var keyName))
+        {
+            return IsNumericLiteralPropertyName(keyName) ||
+                TryGetPropertyType(arrayType, keyName, out _);
+        }
+
+        // Well-known and unique symbol properties on arrays need the full property model; do
+        // not turn an unsupported symbol lookup into a numeric-index diagnostic.
+        return indexType is LiteralType { BaseType.DisplayName: "symbol" } ||
+            indexType is PrimitiveType { DisplayName: "symbol" };
+    }
+
+    private string GetImplicitAnyIndexDisplayType(
+        TsType rawIndexType,
+        ExpressionSyntax? indexExpression)
+    {
+        var indexType = GetNormalizedImplicitAnyIndexType(rawIndexType);
+        if (indexType is LiteralType
+        {
+            BaseType.DisplayName: "symbol",
+            UniqueSymbolIdentity: not null,
+        } ||
+            indexType is PrimitiveType { DisplayName: "symbol" } &&
+            indexExpression is not null &&
+            IsWellKnownSymbolPropertyExpression(indexExpression))
+        {
+            return "unique symbol";
+        }
+
+        return indexType.DisplayName;
+    }
+
+    private string? FormatImplicitAnyIndexDetail(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        ExpressionSyntax? indexExpression)
+    {
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        var indexType = GetNormalizedImplicitAnyIndexType(rawIndexType);
+        if (indexType is LiteralType literal)
+        {
+            if (literal.BaseType.DisplayName == "symbol" &&
+                literal.UniqueSymbolIdentity is not null)
+            {
+                var symbolName = literal.Value.StartsWith("typeof ", StringComparison.Ordinal)
+                    ? literal.Value["typeof ".Length..]
+                    : literal.Value;
+                if (symbolName.StartsWith("Symbol.", StringComparison.Ordinal))
+                {
+                    symbolName = "SymbolConstructor." + symbolName["Symbol.".Length..];
+                }
+
+                return DiagnosticMessages.Format(2339, "[" + symbolName + "]", baseType.DisplayName);
+            }
+
+            if (literal.BaseType.DisplayName is "string" or "number")
+            {
+                var literalName = literal.BaseType.DisplayName == "string"
+                    ? TypeOperations.Unquote(literal.Value)
+                    : literal.Value;
+                return DiagnosticMessages.Format(2339, literalName, baseType.DisplayName);
+            }
+        }
+
+        if (indexType is PrimitiveType { DisplayName: "symbol" } &&
+            indexExpression is not null &&
+            IsWellKnownSymbolPropertyExpression(indexExpression))
+        {
+            var expression = UnwrapParentheses(indexExpression);
+            var symbolName = expression is PropertyAccessExpressionSyntax access
+                ? access.Name.Value
+                : "symbol";
+            return DiagnosticMessages.Format(
+                2339,
+                "[SymbolConstructor." + symbolName + "]",
+                baseType.DisplayName);
+        }
+
+        if (indexType is PrimitiveType { DisplayName: "string" or "number" } primitiveIndex)
+        {
+            return DiagnosticMessages.Format(7054, primitiveIndex.DisplayName, baseType.DisplayName);
+        }
+
+        return null;
+    }
+
+    private static TsType GetNormalizedImplicitAnyIndexType(TsType rawIndexType)
+    {
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        while (true)
+        {
+            if (indexType is UnionType { Types.Count: 1 } singleton)
+            {
+                indexType = TypeRelations.Materialize(singleton.Types[0]);
+                continue;
+            }
+
+            if (indexType is UnionType union &&
+                TryGetRedundantPrimitiveIndexType(union) is { } primitive)
+            {
+                indexType = primitive;
+                continue;
+            }
+
+            return indexType;
+        }
+    }
+
+    private static PrimitiveType? TryGetRedundantPrimitiveIndexType(UnionType union)
+    {
+        foreach (var primitive in new[]
+                 {
+                     PrimitiveType.String,
+                     PrimitiveType.Number,
+                     PrimitiveType.Symbol,
+                 })
+        {
+            var hasPrimitive = false;
+            var allMatch = true;
+            foreach (var rawMember in union.Types)
+            {
+                var member = TypeRelations.Materialize(rawMember);
+                if (member is PrimitiveType candidate &&
+                    candidate.DisplayName == primitive.DisplayName)
+                {
+                    hasPrimitive = true;
+                    continue;
+                }
+
+                if (member is LiteralType literal &&
+                    literal.BaseType.DisplayName == primitive.DisplayName)
+                {
+                    continue;
+                }
+
+                allMatch = false;
+                break;
+            }
+
+            if (hasPrimitive && allMatch)
+            {
+                return primitive;
+            }
+        }
+
+        return null;
     }
 
     private static bool IsStringIndexExpressionType(TsType rawType)
@@ -32030,7 +32744,9 @@ public sealed partial class Checker
             return propertyType;
         }
 
-        if (IsNumericIndexType(materializedIndex))
+        if (TypeRelations.FindApplicableIndexSignature(
+                GetIndexSignaturesForReadonlyCheck(array),
+                materializedIndex) is not null)
         {
             usedIndexSignatureFallback = true;
         }
@@ -33169,6 +33885,7 @@ public sealed partial class Checker
         {
             if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
             {
+                RecordConditionIdentifierReference(symbol);
                 if (_deferredDecoratorIdentifierUseDepth == 0 &&
                     (IsBlockScopedUsedBeforeDeclaration(symbol, identifier.Span) ||
                      _inStaticBlockControlContext &&
@@ -33198,6 +33915,7 @@ public sealed partial class Checker
 
         if (expression is PropertyAccessExpressionSyntax access)
         {
+            RecordConditionPropertyAccess(access);
             var baseType = CheckExpression(access.Expression, contextualType: null, inConstraintPosition: true);
             CheckPrivateIdentifierAccess(access, baseType);
             CheckClassMemberAccessibility(access, baseType);
@@ -33285,6 +34003,7 @@ public sealed partial class Checker
                 element.Span,
                 isAssignmentTarget: true,
                 indexSpan: element.ArgumentExpression.Span,
+                indexExpression: element.ArgumentExpression,
                 includeIndexSignatureUndefined: includeIndexSignatureUndefined);
             var materializedElementIndex = TypeRelations.Materialize(indexType);
             var flowType = targetType;

@@ -2523,7 +2523,8 @@ public sealed partial class Checker
                 environment,
                 getterName,
                 out var getterIsSymbol,
-                out var getterKeyType);
+                out var getterKeyType,
+                out var getterComputedNameType);
             SetClassStaticProperty(properties, new TsProperty(
                 getterName,
                 getterType,
@@ -2535,6 +2536,7 @@ public sealed partial class Checker
             {
                 Key = getterKey,
                 SymbolKeyType = getterKeyType,
+                ComputedNameType = getterComputedNameType,
             });
         }
 
@@ -2548,7 +2550,8 @@ public sealed partial class Checker
                 environment,
                 setterName,
                 out var setterIsSymbol,
-                out var setterKeyType);
+                out var setterKeyType,
+                out var setterComputedNameType);
             var existingIndex = properties.FindIndex(property => property.Key == setterKey);
             if (existingIndex >= 0)
             {
@@ -2570,6 +2573,7 @@ public sealed partial class Checker
             {
                 Key = setterKey,
                 SymbolKeyType = setterKeyType,
+                ComputedNameType = setterComputedNameType,
             });
         }
     }

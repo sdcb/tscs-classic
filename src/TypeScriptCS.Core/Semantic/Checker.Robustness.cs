@@ -98,6 +98,7 @@ public sealed partial class Checker
                 TsPropertyKey propertyKey;
                 bool isSymbolKey;
                 TsType? symbolKeyType;
+                TsType? computedNameType;
                 string? declarationName;
                 bool isOptional;
                 bool isReadonly;
@@ -105,7 +106,7 @@ public sealed partial class Checker
                 switch (member)
                 {
                     case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) != 0:
-                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                        (name, propertyKey, isSymbolKey, symbolKeyType, computedNameType) =
                             _checker.ResolveClassMemberNameAndKey(property.Name, _environment);
                         declarationName = property.Name is LiteralNameSyntax ? property.Name.Value : null;
                         isOptional = property.IsOptional;
@@ -113,7 +114,7 @@ public sealed partial class Checker
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(property.Modifiers);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) != 0:
-                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                        (name, propertyKey, isSymbolKey, symbolKeyType, computedNameType) =
                             _checker.ResolveClassMemberNameAndKey(method.Name, _environment);
                         declarationName = method.Name is LiteralNameSyntax ? method.Name.Value : null;
                         isOptional = method.IsOptional;
@@ -121,7 +122,7 @@ public sealed partial class Checker
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(method.Modifiers);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) != 0:
-                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                        (name, propertyKey, isSymbolKey, symbolKeyType, computedNameType) =
                             _checker.ResolveClassMemberNameAndKey(getter.Name, _environment);
                         declarationName = getter.Name is LiteralNameSyntax ? getter.Name.Value : null;
                         isOptional = false;
@@ -129,7 +130,7 @@ public sealed partial class Checker
                         checkFlags = TypeResolver.GetAccessibilityCheckFlags(getter.Modifiers);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) != 0:
-                        (name, propertyKey, isSymbolKey, symbolKeyType) =
+                        (name, propertyKey, isSymbolKey, symbolKeyType, computedNameType) =
                             _checker.ResolveClassMemberNameAndKey(setter.Name, _environment);
                         declarationName = setter.Name is LiteralNameSyntax ? setter.Name.Value : null;
                         isOptional = false;
@@ -158,6 +159,7 @@ public sealed partial class Checker
                     {
                         Key = propertyKey,
                         SymbolKeyType = symbolKeyType,
+                        ComputedNameType = computedNameType,
                     };
                 }
                 else
@@ -172,6 +174,7 @@ public sealed partial class Checker
                         IsSymbolKey = isSymbolKey,
                         Key = propertyKey,
                         SymbolKeyType = symbolKeyType,
+                        ComputedNameType = computedNameType,
                     };
                 }
 
@@ -416,6 +419,7 @@ public sealed partial class Checker
                     {
                         Key = propertyIdentity.Key,
                         SymbolKeyType = propertyIdentity.SymbolKeyType,
+                        ComputedNameType = propertyIdentity.ComputedNameType,
                     };
 
                 case MethodDeclarationSyntax method:
@@ -473,6 +477,7 @@ public sealed partial class Checker
                     {
                         Key = methodIdentity.Key,
                         SymbolKeyType = methodIdentity.SymbolKeyType,
+                        ComputedNameType = methodIdentity.ComputedNameType,
                     };
 
                 case GetAccessorDeclarationSyntax getter:
@@ -500,6 +505,7 @@ public sealed partial class Checker
                     {
                         Key = getterIdentity.Key,
                         SymbolKeyType = getterIdentity.SymbolKeyType,
+                        ComputedNameType = getterIdentity.ComputedNameType,
                     };
 
                 case SetAccessorDeclarationSyntax setter:
@@ -527,6 +533,7 @@ public sealed partial class Checker
                     {
                         Key = setterIdentity.Key,
                         SymbolKeyType = setterIdentity.SymbolKeyType,
+                        ComputedNameType = setterIdentity.ComputedNameType,
                     };
 
                 default:

@@ -13176,7 +13176,7 @@ public sealed partial class Checker
         return tagType;
     }
 
-    private (string Name, TsPropertyKey Key, bool IsSymbolKey, TsType? SymbolKeyType) ResolveClassMemberNameAndKey(
+    private (string Name, TsPropertyKey Key, bool IsSymbolKey, TsType? SymbolKeyType, TsType? ComputedNameType) ResolveClassMemberNameAndKey(
         NameSyntax name,
         IReadOnlyDictionary<string, TsType> environment)
     {
@@ -13186,8 +13186,9 @@ public sealed partial class Checker
             environment,
             resolvedName,
             out var isSymbolKey,
-            out var symbolKeyType);
-        return (resolvedName, key, isSymbolKey, symbolKeyType);
+            out var symbolKeyType,
+            out var computedNameType);
+        return (resolvedName, key, isSymbolKey, symbolKeyType, computedNameType);
     }
 
     private IReadOnlyList<TsProperty> ResolveClassStaticProperties(
@@ -13241,6 +13242,7 @@ public sealed partial class Checker
                     {
                         Key = propertyIdentity.Key,
                         SymbolKeyType = propertyIdentity.SymbolKeyType,
+                        ComputedNameType = propertyIdentity.ComputedNameType,
                     });
                     break;
                 case MethodDeclarationSyntax method:
@@ -13296,6 +13298,7 @@ public sealed partial class Checker
                     {
                         Key = methodIdentity.Key,
                         SymbolKeyType = methodIdentity.SymbolKeyType,
+                        ComputedNameType = methodIdentity.ComputedNameType,
                     });
                     break;
                 case GetAccessorDeclarationSyntax getter:
@@ -13328,6 +13331,7 @@ public sealed partial class Checker
                     {
                         Key = getterIdentity.Key,
                         SymbolKeyType = getterIdentity.SymbolKeyType,
+                        ComputedNameType = getterIdentity.ComputedNameType,
                     });
                     break;
                 case SetAccessorDeclarationSyntax setter:
@@ -13366,6 +13370,7 @@ public sealed partial class Checker
                     {
                         Key = setterIdentity.Key,
                         SymbolKeyType = setterIdentity.SymbolKeyType,
+                        ComputedNameType = setterIdentity.ComputedNameType,
                     });
                     break;
             }
