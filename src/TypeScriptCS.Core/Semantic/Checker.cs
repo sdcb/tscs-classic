@@ -3773,7 +3773,16 @@ public sealed partial class Checker
         {
             foreach (var type in namespaceScope.Types.Keys)
             {
-                scope.TryAdd(type, new ValueSymbol(type, default) { Type = PrimitiveType.Any, IsTypeResolved = true });
+                ClassSymbol? classSymbol = namespaceScope.Values.TryGetValue(type, out var classValue) &&
+                    classValue.DeclarationTypeSymbol is ClassSymbol resolvedClass
+                        ? resolvedClass
+                        : null;
+                scope.TryAdd(type, new ValueSymbol(type, default)
+                {
+                    Type = PrimitiveType.Any,
+                    IsTypeResolved = true,
+                    DeclarationTypeSymbol = classSymbol,
+                });
             }
 
             foreach (var pair in namespaceScope.Values)

@@ -13277,32 +13277,55 @@ public sealed class TypeResolver
         };
         if (typeParameters is not null)
         {
-            var required = symbol is ClassSymbol classTypeSymbol
-                ? GetRequiredClassTypeArgumentCount(classTypeSymbol)
-                : typeParameters.Count(static parameter => parameter.Default is null);
-            if (arguments.Count < required || arguments.Count > typeParameters.Count)
+            if (typeParameters.Count == 0)
             {
-                if (!reportTypeArgumentDiagnostics)
+                if (arguments.Count != 0)
                 {
+                    if (!reportTypeArgumentDiagnostics)
+                    {
+                        return ErrorType.Instance;
+                    }
+
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // checkNoTypeArguments reports TS2315 when a non-generic class,
+                    // interface, or type alias is referenced with type arguments.
+                    _diagnostics.ReportError(
+                        _source,
+                        referenceSpan,
+                        2315,
+                        DiagnosticMessages.Format(2315, symbol.Name));
+                    return ErrorType.Instance;
+                }
+            }
+            else
+            {
+                var required = symbol is ClassSymbol classTypeSymbol
+                    ? GetRequiredClassTypeArgumentCount(classTypeSymbol)
+                    : typeParameters.Count(static parameter => parameter.Default is null);
+                if (arguments.Count < required || arguments.Count > typeParameters.Count)
+                {
+                    if (!reportTypeArgumentDiagnostics)
+                    {
+                        return ErrorType.Instance;
+                    }
+
+                    var display = $"{symbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
+                    _diagnostics.ReportError(_source, referenceSpan, 2314, DiagnosticMessages.Format(2314, display, typeParameters.Count));
                     return ErrorType.Instance;
                 }
 
-                var display = $"{symbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
-                _diagnostics.ReportError(_source, referenceSpan, 2314, DiagnosticMessages.Format(2314, display, typeParameters.Count));
-                return ErrorType.Instance;
-            }
-
-            if (reportTypeArgumentDiagnostics &&
-                typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
-            {
-                CheckTypeArgumentConstraints(
-                    symbol,
-                    typeParameters,
-                    arguments,
-                    typeArgumentSyntaxes,
-                    referenceSpan,
-                    environment,
-                    constraintCheckNode);
+                if (reportTypeArgumentDiagnostics &&
+                    typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
+                {
+                    CheckTypeArgumentConstraints(
+                        symbol,
+                        typeParameters,
+                        arguments,
+                        typeArgumentSyntaxes,
+                        referenceSpan,
+                        environment,
+                        constraintCheckNode);
+                }
             }
         }
 

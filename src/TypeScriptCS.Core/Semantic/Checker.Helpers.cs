@@ -12093,9 +12093,87 @@ public sealed partial class Checker
                 return;
             }
 
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // reportErrorResults suppresses the outer TS2322 when JSX attributes fail
+            // against an intersection containing IntrinsicAttributes or
+            // IntrinsicClassAttributes, leaving the inner missing-property diagnostic
+            // (TS2741) visible. WrapIntersectionFailure preserves that code only in the
+            // formatted chain, so recover it for this exact JSX-managed intersection case.
+            if ((failure.PreferredCode is null || failure.PreferredCode == 2322) &&
+                finalAttributes.Type is ObjectType { IsJsxAttributes: true } &&
+                IsJsxManagedIntrinsicAttributesIntersection(
+                    effectiveProps,
+                    GetJsxNamespaceScope(isOpeningFragment: false)) &&
+                TryGetSingleMissingJsxPropertyMessage(failure, out var missingPropertyMessage))
+            {
+                Report(tagName.Span, 2741, missingPropertyMessage);
+                return;
+            }
+
             var code = failure.PreferredCode ?? 2322;
             Report(tagName.Span, code, failure.Format());
         }
+    }
+
+    private static bool IsJsxManagedIntrinsicAttributesIntersection(
+        TsType rawType,
+        NamespaceScope? jsxScope)
+    {
+        if (TypeRelations.Materialize(rawType) is not IntersectionType intersection)
+        {
+            return false;
+        }
+
+        var intrinsicAttributes = GetJsxNamespaceType(jsxScope, "IntrinsicAttributes");
+        var intrinsicClassAttributes = GetJsxNamespaceType(jsxScope, "IntrinsicClassAttributes");
+        if (intrinsicAttributes is null || intrinsicClassAttributes is null)
+        {
+            return false;
+        }
+
+        foreach (var member in intersection.Types)
+        {
+            var materialized = TypeRelations.Materialize(member);
+            if (IsJsxNamespaceIntrinsicType(materialized, intrinsicAttributes) ||
+                IsJsxNamespaceIntrinsicType(materialized, intrinsicClassAttributes))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsJsxNamespaceIntrinsicType(TsType type, TypeSymbol? symbol)
+    {
+        if (symbol is null)
+        {
+            return false;
+        }
+
+        return ReferenceEquals(type, symbol.Type) ||
+            type is ObjectType { GenericSymbol: { } genericSymbol } &&
+            ReferenceEquals(genericSymbol, symbol);
+    }
+
+    private static bool TryGetSingleMissingJsxPropertyMessage(RelationFailure failure, out string message)
+    {
+        message = string.Empty;
+        if (failure.Chain.Count != 1)
+        {
+            return false;
+        }
+
+        var line = failure.Chain[0];
+        if (!line.StartsWith("  Property '", StringComparison.Ordinal) ||
+            !line.Contains(" is missing in type '", StringComparison.Ordinal) ||
+            !line.Contains(" but required in type '", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        message = line[2..];
+        return true;
     }
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/jsx.go

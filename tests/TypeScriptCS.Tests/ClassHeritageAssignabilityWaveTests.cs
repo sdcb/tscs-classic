@@ -412,10 +412,42 @@ public sealed class ClassHeritageAssignabilityWaveTests
             """ + "\n";
 
         var diagnostics = CheckWithoutProjectDedup(source);
-        Assert.Equal(3, diagnostics.Count);
-        Assert.Single(diagnostics, static diagnostic => diagnostic.Code == 2304);
-        Assert.Single(diagnostics, static diagnostic => diagnostic.Code == 2314);
-        Assert.Single(diagnostics, static diagnostic => diagnostic.Code == 2739);
+        var text = SourceText.FromString(source);
+        Assert.Equal(
+            new (int Line, int Column, int Code, string Message)[]
+            {
+                (2, 28, 2304, "Cannot find name 'Missing'."),
+                (5, 35, 2315, "Type 'Inner' is not generic."),
+                (7, 38, 2739, "Type '{}' is missing the following properties from type '{ a: string; b: string; }': a, b"),
+            },
+            diagnostics
+                .Select(diagnostic =>
+                {
+                    var position = text.GetLinePosition(diagnostic.Span.Start);
+                    return (
+                        Line: position.Line + 1,
+                        Column: position.Character + 1,
+                        Code: diagnostic.Code,
+                        Message: diagnostic.Message);
+                })
+                .ToArray());
+    }
+
+    [Fact]
+    public void KeepsTs2314ForGenericHeritageArgumentCountMismatch()
+    {
+        const string source = """
+            class Generic<T> {}
+            class MissingArgument extends Generic {}
+            """ + "\n";
+
+        var diagnostics = CheckWithoutProjectDedup(source);
+        var text = SourceText.FromString(source);
+        var diagnostic = Assert.Single(diagnostics);
+        var position = text.GetLinePosition(diagnostic.Span.Start);
+        Assert.Equal(
+            (2, 31, 2314, "Generic type 'Generic<T>' requires 1 type argument(s)."),
+            (position.Line + 1, position.Character + 1, diagnostic.Code, diagnostic.Message));
     }
 
     [Fact]
