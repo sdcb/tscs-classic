@@ -12674,6 +12674,14 @@ public sealed partial class Checker
                 break;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkBinaryLikeExpression computes strict StringLike operands once for the
+        // result type of `+`, after non-null handling; unions of template literals and
+        // string literals are entirely StringLike, while a mixed number/string union is not.
+        var plusLeftString = expression.OperatorToken == SyntaxKind.PlusToken && IsStrictStringLike(left);
+        var plusRightString = expression.OperatorToken == SyntaxKind.PlusToken && IsStrictStringLike(right);
+        var plusProducesString = plusLeftString || plusRightString;
+
         if (IsArithmeticBinaryOperator(expression.OperatorToken))
         {
             if (!TryReportBooleanBitwiseOperator(
@@ -12697,14 +12705,19 @@ public sealed partial class Checker
 
         if ((IsArithmeticBinaryOperator(expression.OperatorToken) ||
              expression.OperatorToken == SyntaxKind.PlusToken) &&
-            TryReportBigIntBinaryOperatorError(expression, left, right))
+            TryReportBigIntBinaryOperatorError(expression, left, right, plusProducesString))
         {
             bigIntOperatorFailed = true;
         }
 
         if (expression.OperatorToken == SyntaxKind.PlusToken && !bigIntOperatorFailed)
         {
-            plusOperatorFailed = CheckPlusBinaryOperator(expression, left, right);
+            plusOperatorFailed = CheckPlusBinaryOperator(
+                expression,
+                left,
+                right,
+                plusLeftString,
+                plusRightString);
         }
 
         if (expression.OperatorToken is SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
@@ -12775,7 +12788,7 @@ public sealed partial class Checker
         {
             _ when bigIntOperatorFailed => ErrorType.Instance,
             _ when plusOperatorFailed => PrimitiveType.Any,
-            SyntaxKind.PlusToken when IsStringLike(left) || IsStringLike(right) => PrimitiveType.String,
+            SyntaxKind.PlusToken when plusProducesString => PrimitiveType.String,
             SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.AsteriskAsteriskToken or
                 SyntaxKind.SlashToken or SyntaxKind.PercentToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or
                 SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
@@ -12856,7 +12869,8 @@ public sealed partial class Checker
     private bool TryReportBigIntBinaryOperatorError(
         BinaryExpressionSyntax expression,
         TsType rawLeft,
-        TsType rawRight)
+        TsType rawRight,
+        bool plusProducesString)
     {
         var left = TypeRelations.Materialize(rawLeft);
         var right = TypeRelations.Materialize(rawRight);
@@ -12881,7 +12895,7 @@ public sealed partial class Checker
             }
         }
         else if (expression.OperatorToken == SyntaxKind.PlusToken &&
-                 (IsStringLike(left) || IsStringLike(right)))
+                 plusProducesString)
         {
             return false;
         }
@@ -12918,7 +12932,9 @@ public sealed partial class Checker
     private bool CheckPlusBinaryOperator(
         BinaryExpressionSyntax expression,
         TsType rawLeft,
-        TsType rawRight)
+        TsType rawRight,
+        bool leftString,
+        bool rightString)
     {
         var left = TypeRelations.Materialize(rawLeft);
         var right = TypeRelations.Materialize(rawRight);
@@ -12939,8 +12955,6 @@ public sealed partial class Checker
         var rightNumber = IsStrictNumberLike(right);
         var leftBigInt = IsBigIntBinaryOperand(left);
         var rightBigInt = IsBigIntBinaryOperand(right);
-        var leftString = IsStrictStringLike(left);
-        var rightString = IsStrictStringLike(right);
         var hasValidResult = leftNumber && rightNumber ||
             leftBigInt && rightBigInt ||
             leftString || rightString;
