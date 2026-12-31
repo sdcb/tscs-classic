@@ -52,12 +52,12 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Frozen evidence snapshot (`v0.5.0` preview, 2026-12-31)
+## Current v0.5.0 baseline snapshot (2026-12-31)
 
-- clean evidence anchor: `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
-  recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md);
-  the frozen r14 Native AOT reports `Version 0.4.0` because it predates the `0.5.0` version bump;
-  a nightly pre-bump CLI benchmark did not pass its noise gate
+- clean evidence anchor: `72f6fe7`, recorded in
+  [Experiment 0147](docs/history/experiments/0147-v050-anchor-baseline-gate.md); the frozen r14
+  round (anchor `15f604d`, product `62965a6`, `Version 0.4.0`) remains the adjacent projection
+  reference; a nightly pre-bump CLI benchmark did not pass its noise gate
 - xUnit tests: **4,487/4,487 passed**; IncrementalTargeted **62/62**
 - blind105: 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0
   changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded)
@@ -67,8 +67,8 @@ upstream-tracking commitment.
   added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps)
 - 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
   (45/46 diagnostics; callbacks 204→63→32→12→203→203)
-- frozen r14 Native AOT `win-x64` binary: **19,859,968 bytes**, SHA-256
-  `DBEFAB72D26966AAF1567BA8AB02FE5E1D081933321C286FD303DD6ED28BDEA7`, reports `Version 0.4.0`
+- v0.5.0 Native AOT `win-x64` binary: **19,859,968 bytes**, SHA-256
+  `0501AA2A57A2D95AA1986CFBC326D159FC5F446F305D62C1FE6159195862B5FF`, reports `Version 0.5.0`
 - residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
   real Zod v4 diagnostic parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
   and the `file-order` probe; the nightly pre-bump CLI benchmark did not pass its noise gate, so
@@ -105,7 +105,7 @@ and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the frozen r14 gate retains official949 65, R6 Vue 42 /
+remain experimental. Coverage is partial: the v0.5.0 baseline gate retains official949 65, R6 Vue 42 /
 Hono 45, blind105 23 failures / 16 skips, real Zod v4 parity/termination (Experiment 0132),
 TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
 gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
@@ -113,4 +113,4 @@ claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `med
 `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
 performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
 [`docs/history/index.md`](docs/history/index.md) and
-[Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
+[Experiment 0147](docs/history/experiments/0147-v050-anchor-baseline-gate.md).

@@ -47,20 +47,19 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Evidence snapshot from clean `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
-recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
-The frozen r14 Native AOT binary reports `Version 0.4.0` because it predates the release version
-bump; `v0.5.0` release preparation adds no new full-gate or performance claim, and a nightly
-pre-bump CLI benchmark did not pass its noise gate.
+Evidence snapshot from clean `72f6fe7` (`v0.5.0`), recorded in
+[Experiment 0147](docs/history/experiments/0147-v050-anchor-baseline-gate.md). The frozen r14
+round remains the adjacent projection reference; a nightly pre-bump CLI benchmark did not pass
+its noise gate, and this correctness snapshot makes no performance claim.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests in the frozen r14 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,487/4,487 passed**; IncrementalTargeted **62/62** |
+| Unit tests in the clean v0.5.0 baseline gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,487/4,487 passed**; IncrementalTargeted **62/62** |
 | Blind105 | 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0 changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded) |
 | Official949 | 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded) |
 | R6 check/emit | Strict Hono **45**, Vue **42**, routing-controllers **0**, ts-essentials **0**; 0 added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps) |
 | 320-step incremental observer | Default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6** (45/46 diagnostics; callbacks 204→63→32→12→203→203) |
-| Frozen r14 Native AOT binary | **19,859,968 bytes**, SHA-256 `DBEFAB72…D28BDEA7`, reports `Version 0.4.0` (pre-bump) |
+| v0.5.0 Native AOT binary | **19,859,968 bytes**, SHA-256 `0501AA2A…5862B5FF`, reports `Version 0.5.0` |
 
 Known residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
 the `file-order` probe, real Zod v4 diagnostic parity and termination (Experiment 0132), and
@@ -232,7 +231,7 @@ upstream.lock.json           Pinned upstream and oracle versions
   blind105 retains 23 failures / 16 skips, the full official corpus is not exhausted, and known
   gaps include real Zod v4 parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
   and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
-  [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
+  [Experiment 0147](docs/history/experiments/0147-v050-anchor-baseline-gate.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
 - No `v0.5.0` performance gate passed: a nightly pre-bump CLI benchmark did not pass its noise
   gate. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
