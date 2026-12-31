@@ -102,6 +102,41 @@ internal sealed class RecursiveAliasInstantiation(string displayName) : Deferred
     }
 }
 
+/// <summary>
+/// Lazy value-type slot for a named function expression. The name binding is installed
+/// before parameter and return annotations are resolved, so self references such as
+/// <c>typeof named</c> observe this slot; the enclosing expression fills it with the
+/// function's final signature once it is available. Keeping a fixed display name avoids
+/// recursing through the function's own return type when the slot materializes to itself.
+/// </summary>
+internal sealed class DeferredFunctionExpressionType(string displayName) : DeferredType
+{
+    private TsType? _target;
+
+    public override string DisplayName => displayName;
+
+    public void Resolve(TsType target)
+    {
+        if (!ReferenceEquals(target, this))
+        {
+            _target = target;
+        }
+    }
+
+    internal override TsType Materialize() => _target ?? this;
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        if (_target is null)
+        {
+            return this;
+        }
+
+        var substituted = substituter.Apply(_target);
+        return ReferenceEquals(substituted, _target) ? this : substituted;
+    }
+}
+
 internal sealed class InferTypePlaceholder(string name, TsType? constraint = null) : TsType
 {
     public string Name { get; } = name;

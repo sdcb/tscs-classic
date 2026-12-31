@@ -7374,15 +7374,20 @@ public sealed class TypeResolver
         }
     }
 
-    private bool PushDeclarationNamespace(SyntaxNode declaration)
+    private int PushDeclarationNamespace(SyntaxNode declaration)
     {
-        if (_declarationNamespaces.TryGetValue(declaration, out var scope))
+        if (!_declarationNamespaces.TryGetValue(declaration, out var scope))
         {
-            _namespaceScopes.Push(scope);
-            return true;
+            return 0;
         }
 
-        return false;
+        var chain = GetNamespaceLookupChain(scope);
+        for (var i = chain.Count - 1; i >= 0; i--)
+        {
+            _namespaceScopes.Push(chain[i]);
+        }
+
+        return chain.Count;
     }
 
     internal TsType ResolveTypeAlias(TypeAliasDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
@@ -7404,7 +7409,7 @@ public sealed class TypeResolver
                 : ErrorType.Instance;
         }
 
-        var pushed = PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = PushDeclarationNamespace(declaration);
         try
         {
             var resolved = ResolveType(declaration.Type, environment);
@@ -7429,9 +7434,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushed)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
         }
     }
@@ -7737,7 +7742,7 @@ public sealed class TypeResolver
             return ResolvedObjectMembers.Provisional;
         }
 
-        var pushedNamespace = PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = PushDeclarationNamespace(declaration);
         try
         {
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
@@ -8250,9 +8255,9 @@ public sealed class TypeResolver
                 }
             }
 
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
 
             if (isGeneric)
@@ -8371,7 +8376,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
         try
         {
             var binding = sharedThisBinding;
@@ -8407,9 +8412,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
 
             resolving.Remove(declaration);
@@ -8437,7 +8442,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
         try
         {
             var binding = sharedThisBinding;
@@ -8487,9 +8492,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
 
             resolving.Remove(declaration);
@@ -8661,7 +8666,7 @@ public sealed class TypeResolver
         // A provisional query from an earlier declaration therefore still sees bases declared
         // by later merged declarations. Resolve them speculatively so normal checking remains
         // the single diagnostic path, and rebind polymorphic `this` with the shared binding.
-        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
         try
         {
             var binding = sharedThisBinding;
@@ -8703,9 +8708,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
         }
     }
@@ -8730,7 +8735,7 @@ public sealed class TypeResolver
             return null;
         }
 
-        var pushedNamespace = activeResolution is null && PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = activeResolution is null ? PushDeclarationNamespace(declaration) : 0;
         try
         {
             var binding = sharedThisBinding;
@@ -8772,9 +8777,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
         }
     }
@@ -9212,7 +9217,7 @@ public sealed class TypeResolver
             return ResolvedObjectMembers.Provisional;
         }
 
-        var pushedNamespace = PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = PushDeclarationNamespace(declaration);
         try
         {
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
@@ -9220,9 +9225,9 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
 
             _resolvingClasses.Remove(declaration);
@@ -12647,7 +12652,7 @@ public sealed class TypeResolver
                 continue;
             }
 
-            var resolved = ResolveType(extended, environment);
+            var resolved = ResolveInterfaceHeritageType(declaration, extended, environment);
             if (resolved is ArrayType arrayType)
             {
                 return arrayType.ElementType;
@@ -14149,7 +14154,7 @@ public sealed class TypeResolver
             InterfaceSymbol interfaceSymbol => PushDeclarationNamespace(interfaceSymbol.Declaration),
             ClassSymbol classSymbol => PushDeclarationNamespace(classSymbol.Declaration),
             TypeAliasSymbol aliasSymbol => PushDeclarationNamespace(aliasSymbol.Declaration),
-            _ => false,
+            _ => 0,
         };
         PushDeclaringNamespaceScopes(symbol);
         _source = declarationSource;
@@ -14602,16 +14607,16 @@ public sealed class TypeResolver
         TypeSyntax heritage,
         IReadOnlyDictionary<string, TsType> environment)
     {
-        var pushedNamespace = PushDeclarationNamespace(declaration);
+        var pushedNamespaceScopes = PushDeclarationNamespace(declaration);
         try
         {
             return MaterializeHeritageBase(ResolveType(heritage, environment));
         }
         finally
         {
-            if (pushedNamespace)
+            if (pushedNamespaceScopes > 0)
             {
-                _namespaceScopes.Pop();
+                PopNamespaceScopes(pushedNamespaceScopes);
             }
         }
     }

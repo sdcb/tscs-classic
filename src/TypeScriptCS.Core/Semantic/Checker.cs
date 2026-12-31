@@ -3141,19 +3141,63 @@ public sealed partial class Checker
         TsType? contextualObjectThisType = null)
     {
         var outerEnvironment = CurrentTypeEnvironment;
-        var inferredFunctionType = CheckFunctionDeclaration(
-            expression.Declaration,
-            outerEnvironment,
-            contextualType,
-            isFunctionExpression: true,
-            contextualParameters: contextualParameters,
-            contextualObjectThisType: contextualObjectThisType);
-        return inferredFunctionType ?? ResolveFunctionSignature(
-            expression.Declaration,
-            out _,
-            outerEnvironment,
-            contextualType,
-            contextualParameters);
+        var functionName = expression.Declaration.Name;
+        if (functionName.Value.Length == 0)
+        {
+            var inferredUnnamedFunctionType = CheckFunctionDeclaration(
+                expression.Declaration,
+                outerEnvironment,
+                contextualType,
+                isFunctionExpression: true,
+                contextualParameters: contextualParameters,
+                contextualObjectThisType: contextualObjectThisType);
+            return inferredUnnamedFunctionType ?? ResolveFunctionSignature(
+                expression.Declaration,
+                out _,
+                outerEnvironment,
+                contextualType,
+                contextualParameters);
+        }
+
+        // Provenance: pinned typescript-go internal/binder/binder.go bindFunctionExpression
+        // and internal/binder/nameresolver.go resolveNameHelper. A named function expression
+        // binds its own name in a scope enclosing the parameters and body, but the binding is
+        // not visible outside the expression. Parameters, hoisted vars and block declarations
+        // are installed in inner scopes and therefore shadow this self binding naturally.
+        var selfType = new DeferredFunctionExpressionType($"typeof {functionName.Value}");
+        var selfSymbol = new ValueSymbol(functionName.Value, functionName.Span)
+        {
+            Type = selfType,
+            IsTypeResolved = true,
+            IsFunction = true,
+        };
+        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal)
+        {
+            [functionName.Value] = selfSymbol,
+        });
+        try
+        {
+            var inferredFunctionType = CheckFunctionDeclaration(
+                expression.Declaration,
+                outerEnvironment,
+                contextualType,
+                isFunctionExpression: true,
+                contextualParameters: contextualParameters,
+                contextualObjectThisType: contextualObjectThisType,
+                functionExpressionSelfType: selfType);
+            var functionType = inferredFunctionType ?? ResolveFunctionSignature(
+                expression.Declaration,
+                out _,
+                outerEnvironment,
+                contextualType,
+                contextualParameters);
+            selfType.Resolve(functionType);
+            return functionType;
+        }
+        finally
+        {
+            _localScopes.Pop();
+        }
     }
 
     private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
@@ -3825,7 +3869,8 @@ public sealed partial class Checker
         bool allowThisTypeInBody = false,
         bool isSetter = false,
         TsType? contextualObjectThisType = null,
-        bool allowThisTypeInParameterInitializer = true)
+        bool allowThisTypeInParameterInitializer = true,
+        DeferredFunctionExpressionType? functionExpressionSelfType = null)
     {
         if (declaration.Body is null)
         {
@@ -3856,6 +3901,7 @@ public sealed partial class Checker
             contextualParameters,
             thisType,
             allowThisType);
+        functionExpressionSelfType?.Resolve(parameters);
         if ((allowThisType || allowThisTypeInBody) &&
             thisType is not null &&
             !environment.ContainsKey("this"))
@@ -11839,11 +11885,17 @@ public sealed partial class Checker
         {
             var environment = objectType.TypeArguments ??
                 new Dictionary<string, TsType>(StringComparer.Ordinal);
-            foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
+            foreach (var (declaration, resolver) in interfaceSymbol.AllDeclarations)
             {
+                var baseResolver = declaration.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal)
+                    ? _resolver
+                    : resolver;
                 foreach (var extendedTypeSyntax in declaration.Extends)
                 {
-                    var baseType = _resolver.ResolveType(extendedTypeSyntax, environment);
+                    var baseType = baseResolver.ResolveInterfaceHeritageType(
+                        declaration,
+                        extendedTypeSyntax,
+                        environment);
                     var argument = GetGeneratorTypeArgument(baseType, index, depth + 1);
                     if (!argument.IsAny && argument is not PrimitiveType { DisplayName: "unknown" })
                     {
@@ -30117,7 +30169,13 @@ public sealed partial class Checker
             IReadOnlyDictionary<string, TsType> declarationEnvironment = ownerEnvironment;
             foreach (var extended in declaration.Extends)
             {
-                var baseType = TypeRelations.Materialize(baseResolver.ResolveType(extended, declarationEnvironment));
+                // Heritage refers to names in the declaring interface's namespace; resolve it
+                // through the scope-aware helper so an overload probe in another file cannot
+                // emit a missing-name diagnostic for a namespace-local base interface.
+                var baseType = baseResolver.ResolveInterfaceHeritageType(
+                    declaration,
+                    extended,
+                    declarationEnvironment);
                 var inherited = TryGetExpandedPropertyOverloads(baseType, propertyName, depth + 1);
                 if (inherited is not null)
                 {
