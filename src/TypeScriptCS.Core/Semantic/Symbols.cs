@@ -944,105 +944,145 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
     {
-        ResolvedObjectMembers? resolved = null;
-        TypeResolver.InterfaceThisBinding? thisBinding = null;
-        ResolvedObjectMembers GetMembers()
-        {
-            if (resolved is not null)
-            {
-                return resolved;
-            }
-
-            if (thisBinding is null && NeedsPolymorphicThisBinding())
-            {
-                thisBinding = _resolver.CreateInterfaceThisBinding(_declaration, environment, displayName, this);
-                RegisterActiveThisBinding(environment, thisBinding);
-            }
-
-            try
-            {
-                var members = _resolver.ResolveInterfaceMembers(
-                    _declaration,
-                    environment,
-                    displayName,
-                    owner: this,
-                    sharedThisBinding: thisBinding);
-                if (members.IsProvisional)
-                {
-                    return members;
-                }
-                if (thisBinding is null && members.ThisBinding is not null)
-                {
-                    thisBinding = members.ThisBinding;
-                    RegisterActiveThisBinding(environment, thisBinding);
-                }
-
-                if (_mergedDeclarations is not null)
-                {
-                    foreach (var merged in _mergedDeclarations)
-                    {
-                        var additional = merged.Resolver.ResolveInterfaceMembers(
-                            merged.Declaration,
-                            environment,
-                            displayName,
-                            owner: this,
-                            sharedThisBinding: thisBinding);
-                        if (additional.IsProvisional)
-                        {
-                            return additional;
-                        }
-                        if (thisBinding is null && additional.ThisBinding is not null)
-                        {
-                            thisBinding = additional.ThisBinding;
-                            RegisterActiveThisBinding(environment, thisBinding);
-                        }
-
-                        members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
-                    }
-                }
-
-                if (thisBinding is not null)
-                {
-                    thisBinding.Members.Properties = members.Properties;
-                }
-
-                return resolved = members;
-            }
-            finally
-            {
-                if (thisBinding is not null)
-                {
-                    UnregisterActiveThisBinding(environment, thisBinding);
-                }
-            }
-        }
         var arrayElementType = _resolver.ResolveInterfaceArrayElementType(_declaration, environment);
-        return new ObjectType(
+        var result = new ObjectType(
             displayName,
-            () => GetMembers().Properties,
-            environment,
+            typeArguments: environment,
             arrayElementType: arrayElementType,
-            isArrayDerived: arrayElementType is not null,
-            indexSignatureResolver: () => GetMembers().IndexSignatures,
-            callSignatureResolver: () => GetMembers().CallSignatures,
-            constructSignatureResolver: () => GetMembers().ConstructSignatures,
-            baseTypeResolver: () =>
+            isArrayDerived: arrayElementType is not null)
+        {
+            LazyInterfaceMemberResolver = this,
+        };
+        return result;
+    }
+
+    internal IObjectMemberResolver CreateObjectMemberResolver(ObjectType instance) =>
+        new InterfaceObjectMemberResolver(this, instance);
+
+    private sealed class InterfaceObjectMemberResolver(InterfaceSymbol owner, ObjectType instance)
+        : IObjectMemberResolver
+    {
+        private readonly InterfaceSymbol _owner = owner;
+        private readonly ObjectType _instance = instance;
+        private ResolvedObjectMembers? _resolved;
+        private TypeResolver.InterfaceThisBinding? _thisBinding;
+
+        public IReadOnlyList<TsProperty> Properties => GetMembers().Properties;
+
+        public IReadOnlyList<IndexSignatureType> IndexSignatures => GetMembers().IndexSignatures;
+
+        public IReadOnlyList<FunctionType> CallSignatures => GetMembers().CallSignatures;
+
+        public IReadOnlyList<ConstructorType> ConstructSignatures => GetMembers().ConstructSignatures;
+
+        public IReadOnlyList<TsType> BaseTypes
+        {
+            get
             {
                 var members = GetMembers();
                 return members.IsProvisional
                     ? ProvisionalTypeList<TsType>.Instance
                     : members.ResolvedBaseTypes ?? [];
-            },
-            hasDeclaredMembersResolver: () =>
+            }
+        }
+
+        public bool? HasDeclaredMembers
+        {
+            get
             {
                 var members = GetMembers();
                 return members.IsProvisional ? null : members.HasDeclaredMembers;
-            },
-            containsPolymorphicThisResolver: () =>
+            }
+        }
+
+        public bool? ContainsPolymorphicThis
+        {
+            get
             {
                 var members = GetMembers();
                 return members.IsProvisional ? null : members.ContainsPolymorphicThis;
-            });
+            }
+        }
+
+        private ResolvedObjectMembers GetMembers()
+        {
+            if (_resolved is not null)
+            {
+                return _resolved;
+            }
+
+            var environment = _instance.TypeArguments!;
+            var displayName = _instance.Name!;
+            if (_thisBinding is null && _owner.NeedsPolymorphicThisBinding())
+            {
+                _thisBinding = _owner._resolver.CreateInterfaceThisBinding(
+                    _owner._declaration, environment, displayName, _owner);
+                _owner.RegisterActiveThisBinding(environment, _thisBinding);
+            }
+
+            try
+            {
+                var members = _owner._resolver.ResolveInterfaceMembers(
+                    _owner._declaration,
+                    environment,
+                    displayName,
+                    owner: _owner,
+                    sharedThisBinding: _thisBinding);
+                if (members.IsProvisional)
+                {
+                    return members;
+                }
+
+                if (_thisBinding is null && members.ThisBinding is not null)
+                {
+                    _thisBinding = members.ThisBinding;
+                    _owner.RegisterActiveThisBinding(environment, _thisBinding);
+                }
+
+                if (_owner._mergedDeclarations is not null)
+                {
+                    foreach (var merged in _owner._mergedDeclarations)
+                    {
+                        var additional = merged.Resolver.ResolveInterfaceMembers(
+                            merged.Declaration,
+                            environment,
+                            displayName,
+                            owner: _owner,
+                            sharedThisBinding: _thisBinding);
+                        if (additional.IsProvisional)
+                        {
+                            return additional;
+                        }
+
+                        if (_thisBinding is null && additional.ThisBinding is not null)
+                        {
+                            _thisBinding = additional.ThisBinding;
+                            _owner.RegisterActiveThisBinding(environment, _thisBinding);
+                        }
+
+                        members = MergeObjectMembers(
+                            members,
+                            additional,
+                            merged.Resolver.PreferLibraryTypes);
+                    }
+                }
+
+                if (_thisBinding is not null)
+                {
+                    _thisBinding.Members.Properties = members.Properties;
+                }
+
+                _resolved = members;
+                return _resolved;
+            }
+            finally
+            {
+                if (_thisBinding is not null)
+                {
+                    _owner.UnregisterActiveThisBinding(environment, _thisBinding);
+                }
+            }
+        }
     }
 
     internal static ResolvedObjectMembers MergeObjectMembers(

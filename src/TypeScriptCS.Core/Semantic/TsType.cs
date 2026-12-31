@@ -1728,6 +1728,7 @@ public sealed class ObjectType : TsType
     private readonly Func<bool?>? _hasDeclaredMembersResolver;
     private readonly Func<bool?>? _classBaseConstructableResolver;
     private readonly Func<bool?>? _containsPolymorphicThisResolver;
+    private object? _lazyInterfaceMemberResolver;
     private IReadOnlyList<TsType>? _baseTypes;
     private bool? _hasDeclaredMembers;
     private bool? _classBaseConstructable;
@@ -1873,6 +1874,32 @@ public sealed class ObjectType : TsType
 
     internal IReadOnlyList<TsType>? GenericArguments { get; set; }
 
+    // Interfaces opt into one lazily materialized resolver instead of allocating a local
+    // closure and seven delegates for every instantiated ObjectType.
+    internal object? LazyInterfaceMemberResolver
+    {
+        get => _lazyInterfaceMemberResolver;
+        init => _lazyInterfaceMemberResolver = value;
+    }
+
+    private IObjectMemberResolver? GetOrCreateMemberResolver()
+    {
+        var pending = _lazyInterfaceMemberResolver;
+        if (pending is IObjectMemberResolver resolver)
+        {
+            return resolver;
+        }
+
+        if (pending is InterfaceSymbol owner)
+        {
+            resolver = owner.CreateObjectMemberResolver(this);
+            _lazyInterfaceMemberResolver = resolver;
+            return resolver;
+        }
+
+        return null;
+    }
+
     internal IReadOnlyList<TsType>? GetBaseTypesForRelation()
     {
         if (_baseTypes is not null)
@@ -1880,12 +1907,15 @@ public sealed class ObjectType : TsType
             return _baseTypes;
         }
 
-        if (_baseTypeResolver is null)
+        var memberResolver = GetOrCreateMemberResolver();
+        if (memberResolver is null && _baseTypeResolver is null)
         {
             return _baseTypes = [];
         }
 
-        var resolved = _baseTypeResolver();
+        var resolved = memberResolver is not null
+            ? memberResolver.BaseTypes
+            : _baseTypeResolver!();
         if (ReferenceEquals(resolved, ProvisionalTypeList<TsType>.Instance))
         {
             return null;
@@ -1901,12 +1931,15 @@ public sealed class ObjectType : TsType
             return known;
         }
 
-        if (_hasDeclaredMembersResolver is null)
+        var memberResolver = GetOrCreateMemberResolver();
+        if (memberResolver is null && _hasDeclaredMembersResolver is null)
         {
             return _hasDeclaredMembers = false;
         }
 
-        var resolved = _hasDeclaredMembersResolver();
+        var resolved = memberResolver is not null
+            ? memberResolver.HasDeclaredMembers
+            : _hasDeclaredMembersResolver!();
         if (resolved is not null)
         {
             _hasDeclaredMembers = resolved;
@@ -1943,12 +1976,15 @@ public sealed class ObjectType : TsType
             return known;
         }
 
-        if (_containsPolymorphicThisResolver is null)
+        var memberResolver = GetOrCreateMemberResolver();
+        if (memberResolver is null && _containsPolymorphicThisResolver is null)
         {
             return _containsPolymorphicThis = false;
         }
 
-        var resolved = _containsPolymorphicThisResolver();
+        var resolved = memberResolver is not null
+            ? memberResolver.ContainsPolymorphicThis
+            : _containsPolymorphicThisResolver!();
         if (resolved is not null)
         {
             _containsPolymorphicThis = resolved;
@@ -1965,12 +2001,20 @@ public sealed class ObjectType : TsType
     public bool IsArrayDerived { get; }
 
     public IReadOnlyList<ConstructorType> ConstructSignatures =>
-        GetOrCacheGuarded(ref _constructSignatures, _constructSignatureResolver);
+        GetOrCacheGuarded(
+            ref _constructSignatures,
+            _constructSignatureResolver,
+            GetOrCreateMemberResolver(),
+            static resolver => resolver.ConstructSignatures);
 
     internal IReadOnlyList<ConstructorType>? CachedConstructSignatures => _constructSignatures;
 
     public IReadOnlyList<FunctionType> CallSignatures =>
-        GetOrCacheGuarded(ref _callSignatures, _callSignatureResolver);
+        GetOrCacheGuarded(
+            ref _callSignatures,
+            _callSignatureResolver,
+            GetOrCreateMemberResolver(),
+            static resolver => resolver.CallSignatures);
 
     public IReadOnlyList<IndexSignatureType> IndexSignatures
     {
@@ -1986,9 +2030,14 @@ public sealed class ObjectType : TsType
                 return _indexSignatures = NormalizeIndexSignatures(_explicitIndexSignatures);
             }
 
-            if (_indexSignatureResolver is not null)
+            var memberResolver = GetOrCreateMemberResolver();
+            if (memberResolver is not null || _indexSignatureResolver is not null)
             {
-                var resolved = GetOrCacheGuarded(ref _indexSignatures, _indexSignatureResolver);
+                var resolved = GetOrCacheGuarded(
+                    ref _indexSignatures,
+                    _indexSignatureResolver,
+                    memberResolver,
+                    static resolver => resolver.IndexSignatures);
                 if (ReferenceEquals(resolved, ProvisionalTypeList<IndexSignatureType>.Instance))
                 {
                     return resolved;
@@ -2147,7 +2196,9 @@ public sealed class ObjectType : TsType
             resolving.Add(this);
             try
             {
-                var resolved = _propertyResolver?.Invoke() ?? [];
+                var resolved = GetOrCreateMemberResolver() is { } memberResolver
+                    ? memberResolver.Properties
+                    : _propertyResolver?.Invoke() ?? [];
                 if (ReferenceEquals(resolved, ProvisionalTypeList<TsProperty>.Instance))
                 {
                     return resolved;
@@ -2533,6 +2584,48 @@ public sealed class ObjectType : TsType
         try
         {
             return GetOrCache(ref cache, resolver);
+        }
+        finally
+        {
+            resolving.Remove(this);
+        }
+    }
+
+    private IReadOnlyList<T> GetOrCacheGuarded<T>(
+        ref IReadOnlyList<T>? cache,
+        Func<IReadOnlyList<T>>? resolver,
+        IObjectMemberResolver? memberResolver,
+        Func<IObjectMemberResolver, IReadOnlyList<T>> memberSelector)
+    {
+        if (cache is not null)
+        {
+            return cache;
+        }
+
+        if (resolver is null && memberResolver is null)
+        {
+            return cache = [];
+        }
+
+        var resolving = t_resolvingProperties;
+        if (resolving is not null && resolving.Contains(this))
+        {
+            return ProvisionalTypeList<T>.Instance;
+        }
+
+        resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+        resolving.Add(this);
+        try
+        {
+            var resolved = memberResolver is not null
+                ? memberSelector(memberResolver)
+                : resolver!.Invoke();
+            if (ReferenceEquals(resolved, ProvisionalTypeList<T>.Instance))
+            {
+                return resolved;
+            }
+
+            return cache = resolved;
         }
         finally
         {
