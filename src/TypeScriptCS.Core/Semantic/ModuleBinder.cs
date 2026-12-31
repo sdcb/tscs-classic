@@ -2219,6 +2219,40 @@ internal sealed partial class ModuleBinder
         bool IsFunctionImplementation,
         bool IsTypeAlias);
 
+    // Most exported names have one declaration. Store that declaration inline in the
+    // dictionary entry and allocate a list only when a merged symbol actually needs one.
+    private struct MergedExportDeclarationGroup
+    {
+        private MergedExportDeclaration _first;
+        private List<MergedExportDeclaration>? _additional;
+
+        public int Count { get; private set; }
+
+        public readonly MergedExportDeclaration this[int index] => index == 0
+            ? _first
+            : _additional![index - 1];
+
+        public void Add(MergedExportDeclaration declaration)
+        {
+            if (Count == 0)
+            {
+                _first = declaration;
+                Count = 1;
+                return;
+            }
+
+            if (_additional is null)
+            {
+                _additional = new List<MergedExportDeclaration>(4) { declaration };
+                Count = 2;
+                return;
+            }
+
+            _additional.Add(declaration);
+            Count++;
+        }
+    }
+
     private void CheckMergedValueExportConsistency()
     {
         // Provenance: pinned typescript-go internal/checker/checker.go
@@ -2245,7 +2279,7 @@ internal sealed partial class ModuleBinder
         var implicitlyExported = ambientContext &&
                                  !inGlobalAugmentation &&
                                  !SourceModule.HasTopLevelExportDeclarations(statements);
-        Dictionary<string, List<MergedExportDeclaration>>? groups = null;
+        Dictionary<string, MergedExportDeclarationGroup>? groups = null;
         for (var i = 0; i < statements.Count; i++)
         {
             var statement = statements[i];
@@ -2548,13 +2582,8 @@ internal sealed partial class ModuleBinder
         {
             var exported = IsExported(modifiers) || IsImplicitlyExported(statement);
             var defaultExported = exported && IsDefaultExport(modifiers);
-            groups ??= new Dictionary<string, List<MergedExportDeclaration>>(StringComparer.Ordinal);
-            if (!groups.TryGetValue(name, out var declarations))
-            {
-                declarations = [];
-                groups[name] = declarations;
-            }
-
+            groups ??= new Dictionary<string, MergedExportDeclarationGroup>(StringComparer.Ordinal);
+            groups.TryGetValue(name, out var declarations);
             declarations.Add(new MergedExportDeclaration(
                 span,
                 exported,
@@ -2563,6 +2592,7 @@ internal sealed partial class ModuleBinder
                 isFunction,
                 isFunctionImplementation,
                 isTypeAlias));
+            groups[name] = declarations;
         }
     }
 
