@@ -3544,6 +3544,8 @@ public sealed class TypeResolver
     private readonly Dictionary<ComputedPropertyNameSyntax, TsType> _evaluatedComputedPropertyTypes =
         new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
     private readonly HashSet<SyntaxNode> _checkedDuplicateMemberContainers = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private readonly HashSet<ObjectTypeSyntax> _checkedObjectTypeIndexConstraints =
+        new(SyntaxIdentityComparer<ObjectTypeSyntax>.Instance);
     private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
@@ -16565,6 +16567,7 @@ public sealed class TypeResolver
 
             var cachedMembers = ResolveMembers(type.Members, environment);
             CheckDuplicateObjectTypeMembers(type);
+            CheckObjectTypeIndexConstraints(type, cachedMembers.Properties, cachedMembers.IndexSignatures);
             var cachedResult = new ObjectType(
                 null,
                 () => cachedMembers.Properties,
@@ -16583,6 +16586,7 @@ public sealed class TypeResolver
 
         var members = ResolveMembers(type.Members, environment);
         CheckDuplicateObjectTypeMembers(type);
+        CheckObjectTypeIndexConstraints(type, members.Properties, members.IndexSignatures);
         var stringIndex = members.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
         return new ObjectType(
             null,
@@ -20593,6 +20597,56 @@ public sealed class TypeResolver
         }
 
         Checker.ReportDuplicateMembers(_source, _diagnostics, members);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkTypeLiteral,
+    // checkIndexConstraints, and checkIndexConstraintForProperty. A property declared in
+    // an object type literal is checked against every applicable index signature on the
+    // same literal and reports TS2411 at the property name.
+    private void CheckObjectTypeIndexConstraints(
+        ObjectTypeSyntax type,
+        IReadOnlyList<TsProperty> properties,
+        IReadOnlyList<IndexSignatureType> indexSignatures)
+    {
+        if (properties.Count == 0 || indexSignatures.Count == 0 ||
+            !_checkedObjectTypeIndexConstraints.Add(type))
+        {
+            return;
+        }
+
+        for (var propertyIndex = 0; propertyIndex < properties.Count; propertyIndex++)
+        {
+            var property = properties[propertyIndex];
+            var propertyKeyType = TypeOperations.GetPropertyKeyType(property);
+            for (var signatureIndex = 0; signatureIndex < indexSignatures.Count; signatureIndex++)
+            {
+                var signature = indexSignatures[signatureIndex];
+                if (!TypeRelations.IsApplicableIndexType(propertyKeyType, signature.KeyType) ||
+                    TypeRelations.IsAssignableTo(property.Type, signature.ValueType))
+                {
+                    continue;
+                }
+
+                var nameSpan = property.NameSpan ?? property.Declaration switch
+                {
+                    PropertySignatureSyntax propertySignature => propertySignature.Name.Span,
+                    MethodSignatureSyntax methodSignature => methodSignature.Name.Span,
+                    _ => null,
+                };
+                if (nameSpan is null)
+                {
+                    continue;
+                }
+
+                var message = DiagnosticMessages.Format(
+                    2411,
+                    TypeRelations.FormatPropertyDisplayName(property),
+                    TypeRelations.FormatTypeForDiagnostic(property.Type),
+                    TypeRelations.FormatTypeForDiagnostic(signature.KeyType),
+                    TypeRelations.FormatTypeForDiagnostic(signature.ValueType));
+                _diagnostics.ReportError(_source, nameSpan.Value, 2411, message);
+            }
+        }
     }
 
     private bool TryGetDuplicateMemberName(NameSyntax name, out string propertyName)

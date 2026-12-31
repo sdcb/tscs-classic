@@ -854,6 +854,7 @@ public sealed partial class Checker
                 break;
             case InterfaceDeclarationSyntax interfaceDeclaration:
                 CheckInterfaceMemberDuplicates(interfaceDeclaration, namespacePath);
+                CheckMergedInterfacePropertyDeclarations(interfaceDeclaration, namespacePath, namespaceBlock);
                 CheckInterfaceDeclarationHeritage(interfaceDeclaration, namespacePath, namespaceBlock);
                 break;
             case ModuleDeclarationSyntax module
@@ -1815,33 +1816,13 @@ public sealed partial class Checker
         IReadOnlyList<string> namespacePath,
         ModuleBlockSyntax? namespaceBlock)
     {
-        if (declaration.Extends.Count == 0 || declaration.Name.Value.Length == 0)
+        if (declaration.Name.Value.Length == 0)
         {
             return;
         }
 
-        InterfaceSymbol? interfaceSymbol;
-        if (namespacePath.Count == 0)
-        {
-            interfaceSymbol = _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
-                ? typeSymbol as InterfaceSymbol
-                : null;
-        }
-        else
-        {
-            var blockScope = namespaceBlock is null
-                ? null
-                : _resolver.FindNamespaceBlockScope(namespaceBlock);
-            var scope = _resolver.FindNamespaceScope(namespacePath);
-            interfaceSymbol =
-                blockScope is not null && blockScope.Types.TryGetValue(declaration.Name.Value, out var blockType)
-                    ? blockType as InterfaceSymbol
-                    : scope is not null && scope.Types.TryGetValue(declaration.Name.Value, out var scopedType)
-                        ? scopedType as InterfaceSymbol
-                        : null;
-        }
-
-        if (interfaceSymbol is null)
+        var interfaceSymbol = ResolveInterfaceSymbolForCheck(declaration, namespacePath, namespaceBlock);
+        if (interfaceSymbol is null || !ReferenceEquals(declaration, interfaceSymbol.Declaration))
         {
             return;
         }
@@ -1854,7 +1835,8 @@ public sealed partial class Checker
                 return;
             }
 
-            var environment = interfaceType.TypeArguments ?? _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+            var environment = interfaceType.TypeArguments ??
+                _resolver.CreateTypeArgumentMap(interfaceSymbol.EffectiveTypeParameters);
             var derivedDisplay = FormatInterfaceDisplayName(declaration);
             var properties = interfaceType.Properties;
             if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
@@ -1889,79 +1871,83 @@ public sealed partial class Checker
                 InstantiationKeyIdentity = interfaceType.InstantiationKeyIdentity,
             };
 
-            foreach (var extended in declaration.Extends)
+            foreach (var merged in interfaceSymbol.AllDeclarations)
             {
-                var baseType = TypeRelations.Materialize(_resolver.ResolveType(extended, environment));
-                if (baseType is ErrorType or PrimitiveType or LiteralType or EnumType or OpaqueType or TypeParameterType or UnionType or DeferredType)
+                var heritageResolver = merged.Resolver;
+                foreach (var extended in merged.Declaration.Extends)
                 {
-                    continue;
-                }
-
-                if (TypeResolver.IsProvisionalOrIncompleteType(derivedType) ||
-                    TypeResolver.IsProvisionalOrIncompleteType(baseType))
-                {
-                    continue;
-                }
-
-                if (TypeRelations.TryCheckAssignable(derivedType, baseType, out var failure))
-                {
-                    continue;
-                }
-
-                if (TryGetIncompatiblePropertyName(failure, out var incompatibleProperty) &&
-                    !IsInterfaceMemberDeclared(interfaceSymbol, incompatibleProperty))
-                {
-                    // Pinned typescript-go runs base assignability checks only after
-                    // checkInheritedPropertiesAreIdentical succeeds. A clash between two
-                    // inherited members is reported as TS2320 and suppresses TS2430 for the
-                    // declaration; inherited-only mismatches cannot otherwise occur here.
-                    continue;
-                }
-
-                if (TryGetIncompatiblePropertyName(failure, out var failureProperty) &&
-                    baseType is ObjectType heritageBase)
-                {
-                    var derivedProperty = FindProperty(interfaceType, failureProperty);
-                    var baseProperty = FindProperty(heritageBase, failureProperty);
-                    if (derivedProperty is not null &&
-                        baseProperty is not null &&
-                        !IsSignatureProperty(derivedProperty.Type) &&
-                        !IsSignatureProperty(baseProperty.Type) &&
-                        (HasOpaqueGenericRelation(derivedProperty.Type) || HasOpaqueGenericRelation(baseProperty.Type)))
+                    var baseType = TypeRelations.Materialize(heritageResolver.ResolveType(extended, environment));
+                    if (baseType is ErrorType or PrimitiveType or LiteralType or EnumType or OpaqueType or TypeParameterType or UnionType or DeferredType)
                     {
-                        // Generic conditional/mapped relation cases are being grown incrementally.
-                        // Avoid emitting a speculative TS2430 until the underlying relation can
-                        // prove the mismatch on the declaration's canonical type parameters.
                         continue;
                     }
 
-                    if (TryCollapseSignatureReturnFailure(
-                            failure,
-                            failureProperty,
-                            derivedProperty?.Type,
-                            baseProperty?.Type,
-                            out var collapsed))
+                    if (TypeResolver.IsProvisionalOrIncompleteType(derivedType) ||
+                        TypeResolver.IsProvisionalOrIncompleteType(baseType))
                     {
-                        failure = collapsed;
+                        continue;
                     }
-                }
 
-                if (failure.Chain.Count > 0 &&
-                    failure.Chain[0].StartsWith("  The types of '", StringComparison.Ordinal) &&
-                    failure.Chain.Any(static line =>
-                        line.Contains(" extends ", StringComparison.Ordinal) ||
-                        line.Contains("[\"", StringComparison.Ordinal)))
-                {
-                    continue;
-                }
+                    if (TypeRelations.TryCheckAssignable(derivedType, baseType, out var failure))
+                    {
+                        continue;
+                    }
 
-                var message = DiagnosticMessages.Format(2430, derivedDisplay, baseType.DisplayName);
-                if (failure.Chain.Count > 0)
-                {
-                    message += "\n" + string.Join("\n", failure.Chain);
-                }
+                    if (TryGetIncompatiblePropertyName(failure, out var incompatibleProperty) &&
+                        !IsInterfaceMemberDeclared(interfaceSymbol, incompatibleProperty))
+                    {
+                        // Pinned typescript-go runs base assignability checks only after
+                        // checkInheritedPropertiesAreIdentical succeeds. A clash between two
+                        // inherited members is reported as TS2320 and suppresses TS2430 for the
+                        // declaration; inherited-only mismatches cannot otherwise occur here.
+                        continue;
+                    }
 
-                Report(declaration.Name.Span, 2430, message);
+                    if (TryGetIncompatiblePropertyName(failure, out var failureProperty) &&
+                        baseType is ObjectType heritageBase)
+                    {
+                        var derivedProperty = FindProperty(interfaceType, failureProperty);
+                        var baseProperty = FindProperty(heritageBase, failureProperty);
+                        if (derivedProperty is not null &&
+                            baseProperty is not null &&
+                            !IsSignatureProperty(derivedProperty.Type) &&
+                            !IsSignatureProperty(baseProperty.Type) &&
+                            (HasOpaqueGenericRelation(derivedProperty.Type) || HasOpaqueGenericRelation(baseProperty.Type)))
+                        {
+                            // Generic conditional/mapped relation cases are being grown incrementally.
+                            // Avoid emitting a speculative TS2430 until the underlying relation can
+                            // prove the mismatch on the declaration's canonical type parameters.
+                            continue;
+                        }
+
+                        if (TryCollapseSignatureReturnFailure(
+                                failure,
+                                failureProperty,
+                                derivedProperty?.Type,
+                                baseProperty?.Type,
+                                out var collapsed))
+                        {
+                            failure = collapsed;
+                        }
+                    }
+
+                    if (failure.Chain.Count > 0 &&
+                        failure.Chain[0].StartsWith("  The types of '", StringComparison.Ordinal) &&
+                        failure.Chain.Any(static line =>
+                            line.Contains(" extends ", StringComparison.Ordinal) ||
+                            line.Contains("[\"", StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    var message = DiagnosticMessages.Format(2430, derivedDisplay, baseType.DisplayName);
+                    if (failure.Chain.Count > 0)
+                    {
+                        message += "\n" + string.Join("\n", failure.Chain);
+                    }
+
+                    Report(declaration.Name.Span, 2430, message);
+                }
             }
         }
         finally
@@ -1971,6 +1957,35 @@ public sealed partial class Checker
                 _resolver.PopNamespaceScopes(pushedScopes);
             }
         }
+    }
+
+    private InterfaceSymbol? ResolveInterfaceSymbolForCheck(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax? namespaceBlock)
+    {
+        InterfaceSymbol? interfaceSymbol;
+        if (namespacePath.Count == 0)
+        {
+            interfaceSymbol = _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
+                ? typeSymbol as InterfaceSymbol
+                : null;
+        }
+        else
+        {
+            var blockScope = namespaceBlock is null
+                ? null
+                : _resolver.FindNamespaceBlockScope(namespaceBlock);
+            var scope = _resolver.FindNamespaceScope(namespacePath);
+            interfaceSymbol =
+                blockScope is not null && blockScope.Types.TryGetValue(declaration.Name.Value, out var blockType)
+                    ? blockType as InterfaceSymbol
+                    : scope is not null && scope.Types.TryGetValue(declaration.Name.Value, out var scopedType)
+                        ? scopedType as InterfaceSymbol
+                        : null;
+        }
+
+        return interfaceSymbol;
     }
 
     private static bool TryGetIncompatiblePropertyName(RelationFailure failure, out string propertyName)

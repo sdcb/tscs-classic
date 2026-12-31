@@ -6842,7 +6842,7 @@ public static class TypeRelations
             {
                 foreach (var sourceProperty in sourceObject.Properties)
                 {
-                    if (!IsApplicablePropertyName(sourceProperty.Name, targetSignature.KeyType))
+                    if (!IsApplicableIndexProperty(sourceProperty, targetSignature.KeyType))
                     {
                         continue;
                     }
@@ -6856,7 +6856,7 @@ public static class TypeRelations
                         var outer = Mismatch(source, target);
                         var lines = new List<string>
                         {
-                            $"  Property '{sourceProperty.Name}' is incompatible with index signature.",
+                            $"  Property '{FormatPropertyDisplayName(sourceProperty)}' is incompatible with index signature.",
                         };
                         if (propertyFailure is not null)
                         {
@@ -7043,12 +7043,12 @@ public static class TypeRelations
         };
     }
 
-    private static bool IsApplicablePropertyName(string propertyName, TsType targetKey)
-    {
-        var targetName = Materialize(targetKey).DisplayName;
-        return targetName == "string" ||
-            targetName == "number" && TryGetNumericPropertyIndex(propertyName, out _);
-    }
+    // Provenance: pinned typescript-go internal/checker/relater.go
+    // membersRelatedToIndexInfo applies getLiteralTypeFromProperty(...) through
+    // isApplicableIndexType, so template-literal and symbol index signatures use the same
+    // key-type relation as string and number indexes.
+    private static bool IsApplicableIndexProperty(TsProperty property, TsType targetKey) =>
+        IsApplicableIndexType(TypeOperations.GetPropertyKeyType(property), targetKey);
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go findApplicableIndexInfo / isApplicableIndexType.
@@ -11189,7 +11189,7 @@ public static class TypeRelations
             for (var propertyIndex = 0; propertyIndex < currentSourceProperties.Count; propertyIndex++)
             {
                 var property = currentSourceProperties[propertyIndex];
-                if (targetSignature.KeyType.DisplayName == "number" && !IsNumericPropertyName(property.Name))
+                if (!IsApplicableIndexProperty(property, targetSignature.KeyType))
                 {
                     continue;
                 }
@@ -11220,7 +11220,7 @@ public static class TypeRelations
 
                     var indexChain = new List<string>
                     {
-                        $"  Property '{property.Name}' is incompatible with index signature.",
+                        $"  Property '{FormatPropertyDisplayName(property)}' is incompatible with index signature.",
                         $"    Type '{propertyType.DisplayName}' is not assignable to type '{targetIndexType.DisplayName}'.",
                     };
                     indexChain.AddRange(indexFailure.Chain.Select(static line => "    " + line));
@@ -19086,7 +19086,13 @@ public static class TypeRelations
     {
         var leftObject = left as ObjectType;
         var rightObject = right as ObjectType;
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // structuredTypeRelatedToWorker only takes the type-reference argument fast path when
+        // both references target the same generic declaration. Distinct declarations that
+        // happen to share a leaf name still fall through to structural member identity.
         if (leftObject?.Name is not null && rightObject?.Name is not null &&
+            leftObject.GenericSymbol is not null &&
+            ReferenceEquals(leftObject.GenericSymbol, rightObject.GenericSymbol) &&
             leftObject.TypeArguments is { Count: > 0 } leftArguments &&
             rightObject.TypeArguments is { Count: > 0 } rightArguments &&
             leftArguments.Count == rightArguments.Count &&

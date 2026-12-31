@@ -14,6 +14,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedHeritageCircularTypeQueryDeclarations =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<PropertySignatureSyntax> _reportedMergedInterfacePropertyDeclarations =
+        new(SyntaxIdentityComparer<PropertySignatureSyntax>.Instance);
     private Dictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>>? _classHeritageTypeQueryDependencies;
 
     // Provenance: pinned typescript-go internal/checker/checker.go
@@ -1063,6 +1065,118 @@ public sealed partial class Checker
         }
 
         ReportDuplicateMembers(declaration.Source, _diagnostics, members);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkVariableLikeDeclaration and errorNextVariableOrPropertyDeclarationMustHaveSameType.
+    // Property signatures merged onto one interface symbol must be identical to the first
+    // declaration; a subsequent conflicting declaration reports TS2717 at its own name.
+    private void CheckMergedInterfacePropertyDeclarations(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax? namespaceBlock)
+    {
+        var interfaceSymbol = ResolveInterfaceSymbolForCheck(declaration, namespacePath, namespaceBlock);
+        if (interfaceSymbol is null)
+        {
+            return;
+        }
+
+        var declarations = interfaceSymbol.AllDeclarations.ToList();
+        var currentIndex = declarations.FindIndex(item => ReferenceEquals(item.Declaration, declaration));
+        if (currentIndex <= 0)
+        {
+            return;
+        }
+
+        var canonicalEnvironment = interfaceSymbol.Resolver.CreateTypeArgumentMap(
+            interfaceSymbol.EffectiveTypeParameters);
+        var currentPropertyNames = new HashSet<string>(StringComparer.Ordinal);
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+        {
+            if (declaration.Members[memberIndex] is PropertySignatureSyntax property &&
+                TryGetDuplicateMemberName(property.Name, out var propertyName))
+            {
+                currentPropertyNames.Add(propertyName);
+            }
+        }
+
+        if (currentPropertyNames.Count == 0)
+        {
+            return;
+        }
+
+        var firstDeclarations = new Dictionary<string, (TsType Type, TypeResolver Resolver)>(
+            StringComparer.Ordinal);
+        for (var declarationIndex = 0; declarationIndex < currentIndex; declarationIndex++)
+        {
+            var previous = declarations[declarationIndex];
+            for (var memberIndex = 0; memberIndex < previous.Declaration.Members.Count; memberIndex++)
+            {
+                if (previous.Declaration.Members[memberIndex] is not PropertySignatureSyntax property ||
+                    !TryGetDuplicateMemberName(property.Name, out var propertyName) ||
+                    !currentPropertyNames.Contains(propertyName) ||
+                    firstDeclarations.ContainsKey(propertyName))
+                {
+                    continue;
+                }
+
+                var provisional = previous.Resolver.TryGetProvisionalInterfaceProperty(
+                    previous.Declaration,
+                    propertyName,
+                    canonicalEnvironment,
+                    includeInherited: false,
+                    owner: interfaceSymbol);
+                if (provisional is null)
+                {
+                    continue;
+                }
+
+                var propertyType = TypeRelations.Materialize(provisional.Type);
+                firstDeclarations.Add(propertyName, (propertyType, previous.Resolver));
+            }
+        }
+
+        if (firstDeclarations.Count == 0)
+        {
+            return;
+        }
+
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+        {
+            if (declaration.Members[memberIndex] is not PropertySignatureSyntax property ||
+                !TryGetDuplicateMemberName(property.Name, out var propertyName) ||
+                !firstDeclarations.TryGetValue(propertyName, out var first) ||
+                !_reportedMergedInterfacePropertyDeclarations.Add(property))
+            {
+                continue;
+            }
+
+            var provisional = _resolver.TryGetProvisionalInterfaceProperty(
+                declaration,
+                propertyName,
+                canonicalEnvironment,
+                includeInherited: false,
+                owner: interfaceSymbol);
+            if (provisional is null)
+            {
+                continue;
+            }
+
+            var propertyType = TypeRelations.Materialize(provisional.Type);
+            if (first.Type is ErrorType || propertyType is ErrorType ||
+                TypeRelations.AreIdentical(first.Type, propertyType))
+            {
+                continue;
+            }
+
+            var message = DiagnosticMessages.Format(
+                2717,
+                propertyName,
+                TypeRelations.FormatTypeForDiagnostic(first.Type),
+                TypeRelations.FormatTypeForDiagnostic(propertyType));
+            Report(property.Name.Span, 2717, message);
+        }
     }
 
     private static bool TryGetDuplicateMemberName(NameSyntax name, out string propertyName)
