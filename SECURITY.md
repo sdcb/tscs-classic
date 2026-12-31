@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest `0.3.x` preview release while the project is in its
+Security fixes are provided for the latest `0.6.x` preview release while the project is in its
 initial preview phase. Older preview builds are not supported.
 
 ## Reporting a vulnerability

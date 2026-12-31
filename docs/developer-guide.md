@@ -1,8 +1,8 @@
 # Developer guide: CLI, Watch, LSP, and incremental experiments
 
-`tsc#` (tscs) targets `net11.0` with SDK `11.0.101` pinned in `global.json`. The `v0.5.0` `tscs`
+`tsc#` (tscs) targets `net11.0` with SDK `11.0.101` pinned in `global.json`. The `v0.6.0` `tscs`
 executable includes compile/check/emit plus one narrow in-process project watch mode
-(`-w/--watch`) and the explicit review-stage `--watch --noEmit --incremental-local`
+(`-w/--watch`) and the explicit experimental `--watch --noEmit --incremental-local`
 diagnostics-only switch. Standalone Watch extra modes, LSP, incremental observation and Go
 differential harnesses are independent source-built experimental hosts under `tools/`; `tscs-lsp`
 in particular is source-built only and is not packaged or released as `tscs` or an AOT asset.
@@ -12,8 +12,8 @@ These hosts make no broad editor-parity or performance claim.
 
 | Surface | Project | Target | Packaging and support |
 | --- | --- | --- | --- |
-| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | `v0.5.0` includes compile/check/emit, narrow in-process project `-w/--watch` and review-stage `--watch --noEmit --incremental-local` semantic-local diagnostics; no `--incremental`/build, `.tsbuildinfo` or LSP mode. |
-| `tscs-watch` | `tools/Watch` | `net11.0` | Source-built standalone experimental host; its shared assembly backs `v0.5.0`'s `tscs --watch` in-process, but the standalone extra modes are not exposed as `tscs` commands or options. |
+| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | `v0.6.0` includes compile/check/emit, narrow in-process project `-w/--watch` and experimental `--watch --noEmit --incremental-local` semantic-local diagnostics; no `--incremental`/build, `.tsbuildinfo` or LSP mode. |
+| `tscs-watch` | `tools/Watch` | `net11.0` | Source-built standalone experimental host; its shared assembly backs `v0.6.0`'s `tscs --watch` in-process, but the standalone extra modes are not exposed as `tscs` commands or options. |
 | `tscs-lsp` | `tools/Lsp` | `net11.0` | Standalone experimental stdio server; source-built only, not packaged or released as `tscs` or an AOT asset. |
 | `tscs-incremental-observer` | `tools/IncrementalObserver` | `net11.0` | Standalone experimental diagnostics observer; never emits. |
 | `tscs-lsp-scenarios` | `tools/LspScenarios` | `net11.0` | Standalone real-process editing-journey differential harness. |
@@ -90,15 +90,15 @@ The last command emits JavaScript under `artifacts/local-demo/dist`. Change `add
 `$demo/src/main.ts` to `add(1, "2")` and rerun with `--noEmit` to see a nonzero diagnostic exit;
 restore `add(1, 2)` to return to zero.
 
-The `v0.5.0` CLI accepts `-w/--watch` for one tsconfig project. Its
+The `v0.6.0` CLI accepts `-w/--watch` for one tsconfig project. Its
 default contract has no `--incremental`, `--lsp`, `--build` or `.tsbuildinfo` mode; those flags
-are rejected as unknown compiler options (TS5023). A review-stage experimental switch,
+are rejected as unknown compiler options (TS5023). An experimental switch,
 `--incremental-local`, is accepted only together with `--watch --noEmit` for diagnostics-only
 semantic-local reuse; it is not `tsc --incremental` and never writes emit or `.tsbuildinfo`.
 
-## CLI project watch (`v0.5.0`)
+## CLI project watch (`v0.6.0`)
 
-The `v0.5.0` `tscs --watch` runs the shared Watch host in-process, so the AOT executable
+The `v0.6.0` `tscs --watch` runs the shared Watch host in-process, so the AOT executable
 has no runtime dependency on a `dotnet` child process. It accepts one tsconfig project and loads
 compiler options only from that file:
 
@@ -111,7 +111,7 @@ $cliExe = '.\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'
 # Diagnostics only
 & $cliExe --watch -p $demo --noEmit
 
-# Review-stage experimental semantic-local diagnostics (exact combination only)
+# Experimental semantic-local diagnostics (exact combination only)
 & $cliExe --watch --noEmit --incremental-local -p $demo
 
 # Invalid off-mode switch (TS5023, exit 1) and rejected Watch override (TS6370, exit 1)
@@ -133,7 +133,7 @@ $cliExe = '.\src\TypeScriptCS.Cli\bin\Release\net11.0\tscs.exe'
   fail-closed local-reuse planner in-process, prints `incremental:decision=...` and
   `localReuse=experimental-enabled,localReuseApplied=...`, never emits, and conservatively falls
   back to full diagnostics for ineligible projects and graph/config/parse/recovery changes.
-  It remains a review candidate and is not tsc incremental-build compatibility.
+  It remains experimental and is not tsc incremental-build compatibility.
 - Ctrl+C cancels through the Watch host's cooperative cancellation path and returns the last
   published snapshot's exit code. Runtime errors use exit code 1.
 - Default Watch mode and the experimental semantic-local switch write no `.tsbuildinfo` or other
@@ -277,8 +277,8 @@ LSP capabilities and boundaries:
 
 | Mechanism | Entry points | Scope and storage | Main limits |
 | --- | --- | --- | --- |
-| Official CLI | `tscs` | `v0.5.0` includes compile/check/emit plus narrow in-process project `-w/--watch` with safe emit; single-shot without `--watch`. | No `--incremental`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. The review-stage `--watch --noEmit --incremental-local` combination is diagnostics-only and fail-closed. |
-| Experimental CLI watch semantic-local reuse | `tscs --watch --noEmit --incremental-local` | Same in-memory `SemanticIncrementalSession` plus local-reuse planner over one project | Explicit exact-three-option gate (order-insensitive); diagnostics only; no emit, no `.tsbuildinfo`, no persistent cache; review candidate, not tsc `--incremental`. |
+| Official CLI | `tscs` | `v0.6.0` includes compile/check/emit plus narrow in-process project `-w/--watch` with safe emit; single-shot without `--watch`. | No `--incremental`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. The experimental `--watch --noEmit --incremental-local` combination is diagnostics-only and fail-closed. |
+| Experimental CLI watch semantic-local reuse | `tscs --watch --noEmit --incremental-local` | Same in-memory `SemanticIncrementalSession` plus local-reuse planner over one project | Explicit exact-three-option gate (order-insensitive); diagnostics only; no emit, no `.tsbuildinfo`, no persistent cache; experimental, not tsc `--incremental`. |
 | Syntax reuse | Watch default/`--emit`, LSP default, observer default | In-memory parsed syntax; Watch `--emit` writes changed artifact bytes | Checking remains broad; no persistent cache or stale-output deletion. |
 | Classic semantic diagnostics reuse | Watch/LSP `--incremental`, observer `--driver semantic` or `semantic-suite` | In-memory detached diagnostics for unchanged closed acyclic components | Diagnostics only; narrow eligibility; fallback to full diagnostics. LSP also switches to range text sync. |
 | Experimental local semantic reuse | CLI `--watch --noEmit --incremental-local`, Watch/LSP `--incremental-local`, observer `--driver semantic-local` or `semantic-local-suite` | Same session plus selective checking of one changed acyclic module with safe imports/stable exports | Explicitly experimental and fail-closed; diagnostics only; no binder/checker/symbol reuse. LSP also switches to range text sync. |
@@ -319,14 +319,14 @@ Watch, `--emit` uses syntax reuse, not semantic reuse; in LSP, all modes are dia
 
 ### Observed limits on real projects
 
-The 2026-12-30 r6 observations (historical `stress1` plus the classified `stressPort` rerun under
-`../tscs-day-stressport-1230/artifacts/day/stressPort`) show why these modes are not a speed claim:
+The 2026-12-30 real-project observations (the original and classified reruns, preserved in the
+[verification history](history/index.md)) show why these modes are not a speed claim:
 
 - Historically, Hono, the Vue subset and routing-controllers were ineligible at baseline and on
   every update because `types: ["node"]` hit the `type-directives` boundary; the classified
   Hono run measured cold/warm totals 612 (471 project + 141 bundled-library) and checked/skipped
   798/0 with two `SessionIneligible/type-directives` fallbacks. Experiment 0098 now admits
-  Hono's fixed explicit type closure at clean session baseline: real r6 sequences record
+  Hono's fixed explicit type closure at clean session baseline: real-project sequences record
   incremental generations with 156 active project files and 110 reused files (109 declarations
   compiled as active support plus one independent source module skipped), while pinned
   declaration/parse changes still force full rebuilds. The local-reuse Hono sequence further
@@ -347,15 +347,15 @@ The 2026-12-30 r6 observations (historical `stress1` plus the classified `stress
 - Conditions that still force conservative full rebuilds are visible as stable
   `(reason, code, subject)` causes such as `GraphCaptureUnsupported`,
   `SessionIneligible`, `LoadedLibraryClosureChanged` and `LocalReuseGuardFailed`. The
-  `liveSkip` real-stdio LSP run at `472914c`
-  (`../tscs-day-liveskip-1230/artifacts/day/liveSkip/README.md`) recorded 12 generations with
+  real-stdio LSP run at `472914c` (preserved in the [verification history](history/index.md))
+  recorded 12 generations with
   `observed=true`, exact cold parity 302/302, and real `localReuseApplied=true` on generations
   1, 2, 3, 6 and 9 (1 project entry, 5 skipped files); a parse error at generation 7 caused
   `GraphCaptureUnsupported`, recovery at generation 8 caused `SessionIneligible`, and local
   reuse resumed at generation 9. This is functional checker-skip evidence, not a speed result.
 
-The post-memFix same-machine `warmMem` report
-(`../tscs/artifacts/day/warmMem/report.md`) reduced 100+3 post-GC live heap from 56,663,155 B /
+The post-memory-fix same-machine report (preserved in the
+[verification history](history/index.md)) reduced 100+3 post-GC live heap from 56,663,155 B /
 732,034 objects to 3,210,847 B / 19,612 objects, but its two-module fixture still reported
 `localReuseApplied=false` and `skipped=0` for all 1,034 checker telemetry lines. Memory
 boundedness and real checker skips therefore come from different fixtures; neither observation is
@@ -422,8 +422,8 @@ $warmLab = '.\tools\LspWarmLab\bin\Release\net11.0\tscs-lsp-warmlab.exe'
   --artifact-root artifacts\day\warmLab --run-id warmlab-incremental-local-check --no-gc-probe
 ```
 
-The harness pins `../typescript-go` at
-`89d5d5b2849a0db0957065889ca58536fa6d2e4a` and `../tscs/artifacts/tools/tsgo.exe` at SHA-256
+The harness pins the `typescript-go` oracle at
+`89d5d5b2849a0db0957065889ca58536fa6d2e4a` and the fixed Go oracle executable at SHA-256
 `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`. It negotiates each server's
 advertised transport: default `tscs-lsp` is Full (`1`) with push diagnostics; either tscs
 incremental flag uses range sync (`2`) with push diagnostics; fixed Go uses range sync (`2`)

@@ -1,6 +1,6 @@
 # Experiment 0242: night0101 zBench2 zRetain diagnostic observation and raw-record audit
 
-> Anchor chronology note: this record was originally written in a sibling worktree as Experiment 0233; it is assigned anchor Experiment 0242 to avoid number conflicts. Sibling-local references retained in quoted history remain historical.
+> Anchor chronology note: this record was originally written in a sibling worktree as Experiment 0233; it is assigned anchor Experiment 0242 to avoid number conflicts. Sibling-local `p06-zRetain` Experiment 0217 has no separate anchor number: its carried data and evidence are covered by this anchor Experiment 0242 audit, while anchor Experiment 0217 is `p06-inc`. Other sibling-local references retained in quoted history remain historical.
 
 - Date: 2027-01-01 (Asia/Shanghai), 060 night shift / `zBench2`.
 - Status: **Documentation-only independent audit of read-only sibling evidence; descriptive
@@ -21,7 +21,7 @@
 - The unpacked payload was `pack-build-r1/payload/`: unpacks to 187 verified files
   (`p06-zBench2-payload.zip` 25,951,447 B, SHA-256
   `249C751D7C6CF2FE5701DE230D95523EFD49FE9C5D850A7D053D6EDB11196D3F`).
-- The result archive `remote-results/p06-zBench-results.zip` is 194,120 B, SHA-256
+- The result archive `p06-zBench/artifacts/night/zBench2/remote-results/p06-zBench2-results.zip` is 194,120 B, SHA-256
   `7B416FADBBBB4899034E926C3B21AA1D5F948A3202E279F73738D515E12EF8DE`.
   Its 358 entries are the 357 entries in `results-manifest.json` plus the manifest itself.
   Recomputing every entry, extracted file, size, and SHA-256 found **358/358** matches and
@@ -42,7 +42,7 @@
 | fixed Go | commit `89d5d5b2849a0db0957065889ca58536fa6d2e4a` | 29,468,672 | `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5` |
 
 The zRetain source identity is bound to four dirty Core files; the read-only worktree was
-re-hashed and matched both the pack protocol and the bound 0217 record:
+re-hashed and matched both the pack protocol and the bound sibling-local `p06-zRetain` 0217 record:
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -54,7 +54,7 @@ re-hashed and matched both the pack protocol and the bound 0217 record:
 The recorded `git diff --no-ext-diff -- src` text hash was reproduced as
 `8D0F288181537C0712D367BDADAF0790BF50DDD1EA52BCA4B3BE7CA5A246F38D`. The candidate
 binary hash was independently recomputed from both the payload copy and the retained zRetain
-AOT artifact, and the bound 0217 record hash was reproduced as
+AOT artifact, and the bound sibling-local `p06-zRetain` 0217 record hash was reproduced as
 `7B9369F2F03308C33550D308D1F7A6B2033E202907DD65AF5A16F4F763FA1B71`.
 
 ## Frozen inputs and correctness gates
@@ -108,9 +108,9 @@ The paired timing values are descriptive observations from eight rounds per inpu
 not constitute a speed claim, statistical significance, cross-version ordering, or an overall
 throughput conclusion.
 
-## zRetain data carried from Experiment 0217
+## zRetain data carried from sibling-local p06-zRetain Experiment 0217 (covered by anchor Experiment 0242)
 
-The bound Experiment 0217 record reports the following same-candidate data. The CoreCLR table
+The bound sibling-local `p06-zRetain` Experiment 0217 record (not anchor Experiment 0217, which is `p06-inc`; its evidence is audited here under anchor Experiment 0242) reports the following same-candidate data. The CoreCLR table
 is the earlier live-heap diagnostic on `classic-plus-coerce-types-only` (91 files,
 857,134 B, digest
 `8A1B420E74885B4BF83BF6643522D20F0F65C2B83C53354C917E9CED69F978F7`) under 1,536 MiB
@@ -124,7 +124,7 @@ process+Job and 40 s; it is distinct from the zBench2 AOT observations above.
 | + closure-free lazy-branch substitution (final candidate) | 845,733,888 | -314,851,328 (-27.13%) |
 | rejected environment-wrapper experiment | 996,003,840 | retained and rejected |
 
-The earlier use of a diagnostic dump as the a1 CoreCLR baseline was corrected in 0217 to the
+The earlier use of a diagnostic dump as the a1 CoreCLR baseline was corrected in sibling-local `p06-zRetain` 0217 (covered by anchor 0242) to the
 plain `coreclr-a1-plain` value above; both original records remain preserved.
 
 The bounded AOT Zod9 run used the same candidate binary and the same 1,536 MiB process+Job /
@@ -136,7 +136,7 @@ The bounded AOT Zod9 run used the same candidate binary and the same 1,536 MiB p
 | `classic-plus-coerce-number` | 1,154,101,248 | 819,757,056 |
 | `classic-plus-coerce-string` | 1,124,577,280 | 823,205,888 |
 | `classic-plus-coerce-types-only` | 1,161,134,080 | 823,574,528 |
-| `classic-plus-coerce-compat` | 1,144,434,688 | 815,165,440 |
+| `classic-plus-compat` | 1,144,434,688 | 815,165,440 |
 | `negative-interface-lazy3` | 7,213,056 | 7,184,384 |
 | `usage-classic-minimal` | 1,216,692,224 | 877,502,464 |
 | `v4-classic-outer` | 1,206,153,216 | 863,399,936 |
@@ -149,14 +149,14 @@ The bounded AOT Zod9 run used the same candidate binary and the same 1,536 MiB p
   remain authoritative and the v2 summary preserves correction of the aggregate-peak helper.
 - Directed xUnit was **195/195 passed, 0 skipped, 0 failed**. **Full serial xUnit was not
   run**, and the candidate remained uncommitted with no combined acceptance.
-- Experiment 0217 also records a same-source sibling standard-R6 audit: Vue **33**, Hono
+- The sibling-local `p06-zRetain` Experiment 0217 record (mapped to this anchor Experiment 0242 audit, not anchor Experiment 0217 / `p06-inc`) also records a same-source sibling standard-R6 audit: Vue **33**, Hono
   **39**, routing-controllers **0**, ts-essentials **0**; **922/922** emitted artifacts
   byte-identical; all 32 oracle/candidate stdout/stderr files matched the reference; and
   **416/416** product/build files were hash-identical. That used regular 90 s / 2,048 MiB
   and Hono 180 s / 1,536 MiB process budgets (Job 4,096/3,072 MiB). The earlier strict
   1,536 MiB / 40 s Vue timeout record remains preserved and is not this standard-R6 gate.
 - **zBench2 did not rerun R6 check/emit or its 922-byte artifact comparison.** The standard-R6
-  statement above is prior same-source evidence bound to the 0217 record, not a new result of
+  statement above is prior same-source evidence bound to the sibling-local `p06-zRetain` 0217 record (covered by anchor 0242), not a new result of
   this two-input sampling round.
 
 ## Boundaries

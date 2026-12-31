@@ -4,14 +4,18 @@ Updated: 2027-01-01
 
 ## Phase
 
-Open-source preview (`v0.5.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
+Open-source preview (`v0.6.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
 the TypeScript compiler. The project compares behavior against one pinned Go oracle and explores
 the practical .NET Native AOT performance frontier. No numeric parity target and no
-upstream-tracking commitment.
+upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; earlier
+post-release night-shift gates are separate evidence and are not part of that tag. The v0.6.0
+behavioral snapshot is the a4 combined gate below.
 
 ## Frozen inputs
 
 - `typescript-go`: `89d5d5b2849a0db0957065889ca58536fa6d2e4a`
+- Fixed Go oracle executable: 29,468,672 bytes, SHA-256
+  `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`
 - TypeScript submodule: `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Go oracle toolchain: 1.26.3
 - .NET SDK used for release builds: 11.0.101 (development runtime 11.0.1)
@@ -52,21 +56,30 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Current v0.6 a4 combined baseline snapshot (product version v0.5.0, 2027-01-01)
+## v0.6.0 verification snapshot (a4 gate, 2027-01-01)
 
-- clean combined gate: gate HEAD `857f203` (exact current `p06-a5Prep` all4+neg3 snapshot
-  `751b683`, `testPatch` overload-arity correction `4532ae2`, EOF whitespace normalization
-  `c7340da`, and conflict-free history migration `857f203`), recorded in
+- release and night-shift baselines are distinct: the published `v0.5.0` release baseline at tag
+  `72f6fe7` records **4,487** unit tests, Blind105 **66/23/16** (executed raw stdout **73/89**),
+  Official949 **754/65/130** (raw **819/819**), R6 Vue **42** / Hono **45** /
+  routing-controllers **0** / ts-essentials **0**, and **922/922** direct-Go artifacts. The local
+  night-shift anchor `30e7774` (Experiment 0212) records **4,624** tests, TypeNeg **49/60**,
+  Blind105 **74/15/16** (raw **81/89**), Official949 **754/65/130** (raw **819/819**), R6 Vue
+  **33** / Hono **39** / routing-controllers **0** / ts-essentials **0**, and **922/922**
+  artifacts. Earlier local gates `fed6f96`, `ea42004`, `4248ff5`, `490d8ab` and `30e7774` are
+  not part of the `v0.5.0` tag
+- v0.6.0 a4 behavioral snapshot: clean combined gate HEAD `857f203` (product snapshot `751b683`,
+  `all4+neg3`, `testPatch` overload-arity correction `4532ae2`, EOF
+  whitespace normalization `c7340da`, and conflict-free history migration `857f203`), recorded in
   [Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md). The direct
-  adjacent comparison is read-only a3 `artifacts/night/a3/runs/g4/` (`490d8ab`, 4,675 tests);
-  the round's historical product baseline remains `30e7774` / 4,624 tests. No version or
-  product-identity change
+  adjacent comparison is a3 `490d8ab` (4,675 tests); the night anchor remains `30e7774` / 4,624
+  tests. Its AOT binary reports `Version 0.5.0`, identifying the gate's historical version
+  metadata
 - offline single-node Release build: restore/build exit 0; serial xUnit **4,720/4,720 passed**,
-  0 failed, 0 skipped; the nine sibling direct-DLL OOM probe-path failures and pre-`testPatch`
-  TS2339 failure remain only in the unaccepted `p06-a5Prep/artifacts/night/independent-full` TRX
+  0 failed, 0 skipped; the nine direct-DLL OOM probe-path failures and pre-`testPatch`
+  TS2339 failure remain only in the unaccepted full-test TRX history
 - local rebuilt Native AOT `win-x64` gate binary: **20,044,800 bytes**, SHA-256
   `BB56A53CA8816D008F0C5F0F2496361D6915AB6CE0AFD48C3088CC96E5E01F37`, reporting
-  `Version 0.5.0`
+  `Version 0.5.0`; this is a locally rebuilt gate hash, not a GitHub release attachment
 - non-semantic gates: TypeNeg **59/60 Go-exact**, only `056-cycle-target-index-any` remains,
   ten verified improvements and 0 regressions; blind105 **76 pass / 13 fail / 16 skip**, raw
   stdout **83/89 executed** (6 mismatches, 16 skips excluded), exactly one adjacent change
@@ -78,8 +91,8 @@ upstream-tracking commitment.
   changed, filtered stdout byte-identical, check==emit; strict v2 diagnostic failure retained,
   full-stdout v3 authoritative; direct-Go artifacts **922/922** (461 JS + 461 maps) with 0
   regressions vs a3
-- Vue six-generation diagnostics **23** each, callbacks **163 baseline then 14/14/28/28/14**,
-  reused sources **123**, shadow 0; API break/recovery diagnostics
+- Vue six generations (initial plus five updates): diagnostics **23** each; callbacks
+  **163 baseline then 14/14/28/28/14**; reused sources **123**; shadow 0; API break/recovery diagnostics
   **23,40,23,133,23,27,23**, callbacks **163** each, no local reuse, shadow 0; Hono six-generation
   diagnostics **31,31,31,31,32,31**, cold **204** each / warm **204/63/32/12/203/203**, exact
   library order and shadow 0. Observer 320: default **6/345/3,477**, local **7/351/3,544**, 0
@@ -130,19 +143,25 @@ and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the v0.5.0 baseline gate retains TS2774 short-circuit `&&` analysis, TypeNeg 49/60, official949 65, R6 Vue 28 /
-Hono 39, blind105 15 failures / 16 skips (8 executed raw-stdout mismatches), the pre-existing TS2305 augmentation gap, outer-entry memory boundary historically recorded (bounded nine-case AOT Zod family verified; not all Zod passes),
-TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
-gate passed: a nightly pre-bump CLI benchmark did not pass its noise gate, and no speedup is
-claimed. The historical `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%),
-`declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
-performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
-[`docs/history/index.md`](docs/history/index.md),
-[Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md) for the
-current v0.6 a2 combined baseline,
-[Experiment 0216](docs/history/experiments/0216-day1231-anchor-a1-combined-gate.md) for the
-preceding a1 combined baseline,
-[Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
-for the preceding night anchor baseline, and
+remain experimental. Coverage is partial: the v0.6.0 a4 validation snapshot retains TS2774
+short-circuit `&&` analysis, TypeNeg **59/60** (only `056-cycle-target-index-any`), Official949
+**754/65/130**, R6 Vue **23** / Hono **31**, Blind105 **13 failures / 16 skips** with **6**
+executed raw-stdout mismatches, stripped-directive Vue **23** extra diagnostics, `ky` **6** and
+`react-hook-form` **27**, the pre-existing TS2305 augmentation gap, the historically recorded
+outer-entry memory boundary (bounded nine-case AOT Zod family verified; not all Zod passes),
+TS2526/TS2370/parser boundaries and the `file-order` probe. The published `v0.5.0` release
+baseline at `72f6fe7` is different: 4,487 tests, Blind105 66/23/16, Official949 754/65/130,
+R6 Vue 42 / Hono 45 and 922/922 artifacts. No `v0.6.0` performance result is claimed. The
+published `v0.5.0` release had no passing quiet-host performance gate: its nightly pre-bump CLI
+benchmark did not pass the noise gate. The historical `v0.4.0` candidate remains slower than
+`74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by
+bidirectional geometric mean, so the performance hold stays open and `v0.6.0` is a preview
+milestone rather than a parity claim. See [`docs/history/index.md`](docs/history/index.md),
+[Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md) for the
+current a4 combined snapshot, [Experiment 0231](docs/history/experiments/0231-day0101-anchor-a3-combined-gate.md)
+for the preceding a3 gate, [Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md)
+for a2, [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
+for the night anchor, and
 [Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md)
-for the preceding day11 product gate.
+for the post-release day11 snapshot. The actual published `v0.5.0` baseline is recorded in the
+[v0.5.0 release notes](docs/releases/v0.5.0.md).
