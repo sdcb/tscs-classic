@@ -1073,7 +1073,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                if (nextSnapshot.FileSystemDiagnostics.NotCapturedQueryCount != 0)
+                if (nextSnapshot.NotCapturedQueryCount != 0)
                 {
                     nextSnapshot.Dispose();
                     return FullFallback(
@@ -1538,7 +1538,7 @@ internal sealed class SemanticIncrementalSession : IDisposable
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            if (capturedGraph.FileSystemDiagnostics.NotCapturedQueryCount != 0)
+            if (capturedGraph.NotCapturedQueryCount != 0)
             {
                 capturedGraph.Dispose();
                 return FullFallback(

@@ -427,6 +427,56 @@ public sealed class ProjectSnapshotLifecycleTests
     }
 
     [Fact]
+    public void Diagnostics_CountsDistinctCapturedObservationsAndKeepsFallbackStatePerView()
+    {
+        var directoryA = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "tscs-snapshot-count-a"));
+        var directoryB = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "tscs-snapshot-count-b"));
+        var sourceA = Path.Combine(directoryA, "a.ts");
+        var sourceB = Path.Combine(directoryB, "b.ts");
+        var novelPath = Path.Combine(directoryB, "novel.ts");
+
+        var root = new SnapshotFileSystem(
+            new Dictionary<string, byte[]> { [sourceA] = [1] },
+            new Dictionary<string, bool> { [sourceA] = true, [directoryA] = true },
+            new Dictionary<string, bool> { [directoryA] = true },
+            new Dictionary<string, string[]> { [directoryA] = [sourceA] },
+            new Dictionary<string, string[]> { [directoryA] = [sourceA] });
+        var derived = new SnapshotFileSystem(
+            new Dictionary<string, byte[]> { [sourceA] = [2], [sourceB] = [3] },
+            new Dictionary<string, bool> { [sourceA] = true, [sourceB] = true },
+            new Dictionary<string, bool> { [directoryA] = true, [directoryB] = true },
+            new Dictionary<string, string[]> { [directoryA] = [sourceA, sourceB], [directoryB] = [] },
+            new Dictionary<string, string[]> { [directoryA] = [], [directoryB] = [directoryA] },
+            previous: root);
+        var view = SnapshotFileSystem.CreateEmptyView(derived);
+
+        Assert.Equal(2, view.CapturedFileCount);
+        var initial = view.GetDiagnostics();
+        Assert.Equal(2, initial.CapturedFileCount);
+        Assert.Equal(3, initial.CapturedFileExistsCount);
+        Assert.Equal(2, initial.CapturedDirectoryExistsCount);
+        Assert.Equal(2, initial.CapturedFileEnumerationCount);
+        Assert.Equal(2, initial.CapturedDirectoryEnumerationCount);
+        Assert.Equal(0, initial.NotCapturedQueryCount);
+        Assert.Empty(initial.NotCapturedQueries);
+        Assert.True(((IList<SnapshotFileSystemQuery>)initial.NotCapturedQueries).IsReadOnly);
+
+        Assert.False(view.FileExists(novelPath));
+        var afterFallback = view.GetDiagnostics();
+        Assert.Equal(2, afterFallback.CapturedFileCount);
+        Assert.Equal(3, afterFallback.CapturedFileExistsCount);
+        Assert.Equal(2, afterFallback.CapturedDirectoryExistsCount);
+        Assert.Equal(2, afterFallback.CapturedFileEnumerationCount);
+        Assert.Equal(2, afterFallback.CapturedDirectoryEnumerationCount);
+        Assert.Equal(1, afterFallback.NotCapturedQueryCount);
+        var query = Assert.Single(afterFallback.NotCapturedQueries);
+        Assert.Equal(nameof(IFileSystem.FileExists), query.Operation);
+        Assert.Equal(novelPath, query.Path);
+        Assert.Equal(0, derived.GetDiagnostics().NotCapturedQueryCount);
+        Assert.Equal(0, root.GetDiagnostics().NotCapturedQueryCount);
+    }
+
+    [Fact]
     public void LeaseDelaysDisposalAndKeepsSnapshotUsableUntilLastRelease()
     {
         using var project = CreateSimpleProject();

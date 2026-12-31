@@ -500,7 +500,7 @@ public sealed class ProjectAnalysis : IDisposable
                         // escape from halfway through a lazy checker/type-graph mutation.
                         cancellationToken.ThrowIfCancellationRequested();
                         if (snapshot.RequiresClosedWorldQuery &&
-                            snapshot.FileSystemDiagnostics.NotCapturedQueryCount != 0)
+                            snapshot.NotCapturedQueryCount != 0)
                         {
                             throw new InvalidOperationException(
                                 "Query compilation read inputs that were not captured by the graph-only generation.");

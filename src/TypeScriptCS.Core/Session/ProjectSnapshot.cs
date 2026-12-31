@@ -205,7 +205,7 @@ public sealed class ProjectSnapshot : IDisposable
                 "Only a graph-only generation needs a query snapshot projection.");
         }
 
-        if (!_observation.IsComplete || _baseFileSystem.GetDiagnostics().NotCapturedQueryCount != 0)
+        if (!_observation.IsComplete || _baseFileSystem.NotCapturedQueryCount != 0)
         {
             throw new InvalidOperationException(
                 "Graph-only snapshot observations are incomplete and cannot be projected for queries.");
@@ -267,6 +267,8 @@ public sealed class ProjectSnapshot : IDisposable
     }
 
     public SnapshotFileSystemDiagnostics FileSystemDiagnostics => _baseFileSystem.GetDiagnostics();
+
+    internal long NotCapturedQueryCount => _baseFileSystem.NotCapturedQueryCount;
 
     internal int FileSystemLayerCount => _baseFileSystem.LayerCount;
 
@@ -752,7 +754,7 @@ public sealed class ProjectSnapshot : IDisposable
                 file.IsOverlay))
             .ToArray();
         var incompleteReasons = observationFileSystem
-            .GetIncompleteReasons(baseFileSystem.GetDiagnostics().NotCapturedQueryCount)
+            .GetIncompleteReasons(baseFileSystem.NotCapturedQueryCount)
             .ToList();
         var graphObservation = observedGraph ?? new SnapshotModuleGraphObservation([], []);
         if (!finalGraphCaptured || observedGraph is null)
@@ -879,7 +881,7 @@ public sealed class ProjectSnapshot : IDisposable
                     file.IsOverlay))
                 .ToArray();
             var incompleteReasons = observationFileSystem
-                .GetIncompleteReasons(baseFileSystem.GetDiagnostics().NotCapturedQueryCount)
+                .GetIncompleteReasons(baseFileSystem.NotCapturedQueryCount)
                 .ToList();
             if (incompleteReasons.Count != 0)
             {
@@ -1264,6 +1266,8 @@ public sealed class SnapshotFileSystem : IFileSystem
         new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(PathComparer));
     private static readonly IReadOnlyDictionary<string, string[]> EmptyEnumeratedDirectories =
         new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>(PathComparer));
+    private static readonly IReadOnlyList<SnapshotFileSystemQuery> EmptyNotCapturedQueries =
+        Array.AsReadOnly(Array.Empty<SnapshotFileSystemQuery>());
     private readonly SnapshotFileSystem? _previous;
     private readonly IReadOnlyDictionary<string, byte[]> _files;
     private readonly IReadOnlyDictionary<string, bool> _fileExists;
@@ -1271,6 +1275,11 @@ public sealed class SnapshotFileSystem : IFileSystem
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedFiles;
     private readonly IReadOnlyDictionary<string, string[]> _enumeratedDirectories;
     private readonly bool _hasCapturedObservations;
+    private readonly int _capturedFileCount;
+    private readonly int _capturedFileExistsCount;
+    private readonly int _capturedDirectoryExistsCount;
+    private readonly int _capturedFileEnumerationCount;
+    private readonly int _capturedDirectoryEnumerationCount;
     private ConcurrentDictionary<string, SnapshotFileSystemQuery>? _notCapturedQueries;
     private long _notCapturedQueryCount;
 
@@ -1302,6 +1311,16 @@ public sealed class SnapshotFileSystem : IFileSystem
             _directoryExists.Count != 0 ||
             _enumeratedFiles.Count != 0 ||
             _enumeratedDirectories.Count != 0;
+        _capturedFileCount = (_previous?._capturedFileCount ?? 0) +
+            CountNewFileKeys(_files, _previous);
+        _capturedFileExistsCount = (_previous?._capturedFileExistsCount ?? 0) +
+            CountNewFileExistsKeys(_fileExists, _previous);
+        _capturedDirectoryExistsCount = (_previous?._capturedDirectoryExistsCount ?? 0) +
+            CountNewDirectoryExistsKeys(_directoryExists, _previous);
+        _capturedFileEnumerationCount = (_previous?._capturedFileEnumerationCount ?? 0) +
+            CountNewEnumeratedFileKeys(_enumeratedFiles, _previous);
+        _capturedDirectoryEnumerationCount = (_previous?._capturedDirectoryEnumerationCount ?? 0) +
+            CountNewEnumeratedDirectoryKeys(_enumeratedDirectories, _previous);
     }
 
     private SnapshotFileSystem(SnapshotFileSystem? capturedDataHead)
@@ -1313,6 +1332,11 @@ public sealed class SnapshotFileSystem : IFileSystem
         _enumeratedFiles = EmptyEnumeratedFiles;
         _enumeratedDirectories = EmptyEnumeratedDirectories;
         _hasCapturedObservations = false;
+        _capturedFileCount = capturedDataHead?._capturedFileCount ?? 0;
+        _capturedFileExistsCount = capturedDataHead?._capturedFileExistsCount ?? 0;
+        _capturedDirectoryExistsCount = capturedDataHead?._capturedDirectoryExistsCount ?? 0;
+        _capturedFileEnumerationCount = capturedDataHead?._capturedFileEnumerationCount ?? 0;
+        _capturedDirectoryEnumerationCount = capturedDataHead?._capturedDirectoryEnumerationCount ?? 0;
     }
 
     internal static SnapshotFileSystem CreateEmptyView(SnapshotFileSystem? previous) =>
@@ -1333,48 +1357,160 @@ public sealed class SnapshotFileSystem : IFileSystem
         }
     }
 
-    public int CapturedFileCount => GetDiagnostics().CapturedFileCount;
-
-    public SnapshotFileSystemDiagnostics GetDiagnostics()
+    private static int CountNewFileKeys(
+        IReadOnlyDictionary<string, byte[]> current,
+        SnapshotFileSystem? previous)
     {
-        var capturedFiles = new HashSet<string>(PathComparer);
-        var capturedFileExists = new HashSet<string>(PathComparer);
-        var capturedDirectoryExists = new HashSet<string>(PathComparer);
-        var capturedFileEnumerations = new HashSet<string>(PathComparer);
-        var capturedDirectoryEnumerations = new HashSet<string>(PathComparer);
-        var queries = new Dictionary<string, SnapshotFileSystemQuery>(StringComparer.Ordinal);
-        long notCapturedQueryCount = 0;
-
-        for (var layer = this; layer is not null; layer = layer._previous)
+        var added = 0;
+        foreach (var key in current.Keys)
         {
-            capturedFiles.UnionWith(layer._files.Keys);
-            capturedFileExists.UnionWith(layer._fileExists.Keys);
-            capturedDirectoryExists.UnionWith(layer._directoryExists.Keys);
-            capturedFileEnumerations.UnionWith(layer._enumeratedFiles.Keys);
-            capturedDirectoryEnumerations.UnionWith(layer._enumeratedDirectories.Keys);
-        }
-
-        notCapturedQueryCount = Interlocked.Read(ref _notCapturedQueryCount);
-        if (Volatile.Read(ref _notCapturedQueries) is { } notCapturedQueries)
-        {
-            foreach (var pair in notCapturedQueries)
+            var known = false;
+            for (var layer = previous; layer is not null; layer = layer._previous)
             {
-                queries.TryAdd(pair.Key, pair.Value);
+                if (layer._files.ContainsKey(key))
+                {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (!known)
+            {
+                added++;
             }
         }
 
-        var orderedQueries = queries.Values
-            .OrderBy(static query => query.Operation, StringComparer.Ordinal)
-            .ThenBy(static query => query.Path, StringComparer.Ordinal)
-            .ToArray();
+        return added;
+    }
+
+    private static int CountNewFileExistsKeys(
+        IReadOnlyDictionary<string, bool> current,
+        SnapshotFileSystem? previous)
+    {
+        var added = 0;
+        foreach (var key in current.Keys)
+        {
+            var known = false;
+            for (var layer = previous; layer is not null; layer = layer._previous)
+            {
+                if (layer._fileExists.ContainsKey(key))
+                {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (!known)
+            {
+                added++;
+            }
+        }
+
+        return added;
+    }
+
+    private static int CountNewDirectoryExistsKeys(
+        IReadOnlyDictionary<string, bool> current,
+        SnapshotFileSystem? previous)
+    {
+        var added = 0;
+        foreach (var key in current.Keys)
+        {
+            var known = false;
+            for (var layer = previous; layer is not null; layer = layer._previous)
+            {
+                if (layer._directoryExists.ContainsKey(key))
+                {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (!known)
+            {
+                added++;
+            }
+        }
+
+        return added;
+    }
+
+    private static int CountNewEnumeratedFileKeys(
+        IReadOnlyDictionary<string, string[]> current,
+        SnapshotFileSystem? previous)
+    {
+        var added = 0;
+        foreach (var key in current.Keys)
+        {
+            var known = false;
+            for (var layer = previous; layer is not null; layer = layer._previous)
+            {
+                if (layer._enumeratedFiles.ContainsKey(key))
+                {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (!known)
+            {
+                added++;
+            }
+        }
+
+        return added;
+    }
+
+    private static int CountNewEnumeratedDirectoryKeys(
+        IReadOnlyDictionary<string, string[]> current,
+        SnapshotFileSystem? previous)
+    {
+        var added = 0;
+        foreach (var key in current.Keys)
+        {
+            var known = false;
+            for (var layer = previous; layer is not null; layer = layer._previous)
+            {
+                if (layer._enumeratedDirectories.ContainsKey(key))
+                {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (!known)
+            {
+                added++;
+            }
+        }
+
+        return added;
+    }
+
+    public int CapturedFileCount => _capturedFileCount;
+
+    internal long NotCapturedQueryCount => Interlocked.Read(ref _notCapturedQueryCount);
+
+    public SnapshotFileSystemDiagnostics GetDiagnostics()
+    {
+        var notCapturedQueries = Volatile.Read(ref _notCapturedQueries);
+        var orderedQueries = EmptyNotCapturedQueries;
+        if (notCapturedQueries is not null && !notCapturedQueries.IsEmpty)
+        {
+            orderedQueries = Array.AsReadOnly(notCapturedQueries.Values
+                .OrderBy(static query => query.Operation, StringComparer.Ordinal)
+                .ThenBy(static query => query.Path, StringComparer.Ordinal)
+                .ToArray());
+        }
+
         return new SnapshotFileSystemDiagnostics(
-            capturedFiles.Count,
-            capturedFileExists.Count,
-            capturedDirectoryExists.Count,
-            capturedFileEnumerations.Count,
-            capturedDirectoryEnumerations.Count,
-            notCapturedQueryCount,
-            Array.AsReadOnly(orderedQueries));
+            _capturedFileCount,
+            _capturedFileExistsCount,
+            _capturedDirectoryExistsCount,
+            _capturedFileEnumerationCount,
+            _capturedDirectoryEnumerationCount,
+            NotCapturedQueryCount,
+            orderedQueries);
     }
 
     internal IEnumerable<KeyValuePair<string, byte[]>> EnumerateCapturedFiles()

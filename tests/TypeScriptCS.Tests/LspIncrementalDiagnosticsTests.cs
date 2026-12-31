@@ -553,6 +553,136 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task RealStdioProtocol_LongSessionCompletionOverlayDiskRefreshAndCancellation()
+    {
+        const string modelV1 = """
+            export interface Account {
+              id: number;
+              name: string;
+              active: boolean;
+            }
+            """;
+        const string modelV2 = """
+            export interface Account {
+              id: number;
+              name: string;
+              active: boolean;
+              nickname?: string;
+            }
+            """;
+        const string diskMain = "export const diskOnly = 1;\n";
+        static string BuildMain(int generation) => $$"""
+            import { Account } from "./model";
+            const account: Account = { id: 1, name: "Ada", active: true };
+            export const generation: number = {{generation}};
+            account.;
+            """;
+
+        using var workspace = new ProtocolWorkspace("real-protocol-long-session");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/model.ts", modelV1);
+        workspace.Write("src/main.ts", BuildMain(1));
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, "--incremental-local");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainUri = ToFileUri(mainPath);
+        var modelUri = ToFileUri(modelPath);
+        var initialMain = BuildMain(1);
+        var probe = FindTokenPosition(initialMain, "account.;");
+        var completionPosition = PositionParameters(
+            mainUri,
+            probe.Line,
+            probe.Character + "account.".Length);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, initialMain));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [1003]);
+        _ = await server.WaitForTelemetryAsync(0, "decision=Baseline");
+
+        for (var version = 2; version <= 33; version++)
+        {
+            var text = BuildMain(version);
+            server.Notify("textDocument/didChange", ChangeParameters(mainUri, version, text));
+            await server.WaitForDiagnosticsAsync(mainUri, version, [1003]);
+            var completion = await server.RequestAsync(
+                100 + version,
+                "textDocument/completion",
+                completionPosition);
+            var labels = CompletionLabels(completion);
+            Assert.Contains("active", labels);
+            Assert.Contains("id", labels);
+            Assert.Contains("name", labels);
+            Assert.DoesNotContain("nickname", labels);
+        }
+
+        var repeatedCompletion = await server.RequestAsync(
+            200,
+            "textDocument/completion",
+            completionPosition);
+        Assert.Contains("active", CompletionLabels(repeatedCompletion));
+        Assert.Equal(BuildMain(1), File.ReadAllText(mainPath));
+        Assert.True(server.TelemetryCount >= 2);
+
+        // Disk refresh adopts the unopened model while the open main overlay stays topmost.
+        workspace.Write("src/model.ts", modelV2);
+        workspace.Write("src/main.ts", diskMain);
+        server.Notify(
+            "workspace/didChangeWatchedFiles",
+            new JsonObject
+            {
+                ["changes"] = new JsonArray
+                {
+                    new JsonObject { ["uri"] = modelUri, ["type"] = 2 },
+                    new JsonObject { ["uri"] = mainUri, ["type"] = 2 },
+                },
+            });
+        var refreshedCompletion = await server.RequestAsync(
+            201,
+            "textDocument/completion",
+            completionPosition);
+        var refreshedLabels = CompletionLabels(refreshedCompletion);
+        Assert.Contains("id", refreshedLabels);
+        Assert.Contains("name", refreshedLabels);
+        Assert.Contains("nickname", refreshedLabels);
+        Assert.Equal(diskMain, File.ReadAllText(mainPath));
+
+        var filler = string.Join(
+            "\n",
+            Enumerable.Range(0, 1200).Select(static index => "const longSessionFiller" + index + " = " + index + ";"));
+        var slowMain = BuildMain(34) + "\n" + filler + "\n";
+        server.Notify("textDocument/didChange", ChangeParameters(mainUri, 34, slowMain));
+        const int cancelledCompletionId = 202;
+        server.SendRequest(cancelledCompletionId, "textDocument/completion", completionPosition);
+        server.Notify("$/cancelRequest", new JsonObject { ["id"] = cancelledCompletionId });
+        var cancelledCompletion = await server.WaitForResponseAsync(cancelledCompletionId, "completion");
+        Assert.Equal(-32800, cancelledCompletion["error"]?["code"]?.GetValue<int>() ?? 0);
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 34, expectedCodes: [1003]);
+        var recoveredCompletion = await server.RequestAsync(
+            203,
+            "textDocument/completion",
+            completionPosition);
+        var recoveredLabels = CompletionLabels(recoveredCompletion);
+        Assert.Contains("id", recoveredLabels);
+        Assert.Contains("name", recoveredLabels);
+        Assert.Contains("nickname", recoveredLabels);
+
+        var shutdown = await server.RequestAsync(204, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task RealStdioProtocol_IncrementalLocalArgumentConflictsWithIncremental()
     {
         using var workspace = new ProtocolWorkspace("real-protocol-incremental-local-conflict");
