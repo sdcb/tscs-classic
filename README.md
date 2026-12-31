@@ -1,6 +1,6 @@
 <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="64" align="right" alt="tsc# icon">
 
-# tsc# [![CI](https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg)](https://github.com/sdcb/tscs/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4.svg)](global.json) [![Status: v0.4.0 preview](https://img.shields.io/badge/status-v0.4.0%20preview-orange.svg)](https://github.com/sdcb/tscs/releases)
+# tsc# [![CI](https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg)](https://github.com/sdcb/tscs/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4.svg)](global.json) [![Status: v0.5.0 preview](https://img.shields.io/badge/status-v0.5.0%20preview-orange.svg)](https://github.com/sdcb/tscs/releases)
 
 An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.
 
@@ -10,7 +10,7 @@ tsc# (`tscs`) is a from-scratch C# implementation of the TypeScript compiler tar
 .NET 11. It aims to behave like the pinned `microsoft/typescript-go` compiler while exploring how
 close a .NET Native AOT implementation can get to the practical compiler performance frontier.
 
-The project is **early-stage (v0.4.0 preview)**. It is useful today for experimenting with a
+The project is **early-stage (v0.5.0 preview)**. It is useful today for experimenting with a
 native .NET TypeScript compiler, running its parser/checker/emitter, and reproducing its
 differential verification workflow. It is not yet a drop-in replacement for `tsc`.
 
@@ -28,11 +28,16 @@ differential verification workflow. It is not yet a drop-in replacement for `tsc
   types, utility types, and `tsgo 7.1`-style exit-code conventions.
 - **Emit** — JavaScript (including CommonJS/ESM interop and downlevel transforms), declaration
   files, declaration maps, and V3 source maps.
+- **Watch** — `tscs -w/--watch [-p <project-or-tsconfig>]` watches one tsconfig project in-process,
+  writes only changed emit bytes (retaining stale outputs), and offers diagnostics-only
+  `--watch --noEmit --incremental-local` as an explicit fail-closed experiment; there is no
+  `.tsbuildinfo` or tsc `--incremental`.
 - **Compiler inputs** — 108 embedded standard-library declaration files and a generated catalog
   of 2,130 diagnostic templates from the pinned upstream.
 - **Distribution** — one `tscs` command-line compiler; Native AOT executables for Windows,
   Linux and macOS; `Sdcb.TypeScriptCS.Core` /
-  `Sdcb.TypeScriptCS.Cli` packages attached to GitHub Releases.
+  `Sdcb.TypeScriptCS.Cli` packages attached to GitHub Releases. Independent tooling, including
+  `tscs-lsp`, is source-built only.
 
 ## Verification snapshot
 
@@ -42,29 +47,27 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Snapshot from the final frozen evidence run at compiler source anchor
-[`a7508c5`](https://github.com/sdcb/tscs/commit/a7508c5) and release candidate `ed88c6a`,
-packaged as `v0.4.0` preview (2026-12-26). Release preparation after that anchor changes version
-metadata, documentation, LINQPad samples and packaging checks; it does not claim a new
-compiler-parity level.
+Evidence snapshot from clean `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
+recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
+The frozen r14 Native AOT binary reports `Version 0.4.0` because it predates the release version
+bump; `v0.5.0` release preparation changes version metadata and documentation only and adds no
+new full-gate or performance claim.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests at release prep (`dotnet test TypeScriptCS.slnx -c Release`) | **2,903 passed / 0 failed / 0 skipped** (2,902 frozen-anchor tests plus the LINQPad contract test) |
-| Curated conformance gate (209 configurations) | 179 passed / 27 retained oracle-baseline failures / 3 skipped; **0 candidate-vs-oracle failures**, 0 new skips, 0 regressions |
-| Frozen held-out samples v1–v9 | 574 passed / 39 retained oracle-baseline failures / 127 skipped; **0 candidate-vs-oracle mismatches** |
-| VSCode subset | **5/5 raw exact** |
-| Real project checks (`20261223`) | **4/4 PASS**; raw exact 1/4, remaining differences CRLF-only (LF-normalized 4/4 exact) |
-| Robustness full corpus | **432/432** cases across 16 seeds; 864/864 normal exits, 0 timeouts, 0 abnormal exits |
-| Frozen Native AOT binary | **16,638,976 bytes**, SHA-256 `C1384289…2C94` vs Go oracle 29,468,672 bytes (28.10 MiB) |
+| Unit tests in the frozen r14 gate (`dotnet test TypeScriptCS.slnx -c Release`) | **4,487/4,487 passed**; IncrementalTargeted **62/62** |
+| Blind105 | 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0 changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded) |
+| Official949 | 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0 changed; raw stdout exact Go **819/819 executed** (130 skipped excluded) |
+| R6 check/emit | Strict Hono **45**, Vue **42**, routing-controllers **0**, ts-essentials **0**; 0 added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps) |
+| 320-step incremental observer | Default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6** (45/46 diagnostics; callbacks 204→63→32→12→203→203) |
+| Frozen r14 Native AOT binary | **19,859,968 bytes**, SHA-256 `DBEFAB72…D28BDEA7`, reports `Version 0.4.0` (pre-bump) |
 
-Formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; the r6 exploratory
-batch is 0/4. The 167-entry audit ledger records 3 `confirmed-blocker` and 114
-`confirmed-should-fix` entries with **partial** audit coverage, so `v0.4.0` is a preview
-milestone rather than a complete-parity claim. The 27 curated and 39 held-out failures are
-retained oracle-baseline differences, not candidate regressions.
+Known residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
+the `file-order` probe, real Zod v4 diagnostic parity and termination (Experiment 0132), and
+TS2526/TS2370/parser boundaries. The curated, held-out, VSCode and robustness results in the
+`v0.4.0` release notes remain historical v0.4.0 evidence and were not rerun or relabeled here.
 
-## Performance snapshot
+## Historical `v0.4.0` performance snapshot
 
 The `v0.3.1` absolute Go comparison is retained as historical data in
 [Experiment 0018](docs/history/experiments/0018-tscs-structural-performance-sprint.md). On the
@@ -80,13 +83,14 @@ fingerprints matched):
 | `huge-file` | 1.043× | 1.096× | 1.070× (+6.95%) |
 
 `medium`, `declarations` and `huge-file` are consistently slower relative to that baseline, so
-the performance hold stays in place and this preview makes no speedup claim.
+the performance hold stays in place. No `v0.5.0` quiet-host performance gate was run; this
+preview neither replaces the historical baseline above nor claims a performance pass or speedup.
 
 ## Branding and legacy names
 
 The project brand is **tsc#** (repository and technical slug: **tscs**). Starting with `v0.3.0`,
 release archives, executables and the `.NET tool` command use `tscs` (`tscs.exe` on Windows,
-`tscs` elsewhere; archive prefix `tscs-`). The `v0.4.0` preview release keeps the same names and package
+`tscs` elsewhere; archive prefix `tscs-`). The `v0.5.0` preview release keeps the same names and package
 IDs: `Sdcb.TypeScriptCS.Core` and `Sdcb.TypeScriptCS.Cli`. The historical `v0.2.0` release retains
 the `tsc-cs` names.
 
@@ -98,9 +102,9 @@ Download the archive for your platform from [Releases](https://github.com/sdcb/t
 
 | Platform | Asset |
 | --- | --- |
-| Windows x64 / x86 / Arm64 | `tscs-0.4.0-win-x64.zip`, `tscs-0.4.0-win-x86.zip`, `tscs-0.4.0-win-arm64.zip` |
-| Linux x64 / Arm64 | `tscs-0.4.0-linux-x64.zip`, `tscs-0.4.0-linux-arm64.zip` |
-| macOS x64 / Apple silicon | `tscs-0.4.0-osx-x64.zip`, `tscs-0.4.0-osx-arm64.zip` |
+| Windows x64 / x86 / Arm64 | `tscs-0.5.0-win-x64.zip`, `tscs-0.5.0-win-x86.zip`, `tscs-0.5.0-win-arm64.zip` |
+| Linux x64 / Arm64 | `tscs-0.5.0-linux-x64.zip`, `tscs-0.5.0-linux-arm64.zip` |
+| macOS x64 / Apple silicon | `tscs-0.5.0-osx-x64.zip`, `tscs-0.5.0-osx-arm64.zip` |
 
 Each archive extracts to a versioned folder containing the executable (`tscs.exe` on Windows,
 `tscs` elsewhere), `LICENSE`, `THIRD_PARTY_NOTICES.md`, and a short `README.txt`. Verify downloads
@@ -122,11 +126,11 @@ folder and use it as a package source:
 
 ```bash
 # CLI as a local .NET tool
-dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.4.0
+dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.5.0
 ./tools/tscs --version
 
 # Compiler core library (parser/AST, checker, emitters)
-dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.4.0
+dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.5.0
 ```
 
 The `.NET tool` package and `Sdcb.TypeScriptCS.Core` target `net11.0` and require the .NET 11
@@ -177,11 +181,11 @@ Go 1.26.3 to build the pinned oracle (`pwsh ./eng/bootstrap-oracle.ps1`, `pwsh .
 `pwsh ./eng/conformance.ps1`); the oracle scripts currently target Windows x64. Build and test
 work on Windows, Linux and macOS.
 
-The published `v0.4.0` `tscs` CLI is single-shot. Unreleased `main` source builds add only the
-bounded project watch mode documented below and do not expose the standalone Watch extra modes,
-LSP, incremental observer, LSP scenarios or WarmLab hosts under `tools/` as commands. See the
-concise English [developer guide](docs/developer-guide.md) for their `net11.0` build commands,
-usage steps, supported modes and boundaries.
+The `v0.5.0` `tscs` CLI includes the narrow single-project watch mode documented below. The
+packages and release archives do not include the standalone hosts under `tools/`; in particular,
+`tscs-lsp` is source-built only for `net11.0`, not a released `tscs` subcommand or AOT asset. See
+the concise English [developer guide](docs/developer-guide.md) for their build commands, usage
+steps, supported modes and boundaries.
 
 ## Repository layout
 
@@ -211,35 +215,35 @@ upstream.lock.json           Pinned upstream and oracle versions
 
 ## Known limitations
 
-- This is an early preview, not a complete replacement for `tsc`. The published `v0.4.0` CLI is
-  single-shot. Unreleased `main` source builds add a narrow in-process `-w/--watch` mode for one
-  tsconfig project, but no tsc-style incremental/build (`.tsbuildinfo` or project-reference build)
-  or language-server mode. An explicit review-stage switch, `--incremental-local`, is accepted
-  only with `--watch --noEmit` for diagnostics-only semantic-local reuse (not emit or
-  `.tsbuildinfo`). Watch mode takes compiler options only from tsconfig.json, rejects CLI compiler
-  overrides, source-file mode and `--noEmit false|null` with TS6370, writes only changed artifact
-  bytes and retains stale outputs. Independent experimental tools under `tools/` provide a
-  bounded stdio LSP host
-  (`tscs-lsp`), a Watch host (`tscs-watch`), a diagnostics observer
-  (`tscs-incremental-observer`), a pinned-Go LSP differential harness (`tscs-lsp-scenarios`) and
-  a long-lived LSP warm lab (`tscs-lsp-warmlab`). They are manually built `net11.0` developer
-  projects, not released `tscs` subcommands or AOT assets; see
+- This is an early preview, not a complete replacement for `tsc`. The `v0.5.0` CLI adds narrow
+  in-process `-w/--watch` for one tsconfig project, but no tsc-style incremental/build
+  (`.tsbuildinfo` or project-reference build) or built-in language-server mode. The explicit
+  review-stage `--incremental-local` switch is accepted only with `--watch --noEmit` for
+  diagnostics-only semantic-local reuse (no emit and no `.tsbuildinfo`). Watch takes compiler
+  options only from tsconfig.json, rejects other compiler overrides, source-file mode and
+  `--noEmit false|null` with TS6370, writes only changed artifact bytes and retains stale
+  outputs. Independent tools under `tools/`—including the source-built-only stdio LSP host
+  (`tscs-lsp`), standalone Watch host (`tscs-watch`), observer, LSP scenarios and WarmLab—are
+  manually built `net11.0` developer projects, not released `tscs` subcommands, packages or
+  AOT assets; see
   [Experimental watch, LSP and incremental tooling](#experimental-watch-lsp-and-incremental-tooling).
-- Audit coverage is partial: the 167-entry ledger has 3 confirmed blockers and 114 confirmed
-  should-fix entries, the full official 12,444-case corpus is not exhausted, formal r3-r6
-  real-project reruns are still required, and the r6 exploratory batch is 0/4. See
-  [`feature-audit-status.md`](docs/research/feature-audit-status.md).
+- Coverage remains partial: official949 retains 65 residuals, R6 retains Vue 42 / Hono 45,
+  blind105 retains 23 failures / 16 skips, the full official corpus is not exhausted, and known
+  gaps include real Zod v4 parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
+  and the `file-order` probe. See [`docs/history/index.md`](docs/history/index.md) and
+  [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
 - Emit is tested on frozen real projects, but broad ecosystem compatibility is not yet proven.
-- The final `v0.4.0` candidate remains slower than `74cf97b` on `medium` (+2.05%), `declarations`
-  (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean; the performance hold remains
-  open, and synthetic workload results are not general compiler claims.
+- No `v0.5.0` quiet-host performance gate was run. The historical `v0.4.0` candidate remains
+  slower than `74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by
+  bidirectional geometric mean; the performance hold remains open, and synthetic workload
+  results are not general compiler claims.
 - The compiler tracks its pinned upstream snapshot, not the latest TypeScript nightly features.
 - NuGet packages are preview releases distributed as GitHub Release assets and mirrored to the
   project's internal ProGet test feed, not nuget.org; their public API is not yet stable.
 
 ## Experimental watch, LSP and incremental tooling
 
-On unreleased `main`, the source-built `tscs` CLI supports one narrow watch mode:
+The `v0.5.0` `tscs` CLI supports one narrow watch mode:
 `tscs -w/--watch [-p <project-or-tsconfig>]` runs the shared Watch host in-process against one
 tsconfig project. Compiler options come only from tsconfig.json; other CLI compiler overrides,
 source-file mode and `--noEmit false|null` are rejected with TS6370. Watch emits by default
@@ -255,7 +259,7 @@ source-built `net11.0` experiments):
 | --- | --- | --- |
 | `tscs --watch --noEmit --incremental-local` (`src/TypeScriptCS.Cli`, review-stage switch) | Explicit experimental semantic-local diagnostics over one tsconfig project; flag order is irrelevant | Must be combined with `--watch` and explicit `--noEmit true`; any occurrence without both conditions is `TS5023` before `--version`/`--help` early exits, while the exact combination keeps normal early-exit behavior. Diagnostics-only, fail-closed, no emit or `.tsbuildinfo`; not tsc `--incremental` and not a formal/default CLI mode. |
 | `tscs-watch` (`tools/Watch`) | Full diagnostics by default; `--emit` writes only changed artifact bytes; `--incremental` opts into classic semantic diagnostics reuse; `--incremental-local` opts into experimental local semantic reuse | Standalone host, not `tsc --watch`; `--emit` is mutually exclusive with `--incremental` and `--incremental-local`; those two flags are also mutually exclusive; stale/removed outputs are retained; no persistent build state. |
-| `tscs-lsp` (`tools/Lsp`) | Minimal stdio LSP with hover, definition, type definition, references, rename, completion and signature help | Default text sync is Full (`textDocumentSync: 1`); `--incremental` and `--incremental-local` opt into UTF-16 range sync (`2`), watched-file refresh and their respective semantic diagnostics sessions. Diagnostics are push-only; queries, multi-edit notifications and shutdown use cooperative cancellation; closing the last document retires the session. No emit, pull diagnostics or rich editor features. |
+| `tscs-lsp` (`tools/Lsp`, source-built only) | Minimal stdio LSP with hover, definition, type definition, references, rename, completion and signature help | Not packaged or released as `tscs` or AOT assets. Default text sync is Full (`textDocumentSync: 1`); `--incremental` and `--incremental-local` opt into UTF-16 range sync (`2`), watched-file refresh and their respective semantic diagnostics sessions. Diagnostics are push-only; queries, multi-edit notifications and shutdown use cooperative cancellation; closing the last document retires the session. No emit, pull diagnostics or rich editor features. |
 | `tscs-incremental-observer` (`tools/IncrementalObserver`) | Diagnostics-only differential observer for syntax reuse, classic semantic reuse and experimental semantic-local reuse | Uses internal sessions, never emits, requires a fresh output root with separated evidence trees; single-pass timings are not performance samples. |
 | `tscs-lsp-scenarios` (`tools/LspScenarios`) | Serial real-process editing journeys against pinned Go `tsgo --lsp --stdio`, including capability negotiation and `$/cancelRequest` | One-iteration runs are functional checks only; 100-iteration runs belong on a quiet dedicated host; no small-run timing claim. |
 | `tscs-lsp-warmlab` (`tools/LspWarmLab`) | Long-lived single-process, multi-round LSP differential; negotiates Full versus UTF-16 range sync and forwards `--incremental` or `--incremental-local` | Functional runs are not performance samples; 100-round runs belong on a quiet dedicated host; the artifact root must stay under `artifacts/day`. |

@@ -4,7 +4,7 @@ Updated: 2026-12-31
 
 ## Phase
 
-Published open-source preview (`v0.4.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
+Open-source preview (`v0.5.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
 the TypeScript compiler. The project compares behavior against one pinned Go oracle and explores
 the practical .NET Native AOT performance frontier. No numeric parity target and no
 upstream-tracking commitment.
@@ -29,9 +29,12 @@ upstream-tracking commitment.
 - structural, generic, class, module and control-flow checking with `tsgo 7.1` exit conventions
 - JavaScript (including downlevel transforms and CommonJS/ESM forms), declaration, declaration-map
   and V3 source-map emit
-- `tscs` CLI (renamed from historical `tsc-cs` in v0.3.0), Native AOT publish,
-  and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
+- `tscs` CLI (renamed from historical `tsc-cs` in v0.3.0), Native AOT publish, narrow single-project
+  `-w/--watch` with safe changed-byte emit, explicit diagnostics-only
+  `--watch --noEmit --incremental-local`, and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
   packages attached to tag-driven GitHub Releases and mirrored to the internal ProGet test feed
+- source-built `net11.0` experimental hosts under `tools/`, including `tscs-lsp`, `tscs-watch`,
+  the incremental observer, LSP scenarios and WarmLab; these are not packaged or released as `tscs`
 - six runnable LINQPad 9 program queries packed under `linqpad-samples/` in Core with the
   `linqpad-samples` NuGet tag and verified against a .NET 11 query host
 - Native AOT performance sprint: contextual object-literal certificate reuse, parallel
@@ -49,20 +52,27 @@ upstream-tracking commitment.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Local main snapshot (`6aee05c`, 2026-12-31; unreleased)
+## Frozen evidence snapshot (`v0.5.0` preview, 2026-12-31)
 
-Accepted mainline work through [Experiment 0134](docs/history/experiments/0134-night12-latency3-combined-integration.md)
-includes single-tsconfig in-process Watch ([0095](docs/history/experiments/0095-night4-vuemore-hostd-combined-integration.md),
-[0115](docs/history/experiments/0115-night8-cli-watch-noemit-incremental-local.md),
-[0117](docs/history/experiments/0117-night8-race-hostincb-combined-integration.md)), fail-closed
-classic/local semantic reuse ([0098](docs/history/experiments/0098-joinedA-incD-leafB-combination.md),
-[0099](docs/history/experiments/0099-joinedB-library-order-skipped-diagnostics.md),
-[0131](docs/history/experiments/0131-night12-vue-next-libc-source-skip-hold.md)), prepared-graph
-reuse and LSP/session work. No post-release performance claim is made; these changes are not in
-the published `v0.4.0` tag. Details, reviewed experiment links and reproduction commands are in
-[`docs/developer-guide.md`](docs/developer-guide.md).
+- clean evidence anchor: `15f604d` (product source `62965a6`, release-boundary docs `c51f5d8`),
+  recorded in [Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md);
+  the frozen r14 Native AOT reports `Version 0.4.0` because it predates the `0.5.0` version bump
+- xUnit tests: **4,487/4,487 passed**; IncrementalTargeted **62/62**
+- blind105: 66 pass / 23 fail / 16 skip; strict adjacent candidate projection **105/105**, 0
+  changed; raw stdout exact Go **73/89 executed** (16 executed mismatches; 16 skipped excluded)
+- official949: 754 pass / 65 fail / 130 skip; strict adjacent projection **949/949 identical**, 0
+  changed; raw stdout exact Go **819/819 executed** (130 skipped excluded)
+- R6 check/emit: strict Hono **45**, Vue **42**, routing-controllers **0**, ts-essentials **0**, 0
+  added/changed/removed; direct-Go **922/922** byte-identical artifacts (461 JS + 461 maps)
+- 320-step observer: default **6/345/3,477**, local **7/351/3,544**; actual Hono **6/6**
+  (45/46 diagnostics; callbacks 204→63→32→12→203→203)
+- frozen r14 Native AOT `win-x64` binary: **19,859,968 bytes**, SHA-256
+  `DBEFAB72D26966AAF1567BA8AB02FE5E1D081933321C286FD303DD6ED28BDEA7`, reports `Version 0.4.0`
+- residuals remain: official949 65, R6 Vue 42 / Hono 45, blind105 23 failures / 16 skips,
+  real Zod v4 diagnostic parity/termination (Experiment 0132), TS2526/TS2370/parser boundaries
+  and the `file-order` probe; no post-`v0.4.0` performance gate is claimed
 
-## Frozen evidence snapshot (`v0.4.0` preview, 2026-12-26)
+## Historical `v0.4.0` snapshot (2026-12-26)
 
 - compiler source freeze: `a7508c5`; release candidate `ed88c6a` adds version metadata `0.4.0`,
   docs, LINQPad samples and packaging checks; GitHub marks the `v0.4.0` release as a pre-release
@@ -85,18 +95,19 @@ the published `v0.4.0` tag. Details, reviewed experiment links and reproduction 
 - formal frozen-AOT reruns for real-project batches r3-r6 remain outstanding; r6 exploratory is
   0/4; audit ledger has 3 confirmed blockers, 114 confirmed should-fix entries and partial coverage
 
-Correctness, real-project coverage, performance and robustness work continues on `main` after this
-snapshot. See [`docs/history/index.md`](docs/history/index.md) for the chronological history and
-document map, and `docs/` for architecture notes and experiment records.
+This `v0.4.0` evidence and its performance baseline remain historical. See
+[`docs/history/index.md`](docs/history/index.md) for the chronological history and document map,
+and `docs/` for architecture notes and experiment records.
 
 ## Known limitations
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
 compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Audit coverage is partial, the 167-entry ledger has 3 confirmed blockers and
-114 confirmed should-fix entries, formal r3-r6 real-project reruns remain outstanding, and the r6
-exploratory batch is 0/4. The final candidate is slower than `74cf97b` on `medium` (+2.05%),
-`declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
-performance hold stays open and `v0.4.0` is a preview milestone rather than a parity claim. See
-[`docs/research/feature-audit-status.md`](docs/research/feature-audit-status.md)
-for the current audit state and next-wave backlog.
+remain experimental. Coverage is partial: the frozen r14 gate retains official949 65, R6 Vue 42 /
+Hono 45, blind105 23 failures / 16 skips, real Zod v4 parity/termination (Experiment 0132),
+TS2526/TS2370/parser boundaries and the `file-order` probe. No `v0.5.0` quiet-host performance
+gate was run; the historical `v0.4.0` candidate remains slower than `74cf97b` on `medium`
+(+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by bidirectional geometric mean, so the
+performance hold stays open and `v0.5.0` is a preview milestone rather than a parity claim. See
+[`docs/history/index.md`](docs/history/index.md) and
+[Experiment 0146](docs/history/experiments/0146-night14-thisB-combined-integration.md).
