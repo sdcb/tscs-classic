@@ -19974,10 +19974,26 @@ public sealed class TypeResolver
     {
         var enumType = (EnumType)symbol.Type;
         var members = GetEnumMembers(symbol);
-        if (members.Count == 0 ||
-            enumType.IsNumeric && members.All(static member => member.Constant.Kind == EnumMemberConstantKind.Number))
+        if (members.Count == 0)
         {
             return enumType;
+        }
+
+        if (enumType.IsNumeric &&
+            members.All(static member => member.Constant.Kind == EnumMemberConstantKind.Number))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getDeclaredTypeOfEnum / computeEnumMemberValues. The symbol's syntax-scan
+            // EnumType is only a fallback; when the checker evaluator resolves every member
+            // (including E.A references and constant variables), its values must become the
+            // canonical numeric enum metadata used by mapped key expansion and relations.
+            var resolvedEnumType = ResolveNumericEnumType(enumType, members);
+            if (!ReferenceEquals(resolvedEnumType, enumType))
+            {
+                symbol.ReplaceDeclaredType(resolvedEnumType);
+            }
+
+            return resolvedEnumType;
         }
 
         // String and mixed enums are unions of their nominal member types. Numeric enums retain
@@ -19992,6 +20008,104 @@ public sealed class TypeResolver
         union.AliasDisplayName = symbol.Name;
         symbol.ExpandedMemberType = union;
         return union;
+    }
+
+    private static EnumType ResolveNumericEnumType(
+        EnumType declared,
+        IReadOnlyList<EnumMemberInfo> members)
+    {
+        var knownValues = new List<double>();
+        var numericMemberNames = new Dictionary<double, string>();
+        var numericMembers = new List<EnumNumericMember>(members.Count);
+        foreach (var member in members)
+        {
+            if (member.Constant.Kind != EnumMemberConstantKind.Number)
+            {
+                continue;
+            }
+
+            var value = member.Constant.Number;
+            numericMembers.Add(new EnumNumericMember(member.Name, value));
+            var alreadyKnown = false;
+            for (var i = 0; i < knownValues.Count; i++)
+            {
+                if (Math.Abs(knownValues[i] - value) < double.Epsilon)
+                {
+                    alreadyKnown = true;
+                    break;
+                }
+            }
+
+            if (!alreadyKnown)
+            {
+                knownValues.Add(value);
+            }
+
+            numericMemberNames.TryAdd(value, member.Name);
+        }
+
+        if (!declared.HasUnknownValues &&
+            declared.KnownNumericValues.Count == knownValues.Count &&
+            NumericEnumMetadataMatches(declared, knownValues, numericMemberNames, numericMembers))
+        {
+            return declared;
+        }
+
+        return new EnumType(
+            declared.Name,
+            knownValues,
+            hasUnknownValues: false,
+            isNumeric: true,
+            numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null,
+            numericMembers: numericMembers.Count > 0 ? numericMembers : null);
+    }
+
+    private static bool NumericEnumMetadataMatches(
+        EnumType declared,
+        IReadOnlyList<double> knownValues,
+        IReadOnlyDictionary<double, string> numericMemberNames,
+        IReadOnlyList<EnumNumericMember> numericMembers)
+    {
+        for (var i = 0; i < knownValues.Count; i++)
+        {
+            if (Math.Abs(declared.KnownNumericValues[i] - knownValues[i]) >= double.Epsilon)
+            {
+                return false;
+            }
+        }
+
+        if (declared.NumericMembers is null || declared.NumericMembers.Count != numericMembers.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < numericMembers.Count; i++)
+        {
+            var existing = declared.NumericMembers[i];
+            var current = numericMembers[i];
+            if (!string.Equals(existing.Name, current.Name, StringComparison.Ordinal) ||
+                Math.Abs(existing.Value - current.Value) >= double.Epsilon)
+            {
+                return false;
+            }
+        }
+
+        if (declared.NumericMemberNames is null ||
+            declared.NumericMemberNames.Count != numericMemberNames.Count)
+        {
+            return false;
+        }
+
+        foreach (var pair in numericMemberNames)
+        {
+            if (!declared.NumericMemberNames.TryGetValue(pair.Key, out var existingName) ||
+                !string.Equals(existingName, pair.Value, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private bool TryGetEnumMemberType(EnumSymbol symbol, string memberName, out TsType memberType)
@@ -20025,9 +20139,11 @@ public sealed class TypeResolver
                         underlyingValue: JsStringCodec.Quote(stringValue))
                     : BuildNominalEnumMemberType(enumType, enumName, member);
             default:
-                var fallback = new UnionType([enumType]);
-                fallback.AliasDisplayName = displayName;
-                return fallback;
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // createComputedEnumType/getDeclaredTypeOfEnum. A member without an evaluated
+                // constant keeps its own computed enum identity rather than collapsing to the
+                // parent enum (or an un-narrowable wrapper around it).
+                return CreateComputedEnumMemberType(enumType, member.Name);
         }
     }
 
@@ -20049,12 +20165,22 @@ public sealed class TypeResolver
                     PrimitiveType.String,
                     underlyingValue: JsStringCodec.Quote(stringValue))
                 : new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.String),
-            _ => enumType,
+            _ => CreateComputedEnumMemberType(enumType, member.Name),
         };
     }
 
+    private static EnumType CreateComputedEnumMemberType(EnumType enumType, string memberName) =>
+        new(
+            enumType.Name,
+            [],
+            hasUnknownValues: true,
+            isNumeric: true,
+            memberName: memberName);
+
     private readonly HashSet<ValueSymbol> _evaluatingEnumConstantVariables =
         new(ReferenceEqualityComparer.Instance);
+
+    private readonly HashSet<(EnumSymbol Symbol, string MemberName)> _evaluatingEnumMemberReferences = [];
 
     private IReadOnlyList<EnumMemberInfo> GetEnumMembers(EnumSymbol symbol)
     {
@@ -20139,28 +20265,16 @@ public sealed class TypeResolver
                     return referenced;
                 }
 
-                if (_values.TryGetValue(identifier.Value, out var constantVariable) &&
-                    constantVariable.IsConst &&
-                    constantVariable.VariableDeclaration is
-                    {
-                        Type: null,
-                        Initializer: { } constantInitializer,
-                    } constantDeclaration &&
-                    (!ReferenceEquals(constantDeclaration.Source, identifier.Source) ||
-                     constantDeclaration.Span.Start < identifier.Span.Start) &&
-                    _evaluatingEnumConstantVariables.Add(constantVariable))
+                if (_values.TryGetValue(identifier.Value, out var constantVariable))
                 {
-                    try
+                    var evaluatedConstant = EvaluateEnumConstantVariable(
+                        constantVariable,
+                        identifier,
+                        known,
+                        enumName);
+                    if (evaluatedConstant.Kind != EnumMemberConstantKind.Unknown)
                     {
-                        var evaluated = EvaluateEnumMemberConstant(constantInitializer, known, enumName);
-                        if (evaluated.Kind != EnumMemberConstantKind.Unknown)
-                        {
-                            return evaluated;
-                        }
-                    }
-                    finally
-                    {
-                        _evaluatingEnumConstantVariables.Remove(constantVariable);
+                        return evaluatedConstant;
                     }
                 }
 
@@ -20171,9 +20285,31 @@ public sealed class TypeResolver
             {
                 Expression: IdentifierExpressionSyntax root,
                 Name: IdentifierNameSyntax member,
-            } when (enumName is null || string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
-                     known.TryGetValue(member.Value, out _):
-                return known[member.Value];
+            } propertyAccess:
+                if ((enumName is null || string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
+                    known.TryGetValue(member.Value, out var localConstant))
+                {
+                    return localConstant;
+                }
+
+                if ((enumName is null || !string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
+                    _types.TryGetValue(root.Value, out var referencedType) &&
+                    referencedType is EnumSymbol referencedEnum)
+                {
+                    var referencedEnumConstant = EvaluateReferencedEnumMember(referencedEnum, member.Value);
+                    if (referencedEnumConstant.Kind != EnumMemberConstantKind.Unknown)
+                    {
+                        return referencedEnumConstant;
+                    }
+                }
+
+                if (_namespaces.TryGetValue(root.Value, out var namespaceScope) &&
+                    namespaceScope.ExportedValues.TryGetValue(member.Value, out var namespaceValue))
+                {
+                    return EvaluateEnumConstantVariable(namespaceValue, propertyAccess, known, enumName);
+                }
+
+                return EnumMemberConstant.Unknown;
             case ElementAccessExpressionSyntax
             {
                 Expression: IdentifierExpressionSyntax root,
@@ -20181,9 +20317,33 @@ public sealed class TypeResolver
                 {
                     Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
                 } member,
-            } when (enumName is null || string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
-                     known.TryGetValue(member.CookedValue, out _):
-                return known[member.CookedValue];
+            } propertyElementAccess:
+                if ((enumName is null || string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
+                    known.TryGetValue(member.CookedValue, out var localElementConstant))
+                {
+                    return localElementConstant;
+                }
+
+                if ((enumName is null || !string.Equals(root.Value, enumName, StringComparison.Ordinal)) &&
+                    _types.TryGetValue(root.Value, out var referencedElementType) &&
+                    referencedElementType is EnumSymbol referencedElementEnum)
+                {
+                    var referencedElementConstant = EvaluateReferencedEnumMember(
+                        referencedElementEnum,
+                        member.CookedValue);
+                    if (referencedElementConstant.Kind != EnumMemberConstantKind.Unknown)
+                    {
+                        return referencedElementConstant;
+                    }
+                }
+
+                if (_namespaces.TryGetValue(root.Value, out var elementNamespaceScope) &&
+                    elementNamespaceScope.ExportedValues.TryGetValue(member.CookedValue, out var namespaceElementValue))
+                {
+                    return EvaluateEnumConstantVariable(namespaceElementValue, propertyElementAccess, known, enumName);
+                }
+
+                return EnumMemberConstant.Unknown;
             case PrefixUnaryExpressionSyntax prefix:
                 var operand = EvaluateEnumMemberConstant(prefix.Operand, known, enumName);
                 if (operand.Kind != EnumMemberConstantKind.Number)
@@ -20253,6 +20413,55 @@ public sealed class TypeResolver
                 };
             default:
                 return EnumMemberConstant.Unknown;
+        }
+    }
+
+    private EnumMemberConstant EvaluateEnumConstantVariable(
+        ValueSymbol constantVariable,
+        ExpressionSyntax reference,
+        IReadOnlyDictionary<string, EnumMemberConstant> known,
+        string? enumName)
+    {
+        if (!constantVariable.IsConst ||
+            constantVariable.VariableDeclaration is not
+            {
+                Type: null,
+                Initializer: { } constantInitializer,
+            } constantDeclaration ||
+            ReferenceEquals(constantDeclaration.Source, reference.Source) &&
+            constantDeclaration.Span.Start >= reference.Span.Start ||
+            !_evaluatingEnumConstantVariables.Add(constantVariable))
+        {
+            return EnumMemberConstant.Unknown;
+        }
+
+        try
+        {
+            return EvaluateEnumMemberConstant(constantInitializer, known, enumName);
+        }
+        finally
+        {
+            _evaluatingEnumConstantVariables.Remove(constantVariable);
+        }
+    }
+
+    private EnumMemberConstant EvaluateReferencedEnumMember(EnumSymbol symbol, string memberName)
+    {
+        var key = (symbol, memberName);
+        if (!_evaluatingEnumMemberReferences.Add(key))
+        {
+            return EnumMemberConstant.Unknown;
+        }
+
+        try
+        {
+            return GetEnumMembers(symbol)
+                .FirstOrDefault(member => string.Equals(member.Name, memberName, StringComparison.Ordinal))?
+                .Constant ?? EnumMemberConstant.Unknown;
+        }
+        finally
+        {
+            _evaluatingEnumMemberReferences.Remove(key);
         }
     }
 

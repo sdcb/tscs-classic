@@ -2147,11 +2147,18 @@ public sealed class EnumSymbol : TypeSymbol
 
     public override TsType Type => _type ??= BuildEnumType(AllDeclarations);
 
+    internal void ReplaceDeclaredType(EnumType type)
+    {
+        _type = type;
+        ExpandedMemberType = null;
+    }
+
     private static EnumType BuildEnumType(IReadOnlyList<EnumDeclarationSyntax> declarations)
     {
         var members = new Dictionary<string, double>(StringComparer.Ordinal);
         var knownValues = new List<double>();
         var numericMemberNames = new Dictionary<double, string>();
+        var numericMembers = new List<EnumNumericMember>();
         var hasUnknownValues = false;
         var hasStringValues = false;
 
@@ -2173,6 +2180,7 @@ public sealed class EnumSymbol : TypeSymbol
             }
 
             numericMemberNames.TryAdd(value, memberName);
+            numericMembers.Add(new EnumNumericMember(memberName, value));
         }
 
         for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
@@ -2226,7 +2234,8 @@ public sealed class EnumSymbol : TypeSymbol
             knownValues,
             hasUnknownValues,
             isNumeric: !hasStringValues,
-            numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null);
+            numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null,
+            numericMembers: numericMembers.Count > 0 ? numericMembers : null);
     }
 
     private static string GetEnumMemberName(NameSyntax name)

@@ -1689,7 +1689,7 @@ internal static class TypeOperations
             return null;
         }
 
-        var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
+        var keyTypes = EnumerateMappedKeyTypes(resolvedConstraint);
         var properties = new List<TsProperty>();
         var propertyIndexes = new Dictionary<TsPropertyKey, int>();
         var indexSignatures = new List<IndexSignatureType>();
@@ -1784,6 +1784,70 @@ internal static class TypeOperations
             AliasDisplayName = mapped.AliasDisplayName,
             IsMaterializedMappedType = true,
         };
+    }
+
+    private static IReadOnlyList<TsType> EnumerateMappedKeyTypes(TsType rawConstraint)
+    {
+        var result = new List<TsType>();
+        Collect(rawConstraint);
+        return result;
+
+        void Collect(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type is UnionType union)
+            {
+                foreach (var member in union.Types)
+                {
+                    Collect(member);
+                }
+
+                return;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getDeclaredTypeOfEnum / resolveMappedTypeMembers. A numeric enum with fully known
+            // members is a union of numeric enum literal types, so its mapped keys are finite
+            // value-named properties. Computed members remain enum-key constituents and are
+            // normalized to a numeric index signature by NormalizeMappedIndexKey.
+            if (type is EnumType
+                {
+                    MemberName: null,
+                    IsNumeric: true,
+                    HasUnknownValues: false,
+                    KnownNumericValues.Count: > 0,
+                } enumType)
+            {
+                if (enumType.NumericMembers is { Count: > 0 } numericMembers)
+                {
+                    foreach (var member in numericMembers)
+                    {
+                        result.Add(CreateNumericEnumLiteral(enumType.Name, member.Name, member.Value));
+                    }
+                }
+                else
+                {
+                    foreach (var value in enumType.KnownNumericValues)
+                    {
+                        result.Add(CreateNumericEnumLiteral(enumType.Name, enumType.GetNumericMemberName(value), value));
+                    }
+                }
+
+                return;
+            }
+
+            result.Add(type);
+        }
+
+        static LiteralType CreateNumericEnumLiteral(string enumName, string? memberName, double value)
+        {
+            var formatted = TemplateLiteralFormatting.FormatJsNumber(value);
+            var displayName = memberName is null ? formatted : $"{enumName}.{memberName}";
+            return new LiteralType(
+                new ExpressionSyntaxValue(displayName),
+                PrimitiveType.Number,
+                underlyingValue: formatted);
+        }
     }
 
     private static bool NeedsDeferredHomomorphicSource(TsType rawSource)
@@ -2083,6 +2147,15 @@ internal static class TypeOperations
         if (nameType is PrimitiveType { DisplayName: "number" or "symbol" })
         {
             return nameType;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // addMemberForKeyTypeWorker maps computed TypeFlagsEnum keys (including computed enum
+        // members) to the number index key while literal enum members remain finite properties.
+        if (nameType is EnumType { IsNumeric: true } enumType &&
+            (enumType.MemberName is not null || enumType.HasUnknownValues))
+        {
+            return PrimitiveType.Number;
         }
 
         return null;
@@ -4419,7 +4492,7 @@ internal static class TypeOperations
     {
         if (type is LiteralType literal && literal.BaseType.DisplayName != "symbol")
         {
-            name = Unquote(literal.Value);
+            name = Unquote(literal.UnderlyingValue ?? literal.Value);
             return true;
         }
 
@@ -4429,7 +4502,8 @@ internal static class TypeOperations
 
     public static string? UnquoteLiteralKey(TsType type) => type switch
     {
-        LiteralType { BaseType.DisplayName: not "symbol" } literal => Unquote(literal.Value),
+        LiteralType { BaseType.DisplayName: not "symbol" } literal =>
+            Unquote(literal.UnderlyingValue ?? literal.Value),
         _ => null,
     };
 

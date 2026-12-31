@@ -335,7 +335,7 @@ internal readonly record struct TsPropertyKey(TsPropertyKeyKind Kind, string Val
 
             if (literal.BaseType.DisplayName is "string" or "number")
             {
-                key = Named(TypeOperations.Unquote(literal.Value));
+                key = Named(TypeOperations.Unquote(literal.UnderlyingValue ?? literal.Value));
                 return true;
             }
         }
@@ -3222,17 +3222,21 @@ internal sealed class TypeInstantiationIdentity(
     public override int GetHashCode() => Symbol.GetHashCode();
 }
 
+public readonly record struct EnumNumericMember(string Name, double Value);
+
 /// <summary>
 /// A resolved enum type. TypeScript models a numeric enum with known values as a union of enum
 /// literal types; retaining the known member values here gives the same overlap behaviour for
-/// equality checks and assignability without manufacturing a separate type per member.
+/// equality checks and assignability, while computed members retain a distinct enum identity.
 /// </summary>
 public sealed class EnumType(
     string name,
     IReadOnlyList<double> knownNumericValues,
     bool hasUnknownValues,
     bool isNumeric = true,
-    IReadOnlyDictionary<double, string>? numericMemberNames = null) : TsType
+    IReadOnlyDictionary<double, string>? numericMemberNames = null,
+    string? memberName = null,
+    IReadOnlyList<EnumNumericMember>? numericMembers = null) : TsType
 {
     public string Name { get; } = name;
 
@@ -3244,7 +3248,15 @@ public sealed class EnumType(
 
     public IReadOnlyDictionary<double, string>? NumericMemberNames { get; } = numericMemberNames;
 
-    public override string DisplayName => Name;
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go createComputedEnumType/getDeclaredTypeOfEnum.
+    // Ambient non-const enum members without initializers are distinct computed enum
+    // types; retaining the member name preserves their identity and nominal diagnostic name.
+    public string? MemberName { get; } = memberName;
+
+    public IReadOnlyList<EnumNumericMember>? NumericMembers { get; } = numericMembers;
+
+    public override string DisplayName => MemberName is null ? Name : $"{Name}.{MemberName}";
 
     public bool ContainsNumber(double value) =>
         HasUnknownValues || KnownNumericValues.Any(known => Math.Abs(known - value) < double.Epsilon);
@@ -5416,7 +5428,10 @@ public static class TypeRelations
 
         if (source is EnumType sourceEnumType && target is EnumType targetEnumType)
         {
-            if (ReferenceEquals(sourceEnumType, targetEnumType) || sourceEnumType.Name == targetEnumType.Name)
+            if (ReferenceEquals(sourceEnumType, targetEnumType) ||
+                sourceEnumType.Name == targetEnumType.Name &&
+                (string.Equals(sourceEnumType.MemberName, targetEnumType.MemberName, StringComparison.Ordinal) ||
+                 sourceEnumType.MemberName is not null && targetEnumType.MemberName is null))
             {
                 return true;
             }
@@ -18980,7 +18995,9 @@ public static class TypeRelations
             return true;
         }
 
-        if (left.Name != right.Name || left.IsNumeric != right.IsNumeric ||
+        if (left.Name != right.Name ||
+            !string.Equals(left.MemberName, right.MemberName, StringComparison.Ordinal) ||
+            left.IsNumeric != right.IsNumeric ||
             left.HasUnknownValues != right.HasUnknownValues ||
             left.KnownNumericValues.Count != right.KnownNumericValues.Count)
         {

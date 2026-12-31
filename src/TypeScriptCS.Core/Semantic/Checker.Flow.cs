@@ -1943,6 +1943,7 @@ public sealed partial class Checker
         if (left is EnumType leftEnum && right is EnumType rightEnum)
         {
             if (leftEnum.Name != rightEnum.Name ||
+                !string.Equals(leftEnum.MemberName, rightEnum.MemberName, StringComparison.Ordinal) ||
                 leftEnum.IsNumeric != rightEnum.IsNumeric ||
                 leftEnum.HasUnknownValues != rightEnum.HasUnknownValues ||
                 leftEnum.KnownNumericValues.Count != rightEnum.KnownNumericValues.Count)
@@ -9490,6 +9491,14 @@ public sealed partial class Checker
 
         if (type is EnumType enumType)
         {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // narrowTypeByEquality treats TypeFlagsEnum as number-like; a computed numeric
+            // member keeps its distinct enum identity while compared with numeric literals.
+            if (enumType.MemberName is not null)
+            {
+                return type;
+            }
+
             var numericValues = new List<double>();
             if (!TryCollectNumericLiteralValues(literal, enumType, numericValues, enumMemberSymbol))
             {

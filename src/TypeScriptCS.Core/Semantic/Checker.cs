@@ -33761,6 +33761,28 @@ public sealed partial class Checker
             }
         }
 
+        // Computed enum/symbol member declarations have a resolved semantic property name
+        // (for example ReactiveFlags.IS_SHALLOW -> "__v_isShallow") that differs from the
+        // source text collected above. Include the resolved names for members declared by this
+        // class so constructor writes through `this[key]` keep the same readonly exemption as
+        // direct property writes (pinned checker isAssignmentToReadonlyEntity).
+        if (thisType is ObjectType objectType)
+        {
+            foreach (var property in objectType.Properties)
+            {
+                var declaration = property.Declaration;
+                if (declaration is not PropertyDeclarationSyntax propertyDeclaration ||
+                    (propertyDeclaration.Modifiers & SyntaxModifiers.Static) != 0 ||
+                    !declarations.Any(classDeclaration =>
+                        classDeclaration.Members.Any(member => ReferenceEquals(member, declaration))))
+                {
+                    continue;
+                }
+
+                names.Add(property.Name);
+            }
+        }
+
         return names;
     }
 
