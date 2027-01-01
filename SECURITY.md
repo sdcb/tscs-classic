@@ -2,14 +2,17 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest `0.6.x` preview release while the project is in its
-initial preview phase. Older preview builds are not supported.
+Security fixes are provided for the latest `0.7.x` Classic preview release while the project is
+in its initial preview phase. Older preview builds are not supported.
+
+This policy covers the Classic line in `sdcb/tscs-classic`. Classic is the original implementation;
+the new `sdcb/tscs` is an independent project restarted from `typescript-go`.
 
 ## Reporting a vulnerability
 
-Please report security issues **privately** through GitHub's Security Advisories:
+Please report security issues **privately** through GitHub's Security Advisories for Classic:
 
-1. Open the repository's **Security** tab.
+1. Open <https://github.com/sdcb/tscs-classic/security/advisories/new>.
 2. Choose **Report a vulnerability** to start a private advisory.
 
 Do not open a public issue, discussion or pull request containing exploit details, credentials,

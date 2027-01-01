@@ -435,7 +435,7 @@ internal sealed class LspServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "tscs-lsp",
-                ["version"] = "0.6.0",
+                ["version"] = "0.7.0",
             },
         };
     }

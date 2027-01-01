@@ -1,7 +1,11 @@
 # Developer guide: CLI, Watch, LSP, and incremental experiments
 
-`tsc#` (tscs) targets `net11.0` with SDK `11.0.101` pinned in `global.json`. The `v0.6.0` `tscs`
-executable includes compile/check/emit plus one narrow in-process project watch mode
+`tsc#` (tscs) targets `net11.0` with SDK `11.0.101` pinned in `global.json`. This guide covers
+the Classic line in `sdcb/tscs-classic`. Classic is the original implementation; the new
+`sdcb/tscs` is an independent project restarted from `typescript-go`. Executables, archives and
+package IDs keep the original `tscs` / `Sdcb.TypeScriptCS.*`
+names. The `v0.7.0` `tscs` executable includes compile/check/emit plus one narrow in-process
+project watch mode
 (`-w/--watch`) and the explicit experimental `--watch --noEmit --incremental-local`
 diagnostics-only switch. Standalone Watch extra modes, LSP, incremental observation and Go
 differential harnesses are independent source-built experimental hosts under `tools/`; `tscs-lsp`
@@ -12,8 +16,8 @@ These hosts make no broad editor-parity or performance claim.
 
 | Surface | Project | Target | Packaging and support |
 | --- | --- | --- | --- |
-| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | `v0.6.0` includes compile/check/emit, narrow in-process project `-w/--watch` and experimental `--watch --noEmit --incremental-local` semantic-local diagnostics; no `--incremental`/build, `.tsbuildinfo` or LSP mode. |
-| `tscs-watch` | `tools/Watch` | `net11.0` | Source-built standalone experimental host; its shared assembly backs `v0.6.0`'s `tscs --watch` in-process, but the standalone extra modes are not exposed as `tscs` commands or options. |
+| Official `tscs` CLI | `src/TypeScriptCS.Cli` | `net11.0`; Native AOT releases | `v0.7.0` includes compile/check/emit, narrow in-process project `-w/--watch` and experimental `--watch --noEmit --incremental-local` semantic-local diagnostics; no `--incremental`/build, `.tsbuildinfo` or LSP mode. |
+| `tscs-watch` | `tools/Watch` | `net11.0` | Source-built standalone experimental host; its shared assembly backs `v0.7.0`'s `tscs --watch` in-process, but the standalone extra modes are not exposed as `tscs` commands or options. |
 | `tscs-lsp` | `tools/Lsp` | `net11.0` | Standalone experimental stdio server; source-built only, not packaged or released as `tscs` or an AOT asset. |
 | `tscs-incremental-observer` | `tools/IncrementalObserver` | `net11.0` | Standalone experimental diagnostics observer; never emits. |
 | `tscs-lsp-scenarios` | `tools/LspScenarios` | `net11.0` | Standalone real-process editing-journey differential harness. |
@@ -90,15 +94,15 @@ The last command emits JavaScript under `artifacts/local-demo/dist`. Change `add
 `$demo/src/main.ts` to `add(1, "2")` and rerun with `--noEmit` to see a nonzero diagnostic exit;
 restore `add(1, 2)` to return to zero.
 
-The `v0.6.0` CLI accepts `-w/--watch` for one tsconfig project. Its
+The `v0.7.0` CLI accepts `-w/--watch` for one tsconfig project. Its
 default contract has no `--incremental`, `--lsp`, `--build` or `.tsbuildinfo` mode; those flags
 are rejected as unknown compiler options (TS5023). An experimental switch,
 `--incremental-local`, is accepted only together with `--watch --noEmit` for diagnostics-only
 semantic-local reuse; it is not `tsc --incremental` and never writes emit or `.tsbuildinfo`.
 
-## CLI project watch (`v0.6.0`)
+## CLI project watch (`v0.7.0`)
 
-The `v0.6.0` `tscs --watch` runs the shared Watch host in-process, so the AOT executable
+The `v0.7.0` `tscs --watch` runs the shared Watch host in-process, so the AOT executable
 has no runtime dependency on a `dotnet` child process. It accepts one tsconfig project and loads
 compiler options only from that file:
 
@@ -239,6 +243,7 @@ Run the focused protocol checks:
 pwsh -NoProfile -File .\tools\Lsp\test-lsp-smoke.ps1 -Configuration Release -NoBuild -ServerDll .\tools\Lsp\bin\Release\net11.0\tscs-lsp.dll
 pwsh -NoProfile -File .\tools\Lsp\test-lsp-completion.ps1 -ServerDll .\tools\Lsp\bin\Release\net11.0\tscs-lsp.dll
 pwsh -NoProfile -File .\tools\Lsp\test-lsp-signature-help.ps1 -ServerDll .\tools\Lsp\bin\Release\net11.0\tscs-lsp.dll
+pwsh -NoProfile -File .\tools\Lsp\test-lsp-document-symbol.ps1 -ServerDll .\tools\Lsp\bin\Release\net11.0\tscs-lsp.dll
 ```
 
 The completion and signature-help scripts also accept `-ReportPath <file>`. The smoke script
@@ -248,8 +253,10 @@ LSP capabilities and boundaries:
 
 - Default capabilities are Full text sync (`textDocumentSync: 1`), UTF-16 positions, hover,
   definition, type definition, references, rename, completion (`.` trigger,
-  `resolveProvider: false`), signature help and workspace folders. `--incremental` or
-  `--incremental-local` switches `textDocumentSync` to `2` and activates watched-file refresh.
+  `resolveProvider: false`), signature help, document symbols (`documentSymbolProvider`, with
+  hierarchical output when the client advertises support) and workspace folders. `--incremental`
+  or `--incremental-local` switches `textDocumentSync` to `2` and activates watched-file refresh,
+  registering watched files dynamically when the client advertises support.
   Range validation is UTF-16 based and sequential across multiple changes in one notification;
   malformed or out-of-order changes are logged and ignored without advancing the version.
 - Both incremental flags switch diagnostics to `SemanticIncrementalSession`; the local flag also
@@ -277,7 +284,7 @@ LSP capabilities and boundaries:
 
 | Mechanism | Entry points | Scope and storage | Main limits |
 | --- | --- | --- | --- |
-| Official CLI | `tscs` | `v0.6.0` includes compile/check/emit plus narrow in-process project `-w/--watch` with safe emit; single-shot without `--watch`. | No `--incremental`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. The experimental `--watch --noEmit --incremental-local` combination is diagnostics-only and fail-closed. |
+| Official CLI | `tscs` | `v0.7.0` includes compile/check/emit plus narrow in-process project `-w/--watch` with safe emit; single-shot without `--watch`. | No `--incremental`, `--build`, `.tsbuildinfo`, source-file watch or LSP; watch takes compiler options only from tsconfig.json. The experimental `--watch --noEmit --incremental-local` combination is diagnostics-only and fail-closed. |
 | Experimental CLI watch semantic-local reuse | `tscs --watch --noEmit --incremental-local` | Same in-memory `SemanticIncrementalSession` plus local-reuse planner over one project | Explicit exact-three-option gate (order-insensitive); diagnostics only; no emit, no `.tsbuildinfo`, no persistent cache; experimental, not tsc `--incremental`. |
 | Syntax reuse | Watch default/`--emit`, LSP default, observer default | In-memory parsed syntax; Watch `--emit` writes changed artifact bytes | Checking remains broad; no persistent cache or stale-output deletion. |
 | Classic semantic diagnostics reuse | Watch/LSP `--incremental`, observer `--driver semantic` or `semantic-suite` | In-memory detached diagnostics for unchanged closed acyclic components | Diagnostics only; narrow eligibility; fallback to full diagnostics. LSP also switches to range text sync. |

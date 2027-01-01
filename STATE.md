@@ -1,19 +1,31 @@
 # Project state
 
-Updated: 2027-01-01
+Updated: 2027-01-02
 
 ## Phase
 
-Open-source preview (`v0.6.0`) of tsc# (`tscs`), an independent C#/.NET implementation of
-the TypeScript compiler. The project compares behavior against one pinned Go oracle and explores
-the practical .NET Native AOT performance frontier. No numeric parity target and no
-upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; earlier
-post-release night-shift gates are separate evidence and are not part of that tag. The final
-v0.6.0 behavioral snapshot is the rc6-g2 gate below; a4 remains a historical adjacent snapshot.
-The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a6-g5` at HEAD `001639d`, recorded in
+Open-source preview (`v0.7.0`) of tsc# (`tscs`) Classic, an independent C#/.NET implementation of
+the TypeScript compiler. This repository is the Classic line at `sdcb/tscs-classic`. Classic is the
+original implementation; the new `sdcb/tscs` is an independent project restarted from
+`typescript-go`. Executables, archives and package IDs keep the original `tscs` /
+`Sdcb.TypeScriptCS.*` names. The project compares behavior against one pinned
+Go oracle and explores the practical .NET Native AOT performance frontier. No numeric parity
+target and no upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`;
+earlier post-release night-shift gates are separate evidence and are not part of that tag.
+The latest recorded validation snapshot is gate round `j03-a6-g5` at HEAD `001639d`, recorded in
 [Experiment 0329](docs/history/experiments/0329-day0101-j03-anchor-a6-mem-robust-gate.md);
-it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
+it predates the `v0.7.0` version bump and keeps the frozen rc6-g2 reference and its historical
+`0.6.0` version metadata unchanged.
+
+## v0.7.0 release preparation (2027-01-02)
+
+- Active version surfaces `Directory.Build.props`, `CompilerVersion`, `tscs-lsp` server info,
+  `tscs-oom-probe` and the `eng/` expected-version checks are set to `0.7.0`.
+- Current repository links and package metadata point to `sdcb/tscs-classic`; the `tscs`
+  executable/archive names and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli` package IDs are
+  unchanged.
+- `docs/releases/v0.7.0.md` records the Classic preview changes and limitations from main
+  through `j03-a6`; no `v0.7.0` post-bump build or test gate is recorded here.
 
 ## Frozen inputs
 
@@ -60,7 +72,10 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan memory-query/parser-recovery integration snapshot (j03-a6-g5, 2027-01-01)
+## Historical pre-bump validation snapshot: jan memory-query/parser-recovery integration (j03-a6-g5, 2027-01-01)
+
+The a1–a6 snapshots below were recorded at version `0.6.0` before the `0.7.0` bump; their
+counts, hashes and version strings are preserved as historical evidence.
 
 - Clean gate HEAD `001639d2e60db80f2cad1673dd0d719b53f0a343` on `holiday/j03-anchor`,
   based on a5 documentation commit `402b056`. Accepted `j03-mem` m1 (history 0322) and
@@ -93,7 +108,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - Residual gaps remain official949 65/130, blind105 12/16, R6 Vue17/Hono28, stripped 17
   extras, RHF26, ext3 fp-ts29 and tsdoc TS2349, blind100 28/4.
 
-## previous jan decorator/ESM/derived-inference integration snapshot (j03-a5-g5, 2027-01-01)
+## Historical pre-bump validation snapshot: decorator/ESM/derived-inference integration (j03-a5-g5, 2027-01-01)
 
 - clean final gate HEAD `d2e0f0961bd1024792b54bd7df86fb1367a1aec6` on
   `holiday/j03-anchor`, based on a4 documentation commit `92b9714`. Accepted sibling finals:
@@ -130,7 +145,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - Residuals: official949 65 fail / 130 skip; blind105 12 fail / 16 skip; R6 Vue17/Hono28;
   stripped 17 extras; RHF26; ext3 fp-ts29 extras and tsdoc check TS2349; blind100 28 fail / 4 skip.
 
-## previous jan vFixFinal/ky1/tsdoc/fp1/documentSymbol integration snapshot (j03-a4-g1, 2027-01-01)
+## Historical pre-bump validation snapshot: vFixFinal/ky1/tsdoc/fp1/documentSymbol integration (j03-a4-g1, 2027-01-01)
 
 - clean final gate HEAD `5164c656269f76a7ddc71755d1cd630897404fa0` on
   `holiday/j03-anchor`, based on a3 documentation commit `e6f1664`. Approved final
@@ -173,7 +188,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
   **86/96**. Residuals: official949 65/130, blind105 13/16, R6 Vue17/Hono28, stripped 17
   extras, RHF26, ext3 fp-ts29 extras and tsdoc check TS2349, blind100 28 failures / 4 skips
 
-## previous jan vflow/neg/Hono/inc/ref integration snapshot (j03-a3-g3, 2027-01-01)
+## Historical pre-bump validation snapshot: vflow/neg/Hono/inc/ref integration (j03-a3-g3, 2027-01-01)
 
 - clean final gate HEAD `ec94accfc8f8d8acec8560254ea421f7c7352ed8` on
   `holiday/j03-anchor`: approved final vflow, neg, H1, inc, and ref changes were merged from
@@ -220,7 +235,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
   fallback assertions. Their logs/reports and revised audits remain; final clean g3 ran
   end-to-end once on committed HEAD
 
-## previous jan weak22 + Route A integration snapshot (j03-a2-g1, 2027-01-01)
+## Historical pre-bump validation snapshot: weak22 + Route A integration (j03-a2-g1, 2027-01-01)
 
 - clean integration gate HEAD `8d68bfba25e4f0c27bc377f8d50e96cff7fa1783`, based on a1
   documentation commit `5744cb4`; approved final weak22 (primitive wrapper weak gates plus
@@ -264,7 +279,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
   official949 65/130, blind105 13/16, R6 Vue 23 / Hono 31, stripped 23, real replay ky 3 /
   RHF 26, and blind100 28 failures / 4 skips
 
-## previous jan post-release integration snapshot (j03-a1-g1, 2027-01-01)
+## Historical pre-bump validation snapshot: scanner/Watch/LSP integration (j03-a1-g1, 2027-01-01)
 
 - clean integration gate HEAD `a6c5161769c3c096b9032332508143d083dd0107`; approved sibling
   fixes cover the scanner EOF/zero-exponent crash (`ES3NumericLiteral1`) and TS1124 contract,
@@ -306,7 +321,7 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
   AOT/round. Residual TypeNeg/official/blind105/R6/stripped/replay/new100 failures and skips
   remain unchanged; no performance conclusion is drawn
 
-## v0.6.0 final verification snapshot (rc6 gate, 2027-01-01)
+## Historical v0.6.0 final verification snapshot (rc6 gate, 2027-01-01)
 
 - final release candidate gate: clean HEAD `0b1120d` (six-line `0.6.0` version commit `794bddd`
   plus accepted cross-module augmentation resolver fix and five tests in `0b1120d`), recorded in
@@ -429,29 +444,42 @@ and `docs/` for architecture notes and experiment records.
 ## Known limitations
 
 Still an early preview rather than a complete `tsc` replacement, with no full compiler-API
-compatibility and an unstable public NuGet API; the Watch, LSP and incremental boundaries above
-remain experimental. Coverage is partial: the final v0.6.0 rc6 validation snapshot retains TS2774
-short-circuit `&&` analysis, TypeNeg **59/60** (only `056-cycle-target-index-any`), Official949
-**754/65/130**, R6 Vue **23** / Hono **31**, Blind105 **13 failures / 16 skips** with **6**
-executed raw-stdout mismatches, stripped-directive Vue **23** extra diagnostics, `ky` **6** and
-`react-hook-form` **27**, the scopeFix invalid-augmentation-default declaration-site TS2344 gap,
-the pre-existing TS2305 augmentation gap, the historically recorded
+compatibility and an unstable public NuGet API (including the `TypeAliasLinks.Instantiations`
+key change from `string` to public `InstantiationKey`); the Watch, LSP and incremental
+boundaries above remain experimental. Coverage is partial: the latest recorded pre-bump
+validation (`j03-a6`) retains Official949 **754/65/130** (raw stdout **819/819**), R6 Vue **17** /
+Hono **28**, Blind105 **77/12/16** with raw stdout **86/89** and 3 mismatches,
+stripped-directive Vue **17** extra diagnostics (Go 7 / candidate 24), `ky` **0** and
+`react-hook-form` **26**, ext3 fp-ts **29** extras and tsdoc check **1 TS2349**, fixed blind100
+**68/28/4** with **0** improvements versus the expected at-least-3 target, and TypeNeg matches
+Go's diagnostic keys on **60/60** cases (not full diagnostic error text) while its frozen
+reference remains **59/60** (`056-cycle-target-index-any`). Known
+gaps include TS2774 short-circuit `&&` left-operand analysis, the pre-existing
+`relative-reexport-in-augmentation` TS2305 residual, the scopeFix
+invalid-augmentation-default declaration-site TS2344 gap, the historically recorded
 outer-entry memory boundary (bounded nine-case AOT Zod family verified; not all Zod passes),
-TS2526/TS2370/parser boundaries and the `file-order` probe. The published `v0.5.0` release
-baseline at `72f6fe7` is different: 4,487 tests, Blind105 66/23/16, Official949 754/65/130,
-R6 Vue 42 / Hono 45 and 922/922 artifacts. No `v0.6.0` performance result is claimed. The
-published `v0.5.0` release had no passing quiet-host performance gate: its nightly pre-bump CLI
-benchmark did not pass the noise gate. The historical `v0.4.0` candidate remains slower than
-`74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and `huge-file` (+6.95%) by
-bidirectional geometric mean, so the performance hold stays open and `v0.6.0` is a preview
-milestone rather than a parity claim. See [`docs/history/index.md`](docs/history/index.md),
-[Experiment 0248](docs/history/experiments/0248-day0101-anchor-rc6-v060-final-gate.md) for the
-final rc6 snapshot, [Experiment 0247](docs/history/experiments/0247-night0101-scopefix-cross-module-augmentation-resolver.md)
+TS2526/TS2370/parser boundaries and the `file-order` probe. The rejected NodeNext, condB,
+newqa and q3 candidates remain excluded; `q4` was not migrated. The historical `v0.6.0` rc6
+snapshot retains its own figures (4,725 tests, TypeNeg 59/60, Blind105 76/13/16 raw 83/89,
+Official949 754/65/130 raw 819/819, R6 Vue 23 / Hono 31, stripped Vue 23 extras, ky 6 / RHF 27,
+bounded AOT Zod 9/9 under 1536 MiB / 40 s) and remains unchanged. The published `v0.5.0`
+release baseline at `72f6fe7` is different: 4,487 tests, Blind105 66/23/16, Official949
+754/65/130, R6 Vue 42 / Hono 45 and 922/922 artifacts. No `v0.6.0` or `v0.7.0` performance
+result is claimed. The published `v0.5.0` release had no passing quiet-host performance gate:
+its nightly pre-bump CLI benchmark did not pass the noise gate. The historical `v0.4.0`
+candidate remains slower than `74cf97b` on `medium` (+2.05%), `declarations` (+3.45%) and
+`huge-file` (+6.95%) by bidirectional geometric mean, so the performance hold stays open and
+`v0.7.0` is a preview milestone rather than a parity claim. See
+[`docs/history/index.md`](docs/history/index.md), the
+[v0.7.0 release notes](docs/releases/v0.7.0.md),
+[Experiment 0329](docs/history/experiments/0329-day0101-j03-anchor-a6-mem-robust-gate.md) for the
+latest recorded pre-bump gate, [Experiment 0248](docs/history/experiments/0248-day0101-anchor-rc6-v060-final-gate.md)
+for the historical rc6 v0.6.0 snapshot, [Experiment 0247](docs/history/experiments/0247-night0101-scopefix-cross-module-augmentation-resolver.md)
 for scopeFix, [Experiment 0243](docs/history/experiments/0243-day0101-anchor-a4-combined-gate.md)
 for the preceding a4 combined snapshot, [Experiment 0231](docs/history/experiments/0231-day0101-anchor-a3-combined-gate.md)
 for the preceding a3 gate, [Experiment 0222](docs/history/experiments/0222-day1231-anchor-a2-combined-gate.md)
 for a2, [Experiment 0212](docs/history/experiments/0212-day1231-anchor-v06-night-baseline-gate.md)
 for the night anchor, and
 [Experiment 0208](docs/history/experiments/0208-day1231-anchor-edgefixd-final-round-gate.md)
-for the post-release day11 snapshot. The actual published `v0.5.0` baseline is recorded in the
+for the post-release day11 snapshot. The historical `v0.5.0` baseline is recorded in the
 [v0.5.0 release notes](docs/releases/v0.5.0.md).

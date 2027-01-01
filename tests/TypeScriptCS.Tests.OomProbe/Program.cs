@@ -64,7 +64,7 @@ if (string.Equals(mode, "oom", StringComparison.Ordinal))
 
 if (args.Contains("--version"))
 {
-    Console.WriteLine("Version 0.6.0");
+    Console.WriteLine("Version 0.7.0");
 }
 
 return 0;
