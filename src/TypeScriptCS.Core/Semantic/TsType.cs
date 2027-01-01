@@ -4035,6 +4035,15 @@ public static class TypeRelations
     }
 
     [ThreadStatic]
+    private static Func<PrimitiveType, string, TsType?>? t_primitiveWrapperPropertyResolver;
+
+    internal static Func<PrimitiveType, string, TsType?>? PrimitiveWrapperPropertyResolver
+    {
+        get => t_primitiveWrapperPropertyResolver;
+        set => t_primitiveWrapperPropertyResolver = value;
+    }
+
+    [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
     internal sealed class GenericVarianceCacheEntry
@@ -4747,7 +4756,8 @@ public static class TypeRelations
         // Only the immediately related constituent of a target intersection suppresses
         // the weak-type common-property gate. Clear the direct marker before descending so
         // nested property and array-element comparisons use normal semantics; signature
-        // relations explicitly re-enter the scoped target-intersection state below.
+        // relations and primitive apparent-type re-entry explicitly propagate the scoped
+        // target-intersection state below.
         var isTargetIntersectionMember = ReferenceEquals(target, t_directIntersectionTarget);
         if (isTargetIntersectionMember)
         {
@@ -4934,14 +4944,29 @@ public static class TypeRelations
         if (source is PrimitiveType boxablePrimitive &&
             target is ObjectType boxedTarget)
         {
-            if (IsAssignableToBoxedPrimitive(boxablePrimitive, boxedTarget) ||
-                boxedTarget.IndexSignatures.Count == 0 &&
-                boxedTarget.IndexValueType is null &&
-                TryGetPrimitiveApparentType(boxablePrimitive, out var apparentPrimitive) &&
-                !ReferenceEquals(apparentPrimitive, boxedTarget) &&
-                IsAssignableTo(apparentPrimitive, boxedTarget, active, out _))
+            if (IsAssignableToBoxedPrimitive(boxablePrimitive, boxedTarget))
             {
                 return true;
+            }
+
+            if (boxedTarget.IndexSignatures.Count == 0 &&
+                boxedTarget.IndexValueType is null &&
+                TryGetPrimitiveApparentType(boxablePrimitive, out var apparentPrimitive) &&
+                !ReferenceEquals(apparentPrimitive, boxedTarget))
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // structuredTypeRelatedToWorker default branch. Replacing a primitive
+                // source with its apparent type preserves IntersectionStateTarget, so a
+                // target intersection's weak-type gate stays suppressed throughout the
+                // apparent-type relation, including its nested property and signature checks.
+                using (TargetIntersectionSignatureScope.Enter(
+                           isDirectTargetIntersectionMember && IsWeakObjectType(boxedTarget)))
+                {
+                    if (IsAssignableTo(apparentPrimitive, boxedTarget, active, out _))
+                    {
+                        return true;
+                    }
+                }
             }
         }
 
@@ -12196,14 +12221,19 @@ public static class TypeRelations
             return false;
         }
 
-        if (source is UnionType or IntersectionType or TypeParameterType or EnumType or ConditionalType or
-            DeferredType or KeyOfType or IndexedAccessType or
-            PrimitiveType { DisplayName: "object" or "null" or "undefined" or "void" or "never" })
+        if (!IsWeakObjectType(targetObject))
         {
             return false;
         }
 
-        if (!IsWeakObjectType(targetObject))
+        if (source is IntersectionType intersectionSource)
+        {
+            return TryCheckIntersectionWeakTypeFailure(intersectionSource, targetObject, out failure);
+        }
+
+        if (source is UnionType or TypeParameterType or EnumType or ConditionalType or
+            DeferredType or KeyOfType or IndexedAccessType or
+            PrimitiveType { DisplayName: "object" or "null" or "undefined" or "void" or "never" })
         {
             return false;
         }
@@ -12265,6 +12295,148 @@ public static class TypeRelations
             [],
             2559);
         return true;
+    }
+
+    private static bool TryCheckIntersectionWeakTypeFailure(
+        IntersectionType source,
+        ObjectType targetObject,
+        out RelationFailure? failure)
+    {
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // isRelatedTo/isWeakType/hasCommonProperties. A source intersection collects
+        // apparent properties from its constituents before deciding whether the weak-type
+        // common-property gate applies; unresolved constituent kinds retain the prior
+        // conservative fallback instead of manufacturing a TS2559.
+        failure = null;
+        var hasProperties = false;
+        var hasCallableSignature = false;
+        var pending = new Stack<TsType>(source.Types);
+        while (pending.Count > 0)
+        {
+            var member = Materialize(pending.Pop());
+            switch (member)
+            {
+                case IntersectionType nestedIntersection:
+                    foreach (var nestedMember in nestedIntersection.Types)
+                    {
+                        pending.Push(nestedMember);
+                    }
+
+                    break;
+                case ObjectType memberObject:
+                    if (memberObject.IsJsxAttributes && memberObject.Properties.Any(static property => property.Name.Contains('-')))
+                    {
+                        return false;
+                    }
+
+                    if (memberObject.Properties.Count > 0)
+                    {
+                        hasProperties = true;
+                        if (SharesWeakProperty(memberObject.Properties, targetObject.Properties))
+                        {
+                            return false;
+                        }
+                    }
+
+                    hasCallableSignature |=
+                        memberObject.CallSignatures.Count > 0 ||
+                        memberObject.ConstructSignatures.Count > 0;
+                    break;
+                case FunctionType or ConstructorType:
+                    hasCallableSignature = true;
+                    break;
+                case LiteralType literal:
+                    if (TryGetPrimitiveApparentType(literal.BaseType, out var literalApparent) &&
+                        literalApparent.Properties.Count > 0)
+                    {
+                        hasProperties = true;
+                        if (SharesPrimitiveApparentWeakProperty(
+                                literal.BaseType,
+                                literalApparent.Properties,
+                                targetObject.Properties))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                case PrimitiveType primitive:
+                    if (primitive.DisplayName is "object" or "null" or "undefined" or "void" or "never")
+                    {
+                        break;
+                    }
+
+                    if (TryGetPrimitiveApparentType(primitive, out var primitiveApparent) &&
+                        primitiveApparent.Properties.Count > 0)
+                    {
+                        hasProperties = true;
+                        if (SharesPrimitiveApparentWeakProperty(
+                                primitive,
+                                primitiveApparent.Properties,
+                                targetObject.Properties))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                case ArrayType or TupleType:
+                    hasProperties = true;
+                    foreach (var targetProperty in targetObject.Properties)
+                    {
+                        if (TryGetArrayOrTuplePropertyTypeForRelation(member, targetProperty, out _, out _))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        if (!hasProperties && !hasCallableSignature)
+        {
+            return false;
+        }
+
+        if (hasCallableSignature && TargetHasCallableProperty(targetObject.Properties))
+        {
+            return false;
+        }
+
+        failure = new RelationFailure(
+            DiagnosticMessages.Format(2559, source.DisplayName, targetObject.DisplayName),
+            [],
+            2559);
+        return true;
+    }
+
+    private static bool SharesPrimitiveApparentWeakProperty(
+        PrimitiveType primitive,
+        IReadOnlyList<TsProperty> sourceProperties,
+        IReadOnlyList<TsProperty> targetProperties)
+    {
+        if (SharesWeakProperty(sourceProperties, targetProperties))
+        {
+            return true;
+        }
+
+        if (t_primitiveWrapperPropertyResolver is null)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < targetProperties.Count; i++)
+        {
+            if (t_primitiveWrapperPropertyResolver(primitive, targetProperties[i].Name) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static bool IsWeakType(TsType type) =>

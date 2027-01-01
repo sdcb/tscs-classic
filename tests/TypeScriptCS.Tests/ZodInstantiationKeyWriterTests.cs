@@ -24,7 +24,7 @@ public sealed class ZodInstantiationKeyWriterTests
         var first = TypeSymbol.BuildInstantiationKey([array]);
         var second = TypeSymbol.BuildInstantiationKey([array]);
 
-        Assert.Equal(expected, first);
+        Assert.Equal(expected, first.ToCanonicalString());
         Assert.Equal(first, second);
     }
 
@@ -41,9 +41,69 @@ public sealed class ZodInstantiationKeyWriterTests
         var firstKey = TypeSymbol.BuildInstantiationKey([first]);
         var secondKey = TypeSymbol.BuildInstantiationKey([second]);
 
-        Assert.Equal($"{firstPart.Length}:{firstPart};", firstKey);
-        Assert.Equal($"{secondPart.Length}:{secondPart};", secondKey);
+        Assert.Equal($"{firstPart.Length}:{firstPart};", firstKey.ToCanonicalString());
+        Assert.Equal($"{secondPart.Length}:{secondPart};", secondKey.ToCanonicalString());
+        Assert.NotEqual(firstKey, secondKey);
         Assert.Equal(firstKey, TypeSymbol.BuildInstantiationKey([new TypeParameterType("T", identity: firstIdentity)]));
+    }
+
+    [Fact]
+    public void KeyPartsPreserveLengthPrefixBoundariesAndFullMetadata()
+    {
+        var first = InstantiationKey.Create(["ab", "c"]);
+        var second = InstantiationKey.Create(["a", "bc"]);
+        var delimiter = InstantiationKey.Create(["1:a;", "bc"]);
+        var same = InstantiationKey.Create(["ab", "c"]);
+
+        Assert.Equal("2:ab;1:c;", first.ToCanonicalString());
+        Assert.Equal("1:a;2:bc;", second.ToCanonicalString());
+        Assert.Equal("4:1:a;;2:bc;", delimiter.ToCanonicalString());
+        Assert.Equal(2, first.PartCount);
+        Assert.Equal("ab", first.GetPart(0));
+        Assert.Equal("c", first.GetPart(1));
+        Assert.Equal(first, same);
+        Assert.Equal(first.GetHashCode(), same.GetHashCode());
+        Assert.NotEqual(first, second);
+        Assert.NotEqual(first, delimiter);
+
+        var map = new Dictionary<InstantiationKey, string>
+        {
+            [first] = "split",
+            [second] = "alternate",
+            [delimiter] = "delimiter",
+        };
+        Assert.Equal("split", map[same]);
+        Assert.Equal("alternate", map[InstantiationKey.Create(["a", "bc"])]);
+        Assert.Equal("delimiter", map[InstantiationKey.Create(["1:a;", "bc"])]);
+        Assert.Equal(string.Empty, InstantiationKey.Empty.ToCanonicalString());
+        Assert.Same(InstantiationKey.Empty, TypeSymbol.BuildInstantiationKey([]));
+
+        var mutableParts = new List<string> { "mutable", "tail" };
+        var immutable = InstantiationKey.Create(mutableParts);
+        mutableParts[0] = "changed";
+        Assert.Equal("mutable", immutable.GetPart(0));
+        Assert.Equal("7:mutable;4:tail;", immutable.ToCanonicalString());
+    }
+
+    [Fact]
+    public void EqualHashesStillUseExactPartComparisonAndNeverAlias()
+    {
+        const int sharedHash = 0x13572468;
+        var left = InstantiationKey.Create(["left"], sharedHash);
+        var right = InstantiationKey.Create(["right"], sharedHash);
+
+        Assert.Equal(sharedHash, left.GetHashCode());
+        Assert.Equal(sharedHash, right.GetHashCode());
+        Assert.NotEqual(left, right);
+
+        var map = new Dictionary<InstantiationKey, string>
+        {
+            [left] = "left-value",
+            [right] = "right-value",
+        };
+        Assert.Equal(2, map.Count);
+        Assert.Equal("left-value", map[InstantiationKey.Create(["left"], sharedHash)]);
+        Assert.Equal("right-value", map[InstantiationKey.Create(["right"], sharedHash)]);
     }
 
     [Fact]

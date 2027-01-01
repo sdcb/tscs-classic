@@ -91,7 +91,7 @@ public sealed class DeferredSymbolLinks
 /// <remarks>
 /// Provenance: field intent follows <c>TypeAliasLinks</c> in pinned typescript-go
 /// 89d5d5b2849a0db0957065889ca58536fa6d2e4a, <c>internal/checker/types.go</c>. C# keys
-/// instantiations by the canonical argument key string rather than upstream's cache hash.
+/// instantiations by an exact canonical argument key rather than upstream's cache hash.
 /// </remarks>
 public sealed class TypeAliasLinks
 {
@@ -101,8 +101,8 @@ public sealed class TypeAliasLinks
     /// <summary>Resolved type parameters when available; populated by richer alias models.</summary>
     public IReadOnlyList<TsType>? TypeParameters { get; set; }
 
-    /// <summary>Instantiation cache keyed by canonical type-argument encoding.</summary>
-    public Dictionary<string, TsType>? Instantiations { get; set; }
+    /// <summary>Instantiation cache keyed by exact canonical type-argument encoding.</summary>
+    public Dictionary<InstantiationKey, TsType>? Instantiations { get; set; }
 
     /// <summary>Whether a property is declared through a constructor declaration.</summary>
     public bool IsConstructorDeclaredProperty { get; set; }
@@ -111,7 +111,7 @@ public sealed class TypeAliasLinks
 
     internal int InstantiationDepth { get; set; }
 
-    internal Dictionary<string, RecursiveAliasInstantiation>? ActiveRecursiveInstantiations { get; set; }
+    internal Dictionary<InstantiationKey, RecursiveAliasInstantiation>? ActiveRecursiveInstantiations { get; set; }
 
     internal bool IsCircular { get; set; }
 

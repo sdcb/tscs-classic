@@ -384,11 +384,13 @@ public sealed partial class Checker
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
         var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
         var previousStringApparentPropertyResolver = TypeRelations.StringApparentPropertyResolver;
+        var previousPrimitiveWrapperPropertyResolver = TypeRelations.PrimitiveWrapperPropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
         TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
         TypeRelations.StringApparentPropertyResolver = ResolveStringApparentPropertyTypeForRelation;
+        TypeRelations.PrimitiveWrapperPropertyResolver = ResolvePrimitiveWrapperPropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -401,6 +403,7 @@ public sealed partial class Checker
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
             TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
             TypeRelations.StringApparentPropertyResolver = previousStringApparentPropertyResolver;
+            TypeRelations.PrimitiveWrapperPropertyResolver = previousPrimitiveWrapperPropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -528,11 +531,13 @@ public sealed partial class Checker
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
         var previousArrayLikePropertyResolver = TypeRelations.ArrayLikePropertyResolver;
         var previousStringApparentPropertyResolver = TypeRelations.StringApparentPropertyResolver;
+        var previousPrimitiveWrapperPropertyResolver = TypeRelations.PrimitiveWrapperPropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
         TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
         TypeRelations.ArrayLikePropertyResolver = ResolveArrayLikePropertyTypeForRelation;
         TypeRelations.StringApparentPropertyResolver = ResolveStringApparentPropertyTypeForRelation;
+        TypeRelations.PrimitiveWrapperPropertyResolver = ResolvePrimitiveWrapperPropertyTypeForRelation;
         SyncTypeRelationStrictness();
         try
         {
@@ -602,6 +607,7 @@ public sealed partial class Checker
             TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
             TypeRelations.ArrayLikePropertyResolver = previousArrayLikePropertyResolver;
             TypeRelations.StringApparentPropertyResolver = previousStringApparentPropertyResolver;
+            TypeRelations.PrimitiveWrapperPropertyResolver = previousPrimitiveWrapperPropertyResolver;
             TypeSymbol.ClearInstantiationKeyThreadCache();
             TypeRelations.ResetStrictFunctionTypesThreadCache();
             SemanticDiagnosticContext.Restore(previousContext);
@@ -31279,6 +31285,37 @@ public sealed partial class Checker
     private TsType? ResolveStringApparentPropertyTypeForRelation(string propertyName) =>
         TryGetStringWrapperPropertyType(propertyName, out var propertyType, provisionalOnly: true) ? propertyType : null;
 
+    private TsType? ResolvePrimitiveWrapperPropertyTypeForRelation(
+        PrimitiveType primitive,
+        string propertyName)
+    {
+        if (primitive.DisplayName == "string")
+        {
+            return TryGetStringWrapperPropertyType(
+                propertyName,
+                out var stringPropertyType,
+                provisionalOnly: true,
+                includeObject: false) ? stringPropertyType : null;
+        }
+
+        var wrapperName = primitive.DisplayName switch
+        {
+            "number" => "Number",
+            "boolean" => "Boolean",
+            "bigint" => "BigInt",
+            "symbol" => "Symbol",
+            _ => null,
+        };
+        return wrapperName is not null &&
+            TryGetPrimitiveWrapperPropertyType(
+                wrapperName,
+                primitive,
+                propertyName,
+                out var propertyType,
+                provisionalOnly: true,
+                includeObject: false) ? propertyType : null;
+    }
+
     private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
     {
         if (_module?.Syntax.IsExternalModule != true &&
@@ -31377,7 +31414,8 @@ public sealed partial class Checker
     private bool TryGetStringWrapperPropertyType(
         string propertyName,
         out TsType propertyType,
-        bool provisionalOnly = false)
+        bool provisionalOnly = false,
+        bool includeObject = true)
     {
         if (propertyName == "length")
         {
@@ -31415,7 +31453,8 @@ public sealed partial class Checker
             }
         }
 
-        if (_module?.Syntax.IsExternalModule != true &&
+        if (includeObject &&
+            _module?.Syntax.IsExternalModule != true &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
             TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType, provisionalOnly))
@@ -31423,7 +31462,7 @@ public sealed partial class Checker
             return true;
         }
 
-        if (_libraries is not null)
+        if (includeObject && _libraries is not null)
         {
             var foundObject = provisionalOnly
                 ? _libraries.TryGetLoadedType("Object", out var libraryObject)
@@ -31453,7 +31492,9 @@ public sealed partial class Checker
         string wrapperName,
         TsType primitive,
         string propertyName,
-        out TsType propertyType)
+        out TsType propertyType,
+        bool provisionalOnly = false,
+        bool includeObject = true)
     {
         // Provenance: upstream checker resolves primitive properties through the
         // apparent type (`getApparentType` -> global Number/Boolean/BigInt/Symbol/
@@ -31466,23 +31507,37 @@ public sealed partial class Checker
             localWrapper is InterfaceSymbol localWrapperInterface)
         {
             hasWrapperInterface = true;
-            if (TryGetInstantiatedInterfaceProperty(localWrapperInterface, primitive, propertyName, out propertyType))
+            if (TryGetInstantiatedInterfaceProperty(localWrapperInterface, primitive, propertyName, out propertyType, provisionalOnly))
             {
                 return true;
             }
         }
 
-        if (_libraries is not null && _libraries.TryGetType(wrapperName, out var libraryWrapper))
+        if (_libraries is not null &&
+            (provisionalOnly
+                ? _libraries.TryGetLoadedType(wrapperName, out var libraryWrapper)
+                : _libraries.TryGetType(wrapperName, out libraryWrapper)))
         {
             hasWrapperInterface = true;
             if (libraryWrapper is InterfaceSymbol libraryWrapperInterface &&
-                TryGetInstantiatedInterfaceProperty(libraryWrapperInterface, primitive, propertyName, out propertyType))
+                TryGetInstantiatedInterfaceProperty(libraryWrapperInterface, primitive, propertyName, out propertyType, provisionalOnly))
             {
                 return true;
             }
         }
 
-        if (_module?.Syntax.IsExternalModule != true && wrapperName != "Object" &&
+        if (_libraries is not null &&
+            provisionalOnly &&
+            _libraries.HasUnloadedInterfaceMember(wrapperName, propertyName) &&
+            _libraries.TryGetType(wrapperName, out var deferredWrapper) &&
+            deferredWrapper is InterfaceSymbol deferredWrapperInterface &&
+            TryGetInstantiatedInterfaceProperty(deferredWrapperInterface, primitive, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (includeObject &&
+            _module?.Syntax.IsExternalModule != true && wrapperName != "Object" &&
             _types.TryGetValue("Object", out var localObject) &&
             localObject is InterfaceSymbol localObjectInterface &&
             TryGetInstantiatedInterfaceProperty(localObjectInterface, primitive, propertyName, out propertyType))
@@ -31490,7 +31545,7 @@ public sealed partial class Checker
             return true;
         }
 
-        if (wrapperName != "Object" &&
+        if (includeObject && wrapperName != "Object" &&
             _libraries is not null &&
             _libraries.TryGetType("Object", out var libraryObject) &&
             libraryObject is InterfaceSymbol libraryObjectInterface &&
@@ -31499,7 +31554,7 @@ public sealed partial class Checker
             return true;
         }
 
-        if (hasWrapperInterface || _types.ContainsKey("Object") ||
+        if (!includeObject || hasWrapperInterface || _types.ContainsKey("Object") ||
             _libraries is not null && _libraries.TryGetType("Object", out _))
         {
             propertyType = PrimitiveType.Any;
@@ -39340,9 +39395,12 @@ public sealed partial class Checker
             return false;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getBindingElementTypeFromParentType / hasTypeFacts(..., TypeFactsIsUndefined).
+        // `any` does not contain the undefined fact, so a non-undefined-typed default
+        // still removes undefined from an explicitly annotated binding element.
         return TypeRelations.Materialize(rawType) switch
         {
-            PrimitiveType { IsAny: true } => true,
             PrimitiveType { DisplayName: "undefined" or "void" } => true,
             UnionType union => union.Types.Any(member => ContainsUndefinedDefaultType(member, depth + 1)),
             TypeParameterType { Constraint: { } constraint } =>

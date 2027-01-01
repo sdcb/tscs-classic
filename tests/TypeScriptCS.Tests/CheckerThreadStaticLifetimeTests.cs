@@ -623,7 +623,7 @@ public sealed class CheckerThreadStaticLifetimeTests
 
         var secondKey = InvokeBuildInstantiationKey(arguments);
         var sameEntryAfterReuse = ReferenceEquals(entry, cache.GetValue(slotIndex));
-        var sameKeyAfterReuse = string.Equals(firstKey, secondKey, StringComparison.Ordinal);
+        var sameKeyAfterReuse = firstKey.Equals(secondKey);
 
         InvokeClearInstantiationKeyThreadCache();
         var emptyAfterSecondClear = IsInstantiationKeyCacheEntryEmpty(entry);
@@ -637,12 +637,12 @@ public sealed class CheckerThreadStaticLifetimeTests
             references);
     }
 
-    private static string InvokeBuildInstantiationKey(IReadOnlyList<TsType> arguments)
+    private static InstantiationKey InvokeBuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
         var buildKey = typeof(TypeSymbol).GetMethod(
             "BuildInstantiationKey",
             BindingFlags.Static | BindingFlags.NonPublic)!;
-        return (string)buildKey.Invoke(null, [arguments])!;
+        return (InstantiationKey)buildKey.Invoke(null, [arguments])!;
     }
 
     private static void InvokeClearInstantiationKeyThreadCache()

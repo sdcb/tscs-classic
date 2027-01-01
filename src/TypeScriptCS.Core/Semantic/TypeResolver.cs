@@ -3729,7 +3729,7 @@ public sealed class TypeResolver
 
     private readonly record struct BranchDiagnosticAliasInstantiation(
         TypeAliasSymbol Alias,
-        string ArgumentsKey);
+        InstantiationKey ArgumentsKey);
 
     private readonly record struct CachedSimpleObjectProperty(
         string Name,
@@ -14434,7 +14434,7 @@ public sealed class TypeResolver
         var displayName = $"{alias.Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
         var slot = new RecursiveAliasInstantiation(displayName);
         var activeSlots = alias.Links.ActiveRecursiveInstantiations ??=
-            new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal);
+            new Dictionary<InstantiationKey, RecursiveAliasInstantiation>();
         activeSlots[argumentsKey] = slot;
         try
         {
@@ -14521,7 +14521,7 @@ public sealed class TypeResolver
         for (var i = active.Count - 1; i >= 0; i--)
         {
             if (!ReferenceEquals(active[i].Alias, alias) ||
-                active[i].ArgumentsKey != argumentsKey)
+                !active[i].ArgumentsKey.Equals(argumentsKey))
             {
                 continue;
             }
@@ -14608,13 +14608,13 @@ public sealed class TypeResolver
     private static TsType InstantiateTypeAliasWithDeferredPropertyReferences(
         TypeAliasSymbol alias,
         IReadOnlyList<TsType> arguments,
-        string argumentsKey)
+        InstantiationKey argumentsKey)
     {
         var active = t_activeAliasInstantiations ??= [];
         for (var i = active.Count - 1; i >= 0; i--)
         {
             var frame = active[i];
-            if (!ReferenceEquals(frame.Alias, alias) || frame.ArgumentsKey != argumentsKey)
+            if (!ReferenceEquals(frame.Alias, alias) || !frame.ArgumentsKey.Equals(argumentsKey))
             {
                 continue;
             }
@@ -14674,7 +14674,7 @@ public sealed class TypeResolver
 
     private readonly record struct ActiveAliasInstantiation(
         TypeAliasSymbol Alias,
-        string ArgumentsKey,
+        InstantiationKey ArgumentsKey,
         int ObjectPropertyTypeBoundaryDepth,
         int TypeParameterConstraintBoundaryDepth);
 

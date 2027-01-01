@@ -25,6 +25,108 @@ internal static class InstantiationCacheMetrics
     internal static void RecordAliasInsertion() => t_aliasInsertions++;
 }
 
+/// <summary>
+/// Exact canonical key for a type instantiation. The key retains every canonical argument
+/// part, uses its deterministic hash only for bucket selection, and compares every part
+/// ordinally so collisions can never merge distinct instantiations.
+/// </summary>
+public sealed class InstantiationKey : IEquatable<InstantiationKey>
+{
+    private readonly string[] _parts;
+    private readonly int _hashCode;
+
+    internal static readonly InstantiationKey Empty = CreateOwned([]);
+
+    private InstantiationKey(string[] ownedParts, int hashCode)
+    {
+        _parts = ownedParts;
+        _hashCode = hashCode;
+    }
+
+    internal static InstantiationKey CreateOwned(string[] parts) =>
+        new(parts, ComputeHash(parts));
+
+    internal static InstantiationKey Create(IReadOnlyList<string> parts, int? hashOverride = null)
+    {
+        var copy = new string[parts.Count];
+        for (var i = 0; i < copy.Length; i++)
+        {
+            copy[i] = parts[i];
+        }
+
+        return new InstantiationKey(copy, hashOverride ?? ComputeHash(copy));
+    }
+
+    public int PartCount => _parts.Length;
+
+    public string GetPart(int index) => _parts[index];
+
+    public string ToCanonicalString()
+    {
+        if (_parts.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var builder = new System.Text.StringBuilder();
+        for (var i = 0; i < _parts.Length; i++)
+        {
+            var part = _parts[i];
+            builder.Append(part.Length.ToString(CultureInfo.InvariantCulture));
+            builder.Append(':');
+            builder.Append(part);
+            builder.Append(';');
+        }
+
+        return builder.ToString();
+    }
+
+    public bool Equals(InstantiationKey? other)
+    {
+        if (ReferenceEquals(this, other))
+        {
+            return true;
+        }
+
+        if (other is null || _parts.Length != other._parts.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < _parts.Length; i++)
+        {
+            if (!string.Equals(_parts[i], other._parts[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public override bool Equals(object? obj) => Equals(obj as InstantiationKey);
+
+    public override int GetHashCode() => _hashCode;
+
+    private static int ComputeHash(string[] parts)
+    {
+        uint hash = 2166136261;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var part = parts[i];
+            hash = unchecked((hash ^ (uint)part.Length) * 16777619);
+            for (var j = 0; j < part.Length; j++)
+            {
+                var value = part[j];
+                hash = unchecked((hash ^ (byte)value) * 16777619);
+                hash = unchecked((hash ^ (byte)(value >> 8)) * 16777619);
+            }
+        }
+
+        return unchecked((int)hash);
+    }
+}
+
 public abstract class TsSymbol(string name, TextSpan span)
 {
     public string Name { get; } = name;
@@ -58,7 +160,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         public TsType? Third;
         public TsType? Fourth;
         public TsType[]? Rest;
-        public string? Key;
+        public InstantiationKey? Key;
     }
 
     private ref struct InstantiationKeyTextBuilder(Span<char> initial)
@@ -168,11 +270,11 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         }
     }
 
-    internal static string BuildInstantiationKey(IReadOnlyList<TsType> arguments)
+    internal static InstantiationKey BuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
         if (arguments.Count == 0)
         {
-            return string.Empty;
+            return InstantiationKey.Empty;
         }
 
         var cache = t_instantiationKeyCache ??= new InstantiationKeyCacheEntry[InstantiationKeyCacheSize];
@@ -191,27 +293,13 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             return slot.Key;
         }
 
-        Span<char> initial = stackalloc char[256];
-        var builder = new InstantiationKeyTextBuilder(initial);
-        string key;
-        try
+        var parts = new string[arguments.Count];
+        for (var i = 0; i < arguments.Count; i++)
         {
-            for (var i = 0; i < arguments.Count; i++)
-            {
-                var argument = arguments[i];
-                var part = InstantiationKeyPart(argument);
-                builder.Append(part.Length);
-                builder.Append(':');
-                builder.Append(part);
-                builder.Append(';');
-            }
+            parts[i] = InstantiationKeyPart(arguments[i]);
+        }
 
-            key = builder.ToString();
-        }
-        finally
-        {
-            builder.Dispose();
-        }
+        var key = InstantiationKey.CreateOwned(parts);
         StoreCachedArguments(slot, arguments, key);
         return key;
     }
@@ -251,7 +339,7 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
     private static void StoreCachedArguments(
         InstantiationKeyCacheEntry slot,
         IReadOnlyList<TsType> arguments,
-        string key)
+        InstantiationKey key)
     {
         slot.Count = arguments.Count;
         slot.First = arguments.Count > 0 ? arguments[0] : null;
@@ -633,7 +721,7 @@ public sealed class InterfaceSymbol : TypeSymbol
     private readonly TypeResolver _resolver;
     private readonly InterfaceDeclarationSyntax _declaration;
     private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedDeclarations;
-    private Dictionary<string, ObjectType>? _instances;
+    private Dictionary<InstantiationKey, ObjectType>? _instances;
     private ObjectType? _type;
     private EffectiveTypeParameterList? _effectiveTypeParameters;
     private bool? _containsThisTypeSyntax;
@@ -1355,7 +1443,7 @@ public sealed class InterfaceSymbol : TypeSymbol
                 effectiveParameters.All(static parameter =>
                     IsSafeDefaultType(parameter.Default)))
             {
-                if (_instances is not null && _instances.TryGetValue(string.Empty, out var cachedDefault))
+                if (_instances is not null && _instances.TryGetValue(InstantiationKey.Empty, out var cachedDefault))
                 {
                     return cachedDefault;
                 }
@@ -1376,8 +1464,8 @@ public sealed class InterfaceSymbol : TypeSymbol
                     defaultInstance.GenericSymbol = this;
                     defaultInstance.GenericArguments = defaultCanonicalArguments;
                     defaultInstance.InstantiationKeyIdentity = (this, Name, defaultCanonicalArguments);
-                    var instances = _instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal);
-                    instances[string.Empty] = defaultInstance;
+                    var instances = _instances ??= new Dictionary<InstantiationKey, ObjectType>();
+                    instances[InstantiationKey.Empty] = defaultInstance;
                     instances.TryAdd(BuildInstantiationKey(defaultCanonicalArguments), defaultInstance);
                     InstantiationCacheMetrics.RecordInterfaceInsertion();
                     return defaultInstance;
@@ -1415,7 +1503,7 @@ public sealed class InterfaceSymbol : TypeSymbol
                         provisional.GenericSymbol = this;
                         provisional.GenericArguments = canonicalArguments;
                         provisional.InstantiationKeyIdentity = (this, Name, canonicalArguments);
-                        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = provisional;
+                        (_instances ??= new Dictionary<InstantiationKey, ObjectType>())[key] = provisional;
                         InstantiationCacheMetrics.RecordInterfaceInsertion();
                     },
                     this);
@@ -1449,7 +1537,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         fallbackInstance.GenericSymbol = this;
         fallbackInstance.GenericArguments = canonicalArguments;
         fallbackInstance.InstantiationKeyIdentity = (this, Name, canonicalArguments);
-        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[fallbackKey] = fallbackInstance;
+        (_instances ??= new Dictionary<InstantiationKey, ObjectType>())[fallbackKey] = fallbackInstance;
         InstantiationCacheMetrics.RecordInterfaceInsertion();
         return fallbackInstance;
     }
@@ -1925,7 +2013,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
     internal readonly record struct ResolutionFrame(TypeAliasSymbol Alias, int DeferredBoundaryDepth);
 
     [ThreadStatic]
-    private static HashSet<(TypeAliasSymbol Symbol, string ArgumentsKey)>? t_activeInstantiations;
+    private static HashSet<(TypeAliasSymbol Symbol, InstantiationKey ArgumentsKey)>? t_activeInstantiations;
 
     [ThreadStatic]
     private static List<ResolutionFrame>? t_resolutionStack;
@@ -2237,7 +2325,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         {
             var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
             recursiveSlot = new RecursiveAliasInstantiation(displayName);
-            (Links.ActiveRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[argumentsKey] = recursiveSlot;
+            (Links.ActiveRecursiveInstantiations ??= new Dictionary<InstantiationKey, RecursiveAliasInstantiation>())[argumentsKey] = recursiveSlot;
         }
 
         var stack = t_resolutionStack ??= [];
@@ -2344,7 +2432,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             }
 
             recursiveSlot?.Resolve(result);
-            Links.Instantiations ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
+            Links.Instantiations ??= new Dictionary<InstantiationKey, TsType>();
             Links.Instantiations[argumentsKey] = result;
             InstantiationCacheMetrics.RecordAliasInsertion();
             return result;
@@ -2488,7 +2576,7 @@ public sealed class ClassSymbol : TypeSymbol
     private readonly TypeResolver _resolver;
     private readonly ClassDeclarationSyntax _declaration;
     private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver, bool PrecedesClass)>? _mergedInterfaces;
-    private Dictionary<string, ObjectType>? _instances;
+    private Dictionary<InstantiationKey, ObjectType>? _instances;
     private ObjectType? _type;
     private bool? _containsThisTypeSyntax;
 
@@ -2617,7 +2705,7 @@ public sealed class ClassSymbol : TypeSymbol
                 {
                     var displayName = InterfaceSymbol.FormatArguments(Name, arguments);
                     provisional = CreateObjectType(displayName, initialEnvironment);
-                    (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = provisional;
+                    (_instances ??= new Dictionary<InstantiationKey, ObjectType>())[key] = provisional;
                 },
                 this);
             return provisional!;
