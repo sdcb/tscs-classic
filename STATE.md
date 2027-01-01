@@ -9,10 +9,10 @@ the TypeScript compiler. The project compares behavior against one pinned Go ora
 the practical .NET Native AOT performance frontier. No numeric parity target and no
 upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; earlier
 post-release night-shift gates are separate evidence and are not part of that tag. The final
-v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
+v0.6.0 behavioral snapshot is the rc6-g2 gate below; a4 remains a historical adjacent snapshot.
 The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a4-g1` at HEAD `5164c65`, recorded in
-[Experiment 0294](docs/history/experiments/0294-day0101-j03-anchor-a4-vfix-ky-tsdoc-fp-doc-gate.md);
+`j03-a5-g5` at HEAD `d2e0f09`, recorded in
+[Experiment 0316](docs/history/experiments/0316-day0101-j03-anchor-a5-deco-esm-sem-gate.md);
 it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
@@ -60,7 +60,44 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan vFixFinal/ky1/tsdoc/fp1/documentSymbol integration snapshot (j03-a4-g1, 2027-01-01)
+## jan decorator/ESM/derived-inference integration snapshot (j03-a5-g5, 2027-01-01)
+
+- clean final gate HEAD `d2e0f0961bd1024792b54bd7df86fb1367a1aec6` on
+  `holiday/j03-anchor`, based on a4 documentation commit `92b9714`. Accepted sibling finals:
+  decorator-on-enum recovery (history 0295), qualified-enum ESM diagnostics (0297-0301), and
+  derived method return inference (0302-0308). Conditional laziness (0296) and recursive
+  signature display/failure chains (0309-0315) were integrated, tested, then rejected and
+  reverted. Cond was isolated as the trigger of a combined Vue
+  `InsufficientExecutionStackException` in `TypeRelations.MayContainVarianceArgument`; the
+  signature change regressed two existing Go-backed xUnit cases from TS2322 to TS2719. Both
+  rejection trails and failed g1-g4 evidence are retained. No version or release metadata
+  changed and no performance claim is made.
+- Offline single-node Release build: 0 warnings / 0 errors; serial xUnit **4,915/4,915 passed**,
+  0 failed/skipped. One local Native AOT: **20,229,120 bytes**, SHA-256
+  `AAC5A26EA2EFCF34977995054CDF7B7221459EF96256EE01C8A1F1540E1E438A`, `Version 0.6.0`.
+- TypeNeg **60/60 Go-exact** (reference 59/60, only 056 added), 0 case changes vs a4;
+  official949 **754/65/130**, non-skip raw stdout **819/819**, 0/949 changes vs a4. R6 Vue
+  **17** / Hono **28** / 0 / 0, direct-Go **922/922** artifacts; main adjacent audit **33/33**.
+  Extended Vue six **17** each with callbacks **163,14,14,28,28,14**; API seven
+  **17,34,17,127,17,21,17**; Hono six **28,28,28,28,29,28**; observer 320 default
+  **6/345/3,477**, local **7/351/3,544**, 0 failures; stripped Vue **7 / 24 / 17 extras** with
+  7/7 Go sites retained; Zod **9/9** under 1536 MiB process+Job / 40 s (correctness-only); LSP
+  and Watch smokes pass. Real replay retains ky **0**, RHF **26**, type-fest 3/3, passed variants
+  **3/5**, total R6 922 + new 182 = **1,104** byte-identical artifacts.
+- blind105 **77/12/16**, non-skip raw stdout **86/89**, 3 raw mismatches. Exactly three changes
+  vs a4: derived-class transitivity fail->pass (Go-exact), decorator-on-enum and
+  import-nonexported-member remain fail only because Go differs from packed baseline while raw
+  stdout/stderr and codes now exactly match fixed Go; NodeNext, conditional, and call-signature
+  inheritance remain the three raw mismatches. All other 102 cases unchanged.
+- ext3 fresh `a5-r1`: tsyringe emit **41/41**, ts-pattern **20/20**, fp-ts **34 vs Go 5 = 29
+  extras** and emit **123/123**, tsdoc check retains **1 TS2349** and emit **59/59**; total
+  **243/243** emitted files byte-identical to Go and a4, with all 8 stdout/stderr streams raw-equal
+  to a4. Frozen blind100 `run-01`: **68/28/4**, 0 changes vs a4 (only the prior a1 scanner fix
+  differs from qa2), crashes 0, skips 4, invalid inputs/outputs 0/0, raw stdout **70/96**.
+- Residuals: official949 65 fail / 130 skip; blind105 12 fail / 16 skip; R6 Vue17/Hono28;
+  stripped 17 extras; RHF26; ext3 fp-ts29 extras and tsdoc check TS2349; blind100 28 fail / 4 skip.
+
+## previous jan vFixFinal/ky1/tsdoc/fp1/documentSymbol integration snapshot (j03-a4-g1, 2027-01-01)
 
 - clean final gate HEAD `5164c656269f76a7ddc71755d1cd630897404fa0` on
   `holiday/j03-anchor`, based on a3 documentation commit `e6f1664`. Approved final
