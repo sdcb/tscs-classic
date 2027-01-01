@@ -186,6 +186,8 @@ public sealed partial class Checker
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _finalizedDeferredTopLevelVariableSymbols =
         new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ModuleBinder> _resolvingExportEqualsValues =
+        new(ReferenceEqualityComparer.Instance);
     private bool _checkingTopLevelStatements;
     private ValueSymbol? _evolvingArrayOperationTargetSymbol;
     private HashSet<ValueSymbol>? _forInRightHandSideSymbols;
@@ -1980,7 +1982,8 @@ public sealed partial class Checker
         if (symbol is NamespaceValueSymbol namespaceSymbol)
         {
             namespaceSymbol.MissingModuleDiagnostic?.ReportOnce();
-            symbol.Type = namespaceSymbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
+            var provisionalType = symbol.Type;
+            symbol.Type = ResolveNamespaceValueSymbolType(namespaceSymbol, provisionalType);
             return;
         }
 
@@ -15699,6 +15702,192 @@ public sealed partial class Checker
         }
 
         return CreateDynamicImportNamespaceType(target);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // resolveExternalModuleSymbol/resolveESModuleSymbol/getTypeWithSyntheticDefaultImportType.
+    // A direct identifier export= exposes the right-hand side value type. Namespace imports
+    // mirror resolveESModuleSymbol's synthetic-default wrapper; import= require keeps the
+    // right-hand side value type directly.
+    internal bool TryResolveExportEqualsValueType(ModuleBinder target, out TsType valueType)
+    {
+        valueType = ErrorType.Instance;
+        if (target.ExportEqualsValue is not { } exportEqualsValue)
+        {
+            return false;
+        }
+
+        if (!_resolvingExportEqualsValues.Add(target))
+        {
+            return false;
+        }
+
+        try
+        {
+            target.Module.Checker.ResolveValueSymbolType(exportEqualsValue, topLevel: false);
+            valueType = exportEqualsValue.Type;
+            return true;
+        }
+        finally
+        {
+            _resolvingExportEqualsValues.Remove(target);
+        }
+    }
+
+    private TsType ResolveNamespaceValueSymbolType(
+        NamespaceValueSymbol namespaceSymbol,
+        TsType? provisionalType)
+    {
+        if (namespaceSymbol.Target is not { } target ||
+            namespaceSymbol.NamespaceType is not { } namespaceType)
+        {
+            return ErrorType.Instance;
+        }
+
+        if (namespaceSymbol.ResolutionKind != NamespaceValueResolutionKind.NamespaceType &&
+            target.Module.Checker.TryResolveExportEqualsValueType(target, out var exportEqualsValueType))
+        {
+            if (namespaceSymbol.ResolutionKind == NamespaceValueResolutionKind.ImportEquals)
+            {
+                return exportEqualsValueType;
+            }
+
+            // Wrapped union export= namespace imports retain their pre-existing property
+            // lookup path; this change is scoped to the directly comparable structured cases.
+            if (TypeRelations.Materialize(exportEqualsValueType) is UnionType)
+            {
+                return provisionalType ?? namespaceType;
+            }
+
+            return ResolveNamespaceImportValueType(target, exportEqualsValueType);
+        }
+
+        return provisionalType ?? namespaceType;
+    }
+
+    private TsType ResolveNamespaceImportValueType(ModuleBinder target, TsType exportEqualsValueType)
+    {
+        var materialized = TypeRelations.Materialize(exportEqualsValueType);
+        var isModuleNamespace = materialized is ModuleNamespaceType;
+        var structuralValue = isModuleNamespace
+            ? ((ModuleNamespaceType)materialized).GetRelationObjectType()
+            : materialized;
+        var hasSignatures = HasCallOrConstructSignatures(structuralValue);
+        // Go getPropertyOfTypeEx does not treat top-level any as having a default property.
+        // CJS export= any must retain arbitrary call/property semantics; ESM->CJS still
+        // wraps it through the isEsmCjsRef branch below.
+        var hasDefault = structuralValue is not PrimitiveType { IsAny: true } &&
+            TryGetPropertyType(
+                structuralValue,
+                "default",
+                out _,
+                out _,
+                skipObjectFunctionPropertyAugment: true);
+        var esmImportingCommonJs =
+            _module is not null &&
+            _linkContext is not null &&
+            _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
+            target.Module.ImpliedNodeFormat == ModuleFormat.CommonJs &&
+            target.Module.Syntax.IsExternalModule &&
+            ModuleFormatHelpers.IsNodeModuleKind(_linkContext.Options.Module);
+
+        if (!(hasSignatures || hasDefault || esmImportingCommonJs) ||
+            !target.CanHaveSyntheticDefault())
+        {
+            return structuralValue;
+        }
+
+        // A CJS consumer of typeof import(...) that already exposes default preserves that
+        // module member. All other synthetic-default wrappers override an existing RHS
+        // default with the complete export= value, matching Go getSpreadType right-precedence.
+        var preserveExistingDefault = isModuleNamespace && !esmImportingCommonJs;
+        return CreateSyntheticDefaultNamespaceObject(
+            exportEqualsValueType,
+            structuralValue,
+            preserveExistingDefault);
+    }
+
+    private static TsType CreateSyntheticDefaultNamespaceObject(
+        TsType exportEqualsValueType,
+        TsType structuralValue,
+        bool preserveExistingDefault)
+    {
+        if (structuralValue is not ObjectType objectType)
+        {
+            return new ObjectType(
+                name: null,
+                propertyResolver: () => [new TsProperty("default", exportEqualsValueType, false, false)]);
+        }
+
+        return new ObjectType(null, () =>
+        {
+            var sourceProperties = objectType.Properties;
+            var properties = new List<TsProperty>(sourceProperties.Count + 1);
+            if (!preserveExistingDefault)
+            {
+                for (var i = 0; i < sourceProperties.Count; i++)
+                {
+                    var property = sourceProperties[i];
+                    if (property.Name != "default")
+                    {
+                        properties.Add(property);
+                    }
+                }
+
+                properties.Add(new TsProperty("default", exportEqualsValueType, false, false));
+                return properties;
+            }
+
+            var hasDefault = false;
+            for (var i = 0; i < sourceProperties.Count; i++)
+            {
+                var property = sourceProperties[i];
+                properties.Add(property);
+                hasDefault |= property.Name == "default";
+            }
+
+            if (!hasDefault)
+            {
+                properties.Add(new TsProperty("default", exportEqualsValueType, false, false));
+            }
+
+            return properties;
+        });
+    }
+
+    internal ObjectType CreateModuleNamespaceRelationObjectType(ModuleNamespaceType namespaceType)
+    {
+        return new ObjectType(
+            name: null,
+            propertyResolver: () => CreateModuleNamespaceRelationProperties(namespaceType),
+            aliasDisplayName: namespaceType.DisplayName);
+    }
+
+    private IReadOnlyList<TsProperty> CreateModuleNamespaceRelationProperties(ModuleNamespaceType namespaceType)
+    {
+        var properties = new List<TsProperty>();
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        if (TryGetNamespaceMemberType(namespaceType, "default", out var defaultType))
+        {
+            properties.Add(new TsProperty("default", defaultType, false, false));
+            seenNames.Add("default");
+        }
+
+        var exportNames = namespaceType.Target.GetNamedExportNames();
+        for (var i = 0; i < exportNames.Count; i++)
+        {
+            var exportName = exportNames[i];
+            if (exportName == "default" ||
+                !seenNames.Add(exportName) ||
+                !TryGetNamespaceMemberType(namespaceType, exportName, out var memberType))
+            {
+                continue;
+            }
+
+            properties.Add(new TsProperty(exportName, memberType, false, false));
+        }
+
+        return properties;
     }
 
     private TsType CreateDynamicImportNamespaceType(SourceModule target)

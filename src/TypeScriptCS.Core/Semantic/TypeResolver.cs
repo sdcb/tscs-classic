@@ -4203,6 +4203,15 @@ public sealed class TypeResolver
         var namespaceDisplay = $"\"{target.Module.ModuleId}\"";
         if (importType.Qualifier is null)
         {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getTypeFromImportTypeNode/resolveExternalModuleSymbol: typeof import uses the
+            // resolved export= value type rather than the entry module namespace wrappers.
+            if (importType.IsTypeOf &&
+                target.Module.Checker.TryResolveExportEqualsValueType(target, out var exportEqualsValueType))
+            {
+                return exportEqualsValueType;
+            }
+
             return new ModuleNamespaceType(target, isTypeOnlyImport: false);
         }
 
@@ -4221,6 +4230,18 @@ public sealed class TypeResolver
 
         segments.Add((rootIdentifier.Value, rootIdentifier.Span));
         segments.Reverse();
+
+        // Provenance: pinned getTypeFromImportTypeNode resolves qualifier members on the
+        // export= target symbol's type after resolveExternalModuleSymbol.
+        if (importType.IsTypeOf &&
+            target.Module.Checker.TryResolveExportEqualsValueType(target, out var qualifiedExportEqualsType) &&
+            TryResolveQualifierFromExportEqualsValue(
+                qualifiedExportEqualsType,
+                segments,
+                ref namespaceDisplay) is { } resolvedQualifiedType)
+        {
+            return resolvedQualifiedType;
+        }
 
         var currentBinder = target;
         for (var index = 0; index < segments.Count; index++)
@@ -4302,6 +4323,48 @@ public sealed class TypeResolver
         }
 
         return ErrorType.Instance;
+    }
+
+    private TsType? TryResolveQualifierFromExportEqualsValue(
+        TsType valueType,
+        IReadOnlyList<(string Name, TextSpan Span)> segments,
+        ref string namespaceDisplay)
+    {
+        var currentType = TypeRelations.Materialize(valueType);
+        if (currentType is not (ObjectType or ModuleNamespaceType))
+        {
+            return null;
+        }
+
+        for (var index = 0; index < segments.Count; index++)
+        {
+            var segment = segments[index];
+            currentType = TypeRelations.Materialize(currentType);
+            if (currentType is ModuleNamespaceType namespaceType)
+            {
+                currentType = namespaceType.GetRelationObjectType();
+            }
+
+            if (currentType is not ObjectType objectType)
+            {
+                return null;
+            }
+
+            var property = objectType.GetProperty(segment.Name);
+            if (property is null)
+            {
+                _diagnostics.ReportError(
+                    _source,
+                    segment.Span,
+                    2694,
+                    DiagnosticMessages.Format(2694, namespaceDisplay, segment.Name));
+                return ErrorType.Instance;
+            }
+
+            currentType = TypeRelations.AddOptionalPropertyUndefined(property.Type, property.IsOptional);
+        }
+
+        return currentType;
     }
 
     private void ReportIllegalInferDeclaration(InferTypeSyntax infer)
