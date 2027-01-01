@@ -2542,21 +2542,18 @@ public sealed partial class Checker
                 CheckExpression(conditional.Condition);
                 var afterCondition = _flow.Clone();
                 _flow = NarrowStateForCondition(afterCondition, conditional.Condition, true);
-                // Provenance: pinned typescript-go internal/checker/checker.go isConstContext.
-                // Const context stops at ConditionalExpression; branches do not inherit the
-                // enclosing object-property or array-element const context.
                 var whenTrue = CheckExpressionWithContextResult(
                     conditional.WhenTrue,
                     materializedContext,
                     reportContextualMismatches: false,
-                    inConstContext: false);
+                    inConstContext: inConstContext);
                 var trueExit = _flow.Clone();
                 _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
                 var whenFalse = CheckExpressionWithContextResult(
                     conditional.WhenFalse,
                     materializedContext,
                     reportContextualMismatches: false,
-                    inConstContext: false);
+                    inConstContext: inConstContext);
                 var falseExit = _flow.Clone();
                 _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
                 var conditionalType = materializedContext is ObjectType { IsBindingPatternContextualType: true }
@@ -7609,17 +7606,16 @@ public sealed partial class Checker
             }
             var effectiveValueType = inConstContext
                 ? GetRegularTypeOfLiteralType(valueResult.Type)
-                : valueExpression is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax
-                    ? valueResult.Type
-                    : targetType is not null && ShouldPreserveLiteral(targetType)
+                : targetType is not null &&
+                    valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
+                    ? (ShouldPreserveLiteral(targetType)
                         ? GetRegularTypeOfLiteralType(valueResult.Type)
                         // Provenance: pinned typescript-go internal/checker/checker.go
                         // checkExpressionForMutableLocation / getWidenedLiteralLikeTypeForContextualType.
-                        // Mutable-property widening applies to fresh literals even when no contextual
-                        // target property exists (computed patterns, unannotated local patterns, or
-                        // uncontextualized branches). Nested objects/arrays widen at their own checks;
+                        // Mutable-property widening applies to a fresh literal at this expression only;
                         // contextually checked conditional array/tuple branches retain their elements.
-                        : WidenMutableLiteralType(valueResult.Type);
+                        : WidenMutableLiteralType(valueResult.Type))
+                    : valueResult.Type;
             if (!inConstContext && targetType is null && resolvedKey.IsComputed)
             {
                 effectiveValueType = WidenType(effectiveValueType);

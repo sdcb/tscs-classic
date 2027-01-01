@@ -37976,7 +37976,7 @@ public sealed partial class Checker
                     UnwrapParentheses(assertion.Expression),
                     contextualType,
                     reportContextualMismatches: _satisfiesOperandDepth > 0,
-                    inConstContext: true).Type;
+                    inConstContext: _satisfiesOperandDepth > 0).Type;
             }
             else
             {
