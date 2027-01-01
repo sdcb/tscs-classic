@@ -129,16 +129,78 @@ internal sealed class BundledLibraryLoader(
     private readonly Dictionary<string, ModuleQueryEventLog> _moduleQueryEvents = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _libraryFileDependencies = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, List<string>> _queryLoadedLibraryFiles = new(StringComparer.Ordinal);
+    private readonly Dictionary<LibraryQueryKey, List<string>> _queryLoadedLibraryFiles = new();
     private readonly Dictionary<string, HashSet<string>?> _unloadedInterfaceMembers = new(StringComparer.OrdinalIgnoreCase);
     private string? _currentModulePath;
     private string? _currentLibraryFile;
 
     internal sealed record LibraryQueryObservation(string Key, IReadOnlyList<string> CandidateFiles);
 
-    private sealed class LibraryQueryEvent(string key)
+    internal enum LibraryQueryKind
     {
-        public string Key { get; } = key;
+        Type,
+        Value,
+        Namespace,
+    }
+
+    // Exact composite identity for library queries. The kind and name remain separate
+    // fields for equality; the legacy "kind:name" text is materialized only by snapshots.
+    internal readonly struct LibraryQueryKey : IEquatable<LibraryQueryKey>
+    {
+        private readonly LibraryQueryKind _kind;
+        private readonly string _name;
+
+        internal LibraryQueryKey(LibraryQueryKind kind, string name)
+        {
+            _kind = kind;
+            _name = name ?? throw new ArgumentNullException(nameof(name));
+        }
+
+        internal LibraryQueryKind Kind => _kind;
+
+        internal string Name => _name;
+
+        internal string ToLegacyText()
+        {
+            var kind = _kind switch
+            {
+                LibraryQueryKind.Type => "type",
+                LibraryQueryKind.Value => "value",
+                LibraryQueryKind.Namespace => "namespace",
+                _ => throw new InvalidOperationException("Unknown library query kind."),
+            };
+            return kind + ":" + _name;
+        }
+
+        public bool Equals(LibraryQueryKey other) =>
+            _kind == other._kind &&
+            string.Equals(_name, other._name, StringComparison.Ordinal);
+
+        public override bool Equals(object? obj) =>
+            obj is LibraryQueryKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            uint hash = 2166136261;
+            hash = unchecked((hash ^ (uint)(int)_kind) * 16777619);
+            var name = _name;
+            if (name is not null)
+            {
+                for (var i = 0; i < name.Length; i++)
+                {
+                    var value = name[i];
+                    hash = unchecked((hash ^ (byte)value) * 16777619);
+                    hash = unchecked((hash ^ (byte)(value >> 8)) * 16777619);
+                }
+            }
+
+            return unchecked((int)hash);
+        }
+    }
+
+    private sealed class LibraryQueryEvent(LibraryQueryKey key)
+    {
+        public LibraryQueryKey Key { get; } = key;
 
         public IReadOnlyList<string> CandidateFiles { get; set; } = [];
     }
@@ -151,7 +213,7 @@ internal sealed class BundledLibraryLoader(
     private sealed class ModuleQueryEventLog
     {
         public List<LibraryQueryEvent> Events { get; } = [];
-        public HashSet<string> Keys { get; } = new(StringComparer.Ordinal);
+        public HashSet<LibraryQueryKey> Keys { get; } = new();
     }
 
     internal sealed class ProgramNamespaceMergeState
@@ -226,8 +288,16 @@ internal sealed class BundledLibraryLoader(
     internal IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotLibraryFileDependencies() =>
         SnapshotStrings(_libraryFileDependencies);
 
-    internal IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotQueryLoadedLibraryFiles() =>
-        SnapshotStrings(_queryLoadedLibraryFiles);
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> SnapshotQueryLoadedLibraryFiles()
+    {
+        var copy = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var pair in _queryLoadedLibraryFiles)
+        {
+            copy[pair.Key.ToLegacyText()] = Array.AsReadOnly(pair.Value.ToArray());
+        }
+
+        return new ReadOnlyDictionary<string, IReadOnlyList<string>>(copy);
+    }
 
     internal IReadOnlyDictionary<string, IReadOnlyList<LibraryQueryObservation>> SnapshotModuleLibraryQueries()
     {
@@ -235,7 +305,7 @@ internal sealed class BundledLibraryLoader(
         foreach (var pair in _moduleQueryEvents)
         {
             copy[pair.Key] = Array.AsReadOnly(pair.Value.Events
-                .Select(static item => new LibraryQueryObservation(item.Key, item.CandidateFiles))
+                .Select(static item => new LibraryQueryObservation(item.Key.ToLegacyText(), item.CandidateFiles))
                 .ToArray());
         }
 
@@ -254,9 +324,11 @@ internal sealed class BundledLibraryLoader(
         return new ReadOnlyDictionary<string, IReadOnlyList<string>>(copy);
     }
 
-    private (string Key, LibraryQueryEvent? Event) BeginLibraryQuery(string kind, string name)
+    private (LibraryQueryKey Key, LibraryQueryEvent? Event) BeginLibraryQuery(
+        LibraryQueryKind kind,
+        string name)
     {
-        var key = kind + ":" + name;
+        var key = new LibraryQueryKey(kind, name);
         LibraryQueryEvent? queryEvent = null;
         if (_currentModulePath is not null)
         {
@@ -277,7 +349,7 @@ internal sealed class BundledLibraryLoader(
     }
 
     private void CompleteLibraryQuery(
-        string key,
+        LibraryQueryKey key,
         string name,
         int loadedCountBefore,
         LibraryQueryEvent? queryEvent)
@@ -1179,7 +1251,7 @@ internal sealed class BundledLibraryLoader(
     {
         ThrowIfInParallelReadOnlyCheck();
         var loadedCountBefore = _loadedFileNames.Count;
-        var query = BeginLibraryQuery("namespace", name);
+        var query = BeginLibraryQuery(LibraryQueryKind.Namespace, name);
         try
         {
             EnsureCandidatesLoaded(name);
@@ -1225,7 +1297,7 @@ internal sealed class BundledLibraryLoader(
     {
         ThrowIfInParallelReadOnlyCheck();
         var loadedCountBefore = _loadedFileNames.Count;
-        var query = BeginLibraryQuery("type", name);
+        var query = BeginLibraryQuery(LibraryQueryKind.Type, name);
         try
         {
             EnsureCandidatesLoaded(name);
@@ -1386,7 +1458,7 @@ internal sealed class BundledLibraryLoader(
     {
         ThrowIfInParallelReadOnlyCheck();
         var loadedCountBefore = _loadedFileNames.Count;
-        var query = BeginLibraryQuery("value", name);
+        var query = BeginLibraryQuery(LibraryQueryKind.Value, name);
         try
         {
             EnsureCandidatesLoaded(name);

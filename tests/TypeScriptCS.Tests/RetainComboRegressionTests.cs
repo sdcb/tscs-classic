@@ -191,6 +191,10 @@ public sealed class RetainComboRegressionTests
         Assert.Equal(new[] { "lib.es2022.d.ts", "lib.es2021.d.ts" }, consumerEvents[0].CandidateFiles);
         Assert.Equal(new[] { "lib.es2022.d.ts" }, consumerEvents[1].CandidateFiles);
         Assert.Single(firstSnapshot[consumer], static e => e.Key == "type:RetainProbe");
+        var queryLoadedSnapshot = loader.SnapshotQueryLoadedLibraryFiles();
+        var queryLoaded = Assert.Single(queryLoadedSnapshot);
+        Assert.Equal("type:RetainProbe", queryLoaded.Key);
+        Assert.Equal(new[] { "lib.es2022.d.ts", "lib.es2021.d.ts" }, queryLoaded.Value);
 
         using (loader.BeginModule(worker))
         {
@@ -224,6 +228,37 @@ public sealed class RetainComboRegressionTests
         {
             Assert.Equal(pair.Value.Count, pair.Value.Select(static e => e.Key).Distinct(StringComparer.Ordinal).Count());
         }
+    }
+
+    [Fact]
+    public void BundledLibraryLoader_KeepsSameNameAcrossQueryKindsDistinct()
+    {
+        var catalog = CreateCatalog(
+            4,
+            ("lib.es2022.d.ts",
+                "declare interface DualQuery { value: number; }\n" +
+                "declare var DualQuery: { value: number };\n" +
+                "declare namespace DualQuery { interface Marker {} }\n"));
+        var loader = new BundledLibraryLoader(CreateOptions(), catalog: catalog);
+        const string consumer = @"src\dual.ts";
+
+        using (loader.BeginModule(consumer))
+        {
+            Assert.True(loader.TryGetType("DualQuery", out _));
+            Assert.True(loader.TryGetValue("DualQuery", out _));
+            Assert.NotNull(loader.GetNamespaceScope("DualQuery"));
+            Assert.True(loader.TryGetType("DualQuery", out _));
+            Assert.True(loader.TryGetValue("DualQuery", out _));
+            Assert.NotNull(loader.GetNamespaceScope("DualQuery"));
+        }
+
+        var events = Assert.Single(loader.SnapshotModuleLibraryQueries()).Value;
+        Assert.Equal(
+            new[] { "type:DualQuery", "value:DualQuery", "namespace:DualQuery" },
+            events.Select(static item => item.Key));
+        var queryLoaded = Assert.Single(loader.SnapshotQueryLoadedLibraryFiles());
+        Assert.Equal("type:DualQuery", queryLoaded.Key);
+        Assert.Equal(new[] { "lib.es2022.d.ts" }, queryLoaded.Value);
     }
 
     [Fact]
