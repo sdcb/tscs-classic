@@ -3750,6 +3750,28 @@ public sealed class TypeResolver
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
+    private static readonly string[] s_externalModuleExtensions =
+        [".d.ts", ".d.mts", ".d.cts", ".tsx", ".mts", ".cts", ".ts"];
+
+    internal static string? GetExternalModuleSpecifier(SourceText source)
+    {
+        if (string.IsNullOrEmpty(source.FilePath) || source.FilePath[0] == '<')
+        {
+            return null;
+        }
+
+        var normalized = source.FilePath.Replace('\\', '/');
+        foreach (var extension in s_externalModuleExtensions)
+        {
+            if (normalized.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            {
+                return normalized[..^extension.Length];
+            }
+        }
+
+        return normalized;
+    }
+
     internal SourceFileSyntax? SourceFile { get; set; }
 
     internal SemanticQueryRecorder? QueryRecorder { get; set; }
@@ -15791,6 +15813,21 @@ public sealed class TypeResolver
                 var materialized = TypeRelations.MaterializeFresh(resolved);
                 if (materialized is not DeferredType)
                 {
+                    if (resolved.AliasNamespacePath is { Count: > 0 } aliasNamespacePath)
+                    {
+                        materialized.AliasNamespacePath = aliasNamespacePath;
+                    }
+
+                    if (resolved.AliasExternalModuleSpecifier is { } aliasExternalModuleSpecifier)
+                    {
+                        materialized.AliasExternalModuleSpecifier = aliasExternalModuleSpecifier;
+                    }
+
+                    if (resolved.AliasTypeArguments is { } aliasTypeArguments)
+                    {
+                        materialized.AliasTypeArguments = aliasTypeArguments;
+                    }
+
                     resolved = materialized;
                 }
             }
@@ -22526,7 +22563,9 @@ public sealed class TypeResolver
             hasUnknownValues: false,
             isNumeric: true,
             numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null,
-            numericMembers: numericMembers.Count > 0 ? numericMembers : null);
+            numericMembers: numericMembers.Count > 0 ? numericMembers : null,
+            namespacePath: declared.NamespacePath,
+            externalModuleSpecifier: declared.ExternalModuleSpecifier);
     }
 
     private static bool NumericEnumMetadataMatches(
@@ -22599,13 +22638,21 @@ public sealed class TypeResolver
                 return new LiteralType(
                     new ExpressionSyntaxValue(displayName),
                     PrimitiveType.Number,
-                    underlyingValue: FormatEnumMemberNumber(member.Constant.Number));
+                    underlyingValue: FormatEnumMemberNumber(member.Constant.Number))
+                {
+                    EnumNamespacePath = enumType.NamespacePath,
+                    EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+                };
             case EnumMemberConstantKind.String:
                 return member.Constant.StringValue is { } stringValue
                     ? new LiteralType(
                         new ExpressionSyntaxValue(displayName),
                         PrimitiveType.String,
                         underlyingValue: JsStringCodec.Quote(stringValue))
+                    {
+                        EnumNamespacePath = enumType.NamespacePath,
+                        EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+                    }
                     : BuildNominalEnumMemberType(enumType, enumName, member);
             default:
                 // Provenance: pinned typescript-go internal/checker/checker.go
@@ -22627,13 +22674,25 @@ public sealed class TypeResolver
             EnumMemberConstantKind.Number => new LiteralType(
                 new ExpressionSyntaxValue(displayName),
                 PrimitiveType.Number,
-                underlyingValue: FormatEnumMemberNumber(member.Constant.Number)),
+                underlyingValue: FormatEnumMemberNumber(member.Constant.Number))
+            {
+                EnumNamespacePath = enumType.NamespacePath,
+                EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+            },
             EnumMemberConstantKind.String => member.Constant.StringValue is { } stringValue
                 ? new LiteralType(
                     new ExpressionSyntaxValue(displayName),
                     PrimitiveType.String,
                     underlyingValue: JsStringCodec.Quote(stringValue))
-                : new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.String),
+                {
+                    EnumNamespacePath = enumType.NamespacePath,
+                    EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+                }
+                : new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.String)
+                {
+                    EnumNamespacePath = enumType.NamespacePath,
+                    EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+                },
             _ => CreateComputedEnumMemberType(enumType, member.Name),
         };
     }
@@ -22644,7 +22703,9 @@ public sealed class TypeResolver
             [],
             hasUnknownValues: true,
             isNumeric: true,
-            memberName: memberName);
+            memberName: memberName,
+            namespacePath: enumType.NamespacePath,
+            externalModuleSpecifier: enumType.ExternalModuleSpecifier);
 
     private readonly HashSet<ValueSymbol> _evaluatingEnumConstantVariables =
         new(ReferenceEqualityComparer.Instance);

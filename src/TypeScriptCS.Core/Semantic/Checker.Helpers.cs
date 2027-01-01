@@ -14657,15 +14657,18 @@ public sealed partial class Checker
                     out var numericValue))
             {
                 hasEnumLiteral = true;
-                if (!enumGroups.TryGetValue(enumName, out var values))
+                var enumGroupKey = $"{literal.EnumExternalModuleSpecifier ?? string.Empty}\0{string.Join('.', literal.EnumNamespacePath)}\0{enumName}";
+                if (!enumGroups.TryGetValue(enumGroupKey, out var values))
                 {
                     values = [];
-                    enumGroups[enumName] = values;
+                    enumGroups[enumGroupKey] = values;
                     generalizedMembers.Add(new EnumType(
                         enumName,
                         values,
                         hasUnknownValues: false,
-                        isNumeric: true));
+                        isNumeric: true,
+                        namespacePath: literal.EnumNamespacePath.Count > 0 ? literal.EnumNamespacePath : null,
+                        externalModuleSpecifier: literal.EnumExternalModuleSpecifier));
                 }
 
                 if (!values.Any(existing => Math.Abs(existing - numericValue) < double.Epsilon))

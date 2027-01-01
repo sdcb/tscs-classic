@@ -22,7 +22,8 @@ public sealed class TypeRelationsWave4Tests
         var diagnostic = Assert.Single(CompileCheck(source));
         Assert.Equal(2719, diagnostic.Code);
         Assert.Equal(
-            "Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.",
+            "Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.\n" +
+            "  'T' could be instantiated with an arbitrary type which could be unrelated to 'T'.",
             diagnostic.Message);
     }
 

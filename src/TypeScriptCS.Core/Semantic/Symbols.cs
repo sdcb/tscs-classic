@@ -727,14 +727,24 @@ public sealed class InterfaceSymbol : TypeSymbol
     private bool? _containsThisTypeSyntax;
     private Dictionary<string, TypeResolver.InterfaceThisBinding>? _activeThisBindings;
 
-    public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
+    public InterfaceSymbol(
+        InterfaceDeclarationSyntax declaration,
+        TypeResolver resolver,
+        IReadOnlyList<string>? namespacePath = null,
+        string? externalModuleSpecifier = null)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
         _declaration = declaration;
         _resolver = resolver;
+        NamespacePath = namespacePath ?? [];
+        ExternalModuleSpecifier = externalModuleSpecifier;
     }
 
     public InterfaceDeclarationSyntax Declaration => _declaration;
+
+    internal IReadOnlyList<string> NamespacePath { get; }
+
+    internal string? ExternalModuleSpecifier { get; }
 
     internal TypeResolver Resolver => _resolver;
 
@@ -2109,11 +2119,17 @@ public sealed class TypeAliasSymbol : TypeSymbol
     [ThreadStatic]
     private static int t_deferredBoundaryDepth;
 
-    public TypeAliasSymbol(TypeAliasDeclarationSyntax declaration, TypeResolver resolver)
+    public TypeAliasSymbol(
+        TypeAliasDeclarationSyntax declaration,
+        TypeResolver resolver,
+        IReadOnlyList<string>? namespacePath = null,
+        string? externalModuleSpecifier = null)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
         _declaration = declaration;
         _resolver = resolver;
+        NamespacePath = namespacePath ?? [];
+        ExternalModuleSpecifier = externalModuleSpecifier;
         _allowsReentrantInstantiation =
             declaration.Type is ConditionalTypeSyntax &&
             !TypeSyntaxReferencesName(declaration.Type, declaration.Name.Value);
@@ -2139,6 +2155,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
     };
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
+
+    internal IReadOnlyList<string> NamespacePath { get; }
+
+    internal string? ExternalModuleSpecifier { get; }
 
     internal TypeResolver Resolver => _resolver;
 
@@ -2223,38 +2243,54 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     conditionalAlias.AliasDisplayName is null)
                 {
                     conditionalAlias.AliasDisplayName = Name;
+                    conditionalAlias.AliasNamespacePath = NamespacePath;
+                    conditionalAlias.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                 }
                 else if (_declaration.TypeParameters.Count == 0 &&
                          resolved is InferenceConditionalType inferenceAlias &&
                          inferenceAlias.AliasDisplayName is null)
                 {
                     inferenceAlias.AliasDisplayName = Name;
+                    inferenceAlias.AliasNamespacePath = NamespacePath;
+                    inferenceAlias.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                 }
                 else if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
                 {
                     if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
                     {
                         objectType.AliasDisplayName = Name;
+                        objectType.AliasNamespacePath = NamespacePath;
+                        objectType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                     else if (resolved is MappedType { AliasDisplayName: null } mappedType)
                     {
                         mappedType.AliasDisplayName = Name;
+                        mappedType.AliasNamespacePath = NamespacePath;
+                        mappedType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                     else if (resolved is UnionType { AliasDisplayName: null } unionType)
                     {
                         unionType.AliasDisplayName = Name;
+                        unionType.AliasNamespacePath = NamespacePath;
+                        unionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                     else if (resolved is IntersectionType { AliasDisplayName: null } intersectionType)
                     {
                         intersectionType.AliasDisplayName = Name;
+                        intersectionType.AliasNamespacePath = NamespacePath;
+                        intersectionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                     else if (resolved is FunctionType { AliasDisplayName: null } functionType)
                     {
                         functionType.AliasDisplayName = Name;
+                        functionType.AliasNamespacePath = NamespacePath;
+                        functionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                     else if (resolved is TupleType { AliasDisplayName: null } tupleType)
                     {
                         tupleType.AliasDisplayName = Name;
+                        tupleType.AliasNamespacePath = NamespacePath;
+                        tupleType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
                     }
                 }
 
@@ -2292,11 +2328,15 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 conditionalInEnvironment.AliasDisplayName is null)
             {
                 conditionalInEnvironment.AliasDisplayName = Name;
+                conditionalInEnvironment.AliasNamespacePath = NamespacePath;
+                conditionalInEnvironment.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
             }
             else if (resolved is InferenceConditionalType inferenceInEnvironment &&
                      inferenceInEnvironment.AliasDisplayName is null)
             {
                 inferenceInEnvironment.AliasDisplayName = Name;
+                inferenceInEnvironment.AliasNamespacePath = NamespacePath;
+                inferenceInEnvironment.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
             }
 
             return resolved;
@@ -2455,6 +2495,9 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 KeepsAliasDisplayName(_declaration.Type))
             {
                 instantiatedMapped.AliasDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+                instantiatedMapped.AliasNamespacePath = NamespacePath;
+                instantiatedMapped.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                instantiatedMapped.AliasTypeArguments = arguments;
             }
 
             if (result is DeferredType)
@@ -2462,6 +2505,21 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 var materialized = TypeRelations.MaterializeFresh(result);
                 if (materialized is not DeferredType)
                 {
+                    if (result.AliasNamespacePath is { Count: > 0 } aliasNamespacePath)
+                    {
+                        materialized.AliasNamespacePath = aliasNamespacePath;
+                    }
+
+                    if (result.AliasExternalModuleSpecifier is { } aliasExternalModuleSpecifier)
+                    {
+                        materialized.AliasExternalModuleSpecifier = aliasExternalModuleSpecifier;
+                    }
+
+                    if (result.AliasTypeArguments is { } aliasTypeArguments)
+                    {
+                        materialized.AliasTypeArguments = aliasTypeArguments;
+                    }
+
                     result = materialized;
                 }
             }
@@ -2472,10 +2530,16 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 if (result is ConditionalType conditionalResult && conditionalResult.AliasDisplayName is null)
                 {
                     conditionalResult.AliasDisplayName = aliasDisplayName;
+                    conditionalResult.AliasNamespacePath = NamespacePath;
+                    conditionalResult.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    conditionalResult.AliasTypeArguments = arguments;
                 }
                 else if (result is InferenceConditionalType inferenceResult && inferenceResult.AliasDisplayName is null)
                 {
                     inferenceResult.AliasDisplayName = aliasDisplayName;
+                    inferenceResult.AliasNamespacePath = NamespacePath;
+                    inferenceResult.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    inferenceResult.AliasTypeArguments = arguments;
                 }
             }
 
@@ -2496,26 +2560,44 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 if (result is ObjectType { Name: null, AliasDisplayName: null } objectType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     objectType.AliasDisplayName = GetAliasDisplayName();
+                    objectType.AliasNamespacePath = NamespacePath;
+                    objectType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    objectType.AliasTypeArguments = arguments;
                 }
                 else if (result is MappedType { AliasDisplayName: null } mappedType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     mappedType.AliasDisplayName = GetAliasDisplayName();
+                    mappedType.AliasNamespacePath = NamespacePath;
+                    mappedType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    mappedType.AliasTypeArguments = arguments;
                 }
                 else if (result is UnionType { AliasDisplayName: null } unionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     unionType.AliasDisplayName = GetAliasDisplayName();
+                    unionType.AliasNamespacePath = NamespacePath;
+                    unionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    unionType.AliasTypeArguments = arguments;
                 }
                 else if (result is IntersectionType { AliasDisplayName: null } intersectionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     intersectionType.AliasDisplayName = GetAliasDisplayName();
+                    intersectionType.AliasNamespacePath = NamespacePath;
+                    intersectionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    intersectionType.AliasTypeArguments = arguments;
                 }
                 else if (result is FunctionType { AliasDisplayName: null } functionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     functionType.AliasDisplayName = GetAliasDisplayName();
+                    functionType.AliasNamespacePath = NamespacePath;
+                    functionType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    functionType.AliasTypeArguments = arguments;
                 }
                 else if (result is TupleType { AliasDisplayName: null } tupleType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     tupleType.AliasDisplayName = GetAliasDisplayName();
+                    tupleType.AliasNamespacePath = NamespacePath;
+                    tupleType.AliasExternalModuleSpecifier = ExternalModuleSpecifier;
+                    tupleType.AliasTypeArguments = arguments;
                 }
             }
 
@@ -2672,17 +2754,21 @@ public sealed class ClassSymbol : TypeSymbol
         string name,
         ClassDeclarationSyntax declaration,
         TypeResolver resolver,
-        IReadOnlyList<string>? namespacePath = null)
+        IReadOnlyList<string>? namespacePath = null,
+        string? externalModuleSpecifier = null)
         : base(name, declaration.Name?.Span ?? declaration.Span)
     {
         _declaration = declaration;
         _resolver = resolver;
         NamespacePath = namespacePath ?? [];
+        ExternalModuleSpecifier = externalModuleSpecifier;
     }
 
     public ClassDeclarationSyntax Declaration => _declaration;
 
     internal IReadOnlyList<string> NamespacePath { get; }
+
+    internal string? ExternalModuleSpecifier { get; }
 
     internal TypeResolver Resolver => _resolver;
 
@@ -2945,6 +3031,12 @@ public sealed class ClassSymbol : TypeSymbol
                 return members.IsProvisional ? null : members.HasConstructableClassBase;
             });
         objectType.GenericSymbol = this;
+        if (_declaration.TypeParameters.Count > 0)
+        {
+            objectType.GenericArguments = _declaration.TypeParameters
+                .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument : PrimitiveType.Unknown)
+                .ToArray();
+        }
         return objectType;
     }
 }
@@ -2957,13 +3049,22 @@ public sealed class EnumSymbol : TypeSymbol
 
     internal TsType? ExpandedMemberType { get; set; }
 
-    public EnumSymbol(EnumDeclarationSyntax declaration)
+    public EnumSymbol(
+        EnumDeclarationSyntax declaration,
+        IReadOnlyList<string>? namespacePath = null,
+        string? externalModuleSpecifier = null)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
         _declaration = declaration;
+        NamespacePath = namespacePath ?? [];
+        ExternalModuleSpecifier = externalModuleSpecifier;
     }
 
     public EnumDeclarationSyntax Declaration => _declaration;
+
+    internal IReadOnlyList<string> NamespacePath { get; }
+
+    internal string? ExternalModuleSpecifier { get; }
 
     internal IReadOnlyList<EnumDeclarationSyntax> AllDeclarations =>
         _mergedDeclarations is null
@@ -2993,7 +3094,7 @@ public sealed class EnumSymbol : TypeSymbol
         ExpandedMemberType = null;
     }
 
-    public override TsType Type => _type ??= BuildEnumType(AllDeclarations);
+    public override TsType Type => _type ??= BuildEnumType(AllDeclarations, NamespacePath, ExternalModuleSpecifier);
 
     internal void ReplaceDeclaredType(EnumType type)
     {
@@ -3001,7 +3102,10 @@ public sealed class EnumSymbol : TypeSymbol
         ExpandedMemberType = null;
     }
 
-    private static EnumType BuildEnumType(IReadOnlyList<EnumDeclarationSyntax> declarations)
+    private static EnumType BuildEnumType(
+        IReadOnlyList<EnumDeclarationSyntax> declarations,
+        IReadOnlyList<string> namespacePath,
+        string? externalModuleSpecifier)
     {
         var members = new Dictionary<string, double>(StringComparer.Ordinal);
         var knownValues = new List<double>();
@@ -3083,7 +3187,9 @@ public sealed class EnumSymbol : TypeSymbol
             hasUnknownValues,
             isNumeric: !hasStringValues,
             numericMemberNames: numericMemberNames.Count > 0 ? numericMemberNames : null,
-            numericMembers: numericMembers.Count > 0 ? numericMembers : null);
+            numericMembers: numericMembers.Count > 0 ? numericMembers : null,
+            namespacePath: namespacePath,
+            externalModuleSpecifier: externalModuleSpecifier);
     }
 
     private static string GetEnumMemberName(NameSyntax name)

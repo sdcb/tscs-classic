@@ -667,6 +667,51 @@ internal sealed class MappedType(
         }
     }
 
+    private IReadOnlyList<string>? _aliasNamespacePath;
+
+    internal override IReadOnlyList<string>? AliasNamespacePath
+    {
+        get => _aliasNamespacePath;
+        set
+        {
+            _aliasNamespacePath = value;
+            if (_materialized is not null)
+            {
+                _materialized.AliasNamespacePath = value;
+            }
+        }
+    }
+
+    private string? _aliasExternalModuleSpecifier;
+
+    internal override string? AliasExternalModuleSpecifier
+    {
+        get => _aliasExternalModuleSpecifier;
+        set
+        {
+            _aliasExternalModuleSpecifier = value;
+            if (_materialized is not null)
+            {
+                _materialized.AliasExternalModuleSpecifier = value;
+            }
+        }
+    }
+
+    private IReadOnlyList<TsType>? _aliasTypeArguments;
+
+    internal override IReadOnlyList<TsType>? AliasTypeArguments
+    {
+        get => _aliasTypeArguments;
+        set
+        {
+            _aliasTypeArguments = value;
+            if (_materialized is not null)
+            {
+                _materialized.AliasTypeArguments = value;
+            }
+        }
+    }
+
     public override string DisplayName => AliasDisplayName ?? FormatDisplayName();
 
     private string FormatDisplayName()
@@ -786,6 +831,9 @@ internal sealed class MappedType(
             modifierSource)
         {
             AliasDisplayName = AliasDisplayName,
+            AliasNamespacePath = AliasNamespacePath,
+            AliasExternalModuleSpecifier = AliasExternalModuleSpecifier,
+            AliasTypeArguments = AliasTypeArguments,
         };
         return next;
     }
@@ -1852,6 +1900,9 @@ internal static class TypeOperations
             indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
         {
             AliasDisplayName = mapped.AliasDisplayName,
+            AliasNamespacePath = mapped.AliasNamespacePath,
+            AliasExternalModuleSpecifier = mapped.AliasExternalModuleSpecifier,
+            AliasTypeArguments = mapped.AliasTypeArguments,
             IsMaterializedMappedType = true,
         };
     }
@@ -2244,6 +2295,9 @@ internal static class TypeOperations
         var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
         {
             AliasDisplayName = mapped.AliasDisplayName ?? aliasDisplayName,
+            AliasNamespacePath = mapped.AliasNamespacePath,
+            AliasExternalModuleSpecifier = mapped.AliasExternalModuleSpecifier,
+            AliasTypeArguments = mapped.AliasTypeArguments,
             IsMaterializedMappedType = true,
         };
         return obj;
@@ -2391,6 +2445,9 @@ internal static class TypeOperations
             if (!isConstituent && mappedUnion.AliasDisplayName is null && mapped.AliasDisplayName is not null)
             {
                 mappedUnion.AliasDisplayName = mapped.AliasDisplayName;
+                mappedUnion.AliasNamespacePath = mapped.AliasNamespacePath;
+                mappedUnion.AliasExternalModuleSpecifier = mapped.AliasExternalModuleSpecifier;
+                mappedUnion.AliasTypeArguments = mapped.AliasTypeArguments;
             }
 
             return mappedUnion;
@@ -2419,6 +2476,9 @@ internal static class TypeOperations
                 if (!isConstituent && mappedIntersection.AliasDisplayName is null && mapped.AliasDisplayName is not null)
                 {
                     mappedIntersection.AliasDisplayName = mapped.AliasDisplayName;
+                    mappedIntersection.AliasNamespacePath = mapped.AliasNamespacePath;
+                    mappedIntersection.AliasExternalModuleSpecifier = mapped.AliasExternalModuleSpecifier;
+                    mappedIntersection.AliasTypeArguments = mapped.AliasTypeArguments;
                 }
 
                 return mappedIntersection;
@@ -2593,6 +2653,9 @@ internal static class TypeOperations
                 indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
             {
                 AliasDisplayName = bound.AliasDisplayName,
+                AliasNamespacePath = bound.AliasNamespacePath,
+                AliasExternalModuleSpecifier = bound.AliasExternalModuleSpecifier,
+                AliasTypeArguments = bound.AliasTypeArguments,
                 IsMaterializedMappedType = true,
             };
         }
@@ -2614,7 +2677,13 @@ internal static class TypeOperations
         {
             // Provenance: getIndexTypeEx maps unknown to never, so a homomorphic mapped
             // type over unknown is the empty object rather than an any-indexed object.
-            return new ObjectType(null) { AliasDisplayName = bound.AliasDisplayName };
+            return new ObjectType(null)
+            {
+                AliasDisplayName = bound.AliasDisplayName,
+                AliasNamespacePath = bound.AliasNamespacePath,
+                AliasExternalModuleSpecifier = bound.AliasExternalModuleSpecifier,
+                AliasTypeArguments = bound.AliasTypeArguments,
+            };
         }
 
         if (source is TypeParameterType or InferTypePlaceholder or DeferredType or NoInferType)
@@ -2803,6 +2872,9 @@ internal static class TypeOperations
             indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
         {
             AliasDisplayName = bound.AliasDisplayName,
+            AliasNamespacePath = bound.AliasNamespacePath,
+            AliasExternalModuleSpecifier = bound.AliasExternalModuleSpecifier,
+            AliasTypeArguments = bound.AliasTypeArguments,
             IsMaterializedMappedType = true,
         };
     }
@@ -2926,6 +2998,9 @@ internal static class TypeOperations
                     modifierSource: mapped.ModifierSource)
                 {
                     AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+                    AliasNamespacePath = preserveAliasDisplayName ? mapped.AliasNamespacePath : null,
+                    AliasExternalModuleSpecifier = preserveAliasDisplayName ? mapped.AliasExternalModuleSpecifier : null,
+                    AliasTypeArguments = preserveAliasDisplayName ? mapped.AliasTypeArguments : null,
                 };
             }
 
@@ -2957,6 +3032,9 @@ internal static class TypeOperations
             modifierSource: mapped.ModifierSource)
         {
             AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+            AliasNamespacePath = preserveAliasDisplayName ? mapped.AliasNamespacePath : null,
+            AliasExternalModuleSpecifier = preserveAliasDisplayName ? mapped.AliasExternalModuleSpecifier : null,
+            AliasTypeArguments = preserveAliasDisplayName ? mapped.AliasTypeArguments : null,
         };
     }
 

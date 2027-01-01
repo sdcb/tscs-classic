@@ -8573,14 +8573,20 @@ public sealed partial class Checker
             return new LiteralType(
                 new ExpressionSyntaxValue($"{enumType.Name}.{memberName}"),
                 PrimitiveType.Number,
-                underlyingValue: TemplateLiteralFormatting.FormatJsNumber(value));
+                underlyingValue: TemplateLiteralFormatting.FormatJsNumber(value))
+            {
+                EnumNamespacePath = enumType.NamespacePath,
+                EnumExternalModuleSpecifier = enumType.ExternalModuleSpecifier,
+            };
         }
 
         return new EnumType(
             enumType.Name,
             [value],
             hasUnknownValues: false,
-            isNumeric: true);
+            isNumeric: true,
+            namespacePath: enumType.NamespacePath,
+            externalModuleSpecifier: enumType.ExternalModuleSpecifier);
     }
 
     // Provenance: internal/checker/relater.go isTypeSubsetOf. This is deliberately source-set
@@ -9868,7 +9874,9 @@ public sealed partial class Checker
                     enumType.Name,
                     matchingValues,
                     enumType.HasUnknownValues,
-                    enumType.IsNumeric);
+                    enumType.IsNumeric,
+                    namespacePath: enumType.NamespacePath,
+                    externalModuleSpecifier: enumType.ExternalModuleSpecifier);
             }
 
             if (enumType.HasUnknownValues)
@@ -9886,7 +9894,13 @@ public sealed partial class Checker
 
             return remainingValues.Length == 0
                 ? PrimitiveType.Never
-                : new EnumType(enumType.Name, remainingValues, enumType.HasUnknownValues, enumType.IsNumeric);
+                : new EnumType(
+                    enumType.Name,
+                    remainingValues,
+                    enumType.HasUnknownValues,
+                    enumType.IsNumeric,
+                    namespacePath: enumType.NamespacePath,
+                    externalModuleSpecifier: enumType.ExternalModuleSpecifier);
         }
 
         if (type is LiteralType typeLiteral)
