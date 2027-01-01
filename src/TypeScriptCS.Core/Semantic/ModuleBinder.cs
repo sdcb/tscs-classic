@@ -1604,11 +1604,8 @@ internal sealed partial class ModuleBinder
     private static int t_namespacePropertyBuildDepth;
     private bool _exportEqualsUnknown;
     private bool _hasExportEquals;
-    private ValueSymbol? _exportEqualsValue;
     private List<TsProperty>? _namespaceRuntimeProperties;
     private bool _buildingNamespaceRuntimeProperties;
-
-    internal ValueSymbol? ExportEqualsValue => _exportEqualsValue;
 
     private Dictionary<string, ExportBinding> DirectExports =>
         _directExports ??= new Dictionary<string, ExportBinding>(
@@ -3399,16 +3396,9 @@ internal sealed partial class ModuleBinder
 
             if (import.NamespaceImport is { } namespaceImport)
             {
-                var symbol = new NamespaceValueSymbol(
-                    validateTarget ? targetBinder : null,
-                    namespaceImport.Value,
-                    namespaceImport.Span,
-                    import.IsTypeOnly,
-                    NamespaceValueResolutionKind.ImportDeclaration);
+                var symbol = new NamespaceValueSymbol(validateTarget ? targetBinder : null, namespaceImport.Value, namespaceImport.Span, import.IsTypeOnly);
                 symbol.Type = CreateNamespaceImportType(target, symbol.NamespaceType);
-                // Ordinary ESM/JSON imports keep their existing early-bound namespace type.
-                // Only export= targets defer until the checker can resolve the RHS value.
-                symbol.IsTypeResolved = !HasExportEqualsAssignment(target.Syntax);
+                symbol.IsTypeResolved = true;
                 RegisterImportedValue(symbol);
                 if (validateTarget)
                 {
@@ -3608,15 +3598,9 @@ internal sealed partial class ModuleBinder
                 IsExported(importEquals.Modifiers)));
         }
 
-        var symbol = new NamespaceValueSymbol(
-            isExternalModule ? target.Binder : null,
-            importEquals.Name.Value,
-            importEquals.Name.Span,
-            importEquals.IsTypeOnly,
-            NamespaceValueResolutionKind.ImportEquals);
+        var symbol = new NamespaceValueSymbol(isExternalModule ? target.Binder : null, importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
         symbol.Type = symbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
-        // As with namespace imports, defer only export= modules until all binders are ready.
-        symbol.IsTypeResolved = !HasExportEqualsAssignment(target.Syntax);
+        symbol.IsTypeResolved = true;
 
         if (CanMergeTypeOnlyImportEqualsWithLocalValue(importEquals, target))
         {
@@ -5104,7 +5088,6 @@ internal sealed partial class ModuleBinder
         if (assignment.Expression is IdentifierExpressionSyntax identifier &&
             _module.Values.TryGetValue(identifier.Value, out var existing))
         {
-            _exportEqualsValue = existing;
             AddDirectExport(
                 "default",
                 _module.Types.GetValueOrDefault(identifier.Value),

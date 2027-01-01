@@ -358,26 +358,16 @@ internal sealed class ImportedValueSymbol(
     public bool UseNodeCjsDefaultWrapper { get; set; }
 }
 
-internal enum NamespaceValueResolutionKind
-{
-    NamespaceType,
-    ImportDeclaration,
-    ImportEquals,
-}
-
 internal sealed class NamespaceValueSymbol(
     ModuleBinder? target,
     string localName,
     TextSpan span,
-    bool isTypeOnlyImport,
-    NamespaceValueResolutionKind resolutionKind = NamespaceValueResolutionKind.NamespaceType)
+    bool isTypeOnlyImport)
     : ValueSymbol(localName, span)
 {
     public ModuleBinder? Target { get; } = target;
 
     public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
-
-    public NamespaceValueResolutionKind ResolutionKind { get; } = resolutionKind;
 
     public DeferredMissingModuleDiagnostic? MissingModuleDiagnostic { get; set; }
 
@@ -386,20 +376,11 @@ internal sealed class NamespaceValueSymbol(
 
 internal sealed class ModuleNamespaceType(ModuleBinder target, bool isTypeOnlyImport, bool isCjsModuleExports = false) : TsType
 {
-    private ObjectType? _relationObjectType;
-
     public ModuleBinder Target { get; } = target;
 
     public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
 
     public bool IsCjsModuleExports { get; } = isCjsModuleExports;
-
-    /// <summary>
-    /// Structural projection used only by type relations. Property access and module identity
-    /// continue to use the ModuleNamespaceType semantics below.
-    /// </summary>
-    internal ObjectType GetRelationObjectType() =>
-        _relationObjectType ??= Target.Module.Checker.CreateModuleNamespaceRelationObjectType(this);
 
     public override string DisplayName
     {

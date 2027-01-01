@@ -4626,11 +4626,6 @@ public static class TypeRelations
     private static TsType MaterializeIfDeferred(TsType type) =>
         type is DeferredType or NoInferType ? Materialize(type) : type;
 
-    private static TsType NormalizeModuleNamespaceForRelation(TsType type) =>
-        type is ModuleNamespaceType namespaceType
-            ? namespaceType.GetRelationObjectType()
-            : type;
-
     private static bool CheckAssignable(TsType source, TsType target, out RelationFailure? failure)
     {
         var active = t_activePool is { Count: > 0 } activePool
@@ -4884,8 +4879,8 @@ public static class TypeRelations
         // a constituent that is the same generic alias instantiation as the target still matches
         // by identity, just as the direct target comparison does.
         var unionRelationTarget = target;
-        source = NormalizeModuleNamespaceForRelation(UnwrapMappedIntersectionObject(source));
-        target = NormalizeModuleNamespaceForRelation(UnwrapMappedIntersectionObject(target));
+        source = UnwrapMappedIntersectionObject(source);
+        target = UnwrapMappedIntersectionObject(target);
 
         if (source is IntersectionType deferredIntersection &&
             deferredIntersection.Types.Any(static type => type is DeferredType) &&
