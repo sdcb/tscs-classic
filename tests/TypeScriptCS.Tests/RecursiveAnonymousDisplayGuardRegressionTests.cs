@@ -54,7 +54,7 @@ public sealed class RecursiveAnonymousDisplayGuardRegressionTests
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, strict: true));
 
         Assert.Equal(
-            (7, 7, 2322, "Type '{ probe: { ... }; own: number; }' is not assignable to type 'string'."),
+            (7, 7, 2322, "Type '{ [key: string]: unknown; probe: { ... }; own: number; }' is not assignable to type 'string'."),
             diagnostic);
     }
 
@@ -82,7 +82,7 @@ public sealed class RecursiveAnonymousDisplayGuardRegressionTests
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, strict: true));
 
         Assert.Equal(
-            (15, 7, 2322, "Type '{ probe: { ... }; own: number; self(): this; }' is not assignable to type 'string'."),
+            (15, 7, 2322, "Type '{ [key: string]: unknown; [key: number]: unknown; probe: { ... }; own: number; self(): this; }' is not assignable to type 'string'."),
             diagnostic);
     }
 

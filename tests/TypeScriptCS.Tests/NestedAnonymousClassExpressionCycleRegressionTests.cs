@@ -102,7 +102,7 @@ public sealed class NestedAnonymousClassExpressionCycleRegressionTests
         Assert.Equal(2, result.ExitCode);
         Assert.Equal(string.Empty, result.Stderr);
         Assert.Equal(
-            "index.ts(7,7): error TS2322: Type '{ probe: { ... }; inner: { probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
+            "index.ts(7,7): error TS2322: Type '{ [key: string]: unknown; probe: { ... }; inner: { [key: string]: unknown; probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
             result.Stdout);
         Assert.DoesNotContain("TS7022", result.Stdout, StringComparison.Ordinal);
         Assert.DoesNotContain("TS7023", result.Stdout, StringComparison.Ordinal);
@@ -126,7 +126,7 @@ public sealed class NestedAnonymousClassExpressionCycleRegressionTests
         Assert.Equal(2, result.ExitCode);
         Assert.Equal(string.Empty, result.Stderr);
         Assert.Equal(
-            "index.ts(7,7): error TS2322: Type '{ probe: { ... }; inner: { probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
+            "index.ts(7,7): error TS2322: Type '{ [key: string]: unknown; probe: { ... }; inner: { [key: string]: unknown; probe: { ... }; leaf: number; }; }' is not assignable to type 'string'.",
             result.Stdout);
         Assert.DoesNotContain("TS7022", result.Stdout, StringComparison.Ordinal);
         Assert.DoesNotContain("TS7023", result.Stdout, StringComparison.Ordinal);
