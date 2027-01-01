@@ -11,8 +11,8 @@ upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; ea
 post-release night-shift gates are separate evidence and are not part of that tag. The final
 v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
 The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a3-g3` at HEAD `ec94acc`, recorded in
-[Experiment 0282](docs/history/experiments/0282-day0101-j03-anchor-a3-vflow-neg-hono-inc-ref-gate.md);
+`j03-a4-g1` at HEAD `5164c65`, recorded in
+[Experiment 0294](docs/history/experiments/0294-day0101-j03-anchor-a4-vfix-ky-tsdoc-fp-doc-gate.md);
 it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
@@ -60,7 +60,50 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan vflow/neg/Hono/inc/ref integration snapshot (j03-a3-g3, 2027-01-01)
+## jan vFixFinal/ky1/tsdoc/fp1/documentSymbol integration snapshot (j03-a4-g1, 2027-01-01)
+
+- clean final gate HEAD `5164c656269f76a7ddc71755d1cd630897404fa0` on
+  `holiday/j03-anchor`, based on a3 documentation commit `e6f1664`. Approved final
+  vFix/vFixFinal, ky1Final, tsdocFinal, fp1Final, and docSymFinal changes were merged while
+  preserving all a3 changes; histories were renumbered 0283–0294. The a3 `SemanticQueryRecorder`
+  conflict was resolved by keeping the newer removal of the unsupported-alias gate and
+  retaining docSym's document-symbol recording/query contract. No version or release metadata
+  changed and no performance claim is made
+- checka3 repair: the two a3 vflow regressions are fixed; bounded post-integration replay
+  matches fixed Go on **5/5** vflow counterexample inputs (`vflow-aliased-enum-false`
+  variants and `vflow-alias-display`). Recheck of `f65b3dd`: fixed Go emits **TS7022 on
+  4/4** anonymous-indexed inputs, while tscs emits its TS2322 self-display text; the four
+  exact single-diagnostic/no-TS7022 tests remain self-display guards, are not claimed as
+  Go-equivalent, and were not weakened
+- offline single-node Release build: 0 warnings / 0 errors; merged branch regressions
+  **82/82**, DocumentSymbol real-stdio **15/15**. Serial xUnit **4,863/4,863 passed**, 0
+  failed/skipped. Final one-round AOT: **20,191,744 bytes**, SHA-256
+  `89D754B8E4335D933A44C11E30DBDA99A931A9132C63578A745B23E2CAE3DDE7`, `Version 0.6.0`
+- preserved a3 frozen counts: TypeNeg **60/60** (only 056), blind105 **76/13/16**, non-skip
+  raw stdout **83/89**, 105 identical; official949 **754/65/130**, raw **819/819**, 949
+  identical; R6 Vue **17** / Hono **28** / 0 / 0, direct-Go **922/922** artifacts;
+  main adjacent audit **33/33**. Extended: Vue six **17** each and callbacks
+  **163,14,14,28,28,14**; API seven **17,34,17,127,17,21,17**; Hono six
+  **28,28,28,28,29,28**; observer 320 default **6/345/3,477**, local **7/351/3,544**, 0
+  failures; stripped Vue **7 / 24 / 17 extras** retaining 7/7 Go sites; Zod **9/9** under
+  1536 MiB process+Job / 40 s (correctness-only); LSP and Watch smokes pass
+- real replay improves only ky: **6→0** diagnostics in check/emit (all nine baseline stdout
+  lines removed, exit 0 matches Go, ky emit **62/62** artifacts); RHF remains **27→26**
+  (one `getValidateError.ts(16,7)` line removed, **120/120** artifacts); replay passed
+  variants **3/5**, total R6 922 + new 182 = **1,104** byte-identical artifacts
+- ext3 copied gate run `a4-r1` (new ignored directory; fixed Go + a4 AOT, check/emit):
+  `tsyringe` 0/0 and emit **41/41**, `ts-pattern` 0/0 and emit **20/20**, `fp-ts`
+  diagnostics 34 vs Go 5 = **29 extras** (a2 52 extras), emit **123/123**, and `tsdoc`
+  check retains **1 TS2349** (not masked) while emit becomes **59/59 byte-identical**
+  (a2 **56/59**). All Job/timeout/memory/output-cap invariants passed
+- frozen independent blind100 ran once with the g1 AOT: qa2 **67/29/4**, a3 **68/28/4**,
+  a4 **68/28/4**; all 100 cases identical to a3 (0 changed), only the a1 scanner crash
+  repair differs from qa2. Crashes **0/0**, skips **4** (`custom-lib-fixture`), invalid
+  inputs/outputs **0/0**, raw stdout **70/96**, pair **70/96**, diagnostics **70/96**, exit
+  **86/96**. Residuals: official949 65/130, blind105 13/16, R6 Vue17/Hono28, stripped 17
+  extras, RHF26, ext3 fp-ts29 extras and tsdoc check TS2349, blind100 28 failures / 4 skips
+
+## previous jan vflow/neg/Hono/inc/ref integration snapshot (j03-a3-g3, 2027-01-01)
 
 - clean final gate HEAD `ec94accfc8f8d8acec8560254ea421f7c7352ed8` on
   `holiday/j03-anchor`: approved final vflow, neg, H1, inc, and ref changes were merged from
