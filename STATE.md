@@ -11,8 +11,8 @@ upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; ea
 post-release night-shift gates are separate evidence and are not part of that tag. The final
 v0.6.0 behavioral snapshot is the rc6-g2 gate below; a4 remains a historical adjacent snapshot.
 The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a5-g5` at HEAD `d2e0f09`, recorded in
-[Experiment 0316](docs/history/experiments/0316-day0101-j03-anchor-a5-deco-esm-sem-gate.md);
+`j03-a6-g5` at HEAD `001639d`, recorded in
+[Experiment 0329](docs/history/experiments/0329-day0101-j03-anchor-a6-mem-robust-gate.md);
 it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
@@ -60,7 +60,40 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan decorator/ESM/derived-inference integration snapshot (j03-a5-g5, 2027-01-01)
+## jan memory-query/parser-recovery integration snapshot (j03-a6-g5, 2027-01-01)
+
+- Clean gate HEAD `001639d2e60db80f2cad1673dd0d719b53f0a343` on `holiday/j03-anchor`,
+  based on a5 documentation commit `402b056`. Accepted `j03-mem` m1 (history 0322) and
+  `j03-robust` parserFinal (0327-0328). Rejected with retained evidence: nodenext nxfix
+  (four Go-backed namespace/JSX/declaration regressions; no-nodenext passed 4/4), newqa
+  gen2 (four fixed-Go display regressions; tentative test edit reverted), q3 q31Final
+  (additional JSX TS2322; no-q3 passed 1/1), and condB coBFinal (Hono R6 residual TS2769
+  text drift in check/emit without Go support). q4 was not migrated. Version remains
+  `0.6.0`; no push/tag/release and no performance claim.
+- Single-node offline Release build: 0 warnings / 0 errors; full serial xUnit
+  **4,945/4,945 passed**. One local Native AOT: **20,243,968 bytes**, SHA-256
+  `CA77D5ABF119B92C6B79BD4A733D69B214661C056982C4FE24B74158DF473BD7`.
+- Main adjacent audit **33/33**, extended audit PASS. TypeNeg **60/60 Go-exact** (reference
+  59/60 only 056); official949 **754/65/130**, non-skip raw stdout **819/819**; blind105
+  **77/12/16**, raw **86/89** with mismatches on rejected NodeNext, conditional, and
+  call-signature candidates. All per-case projections unchanged versus a5.
+- R6 check+emit Vue **17** / Hono **28** / 0 / 0, direct-Go **922/922** artifacts, no residual
+  text drift. Extended Vue six **17** each, API seven **17,34,17,127,17,21,17**, Hono six
+  **28,28,28,28,29,28**, observer 320 **6/345/3,477** and **7/351/3,544**, stripped Vue
+  **7/24/17**, Zod **9/9** under 1536 MiB process+Job / 40 s correctness-only, LSP/Watch
+  pass, real replay ky **0**, RHF **26**, passed variants **3/5**, **1,104** byte-identical
+  artifacts. Extended summary SHA-256 `C097BB42…3BA816D7`.
+- ext3 fresh `a6-r1`: tsyringe 41/41, ts-pattern 20/20, fp-ts **34 vs Go 5 = 29 extras** /
+  emit 123/123, tsdoc check 1 retained TS2349 / emit 59/59; **243/243** bytes match Go and
+  a5, all eight raw stdout/stderr streams and exits raw-equal to a5.
+- Frozen qa blind100 `run-01` with the g5 AOT: **68/28/4**, 0 changes vs a5 (only prior a1
+  scanner fix differs from qa2), 0 crashes, 4 skips, invalid 0/0, raw stdout 70/96. Fixed
+  blind100 improvements observed **0**, short of expected at least three because the sibling
+  candidates carrying gains were rejected for regressions.
+- Residual gaps remain official949 65/130, blind105 12/16, R6 Vue17/Hono28, stripped 17
+  extras, RHF26, ext3 fp-ts29 and tsdoc TS2349, blind100 28/4.
+
+## previous jan decorator/ESM/derived-inference integration snapshot (j03-a5-g5, 2027-01-01)
 
 - clean final gate HEAD `d2e0f0961bd1024792b54bd7df86fb1367a1aec6` on
   `holiday/j03-anchor`, based on a4 documentation commit `92b9714`. Accepted sibling finals:
