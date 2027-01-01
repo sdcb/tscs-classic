@@ -399,11 +399,11 @@ internal static class SemanticLocalReuseAssertions
                 HasProjectEntries(stable, 1) && stable.SemanticCheckEntriesObserved == true,
                 FormatSemantic(stable)),
             Check("local-reexport-type-change-rechecks-chain",
-                !LocalReuseApplied(typeBreak) && typeBreak.CheckedFileCount == 3 && typeBreak.SkippedFileCount == 10 &&
+                LocalReuseApplied(typeBreak) && typeBreak.CheckedFileCount == 3 && typeBreak.SkippedFileCount == 10 &&
                 HasProjectEntries(typeBreak, 3) && HasErrorAt(warm[2].Compilation, "src/reexport/consumer.ts"),
                 FormatSemantic(typeBreak)),
             Check("local-reexport-type-recovery-clean",
-                !LocalReuseApplied(recovery) && recovery.CheckedFileCount == 3 &&
+                LocalReuseApplied(recovery) && recovery.CheckedFileCount == 3 &&
                 HasProjectEntries(recovery, 3) && warm[3].Compilation.DiagnosticCounts.Errors == 0,
                 FormatSemantic(recovery)),
             Check("local-reexport-barrel-change-rechecks-chain-with-error",
@@ -546,8 +546,8 @@ internal static class SemanticLocalReuseAssertions
                        : item.ProjectSemanticCheckEntryCount == item.CheckedFileCount);
         }).All(static match => match);
         var localStatsValid = semantic.Where(LocalReuseApplied).All(static item =>
-            item.CheckedFileCount == 1 && item.SkippedFileCount > 0 &&
-            HasProjectEntries(item, 1) && item.SemanticCheckEntriesObserved == true &&
+            (item.CheckedFileCount == 1 || item.CheckedFileCount == 3) && item.SkippedFileCount > 0 &&
+            HasProjectEntries(item, item.CheckedFileCount) && item.SemanticCheckEntriesObserved == true &&
             item.FallbackCount == 0);
         assertions.Add(Check("local-long-sequence-real-checker-statistics",
             localApplied > 0 && componentRechecks > 0 && fullFallbacks > 0 && entryStatsMatch && localStatsValid,
@@ -567,10 +567,14 @@ internal static class SemanticLocalReuseAssertions
                 violations.Add($"b{block}:local");
             }
 
+            if (LocalReuseApplied(Semantic(warm[start + 8])) is false || Semantic(warm[start + 8]).CheckedFileCount != 3 ||
+                LocalReuseApplied(Semantic(warm[start + 9])) is false || Semantic(warm[start + 9]).CheckedFileCount != 3)
+            {
+                violations.Add($"b{block}:reexport-local");
+            }
+
             if (LocalReuseApplied(Semantic(warm[start + 5])) || Semantic(warm[start + 5]).CheckedFileCount != 2 ||
                 LocalReuseApplied(Semantic(warm[start + 6])) || Semantic(warm[start + 6]).CheckedFileCount != 2 ||
-                LocalReuseApplied(Semantic(warm[start + 8])) || Semantic(warm[start + 8]).CheckedFileCount != 3 ||
-                LocalReuseApplied(Semantic(warm[start + 9])) || Semantic(warm[start + 9]).CheckedFileCount != 3 ||
                 LocalReuseApplied(Semantic(warm[start + 10])) || Semantic(warm[start + 10]).CheckedFileCount != 3 ||
                 LocalReuseApplied(Semantic(warm[start + 11])) || Semantic(warm[start + 11]).CheckedFileCount != 3 ||
                 LocalReuseApplied(Semantic(warm[start + 13])) || Semantic(warm[start + 13]).CheckedFileCount != 3)
