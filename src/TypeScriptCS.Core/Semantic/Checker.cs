@@ -227,6 +227,7 @@ public sealed partial class Checker
     private int _nonNullOperandDepth;
     private int _decoratorOuterFlowDepth;
     private bool _privateIdentifierInLeftAllowed;
+    private List<(int Start, int End)>? _ambientDeclarationRanges;
     private int _functionNestingDepth;
     private int _nonArrowFunctionDepth;
     private int _arrowFunctionDepth;
@@ -9016,9 +9017,11 @@ public sealed partial class Checker
             return ErrorType.Instance;
         }
 
-        if (identifier.Value == "let" && Strict)
+        if (identifier.Value == "let" && Strict && !IsInAmbientContextAt(identifier.Span.Start))
         {
-            var code = _module?.Syntax.IsExternalModule == true ? 1214 : 1212;
+            var code = _activeClassBodyDepth > 0
+                ? 1213
+                : _module?.Syntax.IsExternalModule == true ? 1214 : 1212;
             Report(identifier.Span, code, DiagnosticMessages.Format(code, identifier.Value));
         }
         else if (identifier.Value == "yield" && _inGeneratorFunction && Strict)
@@ -35450,9 +35453,11 @@ public sealed partial class Checker
                 return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null, false, symbol.Type, symbol.Type);
             }
 
-            if (identifier.Value == "let" && Strict)
+            if (identifier.Value == "let" && Strict && !IsInAmbientContextAt(identifier.Span.Start))
             {
-                var code = _module?.Syntax.IsExternalModule == true ? 1214 : 1212;
+                var code = _activeClassBodyDepth > 0
+                    ? 1213
+                    : _module?.Syntax.IsExternalModule == true ? 1214 : 1212;
                 Report(identifier.Span, code, DiagnosticMessages.Format(code, identifier.Value));
             }
 

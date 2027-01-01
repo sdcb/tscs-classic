@@ -8937,15 +8937,20 @@ public sealed partial class Checker
             ReportCombinedDeclareAsyncModifierError(statement, inAmbientContext, inAmbientModuleBlock);
         // Provenance: pinned typescript-go internal/checker/grammarchecks.go
         // checkGrammarStatementInAmbientContext reports TS1036 once per containing block.
+        var reportedAmbientStatementError = false;
         if (inAmbientContext &&
             isDirectBlockChild &&
             !IsAmbientDeclarationStatement(statement) &&
             ambientState is { HasReportedStatementError: false })
         {
-            Report(statement.Span, 1036, DiagnosticMessages.Format(1036));
+            // Provenance: pinned typescript-go grammarErrorOnFirstToken uses the first
+            // token's range, which also keeps same-start diagnostic ordering stable.
+            Report(GetFirstTokenSpan(statement), 1036, DiagnosticMessages.Format(1036));
             ambientState.HasReportedStatementError = true;
+            reportedAmbientStatementError = true;
         }
 
+        var reportedAmbientDeclareError = false;
         if (inAmbientModuleBlock &&
             !combinedDeclareAsyncReported &&
             (GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)
@@ -8954,6 +8959,7 @@ public sealed partial class Checker
                 FindKeywordSpan(statement.Span, "declare"u8),
                 1038,
                 DiagnosticMessages.Format(1038, "declare"));
+            reportedAmbientDeclareError = true;
         }
 
         switch (statement)
@@ -8967,13 +8973,22 @@ public sealed partial class Checker
                     ambientState: new AmbientStatementState());
                 break;
             case VariableStatementSyntax variableStatement:
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkVariableStatement short-circuits checkGrammarVariableDeclarationList
+                // (including TS1123) when checkGrammarModifiers reports an error.
+                var modifierGrammarError =
+                    combinedDeclareAsyncReported ||
+                    reportedAmbientDeclareError ||
+                    variableStatement.Decorators.Count > 0 ||
+                    Parser.HasModifierGrammarError(variableStatement);
                 CheckDecoratorsGrammar(variableStatement.Decorators, environment, namespacePath);
                 CheckVariableDeclarationListGrammar(
                     variableStatement.DeclarationList,
                     environment,
                     namespacePath,
                     inAmbientContext || (variableStatement.Modifiers & SyntaxModifiers.Declare) != 0,
-                    inVariableStatement: true);
+                    inVariableStatement: true,
+                    reportEmptyDeclarationList: !modifierGrammarError);
                 break;
             case ExpressionStatementSyntax expressionStatement:
                 CheckExpressionGrammar(
@@ -9016,7 +9031,12 @@ public sealed partial class Checker
             case ForStatementSyntax forStatement:
                 if (forStatement.InitializerDeclaration is not null)
                 {
-                    CheckVariableDeclarationListGrammar(forStatement.InitializerDeclaration, environment, namespacePath, inAmbientContext);
+                    CheckVariableDeclarationListGrammar(
+                        forStatement.InitializerDeclaration,
+                        environment,
+                        namespacePath,
+                        inAmbientContext,
+                        reportEmptyDeclarationList: !reportedAmbientStatementError);
                 }
 
                 if (forStatement.InitializerExpression is not null)
@@ -9049,7 +9069,8 @@ public sealed partial class Checker
                         environment,
                         namespacePath,
                         inAmbientContext,
-                        allowMissingInitializer: true);
+                        allowMissingInitializer: true,
+                        reportEmptyDeclarationList: !reportedAmbientStatementError);
                 }
 
                 if (forInStatement.InitializerExpression is not null)
@@ -9073,7 +9094,8 @@ public sealed partial class Checker
                         environment,
                         namespacePath,
                         inAmbientContext,
-                        allowMissingInitializer: true);
+                        allowMissingInitializer: true,
+                        reportEmptyDeclarationList: !reportedAmbientStatementError);
                 }
 
                 if (forOfStatement.InitializerExpression is not null)
@@ -9439,6 +9461,70 @@ public sealed partial class Checker
         _module?.IsAmbientContext == true ||
         IsDeclarationSourceFile;
 
+    // Provenance: pinned typescript-go internal/binder/binder.go checkContextualIdentifier
+    // skips nodes carrying NodeFlagsAmbient. The parser marks declarations introduced by
+    // `declare` as ambient; collect those ranges lazily for checker-side reserved-let
+    // diagnostics that mirror the binder's contextual identifier check.
+    private bool IsInAmbientContextAt(int position)
+    {
+        if (IsSourceFileAmbientContext)
+        {
+            return true;
+        }
+
+        _ambientDeclarationRanges ??= CollectAmbientDeclarationRanges(_sourceFile.Statements);
+        foreach (var (start, end) in _ambientDeclarationRanges)
+        {
+            if (position >= start && position < end)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<(int Start, int End)> CollectAmbientDeclarationRanges(
+        IReadOnlyList<StatementSyntax> statements)
+    {
+        var ranges = new List<(int Start, int End)>();
+
+        void Visit(StatementSyntax statement)
+        {
+            if ((GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)
+            {
+                ranges.Add((statement.Span.Start, statement.Span.End));
+            }
+
+            switch (statement)
+            {
+                case ModuleDeclarationSyntax module:
+                    switch (module.Body)
+                    {
+                        case ModuleBlockSyntax block:
+                            foreach (var nested in block.Statements)
+                            {
+                                Visit(nested);
+                            }
+
+                            break;
+                        case ModuleDeclarationSyntax nestedModule:
+                            Visit(nestedModule);
+                            break;
+                    }
+
+                    break;
+            }
+        }
+
+        foreach (var statement in statements)
+        {
+            Visit(statement);
+        }
+
+        return ranges;
+    }
+
     private static bool IsAmbientDeclarationStatement(StatementSyntax statement) => statement is
         VariableStatementSyntax or
         FunctionDeclarationSyntax or
@@ -9523,6 +9609,13 @@ public sealed partial class Checker
         }
 
         return container;
+    }
+
+    private static TextSpan GetFirstTokenSpan(SyntaxNode node)
+    {
+        var scanner = new Scanner(node.Source, new DiagnosticBag(), node.Span.Start);
+        scanner.NextToken();
+        return scanner.Token.Span.Length > 0 ? scanner.Token.Span : node.Span;
     }
 
     private static bool IsIdentifierPartByte(byte value) =>
@@ -9618,8 +9711,24 @@ public sealed partial class Checker
         IReadOnlyList<string> namespacePath,
         bool inAmbientContext = false,
         bool allowMissingInitializer = false,
-        bool inVariableStatement = false)
+        bool inVariableStatement = false,
+        bool reportEmptyDeclarationList = true)
     {
+        if (declarationList.Declarations.Count == 0)
+        {
+            if (reportEmptyDeclarationList)
+            {
+                // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+                // checkGrammarVariableDeclarationList (TS1123).
+                Report(
+                    new TextSpan(declarationList.Span.End, 0),
+                    1123,
+                    DiagnosticMessages.Format(1123));
+            }
+
+            return;
+        }
+
         foreach (var declaration in declarationList.Declarations)
         {
             CheckVariableDeclarationGrammar(

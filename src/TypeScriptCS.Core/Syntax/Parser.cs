@@ -46,6 +46,8 @@ public sealed class Parser
     private List<TextSpan>? _regularExpressionSpans;
     private static readonly ConditionalWeakTable<StatementSyntax, CombinedDeclareAsyncModifierSpans>
         CombinedDeclareAsyncModifierSpansByStatement = new();
+    private static readonly ConditionalWeakTable<StatementSyntax, object> ModifierGrammarErrorStatements = new();
+    private static readonly object ModifierGrammarErrorMarker = new();
 
     private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
 
@@ -654,9 +656,15 @@ public sealed class Parser
         var statement = ParseDeclarationAfterModifiers(start, parsedModifiers);
         RecordCombinedDeclareAsyncModifierSpans(statement, in modifierNodes);
         var reportedContextError = ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
+        var modifierGrammarError = reportedContextError;
         if (!reportedContextError)
         {
-            ValidateDeclarationModifiers(statement, firstTokenSpan, parsedModifiers, in modifierNodes);
+            modifierGrammarError = ValidateDeclarationModifiers(statement, firstTokenSpan, parsedModifiers, in modifierNodes);
+        }
+
+        if (modifierGrammarError)
+        {
+            RecordModifierGrammarError(statement);
         }
 
         return statement;
@@ -833,7 +841,7 @@ public sealed class Parser
         return false;
     }
 
-    private void ValidateDeclarationModifiers(
+    private bool ValidateDeclarationModifiers(
         StatementSyntax statement,
         TextSpan firstTokenSpan,
         ModifierParseResult parsedModifiers,
@@ -841,7 +849,7 @@ public sealed class Parser
     {
         if (modifierNodes.Count == 0)
         {
-            return;
+            return false;
         }
 
         if (statement is ExportAssignmentSyntax assignment)
@@ -849,7 +857,7 @@ public sealed class Parser
             if (_inNamespaceBlock && !assignment.IsExportEquals)
             {
                 _diagnostics.ReportError(_source, firstTokenSpan, 1319, DiagnosticMessages.Format(1319));
-                return;
+                return true;
             }
 
             if (assignment.IsExportEquals)
@@ -859,14 +867,14 @@ public sealed class Parser
                     if (modifierNodes[i].Kind is not (SyntaxKind.ExportKeyword or SyntaxKind.DefaultKeyword))
                     {
                         _diagnostics.ReportError(_source, firstTokenSpan, 1120, DiagnosticMessages.Format(1120));
-                        return;
+                        return true;
                     }
                 }
             }
 
             // In the pinned AST, `export` and `export default` belong to the export assignment
             // syntax itself rather than its modifier list.
-            ValidateModifierGrammar(
+            return ValidateModifierGrammar(
                 statement.Kind,
                 in modifierNodes,
                 ModifierParentKind.ModuleOrSource,
@@ -874,18 +882,16 @@ public sealed class Parser
                 isAbstractClass: false,
                 isPrivateIdentifierMember: false,
                 ignoreExportAndDefault: true);
-
-            return;
         }
 
         // The pinned parser attaches modifiers to `export as namespace` for grammar checking,
         // but C# already reports the module-element context error for it in other contexts.
         if (statement is NamespaceExportDeclarationSyntax)
         {
-            return;
+            return false;
         }
 
-        ValidateModifierGrammar(
+        return ValidateModifierGrammar(
             statement.Kind,
             in modifierNodes,
             ModifierParentKind.ModuleOrSource,
@@ -1388,6 +1394,12 @@ public sealed class Parser
                 new CombinedDeclareAsyncModifierSpans(declare, async));
         }
     }
+
+    private static void RecordModifierGrammarError(StatementSyntax statement) =>
+        ModifierGrammarErrorStatements.AddOrUpdate(statement, ModifierGrammarErrorMarker);
+
+    internal static bool HasModifierGrammarError(StatementSyntax statement) =>
+        ModifierGrammarErrorStatements.TryGetValue(statement, out _);
 
     internal static bool TryGetCombinedDeclareAsyncModifierSpans(
         StatementSyntax statement,
@@ -3347,8 +3359,11 @@ public sealed class Parser
         out bool hadTrailingComma,
         bool allowExclamation = true)
     {
-        // Mirrors PCVariableDeclarations list termination (ASI and comma tracking)
-        // from internal/parser/parser.go, plus TS1009 trailing-comma grammar validation.
+        // Provenance: pinned typescript-go internal/parser/parser.go
+        // parseVariableDeclarationList / parseDelimitedList (PCVariableDeclarations).
+        // Invalid tokens are consumed only until an enclosing list can resume. Ordinary
+        // empty lists reach TS1123 from the checker; the for-of lookahead fast path below
+        // keeps its blocking report so downstream checking is skipped like Go's early return.
         var start = _current.Start;
         var declarationKind = _current.Kind;
         var declarationKindEnd = _current.End;
@@ -3356,19 +3371,25 @@ public sealed class Parser
         if (At(SyntaxKind.AwaitKeyword))
         {
             NextToken();
-            Expect(SyntaxKind.UsingKeyword, 1005, "'using' expected.");
+            var usingToken = Expect(SyntaxKind.UsingKeyword, 1005, "'using' expected.");
             declarationKind = SyntaxKind.UsingKeyword;
             isAwaitUsing = true;
+            declarationKindEnd = usingToken.End;
         }
         else
         {
             NextToken();
         }
 
+        _lastEnd = declarationKindEnd;
+
         if (At(SyntaxKind.OfKeyword) &&
             IsIdentifierToken(PeekKind(1)) &&
             PeekKind(2) == SyntaxKind.CloseParenToken)
         {
+            // Preserve the existing for-of empty-list fast path: Go's checker reports
+            // TS1123 and returns before checking the loop expression, so emitting it as a
+            // blocking syntax diagnostic here keeps downstream phase behavior aligned.
             _diagnostics.ReportError(
                 _source,
                 new TextSpan(declarationKindEnd, 0),
@@ -3385,80 +3406,45 @@ public sealed class Parser
 
         var declarations = new SyntaxListBuilder<VariableDeclarationSyntax>();
         int? trailingCommaStart = null;
-        if (!CanStartVariableDeclaration() && !IsVariableDeclarationListTerminator())
-        {
-            // Mirrors parsingContextErrors(PCVariableDeclarations): an empty declaration
-            // list followed by a non-terminator reports the expected declarator here.
-            // The semicolon recovery diagnostic is at the same position and is suppressed
-            // by DiagnosticSink, matching the pinned parser.
-            if (_current.Kind.IsKeyword())
-            {
-                var text = _source.ToString(_current.Span);
-                _diagnostics.ReportError(_source, _current.Span, 1389, DiagnosticMessages.Format(1389, text));
-            }
-            else
-            {
-                _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
-            }
-        }
-
         var previousParsingContexts = PushParsingContext(ParsingContext.VariableDeclarations);
         try
         {
             while (true)
             {
-                if (!CanStartVariableDeclaration())
+                if (CanStartVariableDeclaration())
                 {
-                    break;
-                }
+                    var declarationStart = _current.Start;
+                    declarations.Add(ParseVariableDeclaration(allowExclamation));
+                    trailingCommaStart = null;
+                    if (At(SyntaxKind.CommaToken))
+                    {
+                        trailingCommaStart = _current.Start;
+                        NextToken();
+                        continue;
+                    }
 
-                var declarationStart = _current.Start;
-                declarations.Add(ParseVariableDeclaration(allowExclamation));
-                if (_current.Start == declarationStart &&
-                    !IsVariableDeclarationListTerminator() &&
-                    !At(SyntaxKind.CommaToken))
-                {
-                    NextToken();
-                }
+                    if (IsListTerminator(ParsingContext.VariableDeclarations))
+                    {
+                        break;
+                    }
 
-                trailingCommaStart = null;
-                if (At(SyntaxKind.CommaToken))
-                {
-                    trailingCommaStart = _current.Start;
-                    NextToken();
+                    _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
+                    if (_current.Start == declarationStart)
+                    {
+                        NextToken();
+                    }
+
                     continue;
                 }
 
-                if (IsVariableDeclarationListTerminator())
+                if (IsListTerminator(ParsingContext.VariableDeclarations))
                 {
                     break;
                 }
 
-                _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
-                if (!CanStartVariableDeclaration())
+                if (AbortParsingListOrMoveToNextToken(ParsingContext.VariableDeclarations))
                 {
-                    if (IsVariableDeclarationListTerminator() || CanStartEnclosingStatement())
-                    {
-                        break;
-                    }
-
-                    // Mirrors abortParsingListOrMoveToNextToken(PCVariableDeclarations): report the
-                    // list recovery diagnostic (deduplicated at the previous position), then skip
-                    // tokens until a declarator, list terminator, or enclosing statement resumes.
-                    do
-                    {
-                        _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
-                        NextToken();
-                    }
-                    while (!CanStartVariableDeclaration() &&
-                           !IsVariableDeclarationListTerminator() &&
-                           !CanStartEnclosingStatement() &&
-                           !At(SyntaxKind.EndOfFileToken));
-
-                    if (!CanStartVariableDeclaration())
-                    {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -3479,10 +3465,6 @@ public sealed class Parser
     private bool CanStartVariableDeclaration() =>
         _current.Kind is SyntaxKind.OpenBraceToken or SyntaxKind.OpenBracketToken or SyntaxKind.PrivateIdentifier ||
         IsIdentifierToken(_current.Kind);
-
-    private bool IsVariableDeclarationListTerminator() =>
-        At(SyntaxKind.SemicolonToken) || At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken) ||
-        _current.PrecedingLineBreak || At(SyntaxKind.InKeyword) || At(SyntaxKind.OfKeyword) || At(SyntaxKind.EqualsGreaterThanToken);
 
     private VariableDeclarationSyntax ParseVariableDeclaration(bool allowExclamation)
     {
@@ -7702,7 +7684,19 @@ public sealed class Parser
     // abortParsingListOrMoveToNextToken and parsingContextErrors.
     private bool AbortParsingListOrMoveToNextToken(ParsingContext context)
     {
-        if (context == ParsingContext.ObjectBindingElements)
+        if (context == ParsingContext.VariableDeclarations)
+        {
+            if (_current.Kind.IsKeyword())
+            {
+                var text = _source.ToString(_current.Span);
+                _diagnostics.ReportError(_source, _current.Span, 1389, DiagnosticMessages.Format(1389, text));
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
+            }
+        }
+        else if (context == ParsingContext.ObjectBindingElements)
         {
             _diagnostics.ReportError(_source, _current.Span, 1180, DiagnosticMessages.Format(1180));
         }
