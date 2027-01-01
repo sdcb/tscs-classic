@@ -32,6 +32,43 @@ public sealed class ScannerTests
     }
 
     [Fact]
+    public void ScansZeroNumericLiteralAtEndOfFileWithoutReadingPastBuffer()
+    {
+        var source = SourceText.FromString("// @target: es2015\n0");
+        var diagnostics = new DiagnosticBag();
+        var scanner = new Scanner(source, diagnostics);
+
+        scanner.NextToken();
+
+        Assert.Equal(SyntaxKind.NumericLiteral, scanner.Token.Kind);
+        Assert.Equal("0", source.ToString(scanner.Token.Span));
+        Assert.Empty(diagnostics.Diagnostics);
+
+        scanner.NextToken();
+        Assert.Equal(SyntaxKind.EndOfFileToken, scanner.Token.Kind);
+    }
+
+    [Fact]
+    public void ReportsMalformedZeroExponentAtEndOfFileWithoutThrowing()
+    {
+        var source = SourceText.FromString("0e");
+        var diagnostics = new DiagnosticBag();
+        var scanner = new Scanner(source, diagnostics);
+
+        scanner.NextToken();
+
+        Assert.Equal(SyntaxKind.NumericLiteral, scanner.Token.Kind);
+        Assert.Equal("0e", source.ToString(scanner.Token.Span));
+        var diagnostic = Assert.Single(diagnostics.Diagnostics);
+        Assert.Equal(1124, diagnostic.Code);
+        Assert.Equal("Digit expected.", diagnostic.Message);
+        Assert.Equal(new TextSpan(2, 0), diagnostic.Span);
+
+        scanner.NextToken();
+        Assert.Equal(SyntaxKind.EndOfFileToken, scanner.Token.Kind);
+    }
+
+    [Fact]
     public void ReportsUnterminatedStringWithoutConsumingFollowingLine()
     {
         var source = SourceText.FromString("const x = \"bad\nconst y = 1;");

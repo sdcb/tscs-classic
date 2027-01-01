@@ -560,6 +560,7 @@ public sealed class LspProtocolRegressionTests
                      "_documents",
                      "_documentUris",
                      "_queryRequests",
+                     "_pendingServerRequests",
                      "_workspaceRoots",
                  })
         {

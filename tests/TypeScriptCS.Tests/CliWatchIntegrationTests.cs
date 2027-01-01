@@ -333,6 +333,65 @@ public sealed class CliWatchIntegrationTests
     }
 
     [Fact]
+    public async Task WatchExternalExtendedConfig_DetectsDirectoryReplacementAndKeepsWatching()
+    {
+        using var workspace = CreateWorkspace("watch-external-extends");
+        workspace.Write(
+            "project/tsconfig.json",
+            """
+            {
+              "extends": "../shared/base.json",
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "noEmit": true,
+                "types": []
+              },
+              "include": ["src"]
+            }
+            """);
+        workspace.Write(
+            "project/src/main.ts",
+            "const maybe: string | undefined = undefined;\nexport const value: string = maybe;\n");
+        workspace.Write(
+            "shared/base.json",
+            "{\"compilerOptions\":{\"strict\":false}}\n");
+
+        await using var watch = WatchProcess.Start(
+            workspace.PathOf("project"),
+            "--watch",
+            "--noEmit",
+            "-p",
+            "tsconfig.json");
+        await watch.WaitForTextAsync(@"=== snapshot 1 reason=initial exit=0 diagnostics=0 ===");
+
+        workspace.Write("shared/base.json", "{\"compilerOptions\":{\"strict\":true}}\n");
+        var strictText = await watch.WaitForTextAsync(
+            @"=== snapshot 2 reason=change exit=2 diagnostics=1 ===");
+        Assert.Contains("src/main.ts(2,14): error TS2322:", strictText);
+
+        workspace.Write("shared/base.json", "{\"compilerOptions\":{\"strict\":false}}\n");
+        await watch.WaitForTextAsync(@"=== snapshot 3 reason=change exit=0 diagnostics=0 ===");
+
+        var shared = workspace.PathOf("shared");
+        Directory.Move(shared, workspace.PathOf("shared-moved"));
+        Directory.CreateDirectory(shared);
+        workspace.Write("shared/base.json", "{\"compilerOptions\":{\"strict\":true}}\n");
+        var replacedText = await watch.WaitForTextAsync(
+            @"=== snapshot 4 reason=change exit=2 diagnostics=1 ===");
+        Assert.Contains("src/main.ts(2,14): error TS2322:", replacedText);
+
+        workspace.Write("shared/base.json", "{\"compilerOptions\":{\"strict\":false}}\n");
+        await watch.WaitForTextAsync(@"=== snapshot 5 reason=change exit=0 diagnostics=0 ===");
+
+        workspace.Write("project/src/main.ts", "export const value: string = \"ok\";\n");
+        await watch.WaitForTextAsync(@"=== snapshot 6 reason=change exit=0 diagnostics=0 ===");
+        Assert.Equal(6, CountSnapshots(watch.Stdout));
+        Assert.Equal(string.Empty, watch.Stderr.Trim());
+    }
+
+    [Fact]
     public async Task WatchNoEmit_RemainsDiagnosticsOnlyAcrossEdits()
     {
         using var workspace = CreateWorkspace("watch-no-emit");

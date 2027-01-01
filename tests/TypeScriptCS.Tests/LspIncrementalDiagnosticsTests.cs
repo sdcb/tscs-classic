@@ -1395,6 +1395,505 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RealStdioProtocol_DynamicWatchedFilesRefreshDependenciesRespectingOverlayAndRebuild(bool incremental)
+    {
+        const string mainV1 = "import { value } from \"./model\";\nexport const result: number = value;\n";
+        using var workspace = new ProtocolWorkspace(incremental ? "real-watched-incremental" : "real-watched-default");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/model.ts", LeafV1);
+        workspace.Write("src/main.ts", mainV1);
+
+        var mainPath = workspace.PathOf("src/main.ts");
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainUri = ToFileUri(mainPath);
+        var modelUri = ToFileUri(modelPath);
+        var rootUri = ToFileUri(workspace.Root);
+        string[] arguments = incremental ? ["--incremental"] : [];
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root, arguments);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = rootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify("initialized", new JsonObject());
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, rootUri);
+        server.SendResponse(registrationRequest["id"], result: null);
+
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainV1));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+
+        workspace.Write("src/model.ts", "export const value: string = \"disk\";\n");
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 2));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [2322]);
+        Assert.Contains("string", HoverText(await server.RequestAsync(2, "textDocument/hover", HoverParameters(mainUri))));
+
+        const string overlayModel = "export const value: number = 2;\n";
+        server.Notify("textDocument/didOpen", OpenParameters(modelUri, 1, overlayModel));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        workspace.Write("src/model.ts", "export const value: string = \"disk-under-overlay\";\n");
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 2));
+        Assert.Contains("number", HoverText(await server.RequestAsync(3, "textDocument/hover", HoverParameters(mainUri))));
+
+        server.Notify(
+            "textDocument/didClose",
+            new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = modelUri } });
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [2322]);
+
+        File.Delete(modelPath);
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 3));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [2307]);
+
+        workspace.Write("src/model.ts", "export const value: string = \"recreated\";\n");
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 1));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: [2322]);
+
+        workspace.Write("src/model.ts", "export const value: string = \"racing\";\n");
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 2));
+        workspace.Write("src/model.ts", "export const value: number = 3;\n");
+        server.Notify("workspace/didChangeWatchedFiles", WatchedFileChange(modelUri, 2));
+        Assert.Contains("number", HoverText(await server.RequestAsync(4, "textDocument/hover", HoverParameters(mainUri))));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+
+        var shutdown = await server.RequestAsync(800, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(server.StderrLines, static line => line.Contains("Compilation failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesRegistrationConsumesErrorAndUnknownResponses()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-registration-errors");
+        var rootUri = ToFileUri(workspace.Root);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = rootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        Assert.Empty(server.ServerRequests);
+
+        server.Notify("initialized", new JsonObject());
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, rootUri);
+        server.Notify("initialized", new JsonObject());
+        server.SendResponse(
+            registrationRequest["id"],
+            result: null,
+            error: new JsonObject
+            {
+                ["code"] = -32603,
+                ["message"] = "registration denied by test client",
+            });
+        server.SendResponse(JsonValue.Create("client-unknown-response-id"), result: null);
+
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = ToFileUri(workspace.PathOf("src/missing.ts")) },
+                ["position"] = new JsonObject { ["line"] = 0, ["character"] = 0 },
+            });
+        Assert.True(hover.ContainsKey("result"));
+        Assert.Null(hover["result"]);
+        Assert.Single(
+            server.ServerRequests,
+            static request => request["method"]?.GetValue<string>() == "client/registerCapability");
+        Assert.DoesNotContain(
+            server.Messages,
+            message => !message.ContainsKey("method") && SameJsonId(message["id"], registrationRequest["id"]));
+        Assert.DoesNotContain(
+            server.Messages,
+            message => !message.ContainsKey("method") &&
+                       message["id"]?.ToJsonString() == "\"client-unknown-response-id\"");
+        var registrationFailure = await server.WaitForStderrAsync(
+            "JSON-RPC client request 'client/registerCapability' failed");
+        Assert.Contains("registration denied by test client", registrationFailure);
+
+        var secondRoot = workspace.PathOf("second-root");
+        Directory.CreateDirectory(secondRoot);
+        var secondRootUri = ToFileUri(secondRoot);
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["removed"] = new JsonArray(
+                        new JsonObject { ["uri"] = rootUri, ["name"] = "first" }),
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = secondRootUri, ["name"] = "second" }),
+                },
+            });
+        var replacementRegistration = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(replacementRegistration, secondRootUri);
+        server.SendResponse(replacementRegistration["id"], result: null);
+        Assert.Equal(
+            2,
+            server.ServerRequests.Count(static request =>
+                request["method"]?.GetValue<string>() == "client/registerCapability"));
+        Assert.DoesNotContain(
+            server.ServerRequests,
+            static request => request["method"]?.GetValue<string>() == "client/unregisterCapability");
+
+        var shutdown = await server.RequestAsync(3, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesRegistrationRequiresDeclaredCapability()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-registration-disabled");
+        var secondRoot = workspace.PathOf("second-root");
+        Directory.CreateDirectory(secondRoot);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: false),
+            });
+        server.Notify("initialized", new JsonObject());
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = ToFileUri(secondRoot), ["name"] = "second" }),
+                    ["removed"] = new JsonArray(),
+                },
+            });
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = ToFileUri(workspace.PathOf("src/missing.ts")) },
+                ["position"] = new JsonObject { ["line"] = 0, ["character"] = 0 },
+            });
+        Assert.True(hover.ContainsKey("result"));
+        Assert.Empty(server.ServerRequests);
+
+        var shutdown = await server.RequestAsync(3, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesRegistrationTracksWorkspaceFolderChanges()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-registration-workspaces");
+        var firstRoot = workspace.PathOf("first-root");
+        var secondRoot = workspace.PathOf("second-root");
+        Directory.CreateDirectory(firstRoot);
+        Directory.CreateDirectory(secondRoot);
+        var firstUri = ToFileUri(firstRoot);
+        var secondUri = ToFileUri(secondRoot);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = firstUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify("initialized", new JsonObject());
+        var firstRegistration = await server.WaitForServerRequestAsync("client/registerCapability");
+        var firstRegistrationId = AssertWatchedFilesRegistration(firstRegistration, firstUri);
+        server.SendResponse(firstRegistration["id"], result: null);
+
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["removed"] = new JsonArray(
+                        new JsonObject { ["uri"] = firstUri, ["name"] = "first" }),
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = secondUri, ["name"] = "second" }),
+                },
+            });
+        var unregisterRequest = await server.WaitForServerRequestAsync("client/unregisterCapability");
+        var unregistrations = unregisterRequest["params"]?["unregisterations"]?.AsArray();
+        Assert.NotNull(unregistrations);
+        var unregister = Assert.Single(unregistrations);
+        Assert.Equal(firstRegistrationId, unregister?["id"]?.GetValue<string>());
+        Assert.Equal("workspace/didChangeWatchedFiles", unregister?["method"]?.GetValue<string>());
+        server.SendResponse(unregisterRequest["id"], result: null);
+
+        var secondRegistration = await server.WaitForServerRequestAsync("client/registerCapability");
+        var secondRegistrationId = AssertWatchedFilesRegistration(secondRegistration, secondUri);
+        Assert.NotEqual(firstRegistrationId, secondRegistrationId);
+        server.SendResponse(secondRegistration["id"], result: null);
+
+        var shutdown = await server.RequestAsync(2, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesPendingRegistrationDoesNotBlockShutdown()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-registration-shutdown");
+        var rootUri = ToFileUri(workspace.Root);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = rootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify("initialized", new JsonObject());
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, rootUri);
+
+        var shutdown = await server.RequestAsync(2, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.SendResponse(
+            registrationRequest["id"],
+            result: null,
+            error: new JsonObject { ["code"] = -32800, ["message"] = "cancelled while shutting down" });
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+        Assert.DoesNotContain(
+            server.Messages,
+            message => !message.ContainsKey("method") && SameJsonId(message["id"], registrationRequest["id"]));
+        Assert.Contains(
+            server.StderrLines,
+            static line => line.Contains("JSON-RPC client request 'client/registerCapability' failed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("string")]
+    [InlineData("array")]
+    [InlineData("number")]
+    [InlineData("null")]
+    [InlineData("missing-fields")]
+    public async Task RealStdioProtocol_DynamicWatchedFilesMalformedErrorResponseIsConsumed(string shape)
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-malformed-error-" + shape);
+        var rootUri = ToFileUri(workspace.Root);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = rootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify("initialized", new JsonObject());
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, rootUri);
+
+        var malformed = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = registrationRequest["id"]?.DeepClone(),
+        };
+        switch (shape)
+        {
+            case "string":
+                malformed["error"] = "boom";
+                break;
+            case "array":
+                malformed["error"] = new JsonArray();
+                break;
+            case "number":
+                malformed["error"] = 42;
+                break;
+            case "null":
+                malformed["error"] = null;
+                break;
+            case "missing-fields":
+                break;
+            default:
+                throw new InvalidOperationException("Unknown malformed response shape: " + shape);
+        }
+
+        server.SendRaw(malformed);
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = ToFileUri(workspace.PathOf("src/missing.ts")) },
+                ["position"] = new JsonObject { ["line"] = 0, ["character"] = 0 },
+            });
+        Assert.True(hover.ContainsKey("result"));
+        Assert.Null(hover["result"]);
+        _ = await server.WaitForStderrAsync("Ignoring malformed JSON-RPC");
+        Assert.DoesNotContain(
+            server.StderrLines,
+            static line => line.Contains("fatal:", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            server.Messages,
+            message => !message.ContainsKey("method") && SameJsonId(message["id"], registrationRequest["id"]));
+
+        var secondRoot = workspace.PathOf("second-root");
+        Directory.CreateDirectory(secondRoot);
+        var secondRootUri = ToFileUri(secondRoot);
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["removed"] = new JsonArray(
+                        new JsonObject { ["uri"] = rootUri, ["name"] = "first" }),
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = secondRootUri, ["name"] = "second" }),
+                },
+            });
+        var replacementRegistration = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(replacementRegistration, secondRootUri);
+        server.SendResponse(replacementRegistration["id"], result: null);
+        Assert.DoesNotContain(
+            server.ServerRequests,
+            static request => request["method"]?.GetValue<string>() == "client/unregisterCapability");
+
+        var shutdown = await server.RequestAsync(3, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesDoesNotPromoteFileRootToParent()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-file-root");
+        workspace.Write("root.ts", "export const root = 1;\n");
+        var fileRootUri = ToFileUri(workspace.PathOf("root.ts"));
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = fileRootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify("initialized", new JsonObject());
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = ToFileUri(workspace.PathOf("src/missing.ts")) },
+                ["position"] = new JsonObject { ["line"] = 0, ["character"] = 0 },
+            });
+        Assert.True(hover.ContainsKey("result"));
+        Assert.Empty(server.ServerRequests);
+
+        var declaredDirectory = workspace.PathOf("declared-directory");
+        Directory.CreateDirectory(declaredDirectory);
+        var declaredDirectoryUri = ToFileUri(declaredDirectory);
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["removed"] = new JsonArray(
+                        new JsonObject { ["uri"] = fileRootUri, ["name"] = "file-root" }),
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = declaredDirectoryUri, ["name"] = "directory" }),
+                },
+            });
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, declaredDirectoryUri);
+        server.SendResponse(registrationRequest["id"], result: null);
+
+        var shutdown = await server.RequestAsync(3, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_DynamicWatchedFilesWaitsForInitializedBeforeRegistering()
+    {
+        using var workspace = new ProtocolWorkspace("real-watched-pre-initialized");
+        var firstRoot = workspace.PathOf("first-root");
+        var secondRoot = workspace.PathOf("second-root");
+        Directory.CreateDirectory(firstRoot);
+        Directory.CreateDirectory(secondRoot);
+        var firstRootUri = ToFileUri(firstRoot);
+        var secondRootUri = ToFileUri(secondRoot);
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+
+        await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = firstRootUri,
+                ["capabilities"] = DynamicWatchedFilesCapabilities(dynamicRegistration: true),
+            });
+        server.Notify(
+            "workspace/didChangeWorkspaceFolders",
+            new JsonObject
+            {
+                ["event"] = new JsonObject
+                {
+                    ["added"] = new JsonArray(
+                        new JsonObject { ["uri"] = secondRootUri, ["name"] = "second" }),
+                    ["removed"] = new JsonArray(),
+                },
+            });
+        var hover = await server.RequestAsync(
+            2,
+            "textDocument/hover",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = ToFileUri(workspace.PathOf("src/missing.ts")) },
+                ["position"] = new JsonObject { ["line"] = 0, ["character"] = 0 },
+            });
+        Assert.True(hover.ContainsKey("result"));
+        Assert.Empty(server.ServerRequests);
+
+        server.Notify("initialized", new JsonObject());
+        var registrationRequest = await server.WaitForServerRequestAsync("client/registerCapability");
+        _ = AssertWatchedFilesRegistration(registrationRequest, firstRootUri, secondRootUri);
+        server.SendResponse(registrationRequest["id"], result: null);
+
+        var shutdown = await server.RequestAsync(3, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
     private static async Task AssertColdDiagnosticsMatchAsync(
         RealLspServer server,
         string projectRoot,
@@ -1435,6 +1934,87 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
                 $"Cold diagnostics contained an unchecked path '{path}'.");
         }
     }
+
+    private static JsonObject DynamicWatchedFilesCapabilities(bool dynamicRegistration) => new()
+    {
+        ["workspace"] = new JsonObject
+        {
+            ["didChangeWatchedFiles"] = new JsonObject
+            {
+                ["dynamicRegistration"] = dynamicRegistration,
+            },
+        },
+    };
+
+    private static JsonObject WatchedFileChange(string uri, int changeType) => new()
+    {
+        ["changes"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["uri"] = uri,
+                ["type"] = changeType,
+            },
+        },
+    };
+
+    private static JsonObject HoverParameters(string uri) => new()
+    {
+        ["textDocument"] = new JsonObject { ["uri"] = uri },
+        ["position"] = new JsonObject { ["line"] = 1, ["character"] = 30 },
+    };
+
+    private static string HoverText(JsonObject response)
+    {
+        var value = response["result"]?["contents"]?["value"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(value), "Expected a plaintext hover value.");
+        return value!;
+    }
+
+    private static string AssertWatchedFilesRegistration(JsonObject request, params string[] expectedBaseUris)
+    {
+        Assert.Equal("2.0", request["jsonrpc"]?.GetValue<string>());
+        Assert.NotNull(request["id"]);
+        var registrations = Assert.IsType<JsonArray>(request["params"]?["registrations"]);
+        var registration = Assert.IsType<JsonObject>(Assert.Single(registrations));
+        Assert.Equal("workspace/didChangeWatchedFiles", registration["method"]?.GetValue<string>());
+        var registrationId = registration["id"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(registrationId));
+        var watchers = Assert.IsType<JsonArray>(registration["registerOptions"]?["watchers"]);
+        var actualPairs = new List<(string BaseUri, string Pattern)>();
+        foreach (var watcherNode in watchers)
+        {
+            var watcher = Assert.IsType<JsonObject>(watcherNode);
+            var glob = Assert.IsType<JsonObject>(watcher["globPattern"]);
+            actualPairs.Add((
+                glob["baseUri"]?.GetValue<string>() ?? string.Empty,
+                glob["pattern"]?.GetValue<string>() ?? string.Empty));
+            Assert.Equal(7, watcher["kind"]?.GetValue<int>());
+        }
+
+        var expectedPatterns = new[]
+        {
+            "**/*.cjs", "**/*.cts", "**/*.js", "**/*.json", "**/*.jsx",
+            "**/*.mjs", "**/*.mts", "**/*.ts", "**/*.tsx",
+        };
+        var expectedPairs = expectedBaseUris
+            .SelectMany(baseUri => expectedPatterns.Select(pattern => (BaseUri: baseUri, Pattern: pattern)))
+            .OrderBy(static pair => pair.BaseUri, StringComparer.Ordinal)
+            .ThenBy(static pair => pair.Pattern, StringComparer.Ordinal)
+            .ToArray();
+        var orderedActualPairs = actualPairs
+            .OrderBy(static pair => pair.BaseUri, StringComparer.Ordinal)
+            .ThenBy(static pair => pair.Pattern, StringComparer.Ordinal)
+            .ToArray();
+        Assert.True(
+            expectedPairs.SequenceEqual(orderedActualPairs),
+            "Unexpected watched-file glob set: " +
+            string.Join(", ", orderedActualPairs.Select(static pair => $"{pair.BaseUri}:{pair.Pattern}")));
+        return registrationId!;
+    }
+
+    private static bool SameJsonId(JsonNode? left, JsonNode? right) =>
+        string.Equals(left?.ToJsonString(), right?.ToJsonString(), StringComparison.Ordinal);
 
     private static JsonObject OpenParameters(string uri, int version, string text) => new()
     {
@@ -1665,6 +2245,10 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         private readonly ConcurrentQueue<string> _stderr = new();
         private readonly object _diagnosticsGate = new();
         private readonly Dictionary<string, JsonObject> _latestDiagnostics = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _messageGate = new();
+        private readonly List<JsonObject> _messages = [];
+        private readonly List<JsonObject> _receivedServerRequests = [];
+        private readonly HashSet<string> _consumedServerRequestKeys = new(StringComparer.Ordinal);
         private int _incrementalTelemetryCount;
 
         private RealLspServer(Process process)
@@ -1723,6 +2307,47 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
 
         public string[] StderrLines => _stderr.ToArray();
 
+        public async Task<string> WaitForStderrAsync(string fragment)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+            while (DateTime.UtcNow < deadline)
+            {
+                var line = StderrLines.FirstOrDefault(candidate =>
+                    candidate.Contains(fragment, StringComparison.Ordinal));
+                if (line is not null)
+                {
+                    return line;
+                }
+
+                await Task.Delay(20);
+            }
+
+            throw new TimeoutException(
+                $"Timed out waiting for stderr containing '{fragment}'. Stderr: {string.Join(" | ", StderrLines)}");
+        }
+
+        public JsonObject[] ServerRequests
+        {
+            get
+            {
+                lock (_messageGate)
+                {
+                    return _receivedServerRequests.Select(static request => request.DeepClone().AsObject()).ToArray();
+                }
+            }
+        }
+
+        public JsonObject[] Messages
+        {
+            get
+            {
+                lock (_messageGate)
+                {
+                    return _messages.Select(static message => message.DeepClone().AsObject()).ToArray();
+                }
+            }
+        }
+
         public void Notify(string method, JsonObject? parameters)
         {
             var message = new JsonObject
@@ -1749,6 +2374,30 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             });
         }
 
+        public void SendResponse(JsonNode? id, JsonNode? result, JsonObject? error = null)
+        {
+            var message = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id?.DeepClone(),
+            };
+            if (error is not null)
+            {
+                message["error"] = error.DeepClone();
+            }
+            else
+            {
+                message["result"] = result?.DeepClone();
+            }
+
+            _transport.Send(message);
+        }
+
+        public void SendRaw(JsonObject message)
+        {
+            _transport.Send(message.DeepClone().AsObject());
+        }
+
         public async Task<JsonObject> RequestAsync(int id, string method, JsonObject parameters)
         {
             SendRequest(id, method, parameters);
@@ -1767,10 +2416,35 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
                 }
 
                 var message = await ReadMessageAsync(remaining);
-                if (message["id"]?.GetValue<int>() == id && !message.ContainsKey("method"))
+                if (!message.ContainsKey("method") &&
+                    message["id"] is JsonValue responseId &&
+                    responseId.TryGetValue<int>(out var numericId) &&
+                    numericId == id)
                 {
                     return message;
                 }
+            }
+        }
+
+        public async Task<JsonObject> WaitForServerRequestAsync(string method)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+            while (true)
+            {
+                var request = TakeUnconsumedServerRequest(method);
+                if (request is not null)
+                {
+                    return request;
+                }
+
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException(
+                        $"Timed out waiting for server request {method}. Stderr: {string.Join(" | ", StderrLines)}");
+                }
+
+                await ReadMessageAsync(remaining);
             }
         }
 
@@ -1873,6 +2547,15 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
 
             var message = JsonRpcTransport.ParsePayload(payload)?.AsObject()
                 ?? throw new InvalidDataException("LSP frame did not contain a JSON object.");
+            lock (_messageGate)
+            {
+                _messages.Add(message.DeepClone().AsObject());
+                if (message.ContainsKey("method") && message["id"] is not null)
+                {
+                    _receivedServerRequests.Add(message.DeepClone().AsObject());
+                }
+            }
+
             if (message["method"]?.GetValue<string>() == "textDocument/publishDiagnostics" &&
                 message["params"] is JsonObject parameters &&
                 parameters["uri"]?.GetValue<string>() is { } uri)
@@ -1884,6 +2567,29 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
             }
 
             return message;
+        }
+
+        private JsonObject? TakeUnconsumedServerRequest(string method)
+        {
+            lock (_messageGate)
+            {
+                foreach (var request in _receivedServerRequests)
+                {
+                    if (request["method"]?.GetValue<string>() != method)
+                    {
+                        continue;
+                    }
+
+                    var key = request["id"]?.ToJsonString()
+                        ?? throw new InvalidDataException("Server request had no id.");
+                    if (_consumedServerRequestKeys.Add(key))
+                    {
+                        return request.DeepClone().AsObject();
+                    }
+                }
+
+                return null;
+            }
         }
 
         private static bool MatchesDiagnostics(

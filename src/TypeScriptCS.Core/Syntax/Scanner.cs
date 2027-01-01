@@ -1384,7 +1384,7 @@ public sealed class Scanner
             fixedPartEnd = _position;
         }
 
-        if (Current == '.')
+        if (!AtEnd && Current == '.')
         {
             _position++;
             ScanNumberFragment();
@@ -1404,7 +1404,7 @@ public sealed class Scanner
             ScanNumberFragment();
             if (_position == exponentStart)
             {
-                ReportError(17008, TextSpan.FromBounds(exponentStart - 1, _position), "An exponent value in a numeric literal must be specified.");
+                ReportError(1124, new TextSpan(_position, 0), DiagnosticMessages.Format(1124));
             }
         }
 

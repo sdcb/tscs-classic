@@ -269,6 +269,69 @@ public sealed class WatchFollowupRegressionTests
     }
 
     [Fact]
+    public async Task ProjectWatchers_Reconcile_DetectsExternalConfigDirectoryReplacement()
+    {
+        using var temp = new TempDirectory();
+        var project = Path.Combine(temp.Root, "project");
+        var shared = Path.Combine(temp.Root, "shared");
+        Directory.CreateDirectory(Path.Combine(project, "src"));
+        Directory.CreateDirectory(shared);
+        File.WriteAllText(
+            Path.Combine(project, "tsconfig.json"),
+            "{\"extends\":\"../shared/base.json\",\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noEmit\":true},\"include\":[\"src\"]}");
+        File.WriteAllText(
+            Path.Combine(project, "src", "main.ts"),
+            "export const value: number = 1;\n");
+        File.WriteAllText(
+            Path.Combine(shared, "base.json"),
+            "{\"compilerOptions\":{\"strict\":true}}");
+
+        using var snapshot = ProjectSnapshot.CreateForDiagnostics(project).Snapshot;
+        var queue = CreateQueue();
+        var watchers = CreateWatchers(queue);
+        try
+        {
+            Reconcile(watchers, snapshot);
+            Assert.Equal(0, GetQueueVersion(queue));
+
+            File.WriteAllText(Path.Combine(temp.Root, "unrelated.txt"), "ignored");
+            Assert.False(await WaitForChangeAsync(queue, handledVersion: 0, timeoutMs: 200, CancellationToken.None));
+
+            Directory.Move(shared, Path.Combine(temp.Root, "shared-old"));
+            Assert.True(await WaitForChangeAsync(queue, handledVersion: 0, timeoutMs: 5000, CancellationToken.None));
+            Assert.True(GetQueueVersion(queue) > 0);
+
+            var replacementVersion = GetBatchVersion(MarkHandled(queue));
+            Directory.CreateDirectory(shared);
+            File.WriteAllText(
+                Path.Combine(shared, "base.json"),
+                "{\"compilerOptions\":{\"strict\":false}}");
+            Assert.True(await WaitForChangeAsync(
+                queue,
+                handledVersion: replacementVersion,
+                timeoutMs: 5000,
+                CancellationToken.None));
+
+            using var replacedSnapshot = ProjectSnapshot.CreateForDiagnostics(project).Snapshot;
+            Reconcile(watchers, replacedSnapshot);
+            var quietVersion = GetBatchVersion(MarkHandled(queue));
+            File.WriteAllText(
+                Path.Combine(shared, "base.json"),
+                "{\"compilerOptions\":{\"strict\":true}}");
+            Assert.True(await WaitForChangeAsync(
+                queue,
+                handledVersion: quietVersion,
+                timeoutMs: 5000,
+                CancellationToken.None));
+        }
+        finally
+        {
+            ((IDisposable)watchers).Dispose();
+            ((IDisposable)queue).Dispose();
+        }
+    }
+
+    [Fact]
     public void ProjectWatchers_Reconcile_ReenqueuesWhenRootInputChangesAfterCapture()
     {
         using var temp = new TempDirectory();

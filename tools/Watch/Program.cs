@@ -1239,6 +1239,7 @@ internal static class Program
         private readonly WatchEventQueue _events;
         private readonly string _diagnosticPrefix;
         private readonly OutputPathFilter _ignoredOutputPaths = new();
+        private readonly object _externalWatchersGate = new();
         private readonly Dictionary<string, ExternalWatcher> _externalWatchers = new(PathComparer);
         private readonly Dictionary<string, WatcherFailure> _watcherFailures = new(PathComparer);
         private readonly CancellationTokenSource _watcherRetryCancellation = new();
@@ -1382,12 +1383,18 @@ internal static class Program
 
             _disposed = true;
             DisposeRootWatcher();
-            foreach (var watcher in _externalWatchers.Values)
+            ExternalWatcher[] externalWatchers;
+            lock (_externalWatchersGate)
+            {
+                externalWatchers = _externalWatchers.Values.ToArray();
+                _externalWatchers.Clear();
+            }
+
+            foreach (var watcher in externalWatchers)
             {
                 DisposeWatcher(watcher.Watcher);
             }
 
-            _externalWatchers.Clear();
             _watcherFailures.Clear();
             _watcherRetryCancellation.Cancel();
             _watcherRetryCancellation.Dispose();
@@ -1410,29 +1417,49 @@ internal static class Program
             foreach (var group in desired)
             {
                 var filter = group.BuildFilter();
-                if (_externalWatchers.TryGetValue(group.Directory, out var existing))
+                ExternalWatcher? existing = null;
+                ExternalWatcher? invalidated = null;
+                lock (_externalWatchersGate)
                 {
-                    if (!existing.IsInvalidated)
+                    if (_externalWatchers.TryGetValue(group.Directory, out var candidate))
                     {
-                        if (!existing.Filter.SameAs(filter))
+                        if (candidate.IsInvalidated)
                         {
-                            existing.SetFilter(filter);
-                            coverageChanged = true;
+                            _externalWatchers.Remove(group.Directory);
+                            invalidated = candidate;
                         }
+                        else
+                        {
+                            existing = candidate;
+                        }
+                    }
+                }
 
-                        _watcherFailures.Remove(group.Directory);
-                        continue;
+                if (invalidated is not null)
+                {
+                    DisposeWatcher(invalidated.Watcher);
+                }
+
+                if (existing is not null)
+                {
+                    if (!existing.Filter.SameAs(filter))
+                    {
+                        existing.SetFilter(filter);
+                        coverageChanged = true;
                     }
 
-                    DisposeWatcher(existing.Watcher);
-                    _externalWatchers.Remove(group.Directory);
+                    _watcherFailures.Remove(group.Directory);
+                    continue;
                 }
 
                 try
                 {
-                    _externalWatchers.Add(
-                        group.Directory,
-                        CreateExternalWatcher(group.Directory, filter));
+                    var created = CreateExternalWatcher(group.Directory, filter);
+                    lock (_externalWatchersGate)
+                    {
+                        _externalWatchers[group.Directory] = created;
+                    }
+
                     _watcherFailures.Remove(group.Directory);
                     coverageChanged = true;
                 }
@@ -1443,15 +1470,24 @@ internal static class Program
                 }
             }
 
-            foreach (var directory in _externalWatchers.Keys.ToArray())
+            var obsoleteWatchers = new List<ExternalWatcher>();
+            lock (_externalWatchersGate)
             {
-                if (desiredDirectories.Contains(directory))
+                foreach (var directory in _externalWatchers.Keys.ToArray())
                 {
-                    continue;
-                }
+                    if (desiredDirectories.Contains(directory))
+                    {
+                        continue;
+                    }
 
-                DisposeWatcher(_externalWatchers[directory].Watcher);
-                _externalWatchers.Remove(directory);
+                    obsoleteWatchers.Add(_externalWatchers[directory]);
+                    _externalWatchers.Remove(directory);
+                }
+            }
+
+            foreach (var watcher in obsoleteWatchers)
+            {
+                DisposeWatcher(watcher.Watcher);
             }
 
             foreach (var directory in _watcherFailures.Keys.ToArray())
@@ -1826,6 +1862,7 @@ internal static class Program
                 if (Directory.Exists(normalizedParent) && !IsSameOrDescendant(normalizedParent, root))
                 {
                     GetOrAddGroup(groups, normalizedParent).AnyChild = true;
+                    AddDirectoryIdentitySubscription(groups, normalizedParent, root);
                     return;
                 }
             }
@@ -1846,6 +1883,7 @@ internal static class Program
             }
 
             var group = GetOrAddGroup(groups, watchDirectory);
+            AddDirectoryIdentitySubscription(groups, watchDirectory, root);
             if (anyChild)
             {
                 group.AnyChild = true;
@@ -1853,6 +1891,31 @@ internal static class Program
             else if (!string.IsNullOrEmpty(leaf))
             {
                 group.Leaves.Add(leaf);
+            }
+        }
+
+        private static void AddDirectoryIdentitySubscription(
+            Dictionary<string, WatchGroup> groups,
+            string directory,
+            string root)
+        {
+            // A FileSystemWatcher only reports its children reliably. If the external watched
+            // directory itself is renamed or replaced, leaf filters reject the self event and the
+            // retired handle cannot observe the replacement. Watch its parent identity as well so
+            // positive external files (notably extended tsconfigs) re-resolve to missing probes.
+            var parent = Path.GetDirectoryName(directory);
+            if (string.IsNullOrEmpty(parent) ||
+                !TryNormalizePath(parent, out var normalizedParent) ||
+                PathComparer.Equals(normalizedParent, directory) ||
+                IsSameOrDescendant(normalizedParent, root))
+            {
+                return;
+            }
+
+            var name = Path.GetFileName(directory);
+            if (!string.IsNullOrEmpty(name))
+            {
+                GetOrAddGroup(groups, normalizedParent).Leaves.Add(name);
             }
         }
 
@@ -1972,6 +2035,7 @@ internal static class Program
                     if (external.Matches(eventArgs.FullPath) &&
                         !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
+                        InvalidateExternalWatchersAtPath(eventArgs.FullPath);
                         _events.Enqueue();
                     }
                 };
@@ -1980,6 +2044,7 @@ internal static class Program
                     if (external.Matches(eventArgs.FullPath) &&
                         !_ignoredOutputPaths.Ignores(eventArgs.FullPath))
                     {
+                        InvalidateExternalWatchersAtPath(eventArgs.FullPath);
                         _events.Enqueue();
                     }
                 };
@@ -1990,6 +2055,8 @@ internal static class Program
                         (external.Matches(eventArgs.OldFullPath) &&
                          !_ignoredOutputPaths.Ignores(eventArgs.OldFullPath)))
                     {
+                        InvalidateExternalWatchersAtPath(eventArgs.FullPath);
+                        InvalidateExternalWatchersAtPath(eventArgs.OldFullPath);
                         _events.Enqueue();
                     }
                 };
@@ -2005,6 +2072,22 @@ internal static class Program
             {
                 watcher.Dispose();
                 throw;
+            }
+        }
+
+        private void InvalidateExternalWatchersAtPath(string? path)
+        {
+            if (!TryNormalizePath(path, out var normalized))
+            {
+                return;
+            }
+
+            lock (_externalWatchersGate)
+            {
+                if (_externalWatchers.TryGetValue(normalized, out var watcher))
+                {
+                    watcher.Invalidate();
+                }
             }
         }
 

@@ -29,13 +29,21 @@ internal sealed class LspServer
     private readonly SemaphoreSlim _compileGate = new(1, 1);
     private readonly object _sessionGate = new();
     private readonly object _queryGate = new();
+    private readonly object _clientRequestGate = new();
     private readonly Dictionary<string, QueryRequestState> _queryRequests = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingServerRequest> _pendingServerRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenDocument> _documents = new(PathComparer);
     private readonly Dictionary<string, ProjectSession> _activeSessions = new(PathComparer);
     private Dictionary<string, string> _documentUris = new(PathComparer);
     private readonly List<ProjectSession> _allSessions = [];
     private readonly List<string> _workspaceRoots = [];
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
+    private long _nextServerRequestSequence;
+    private bool _clientSupportsDynamicWatchedFilesRegistration;
+    private bool _initializedNotificationReceived;
+    private string? _registeredWatchRootsKey;
+    private string? _activeWatchRegistrationId;
+    private int _watchRegistrationRevision;
     private bool _closing;
 
     public LspServer(
@@ -152,7 +160,13 @@ internal sealed class LspServer
             return MessageDisposition.Continue;
         }
 
-        if (!TryGetString(message["method"], out var method))
+        if (!message.TryGetPropertyValue("method", out var methodNode))
+        {
+            HandleClientResponse(hasId, idNode, message);
+            return MessageDisposition.Continue;
+        }
+
+        if (!TryGetString(methodNode, out var method))
         {
             if (hasId)
             {
@@ -216,6 +230,8 @@ internal sealed class LspServer
         switch (method)
         {
             case "initialized":
+                _initializedNotificationReceived = true;
+                UpdateWatchedFilesRegistrationIfNeeded();
                 return MessageDisposition.Continue;
 
             case "shutdown":
@@ -339,6 +355,11 @@ internal sealed class LspServer
     private JsonObject Initialize(JsonNode? parametersNode)
     {
         _workspaceRoots.Clear();
+        _clientSupportsDynamicWatchedFilesRegistration = SupportsDynamicWatchedFilesRegistration(parametersNode);
+        _initializedNotificationReceived = false;
+        _registeredWatchRootsKey = null;
+        _activeWatchRegistrationId = null;
+        _watchRegistrationRevision = 0;
         if (parametersNode is JsonObject parameters)
         {
             if (parameters["workspaceFolders"] is JsonArray folders)
@@ -646,15 +667,12 @@ internal sealed class LspServer
                 }
             }
         }
+
+        UpdateWatchedFilesRegistrationIfNeeded();
     }
 
     private void HandleDidChangeWatchedFiles(JsonNode? parametersNode)
     {
-        if (!_incrementalDiagnostics)
-        {
-            return;
-        }
-
         if (parametersNode is not JsonObject parameters ||
             parameters["changes"] is not JsonArray changes)
         {
@@ -687,6 +705,233 @@ internal sealed class LspServer
             ScheduleCompilation(session, forceCreate: false, refreshFromDisk: true);
         }
     }
+
+    private void UpdateWatchedFilesRegistrationIfNeeded()
+    {
+        if (!_clientSupportsDynamicWatchedFilesRegistration ||
+            !_initializedNotificationReceived ||
+            _lifecycleState != LifecycleState.Initialized ||
+            _closing)
+        {
+            return;
+        }
+
+        var roots = GetDynamicWatchRoots();
+        var rootsKey = string.Join("\n", roots);
+        if (string.Equals(_registeredWatchRootsKey, rootsKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(_activeWatchRegistrationId))
+        {
+            // LSP's UnregistrationParams JSON field is spelled "unregisterations".
+            SendClientRequest(
+                "client/unregisterCapability",
+                new JsonObject
+                {
+                    ["unregisterations"] = new JsonArray(
+                        new JsonObject
+                        {
+                            ["id"] = _activeWatchRegistrationId,
+                            ["method"] = "workspace/didChangeWatchedFiles",
+                        }),
+                });
+            _activeWatchRegistrationId = null;
+        }
+
+        _registeredWatchRootsKey = rootsKey;
+        if (roots.Count == 0)
+        {
+            return;
+        }
+
+        var revision = ++_watchRegistrationRevision;
+        var registrationId = $"tscs-lsp-watched-files-{revision}";
+        // Registration is bounded to client-declared workspace roots and the same
+        // extension filter that gates server-side explicit watched-file notifications.
+        var watchers = new JsonArray();
+        foreach (var root in roots)
+        {
+            var baseUri = FileUri.FromPath(root);
+            foreach (var extension in RelevantWatchedFileExtensions.OrderBy(static item => item, StringComparer.Ordinal))
+            {
+                watchers.Add(new JsonObject
+                {
+                    ["globPattern"] = new JsonObject
+                    {
+                        ["baseUri"] = baseUri,
+                        ["pattern"] = $"**/*{extension}",
+                    },
+                    ["kind"] = 7,
+                });
+            }
+        }
+
+        _activeWatchRegistrationId = registrationId;
+        SendClientRequest(
+            "client/registerCapability",
+            new JsonObject
+            {
+                ["registrations"] = new JsonArray(
+                    new JsonObject
+                    {
+                        ["id"] = registrationId,
+                        ["method"] = "workspace/didChangeWatchedFiles",
+                        ["registerOptions"] = new JsonObject
+                        {
+                            ["watchers"] = watchers,
+                        },
+                    }),
+            },
+            registrationId);
+    }
+
+    private List<string> GetDynamicWatchRoots()
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(PathComparer);
+        foreach (var root in _workspaceRoots)
+        {
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(root);
+                if (File.Exists(fullPath))
+                {
+                    // A file root cannot be promoted to its parent directory: that would
+                    // watch paths the client never declared.
+                    continue;
+                }
+
+                fullPath = Path.TrimEndingDirectorySeparator(fullPath);
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(fullPath) && seen.Add(fullPath))
+            {
+                roots.Add(fullPath);
+            }
+        }
+
+        roots.Sort(StringComparer.Ordinal);
+        return roots;
+    }
+
+    private string SendClientRequest(string method, JsonNode? parameters, string? registrationId = null)
+    {
+        var id = $"tscs-lsp-request-{Interlocked.Increment(ref _nextServerRequestSequence)}";
+        var key = GetRequestKey(JsonValue.Create(id));
+        lock (_clientRequestGate)
+        {
+            _pendingServerRequests[key] = new PendingServerRequest(method, registrationId);
+        }
+
+        var message = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = id,
+            ["method"] = method,
+        };
+        if (parameters is not null)
+        {
+            message["params"] = parameters;
+        }
+
+        try
+        {
+            _transport.Send(message);
+        }
+        catch
+        {
+            lock (_clientRequestGate)
+            {
+                _pendingServerRequests.Remove(key);
+            }
+
+            throw;
+        }
+
+        return id;
+    }
+
+    private void HandleClientResponse(bool hasId, JsonNode? idNode, JsonObject message)
+    {
+        if (!hasId)
+        {
+            SendError(null, -32600, "Invalid Request");
+            return;
+        }
+
+        if (idNode is null)
+        {
+            Log("Ignoring JSON-RPC response with null id.");
+            return;
+        }
+
+        var key = GetRequestKey(idNode);
+        PendingServerRequest? pending;
+        lock (_clientRequestGate)
+        {
+            _pendingServerRequests.Remove(key, out pending);
+        }
+
+        if (pending is null)
+        {
+            Log($"Ignoring JSON-RPC response with unknown id {key}.");
+            return;
+        }
+
+        var hasResult = message.TryGetPropertyValue("result", out _);
+        var hasError = message.TryGetPropertyValue("error", out var errorNode);
+        if (hasResult == hasError)
+        {
+            ClearRejectedRegistration(pending);
+            Log($"Ignoring malformed JSON-RPC response for '{pending.Method}'.");
+            return;
+        }
+
+        if (!hasError)
+        {
+            return;
+        }
+
+        ClearRejectedRegistration(pending);
+        if (errorNode is not JsonObject errorObject)
+        {
+            Log($"Ignoring malformed JSON-RPC error response for '{pending.Method}'.");
+            return;
+        }
+
+        var errorCode = errorObject["code"]?.ToJsonString() ?? "unknown";
+        var errorMessage = TryGetString(errorObject["message"], out var text) ? text : "unknown error";
+        Log($"JSON-RPC client request '{pending.Method}' failed ({errorCode}): {errorMessage}");
+    }
+
+    private void ClearRejectedRegistration(PendingServerRequest pending)
+    {
+        if (pending.RegistrationId is null ||
+            !string.Equals(_activeWatchRegistrationId, pending.RegistrationId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _activeWatchRegistrationId = null;
+        _registeredWatchRootsKey = null;
+    }
+
+    private static bool SupportsDynamicWatchedFilesRegistration(JsonNode? parametersNode) =>
+        parametersNode is JsonObject parameters &&
+        parameters["capabilities"] is JsonObject capabilities &&
+        capabilities["workspace"] is JsonObject workspace &&
+        workspace["didChangeWatchedFiles"] is JsonObject watchedFiles &&
+        watchedFiles["dynamicRegistration"] is JsonValue dynamicRegistration &&
+        dynamicRegistration.TryGetValue<bool>(out var supported) &&
+        supported;
 
     private bool IsRelevantWatchedFile(ProjectSession session, string filePath)
     {
@@ -1791,6 +2036,11 @@ internal sealed class LspServer
             _queryRequests.Clear();
         }
 
+        lock (_clientRequestGate)
+        {
+            _pendingServerRequests.Clear();
+        }
+
         lock (_sessionGate)
         {
             _documentUris = new Dictionary<string, string>(PathComparer);
@@ -1800,6 +2050,10 @@ internal sealed class LspServer
 
         _documents.Clear();
         _workspaceRoots.Clear();
+        _clientSupportsDynamicWatchedFilesRegistration = false;
+        _initializedNotificationReceived = false;
+        _registeredWatchRootsKey = null;
+        _activeWatchRegistrationId = null;
     }
 
     private void RespondResult(JsonNode? id, JsonNode? result, bool hasId = true)
@@ -1915,6 +2169,8 @@ internal sealed class LspServer
     private sealed record QueryFaultObserverState(
         QueryRequestKind Kind,
         Action<Exception> Observer);
+
+    private sealed record PendingServerRequest(string Method, string? RegistrationId);
 
     private sealed class QueryRequestState
     {
