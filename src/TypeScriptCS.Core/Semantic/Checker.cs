@@ -13011,7 +13011,7 @@ public sealed partial class Checker
         {
             if (expression.Expression is not null &&
                 yieldOperandType is not null &&
-                IsDefinitelyNonIterableYieldOperand(yieldOperandType))
+                IsDefinitelyNonIterableYieldOperand(yieldOperandType, _inAsyncFunction))
             {
                 Report(
                     expression.Expression.Span,
@@ -13024,7 +13024,10 @@ public sealed partial class Checker
                      yieldOperandType is not null &&
                      _inGeneratorFunction &&
                      _currentGeneratorHasReturnType &&
-                     TryGetIterableElementType(TypeRelations.Materialize(yieldOperandType), out var yieldedElementType))
+                     TryGetYieldStarElementType(
+                         TypeRelations.Materialize(yieldOperandType),
+                         _inAsyncFunction,
+                         out var yieldedElementType))
             {
                 CheckGeneratorYieldType(
                     yieldedElementType,
@@ -13081,7 +13084,17 @@ public sealed partial class Checker
         }
     }
 
-    private static bool IsDefinitelyNonIterableYieldOperand(TsType rawType)
+    private bool TryGetYieldStarElementType(TsType type, bool isAsync, out TsType elementType) =>
+        isAsync
+            ? TryGetForAwaitElementTypeCore(
+                type,
+                out elementType,
+                depth: 0,
+                allowAsync: true,
+                allowSync: true)
+            : TryGetIterableElementType(type, out elementType);
+
+    private bool IsDefinitelyNonIterableYieldOperand(TsType rawType, bool isAsync)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type is ErrorType or PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" })
@@ -13094,16 +13107,16 @@ public sealed partial class Checker
             return true;
         }
 
-        if (TryGetIterableElementType(type, out _))
+        if (TryGetYieldStarElementType(type, isAsync, out _))
         {
             return false;
         }
 
         return type switch
         {
-            UnionType union => union.Types.Any(IsDefinitelyNonIterableYieldOperand),
+            UnionType union => union.Types.Any(member => IsDefinitelyNonIterableYieldOperand(member, isAsync)),
             TypeParameterType { Constraint: { } constraint } =>
-                IsDefinitelyNonIterableYieldOperand(constraint),
+                IsDefinitelyNonIterableYieldOperand(constraint, isAsync),
             PrimitiveType or LiteralType => IsDefinitelyNonIterableForOfType(type),
             ObjectType or MappedType or ModuleNamespaceType => true,
             _ => false,
@@ -13189,17 +13202,22 @@ public sealed partial class Checker
         return PrimitiveType.Any;
     }
 
-    private TsType WrapGeneratorReturnType(TsType yieldType, TsType returnType, bool isAsync = false)
+    private TsType WrapGeneratorReturnType(
+        TsType yieldType,
+        TsType returnType,
+        bool isAsync = false,
+        TsType? nextType = null)
     {
         var generatorName = isAsync ? "AsyncGenerator" : "Generator";
+        var resolvedNextType = nextType ?? PrimitiveType.Unknown;
         if (_libraries is not null &&
             _libraries.TryGetType(generatorName, out var generatorType) &&
             generatorType is InterfaceSymbol generatorInterface)
         {
-            return generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown]);
+            return generatorInterface.Instantiate([yieldType, returnType, resolvedNextType]);
         }
 
-        return new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
+        return new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, {resolvedNextType.DisplayName}>");
     }
 
     private static bool TryFormatGeneratorIntersectionTarget(
@@ -13792,7 +13810,7 @@ public sealed partial class Checker
         expression is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax or RegularExpressionLiteralSyntax or
             FunctionExpressionSyntax or ClassExpressionSyntax;
 
-    private static bool IsBigIntBinaryOperand(TsType rawType) => TypeRelations.Materialize(rawType) switch
+    internal static bool IsBigIntBinaryOperand(TsType rawType) => TypeRelations.Materialize(rawType) switch
     {
         PrimitiveType { DisplayName: "bigint" } => true,
         LiteralType { BaseType.DisplayName: "bigint" } => true,
@@ -27109,7 +27127,7 @@ public sealed partial class Checker
 
     private const int MaxIterableElementTypeDepth = 16;
 
-    private static bool TryGetIterableElementType(TsType rawType, out TsType elementType) =>
+    internal static bool TryGetIterableElementType(TsType rawType, out TsType elementType) =>
         TryGetIterableElementTypeCore(rawType, out elementType, depth: 0);
 
     private static bool TryGetIterableElementTypeCore(TsType rawType, out TsType elementType, int depth)
