@@ -408,7 +408,7 @@ public sealed partial class Checker
         }
     }
 
-    internal static void PushBinderChildren(Stack<SyntaxNode> stack, SyntaxNode node)
+    private static void PushBinderChildren(Stack<SyntaxNode> stack, SyntaxNode node)
     {
         PushBinderDecorators(stack, node);
         switch (node)

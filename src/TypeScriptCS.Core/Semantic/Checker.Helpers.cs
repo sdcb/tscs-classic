@@ -873,9 +873,6 @@ public sealed partial class Checker
         };
     }
 
-    internal static TsType WidenInferredMethodReturnType(TsType rawType) =>
-        WidenInferredReturnValueType(rawType, contextualReturnType: null, preservedReturnTypes: null);
-
     private static TsType WidenInferredReturnValueType(
         TsType rawType,
         TsType? contextualReturnType,
@@ -1417,7 +1414,7 @@ public sealed partial class Checker
     // properties asserted `as const` retain their literal values as regular
     // (non-fresh) types so later mutable widening does not turn them into their
     // primitive base types.
-    internal static TsType GetRegularTypeOfLiteralType(TsType rawType)
+    private static TsType GetRegularTypeOfLiteralType(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
         return type switch
@@ -9323,22 +9320,6 @@ public sealed partial class Checker
                 return explicitReturnType;
             }
 
-            if (isGenerator &&
-                (method.Modifiers & SyntaxModifiers.Async) != 0 &&
-                returnTypeCollector is not null)
-            {
-                // Provenance: pinned typescript-go internal/checker/checker.go
-                // checkAndAggregateReturnExpressionTypes awaits async-generator returns even
-                // though isAsync is false for generator wrapping in FinalizeInferredReturnType.
-                for (var i = 0; i < returnTypeCollector.Types.Count; i++)
-                {
-                    returnTypeCollector.Types[i] = UnwrapAwaitType(
-                        returnTypeCollector.Types[i],
-                        asyncReturn: true,
-                        preserveAwaitedTypes: true);
-                }
-            }
-
             var finalizedReturnType = !collectInferredReturns
                 ? contextualReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any)
                 : FinalizeInferredReturnType(
@@ -9352,21 +9333,6 @@ public sealed partial class Checker
                 !IsUnwrappedInferredReturnTypeUndefinedVoidOrAny(finalizedReturnType, isAsync))
             {
                 Report(method.Name.Span, 7030, DiagnosticMessages.Format(7030));
-            }
-
-            if (isGenerator)
-            {
-                var isAsyncGenerator = (method.Modifiers & SyntaxModifiers.Async) != 0;
-                var yieldType = _resolver.InferSimpleMethodYieldType(
-                    body,
-                    methodEnvironment,
-                    isAsyncGenerator,
-                    out var nextType);
-                finalizedReturnType = WrapGeneratorReturnType(
-                    yieldType,
-                    finalizedReturnType,
-                    isAsync: isAsyncGenerator,
-                    nextType: nextType);
             }
 
             return finalizedReturnType;

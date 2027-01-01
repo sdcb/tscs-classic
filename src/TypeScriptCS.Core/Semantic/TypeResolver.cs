@@ -10706,11 +10706,7 @@ public sealed class TypeResolver
                         else
                         {
                             returnType = method.ReturnType is null
-                                ? InferSimpleMethodReturnType(
-                                    method,
-                                    parameters,
-                                    methodEnvironment,
-                                    inferNeverForUnreachableEnd: false)
+                                ? InferSimpleMethodReturnType(method, parameters, methodEnvironment)
                                 : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                         }
 
@@ -11365,11 +11361,7 @@ public sealed class TypeResolver
                     else
                     {
                         returnType = method.ReturnType is null
-                            ? InferSimpleMethodReturnType(
-                                method,
-                                parameters,
-                                methodEnvironment,
-                                inferNeverForUnreachableEnd: false)
+                            ? InferSimpleMethodReturnType(method, parameters, methodEnvironment)
                             : ResolveTypeWithTypeQueryBindings(
                                 method.ReturnType,
                                 methodEnvironment,
@@ -11649,10 +11641,7 @@ public sealed class TypeResolver
     [ThreadStatic]
     private static HashSet<FunctionDeclarationSyntax>? t_inferringFunctions;
 
-    private TsType InferSimpleReturnExpressionType(
-        ExpressionSyntax expression,
-        IReadOnlyDictionary<string, TsType> environment,
-        bool preserveFreshLiterals = false)
+    private TsType InferSimpleReturnExpressionType(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -11662,18 +11651,6 @@ public sealed class TypeResolver
         switch (expression)
         {
             case LiteralExpressionSyntax literal:
-                if (preserveFreshLiterals && literal.Kind is
-                    SyntaxKind.StringLiteralExpression or
-                    SyntaxKind.NoSubstitutionTemplateLiteral or
-                    SyntaxKind.NumericLiteralExpression or
-                    SyntaxKind.BigIntLiteralExpression or
-                    SyntaxKind.TrueLiteralExpression or
-                    SyntaxKind.FalseLiteralExpression or
-                    SyntaxKind.NullLiteralExpression)
-                {
-                    return ResolveLiteralType(literal, isFresh: true);
-                }
-
                 return literal.Kind switch
                 {
                     SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
@@ -11686,11 +11663,6 @@ public sealed class TypeResolver
             case TemplateExpressionSyntax:
                 return PrimitiveType.String;
             case IdentifierExpressionSyntax identifier:
-                if (identifier.Value == "undefined" && !environment.ContainsKey("undefined"))
-                {
-                    return PrimitiveType.Undefined;
-                }
-
                 return TryResolveSimpleValueType(identifier.Value, environment, out var simpleIdentifierType)
                     ? simpleIdentifierType
                     : PrimitiveType.Any;
@@ -11709,19 +11681,14 @@ public sealed class TypeResolver
                 return prefix.OperatorToken switch
                 {
                     SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
-                    SyntaxKind.AwaitKeyword => UnwrapSimpleAwaitedType(
-                        InferSimpleReturnExpressionType(
-                            prefix.Operand,
-                            environment,
-                            preserveFreshLiterals)),
                     SyntaxKind.TypeOfKeyword => TypeOfType,
                     SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
                     SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken => PrimitiveType.Number,
                     _ => PrimitiveType.Any,
                 };
             case BinaryExpressionSyntax binary:
-                var left = InferSimpleReturnExpressionType(binary.Left, environment, preserveFreshLiterals);
-                var right = InferSimpleReturnExpressionType(binary.Right, environment, preserveFreshLiterals);
+                var left = InferSimpleReturnExpressionType(binary.Left, environment);
+                var right = InferSimpleReturnExpressionType(binary.Right, environment);
                 return binary.OperatorToken switch
                 {
                     SyntaxKind.BarBarToken => InferSimpleLogicalOrType(left, right),
@@ -11731,10 +11698,7 @@ public sealed class TypeResolver
                     SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
                         SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or
                         SyntaxKind.BarToken or SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or
-                        SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanGreaterThanToken =>
-                        Checker.IsBigIntBinaryOperand(left) && Checker.IsBigIntBinaryOperand(right)
-                            ? PrimitiveType.BigInt
-                            : PrimitiveType.Number,
+                        SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanGreaterThanToken => PrimitiveType.Number,
                     SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or SyntaxKind.EqualsEqualsEqualsToken or
                         SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
                         SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken or SyntaxKind.InKeyword or
@@ -11743,24 +11707,15 @@ public sealed class TypeResolver
                 };
             case ConditionalExpressionSyntax conditional:
                 return CombineSimpleUnionTypes(
-                    InferSimpleReturnExpressionType(conditional.WhenTrue, environment, preserveFreshLiterals),
-                    InferSimpleReturnExpressionType(conditional.WhenFalse, environment, preserveFreshLiterals));
+                    InferSimpleReturnExpressionType(conditional.WhenTrue, environment),
+                    InferSimpleReturnExpressionType(conditional.WhenFalse, environment));
             case NonNullExpressionSyntax nonNull:
                 return RemoveSimpleNullishForNonNullAssertion(
-                    InferSimpleReturnExpressionType(nonNull.Expression, environment, preserveFreshLiterals));
+                    InferSimpleReturnExpressionType(nonNull.Expression, environment));
             case AsExpressionSyntax assertion:
                 if (assertion.Type.Text.Trim() == "const")
                 {
-                    return preserveFreshLiterals
-                        ? Checker.GetRegularTypeOfLiteralType(
-                            InferSimpleReturnExpressionType(
-                                assertion.Expression,
-                                environment,
-                                preserveFreshLiterals: true))
-                        : InferSimpleReturnExpressionType(
-                            assertion.Expression,
-                            environment,
-                            preserveFreshLiterals: false);
+                    return InferSimpleReturnExpressionType(assertion.Expression, environment);
                 }
 
                 return ResolveType(assertion.Type, environment);
@@ -12185,11 +12140,7 @@ public sealed class TypeResolver
                         out _);
                     var methodReturnType = method.ReturnType is not null
                         ? ResolveType(method.ReturnType, methodEnvironment)
-                        : InferSimpleMethodReturnType(
-                            method,
-                            methodParameters,
-                            methodEnvironment,
-                            inferNeverForUnreachableEnd: true);
+                        : InferSimpleMethodReturnType(method, methodParameters, methodEnvironment);
                     SetProperty(CreateProperty(
                         method.Name,
                         new FunctionType(
@@ -13628,8 +13579,7 @@ public sealed class TypeResolver
     private TsType InferSimpleMethodReturnType(
         MethodDeclarationSyntax method,
         IReadOnlyList<ParameterType> parameters,
-        IReadOnlyDictionary<string, TsType> environment,
-        bool inferNeverForUnreachableEnd)
+        IReadOnlyDictionary<string, TsType> environment)
     {
         if (method.Body is not { } body)
         {
@@ -13642,1028 +13592,60 @@ public sealed class TypeResolver
             inferenceEnvironment.TryAdd(parameter.Name, parameter.Type);
         }
 
-        // Provenance: pinned typescript-go internal/checker/checker.go
-        // getReturnTypeFromBody, checkAndAggregateReturnExpressionTypes, and
-        // checkAndAggregateYieldOperandTypes. Method members need the same provisional
-        // return/yield shape as other function-like declarations because class types are
-        // resolved before Checker walks the bodies with full flow analysis.
-        AddSimpleLocalVariableDeclarations(body, inferenceEnvironment);
-        var returnTypes = new List<TsType>();
-        var sawBareReturn = false;
-        var sawUnresolvedReturn = false;
-        var isAsync = (method.Modifiers & SyntaxModifiers.Async) != 0;
-        foreach (var returnStatement in EnumerateReturnStatements(body))
-        {
-            if (returnStatement.Expression is not { } expression)
-            {
-                sawBareReturn = true;
-                continue;
-            }
-
-            var returnType = InferSimpleReturnExpressionType(
-                expression,
-                inferenceEnvironment,
-                preserveFreshLiterals: true);
-            if (isAsync)
-            {
-                returnType = UnwrapSimpleAwaitedType(returnType);
-            }
-
-            if (returnType.IsAny)
-            {
-                sawUnresolvedReturn = true;
-                continue;
-            }
-
-            returnTypes.Add(returnType);
-        }
-
-        var hasReturnWithoutExpression = sawBareReturn || SimpleMethodBlockCanCompleteNormally(body);
-        var returnResult = sawUnresolvedReturn
-            ? PrimitiveType.Any
-            : SimpleMethodFinalizeReturnType(
-                returnTypes,
-                hasReturnWithoutExpression,
-                inferNeverForUnreachableEnd);
-        if (method.IsGenerator)
-        {
-            var yieldType = InferSimpleMethodYieldType(
-                body,
-                inferenceEnvironment,
-                isAsync,
-                out var nextType);
-            return WrapGeneratorTypeForInference(yieldType, returnResult, isAsync, nextType);
-        }
-
-        return isAsync ? WrapPromiseTypeForInference(returnResult) : returnResult;
-    }
-
-    internal TsType InferSimpleMethodYieldType(
-        BlockSyntax body,
-        IReadOnlyDictionary<string, TsType> environment,
-        bool isAsync,
-        out TsType nextType)
-    {
         TsType? inferred = null;
-        List<TsType>? inferredNextTypes = null;
-        foreach (var yieldExpression in EnumerateSimpleMethodYields(body))
+        var sawBareReturn = false;
+        foreach (var statement in body.Statements)
         {
-            TsType yieldType;
-            if (yieldExpression.Expression is not { } expression)
+            if (statement is VariableStatementSyntax variableStatement)
             {
-                yieldType = PrimitiveType.Undefined;
-            }
-            else if (yieldExpression.IsStar)
-            {
-                var operandType = InferSimpleReturnExpressionType(expression, environment);
-                yieldType = InferSimpleYieldStarElementType(
-                    operandType,
-                    isAsync);
-                var operandNext = InferSimpleYieldStarNextType(operandType, isAsync);
-                if (operandNext is not PrimitiveType { DisplayName: "unknown" })
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
                 {
-                    (inferredNextTypes ??= []).Add(operandNext);
+                    if (declaration.Name is not IdentifierNameSyntax identifier)
+                    {
+                        continue;
+                    }
+
+                    inferenceEnvironment[identifier.Value] = declaration.Type is not null
+                        ? ResolveType(declaration.Type, inferenceEnvironment)
+                        : declaration.Initializer is not null
+                            ? InferSimpleReturnExpressionType(declaration.Initializer, inferenceEnvironment)
+                            : PrimitiveType.Any;
                 }
             }
-            else
+            else if (statement is IfStatementSyntax ifStatement)
             {
-                yieldType = InferSimpleReturnExpressionType(
-                    expression,
-                    environment,
-                    preserveFreshLiterals: true);
+                TryApplySimpleNullishGuardAssignment(ifStatement, inferenceEnvironment);
             }
-
-            if (isAsync)
+            else if (statement is ReturnStatementSyntax { Expression: { } expression })
             {
-                yieldType = UnwrapSimpleAwaitedType(yieldType);
-            }
-
-            if (yieldType.IsAny)
-            {
-                nextType = StackNextTypes(inferredNextTypes);
-                return PrimitiveType.Any;
-            }
-
-            inferred = inferred is null ? yieldType : new UnionType([inferred, yieldType]);
-        }
-
-        nextType = StackNextTypes(inferredNextTypes);
-        return inferred is null ? PrimitiveType.Never : WidenSimpleMethodReturnType(inferred);
-    }
-
-    private static TsType StackNextTypes(IReadOnlyList<TsType>? nextTypes)
-    {
-        if (nextTypes is not { Count: > 0 })
-        {
-            return PrimitiveType.Unknown;
-        }
-
-        return nextTypes.Count == 1
-            ? nextTypes[0]
-            : IntersectionType.CreateNormalized(nextTypes);
-    }
-
-    private static TsType SimpleMethodFinalizeReturnType(
-        IReadOnlyList<TsType> returnTypes,
-        bool hasReturnWithoutExpression,
-        bool inferNeverForUnreachableEnd)
-    {
-        if (returnTypes.Count == 0)
-        {
-            return !hasReturnWithoutExpression && inferNeverForUnreachableEnd
-                ? PrimitiveType.Never
-                : PrimitiveType.Void;
-        }
-
-        var result = returnTypes.Count == 1 ? returnTypes[0] : new UnionType(returnTypes);
-        if (TypeRelations.StrictNullChecks && hasReturnWithoutExpression)
-        {
-            result = new UnionType([result, PrimitiveType.Undefined]);
-        }
-
-        return WidenSimpleMethodReturnType(result);
-    }
-
-    private static TsType WidenSimpleMethodReturnType(TsType rawType) =>
-        Checker.WidenInferredMethodReturnType(rawType);
-
-    private static TsType InferSimpleYieldStarElementType(TsType rawType, bool isAsync)
-    {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is TypeParameterType { Constraint: not null } parameter)
-        {
-            return InferSimpleYieldStarElementType(parameter.Constraint, isAsync);
-        }
-
-        if (type is UnionType union)
-        {
-            var elements = new List<TsType>(union.Types.Count);
-            foreach (var member in union.Types)
-            {
-                var element = InferSimpleYieldStarElementType(member, isAsync);
-                if (element.IsAny)
+                var returnType = InferSimpleReturnExpressionType(expression, inferenceEnvironment);
+                if (returnType.IsAny)
                 {
                     return PrimitiveType.Any;
                 }
 
-                elements.Add(element);
+                inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
             }
-
-            return elements.Count == 0
-                ? PrimitiveType.Never
-                : elements.Count == 1 ? elements[0] : new UnionType(elements);
-        }
-
-        if (isAsync && TryGetSimpleAsyncIterableElementType(type, out var asyncElementType))
-        {
-            return asyncElementType;
-        }
-
-        return Checker.TryGetIterableElementType(type, out var elementType)
-            ? elementType
-            : PrimitiveType.Any;
-    }
-
-    private static bool TryGetSimpleAsyncIterableElementType(
-        TsType rawType,
-        out TsType elementType,
-        int depth = 0)
-    {
-        if (depth > 16)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (type.IsAny)
-        {
-            elementType = PrimitiveType.Any;
-            return true;
-        }
-
-        if (type is UnionType union)
-        {
-            var elements = new List<TsType>(union.Types.Count);
-            foreach (var member in union.Types)
+            else if (statement is ReturnStatementSyntax)
             {
-                if (!TryGetSimpleAsyncIterableElementType(member, out var memberElement, depth + 1))
-                {
-                    elementType = PrimitiveType.Any;
-                    return false;
-                }
-
-                elements.Add(memberElement);
-            }
-
-            elementType = elements.Count == 0
-                ? PrimitiveType.Never
-                : elements.Count == 1 ? elements[0] : new UnionType(elements);
-            return true;
-        }
-
-        if (type is TypeParameterType { Constraint: not null } parameter)
-        {
-            return TryGetSimpleAsyncIterableElementType(parameter.Constraint, out elementType, depth + 1);
-        }
-
-        if (type is not ObjectType objectType)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        if (objectType.GenericSymbol is InterfaceSymbol
-            {
-                Name: "AsyncIterable" or "AsyncIterator" or "AsyncIteratorObject" or
-                    "AsyncIterableIterator" or "AsyncGenerator",
-            } &&
-            TryGetSimpleGenericTypeArgument(objectType, 0, out elementType))
-        {
-            return true;
-        }
-
-        var iteratorProperty = objectType.Properties.FirstOrDefault(static property =>
-            property.IsSymbolKey &&
-            property.Name == "[Symbol.asyncIterator]" &&
-            !property.IsOptional);
-        if (iteratorProperty is null)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        return TryGetSimpleAsyncIteratorElementType(iteratorProperty.Type, out elementType, depth + 1);
-    }
-
-    private static bool TryGetSimpleAsyncIteratorElementType(
-        TsType rawMethodType,
-        out TsType elementType,
-        int depth)
-    {
-        var methodType = TypeRelations.Materialize(rawMethodType);
-        IReadOnlyList<FunctionType> signatures = methodType switch
-        {
-            FunctionType function => [function],
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
-            _ => [],
-        };
-        var elements = new List<TsType>();
-        foreach (var signature in signatures)
-        {
-            var returnType = UnwrapSimpleAwaitedType(signature.ReturnType);
-            if (TryGetSimpleAsyncIteratorResultElementType(returnType, out var member, depth + 1))
-            {
-                elements.Add(member);
+                sawBareReturn = true;
             }
         }
 
-        if (elements.Count == 0)
+        if (inferred is null)
         {
-            elementType = PrimitiveType.Any;
-            return false;
+            return PrimitiveType.Any;
         }
 
-        elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
-        return true;
+        var result = EnumLiteralWidening.Widen(
+            sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred);
+        if ((method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator)
+        {
+            result = WrapPromiseTypeForInference(result);
+        }
+
+        return result;
     }
-
-    private static bool TryGetSimpleAsyncIteratorResultElementType(
-        TsType rawType,
-        out TsType elementType,
-        int depth)
-    {
-        if (depth > 16)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (type is not ObjectType objectType)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        if (objectType.GenericSymbol is InterfaceSymbol
-            {
-                Name: "AsyncIterator" or "AsyncIteratorObject" or "AsyncIterableIterator" or "AsyncGenerator",
-            } &&
-            TryGetSimpleGenericTypeArgument(objectType, 0, out elementType))
-        {
-            return true;
-        }
-
-        var nextProperty = objectType.Properties.FirstOrDefault(static property =>
-            !property.IsSymbolKey && property.Name == "next" && !property.IsOptional);
-        if (nextProperty is null)
-        {
-            elementType = PrimitiveType.Any;
-            return false;
-        }
-
-        var nextType = TypeRelations.Materialize(nextProperty.Type);
-        IReadOnlyList<FunctionType> nextSignatures = nextType switch
-        {
-            FunctionType function => [function],
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
-            _ => [],
-        };
-        foreach (var signature in nextSignatures)
-        {
-            var resultType = UnwrapSimpleAwaitedType(signature.ReturnType);
-            if (resultType is ObjectType resultObject &&
-                resultObject.GetProperty("value") is { } valueProperty)
-            {
-                elementType = valueProperty.Type;
-                return true;
-            }
-        }
-
-        elementType = PrimitiveType.Any;
-        return false;
-    }
-
-    private static TsType InferSimpleYieldStarNextType(TsType rawType, bool isAsync)
-    {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is TypeParameterType { Constraint: not null } parameter)
-        {
-            return InferSimpleYieldStarNextType(parameter.Constraint, isAsync);
-        }
-
-        if (type is UnionType union)
-        {
-            var nextTypes = new List<TsType>(union.Types.Count);
-            foreach (var member in union.Types)
-            {
-                var memberNextType = InferSimpleYieldStarNextType(member, isAsync);
-                if (memberNextType is not PrimitiveType { DisplayName: "unknown" })
-                {
-                    nextTypes.Add(memberNextType);
-                }
-            }
-
-            return nextTypes.Count == 0
-                ? PrimitiveType.Unknown
-                : nextTypes.Count == 1
-                    ? nextTypes[0]
-                    : new UnionType(nextTypes);
-        }
-
-        if (type is ObjectType objectType)
-        {
-            TsType nextType;
-            if (isAsync &&
-                TryGetSimpleAsyncIteratorNextType(objectType, out nextType, depth: 0))
-            {
-                return nextType;
-            }
-
-            if (TryGetSimpleSyncIteratorNextType(objectType, out nextType, depth: 0))
-            {
-                return nextType;
-            }
-        }
-
-        return PrimitiveType.Unknown;
-    }
-
-    private static bool TryGetSimpleSyncIteratorNextType(
-        ObjectType objectType,
-        out TsType nextType,
-        int depth)
-    {
-        if (depth > 16)
-        {
-            nextType = PrimitiveType.Unknown;
-            return false;
-        }
-
-        if (objectType.GenericSymbol is InterfaceSymbol
-            {
-                Name: "Generator" or "Iterator" or "IterableIterator" or "IteratorObject",
-            } &&
-            TryGetSimpleGenericTypeArgument(objectType, 2, out nextType))
-        {
-            return true;
-        }
-
-        var iteratorProperty = objectType.Properties.FirstOrDefault(static property =>
-            property.IsSymbolKey &&
-            property.Name == "[Symbol.iterator]" &&
-            !property.IsOptional);
-        if (iteratorProperty is null)
-        {
-            nextType = PrimitiveType.Unknown;
-            return false;
-        }
-
-        var methodType = TypeRelations.Materialize(iteratorProperty.Type);
-        IReadOnlyList<FunctionType> signatures = methodType switch
-        {
-            FunctionType function => [function],
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
-            _ => [],
-        };
-        foreach (var signature in signatures)
-        {
-            var returnType = TypeRelations.Materialize(signature.ReturnType);
-            if (returnType is ObjectType iteratorObject &&
-                TryGetSimpleSyncIteratorNextType(iteratorObject, out nextType, depth + 1))
-            {
-                return true;
-            }
-        }
-
-        nextType = PrimitiveType.Unknown;
-        return false;
-    }
-
-    private static bool TryGetSimpleAsyncIteratorNextType(
-        ObjectType objectType,
-        out TsType nextType,
-        int depth)
-    {
-        if (depth > 16)
-        {
-            nextType = PrimitiveType.Unknown;
-            return false;
-        }
-
-        if (objectType.GenericSymbol is InterfaceSymbol
-            {
-                Name: "AsyncIterator" or "AsyncIteratorObject" or
-                    "AsyncIterableIterator" or "AsyncGenerator",
-            } &&
-            TryGetSimpleGenericTypeArgument(objectType, 2, out nextType))
-        {
-            return true;
-        }
-
-        var iteratorProperty = objectType.Properties.FirstOrDefault(static property =>
-            property.IsSymbolKey &&
-            property.Name == "[Symbol.asyncIterator]" &&
-            !property.IsOptional);
-        if (iteratorProperty is null)
-        {
-            nextType = PrimitiveType.Unknown;
-            return false;
-        }
-
-        var methodType = TypeRelations.Materialize(iteratorProperty.Type);
-        IReadOnlyList<FunctionType> signatures = methodType switch
-        {
-            FunctionType function => [function],
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
-            _ => [],
-        };
-        foreach (var signature in signatures)
-        {
-            var returnType = UnwrapSimpleAwaitedType(signature.ReturnType);
-            if (returnType is ObjectType iteratorObject &&
-                TryGetSimpleAsyncIteratorNextType(iteratorObject, out nextType, depth + 1))
-            {
-                return true;
-            }
-        }
-
-        nextType = PrimitiveType.Unknown;
-        return false;
-    }
-
-    private static TsType UnwrapSimpleAwaitedType(TsType rawType, int depth = 0)
-    {
-        if (depth > 32)
-        {
-            return TypeRelations.Materialize(rawType);
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (type is UnionType union)
-        {
-            TsType[]? awaitedMembers = null;
-            for (var i = 0; i < union.Types.Count; i++)
-            {
-                var member = union.Types[i];
-                var awaited = UnwrapSimpleAwaitedType(member, depth + 1);
-                if (!ReferenceEquals(awaited, member))
-                {
-                    awaitedMembers ??= union.Types.ToArray();
-                    awaitedMembers[i] = awaited;
-                }
-            }
-
-            return awaitedMembers is null ? type : new UnionType(awaitedMembers);
-        }
-
-        if (type is ObjectType promiseType &&
-            promiseType.GenericSymbol is InterfaceSymbol { Name: "Promise" } &&
-            TryGetSimpleGenericTypeArgument(promiseType, 0, out var promisedType))
-        {
-            return UnwrapSimpleAwaitedType(promisedType, depth + 1);
-        }
-
-        return type;
-    }
-
-    private static bool TryGetSimpleGenericTypeArgument(
-        ObjectType objectType,
-        int index,
-        out TsType argument)
-    {
-        if (objectType.GenericArguments is { Count: > 0 } genericArguments &&
-            index < genericArguments.Count)
-        {
-            argument = genericArguments[index];
-            return true;
-        }
-
-        if (objectType.TypeArguments is { } typeArguments)
-        {
-            var arguments = TypeRelations.GetTypeArgumentValues(objectType, typeArguments);
-            if (index < arguments.Count)
-            {
-                argument = arguments[index];
-                return true;
-            }
-        }
-
-        argument = PrimitiveType.Any;
-        return false;
-    }
-
-    private static List<YieldExpressionSyntax> EnumerateSimpleMethodYields(BlockSyntax body)
-    {
-        var yields = new List<YieldExpressionSyntax>();
-        var stack = new Stack<SyntaxNode>();
-        stack.Push(body);
-        while (stack.Count > 0)
-        {
-            var node = stack.Pop();
-            switch (node)
-            {
-                case YieldExpressionSyntax yieldExpression:
-                    yields.Add(yieldExpression);
-                    if (yieldExpression.Expression is not null)
-                    {
-                        stack.Push(yieldExpression.Expression);
-                    }
-
-                    break;
-                case TypeSyntax or FunctionDeclarationSyntax or FunctionExpressionSyntax or
-                    ArrowFunctionSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax or
-                    GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax or
-                    ClassDeclarationSyntax or ClassExpressionSyntax or ClassStaticBlockDeclarationSyntax:
-                    break;
-                default:
-                    Checker.PushBinderChildren(stack, node);
-                    break;
-            }
-        }
-
-        return yields;
-    }
-
-    private static bool SimpleMethodBlockCanCompleteNormally(BlockSyntax block)
-    {
-        foreach (var statement in block.Statements)
-        {
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool SimpleMethodStatementCanCompleteNormally(StatementSyntax statement)
-    {
-        switch (statement)
-        {
-            case ReturnStatementSyntax or ThrowStatementSyntax or BreakStatementSyntax or ContinueStatementSyntax:
-                return false;
-            case BlockSyntax block:
-                return SimpleMethodBlockCanCompleteNormally(block);
-            case IfStatementSyntax ifStatement:
-                var condition = SimpleMethodConstBoolean(ifStatement.Condition);
-                if (condition == true)
-                {
-                    return SimpleMethodStatementCanCompleteNormally(ifStatement.ThenStatement);
-                }
-
-                if (condition == false)
-                {
-                    return ifStatement.ElseStatement is null ||
-                        SimpleMethodStatementCanCompleteNormally(ifStatement.ElseStatement);
-                }
-
-                return ifStatement.ElseStatement is null ||
-                    SimpleMethodStatementCanCompleteNormally(ifStatement.ThenStatement) ||
-                    SimpleMethodStatementCanCompleteNormally(ifStatement.ElseStatement);
-            case WhileStatementSyntax whileStatement:
-                return !SimpleMethodIsConstTrue(whileStatement.Condition) ||
-                    SimpleMethodContainsLoopExit(whileStatement.Statement);
-            case DoStatementSyntax doStatement:
-                return SimpleMethodDoCanCompleteNormally(doStatement, targetLabel: null);
-            case ForStatementSyntax forStatement:
-                return !(forStatement.Condition is null || SimpleMethodIsConstTrue(forStatement.Condition)) ||
-                    SimpleMethodContainsLoopExit(forStatement.Statement);
-            case ForInStatementSyntax or ForOfStatementSyntax:
-                return true;
-            case SwitchStatementSyntax switchStatement:
-                return SimpleMethodSwitchCanCompleteNormally(switchStatement);
-            case TryStatementSyntax tryStatement:
-                return SimpleMethodTryCanCompleteNormally(tryStatement);
-            case LabeledStatementSyntax labeledStatement:
-                if (labeledStatement.Statement is DoStatementSyntax labeledDo)
-                {
-                    return SimpleMethodDoCanCompleteNormally(
-                            labeledDo,
-                            labeledStatement.Label.Value) ||
-                        SimpleMethodContainsLabeledBreak(
-                            labeledStatement.Statement,
-                            labeledStatement.Label.Value);
-                }
-
-                return SimpleMethodStatementCanCompleteNormally(labeledStatement.Statement) ||
-                    SimpleMethodContainsLabeledBreak(labeledStatement.Statement, labeledStatement.Label.Value);
-            case WithStatementSyntax withStatement:
-                return SimpleMethodStatementCanCompleteNormally(withStatement.Statement);
-            default:
-                return true;
-        }
-    }
-
-    private static bool SimpleMethodDoCanCompleteNormally(
-        DoStatementSyntax doStatement,
-        string? targetLabel)
-    {
-        if (SimpleMethodContainsLoopExit(doStatement.Statement))
-        {
-            return true;
-        }
-
-        if (SimpleMethodIsConstTrue(doStatement.Condition))
-        {
-            return false;
-        }
-
-        return SimpleMethodStatementCanCompleteNormally(doStatement.Statement) ||
-            SimpleMethodContainsReachableContinue(
-                doStatement.Statement,
-                targetLabel,
-                allowUnlabeledContinue: true);
-    }
-
-    private static bool SimpleMethodContainsLoopExit(StatementSyntax statement)
-    {
-        switch (statement)
-        {
-            case BreakStatementSyntax { Label: null }:
-                return true;
-            case BlockSyntax block:
-                return SimpleMethodSequenceContainsLoopExit(block.Statements);
-            case IfStatementSyntax ifStatement:
-                return SimpleMethodContainsLoopExit(ifStatement.ThenStatement) ||
-                    ifStatement.ElseStatement is not null && SimpleMethodContainsLoopExit(ifStatement.ElseStatement);
-            case TryStatementSyntax tryStatement:
-                return SimpleMethodContainsLoopExit(tryStatement.TryBlock) ||
-                    tryStatement.CatchClause is not null && SimpleMethodContainsLoopExit(tryStatement.CatchClause.Block) ||
-                    tryStatement.FinallyBlock is not null && SimpleMethodContainsLoopExit(tryStatement.FinallyBlock);
-            case LabeledStatementSyntax labeledStatement:
-                return SimpleMethodContainsLoopExit(labeledStatement.Statement);
-            case WithStatementSyntax withStatement:
-                return SimpleMethodContainsLoopExit(withStatement.Statement);
-            default:
-                return false;
-        }
-    }
-
-    private static bool SimpleMethodSequenceContainsLoopExit(IReadOnlyList<StatementSyntax> statements)
-    {
-        foreach (var statement in statements)
-        {
-            if (SimpleMethodContainsLoopExit(statement))
-            {
-                return true;
-            }
-
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool SimpleMethodContainsReachableContinue(
-        StatementSyntax statement,
-        string? targetLabel,
-        bool allowUnlabeledContinue)
-    {
-        switch (statement)
-        {
-            case ContinueStatementSyntax continueStatement:
-                return continueStatement.Label is null
-                    ? allowUnlabeledContinue
-                    : targetLabel is not null && continueStatement.Label.Value == targetLabel;
-            case BlockSyntax block:
-                return SimpleMethodSequenceContainsContinue(
-                    block.Statements,
-                    targetLabel,
-                    allowUnlabeledContinue);
-            case IfStatementSyntax ifStatement:
-                var condition = SimpleMethodConstBoolean(ifStatement.Condition);
-                if (condition == true)
-                {
-                    return SimpleMethodContainsReachableContinue(
-                        ifStatement.ThenStatement,
-                        targetLabel,
-                        allowUnlabeledContinue);
-                }
-
-                if (condition == false)
-                {
-                    return ifStatement.ElseStatement is not null &&
-                        SimpleMethodContainsReachableContinue(
-                            ifStatement.ElseStatement,
-                            targetLabel,
-                            allowUnlabeledContinue);
-                }
-
-                return SimpleMethodContainsReachableContinue(
-                        ifStatement.ThenStatement,
-                        targetLabel,
-                        allowUnlabeledContinue) ||
-                    ifStatement.ElseStatement is not null &&
-                    SimpleMethodContainsReachableContinue(
-                        ifStatement.ElseStatement,
-                        targetLabel,
-                        allowUnlabeledContinue);
-            case TryStatementSyntax tryStatement:
-                return SimpleMethodContainsReachableContinue(
-                        tryStatement.TryBlock,
-                        targetLabel,
-                        allowUnlabeledContinue) ||
-                    tryStatement.CatchClause is not null &&
-                    SimpleMethodContainsReachableContinue(
-                        tryStatement.CatchClause.Block,
-                        targetLabel,
-                        allowUnlabeledContinue) ||
-                    tryStatement.FinallyBlock is not null &&
-                    SimpleMethodContainsReachableContinue(
-                        tryStatement.FinallyBlock,
-                        targetLabel,
-                        allowUnlabeledContinue);
-            case WhileStatementSyntax whileStatement:
-                return SimpleMethodContainsReachableContinue(
-                    whileStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue: false);
-            case DoStatementSyntax doStatement:
-                return SimpleMethodContainsReachableContinue(
-                    doStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue: false);
-            case ForStatementSyntax forStatement:
-                return SimpleMethodContainsReachableContinue(
-                    forStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue: false);
-            case ForInStatementSyntax forInStatement:
-                return SimpleMethodContainsReachableContinue(
-                    forInStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue: false);
-            case ForOfStatementSyntax forOfStatement:
-                return SimpleMethodContainsReachableContinue(
-                    forOfStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue: false);
-            case SwitchStatementSyntax switchStatement:
-                return switchStatement.CaseBlock.Clauses.Any(clause =>
-                    SimpleMethodSequenceContainsContinue(
-                        clause.Statements,
-                        targetLabel,
-                        allowUnlabeledContinue: false));
-            case LabeledStatementSyntax labeledStatement:
-                return SimpleMethodContainsReachableContinue(
-                    labeledStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue);
-            case WithStatementSyntax withStatement:
-                return SimpleMethodContainsReachableContinue(
-                    withStatement.Statement,
-                    targetLabel,
-                    allowUnlabeledContinue);
-            default:
-                return false;
-        }
-    }
-
-    private static bool SimpleMethodSequenceContainsContinue(
-        IReadOnlyList<StatementSyntax> statements,
-        string? targetLabel,
-        bool allowUnlabeledContinue)
-    {
-        foreach (var statement in statements)
-        {
-            if (SimpleMethodContainsReachableContinue(
-                    statement,
-                    targetLabel,
-                    allowUnlabeledContinue))
-            {
-                return true;
-            }
-
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool SimpleMethodContainsLabeledBreak(StatementSyntax statement, string label)
-    {
-        switch (statement)
-        {
-            case BreakStatementSyntax { Label.Value: var breakLabel } when breakLabel == label:
-                return true;
-            case BlockSyntax block:
-                return SimpleMethodSequenceContainsLabeledBreak(block.Statements, label);
-            case IfStatementSyntax ifStatement:
-                return SimpleMethodContainsLabeledBreak(ifStatement.ThenStatement, label) ||
-                    ifStatement.ElseStatement is not null && SimpleMethodContainsLabeledBreak(ifStatement.ElseStatement, label);
-            case WhileStatementSyntax whileStatement:
-                return SimpleMethodContainsLabeledBreak(whileStatement.Statement, label);
-            case DoStatementSyntax doStatement:
-                return SimpleMethodContainsLabeledBreak(doStatement.Statement, label);
-            case ForStatementSyntax forStatement:
-                return SimpleMethodContainsLabeledBreak(forStatement.Statement, label);
-            case ForInStatementSyntax forInStatement:
-                return SimpleMethodContainsLabeledBreak(forInStatement.Statement, label);
-            case ForOfStatementSyntax forOfStatement:
-                return SimpleMethodContainsLabeledBreak(forOfStatement.Statement, label);
-            case SwitchStatementSyntax switchStatement:
-                return switchStatement.CaseBlock.Clauses.Any(clause =>
-                    clause.Statements.Any(child => SimpleMethodContainsLabeledBreak(child, label)));
-            case TryStatementSyntax tryStatement:
-                return SimpleMethodContainsLabeledBreak(tryStatement.TryBlock, label) ||
-                    tryStatement.CatchClause is not null && SimpleMethodContainsLabeledBreak(tryStatement.CatchClause.Block, label) ||
-                    tryStatement.FinallyBlock is not null && SimpleMethodContainsLabeledBreak(tryStatement.FinallyBlock, label);
-            case LabeledStatementSyntax labeledStatement:
-                return SimpleMethodContainsLabeledBreak(labeledStatement.Statement, label);
-            case WithStatementSyntax withStatement:
-                return SimpleMethodContainsLabeledBreak(withStatement.Statement, label);
-            default:
-                return false;
-        }
-    }
-
-    private static bool SimpleMethodSequenceContainsLabeledBreak(
-        IReadOnlyList<StatementSyntax> statements,
-        string label)
-    {
-        foreach (var statement in statements)
-        {
-            if (SimpleMethodContainsLabeledBreak(statement, label))
-            {
-                return true;
-            }
-
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool SimpleMethodSwitchCanCompleteNormally(SwitchStatementSyntax switchStatement)
-    {
-        var clauses = switchStatement.CaseBlock.Clauses;
-        if (!clauses.Any(static clause => clause is DefaultClauseSyntax))
-        {
-            return true;
-        }
-
-        var canExitFromClause = new bool[clauses.Count];
-        for (var i = clauses.Count - 1; i >= 0; i--)
-        {
-            var statements = clauses[i].Statements;
-            if (SimpleMethodSequenceContainsSwitchBreak(statements))
-            {
-                canExitFromClause[i] = true;
-                continue;
-            }
-
-            var fallsThrough = SimpleMethodSequenceCanCompleteNormally(statements);
-            canExitFromClause[i] = fallsThrough && (i == clauses.Count - 1 || canExitFromClause[i + 1]);
-        }
-
-        return canExitFromClause.Any(static value => value);
-    }
-
-    private static bool SimpleMethodSequenceCanCompleteNormally(IReadOnlyList<StatementSyntax> statements)
-    {
-        foreach (var statement in statements)
-        {
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool SimpleMethodSequenceContainsSwitchBreak(IReadOnlyList<StatementSyntax> statements)
-    {
-        foreach (var statement in statements)
-        {
-            if (SimpleMethodContainsSwitchBreak(statement))
-            {
-                return true;
-            }
-
-            if (!SimpleMethodStatementCanCompleteNormally(statement))
-            {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool SimpleMethodContainsSwitchBreak(StatementSyntax statement)
-    {
-        switch (statement)
-        {
-            case BreakStatementSyntax { Label: null }:
-                return true;
-            case BlockSyntax block:
-                return SimpleMethodSequenceContainsSwitchBreak(block.Statements);
-            case IfStatementSyntax ifStatement:
-                return SimpleMethodContainsSwitchBreak(ifStatement.ThenStatement) ||
-                    ifStatement.ElseStatement is not null && SimpleMethodContainsSwitchBreak(ifStatement.ElseStatement);
-            case TryStatementSyntax tryStatement:
-                return SimpleMethodContainsSwitchBreak(tryStatement.TryBlock) ||
-                    tryStatement.CatchClause is not null && SimpleMethodContainsSwitchBreak(tryStatement.CatchClause.Block) ||
-                    tryStatement.FinallyBlock is not null && SimpleMethodContainsSwitchBreak(tryStatement.FinallyBlock);
-            case LabeledStatementSyntax labeledStatement:
-                return SimpleMethodContainsSwitchBreak(labeledStatement.Statement);
-            case WithStatementSyntax withStatement:
-                return SimpleMethodContainsSwitchBreak(withStatement.Statement);
-            default:
-                return false;
-        }
-    }
-
-    private static bool SimpleMethodTryCanCompleteNormally(TryStatementSyntax tryStatement)
-    {
-        if (tryStatement.FinallyBlock is { } finallyBlock &&
-            !SimpleMethodBlockCanCompleteNormally(finallyBlock))
-        {
-            return false;
-        }
-
-        var tryCanComplete = SimpleMethodBlockCanCompleteNormally(tryStatement.TryBlock);
-        if (tryStatement.CatchClause is not { } catchClause)
-        {
-            return tryCanComplete;
-        }
-
-        // Pinned flow analysis keeps the catch edge in the normal flow graph even when the
-        // try body's final statement returns; an empty catch therefore permits fallthrough.
-        return tryCanComplete || SimpleMethodBlockCanCompleteNormally(catchClause.Block);
-    }
-
-    private static bool? SimpleMethodConstBoolean(ExpressionSyntax expression)
-    {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
-        {
-            expression = parenthesized.Expression;
-        }
-
-        return expression is LiteralExpressionSyntax literal
-            ? literal.Kind switch
-            {
-                SyntaxKind.TrueLiteralExpression => true,
-                SyntaxKind.FalseLiteralExpression => false,
-                _ => null,
-            }
-            : null;
-    }
-
-    private static bool SimpleMethodIsConstTrue(ExpressionSyntax expression) =>
-        SimpleMethodConstBoolean(expression) == true;
 
     private TsType WrapPromiseTypeForInference(TsType returnType) =>
         _libraries is not null &&
@@ -14672,19 +13654,14 @@ public sealed class TypeResolver
             ? promiseInterface.Instantiate([returnType])
             : new ObjectType($"Promise<{returnType.DisplayName}>");
 
-    private TsType WrapGeneratorTypeForInference(
-        TsType yieldType,
-        TsType returnType,
-        bool isAsync,
-        TsType? nextType = null)
+    private TsType WrapGeneratorTypeForInference(TsType yieldType, TsType returnType, bool isAsync)
     {
         var generatorName = isAsync ? "AsyncGenerator" : "Generator";
-        var resolvedNextType = nextType ?? PrimitiveType.Unknown;
         return _libraries is not null &&
             _libraries.TryGetType(generatorName, out var generatorType) &&
             generatorType is InterfaceSymbol generatorInterface
-                ? generatorInterface.Instantiate([yieldType, returnType, resolvedNextType])
-                : new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, {resolvedNextType.DisplayName}>");
+                ? generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown])
+                : new ObjectType($"{generatorName}<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
     }
 
     private bool TryApplySimpleNullishGuardAssignment(
@@ -24121,40 +23098,18 @@ public sealed class TypeResolver
             _diagnostics.ReportError(_source, template.Span, 2590, DiagnosticMessages.Format(2590)));
     }
 
-    private static TsType ResolveLiteralType(ExpressionSyntax literal, bool isFresh = false) => literal.Kind switch
+    private static TsType ResolveLiteralType(ExpressionSyntax literal) => literal.Kind switch
     {
         SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => new LiteralType(
             new ExpressionSyntaxValue(JsStringCodec.Quote(literal is LiteralExpressionSyntax stringLiteral ? stringLiteral.CookedValue : literal.Text)),
-            PrimitiveType.String,
-            isFresh),
-        SyntaxKind.NumericLiteralExpression => new LiteralType(
-            new ExpressionSyntaxValue(literal.Text),
-            PrimitiveType.Number,
-            isFresh),
-        SyntaxKind.BigIntLiteralExpression => CreateResolvedBigIntLiteralType(literal.Text, isFresh),
-        SyntaxKind.TrueLiteralExpression => new LiteralType(
-            new ExpressionSyntaxValue("true"),
-            PrimitiveType.Boolean,
-            isFresh),
-        SyntaxKind.FalseLiteralExpression => new LiteralType(
-            new ExpressionSyntaxValue("false"),
-            PrimitiveType.Boolean,
-            isFresh),
+            PrimitiveType.String),
+        SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text), PrimitiveType.Number),
+        SyntaxKind.BigIntLiteralExpression => TemplateLiteralFormatting.CreateBigIntLiteralType(literal.Text),
+        SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
+        SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean),
         SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
         _ => PrimitiveType.Null,
     };
-
-    private static TsType CreateResolvedBigIntLiteralType(string rawText, bool isFresh)
-    {
-        var literal = TemplateLiteralFormatting.CreateBigIntLiteralType(rawText);
-        return isFresh
-            ? new LiteralType(
-                new ExpressionSyntaxValue(literal.Value),
-                PrimitiveType.BigInt,
-                isFresh: true,
-                underlyingValue: literal.UnderlyingValue)
-            : literal;
-    }
 
     internal string ResolvePropertyName(NameSyntax name)
     {
