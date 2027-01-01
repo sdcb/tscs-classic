@@ -763,7 +763,8 @@ public sealed class Parser
 
         if (modifiers != SyntaxModifiers.None || decorators.Count != 0)
         {
-            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1003, "Declaration expected.");
+            // Provenance: pinned typescript-go internal/parser/parser.go parseDeclarationWorker.
+            _diagnostics.ReportError(_source, new TextSpan(_current.FullStart, 0), 1146, DiagnosticMessages.Format(1146));
             return WithDecorators(new MissingDeclarationSyntax(_source, SpanFrom(start), modifiers), decorators);
         }
 
@@ -3120,37 +3121,62 @@ public sealed class Parser
         {
         if (Take(SyntaxKind.OpenBraceToken))
         {
-            _parsingContexts |= ParsingContext.EnumMembers;
-            while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            var previousMemberParsingContexts = PushParsingContext(ParsingContext.EnumMembers);
+            try
             {
-                var before = _current.Start;
-                var memberStart = _current.Start;
-                var memberName = ParsePropertyName();
-                ExpressionSyntax? initializer = null;
-                if (Take(SyntaxKind.EqualsToken))
+                // Provenance: pinned typescript-go internal/parser/parser.go
+                // parseEnumDeclaration -> parseDelimitedList(PCEnumMembers, parseEnumMember).
+                while (true)
                 {
-                    initializer = ParseAssignmentExpression();
-                }
+                    if (IsListElement(ParsingContext.EnumMembers, inErrorRecovery: false))
+                    {
+                        var before = _current.FullStart;
+                        var memberStart = _current.Start;
+                        var memberName = ParsePropertyName();
+                        ExpressionSyntax? initializer = null;
+                        if (Take(SyntaxKind.EqualsToken))
+                        {
+                            initializer = ParseAssignmentExpression();
+                        }
 
-                members.Add(new EnumMemberSyntax(_source, SpanFrom(memberStart), memberName, initializer));
-                if (Take(SyntaxKind.CommaToken))
-                {
-                    continue;
-                }
+                        members.Add(new EnumMemberSyntax(_source, SpanFrom(memberStart), memberName, initializer));
+                        if (Take(SyntaxKind.CommaToken))
+                        {
+                            continue;
+                        }
 
-                if (At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken))
-                {
-                    break;
-                }
+                        if (IsListTerminator(ParsingContext.EnumMembers))
+                        {
+                            break;
+                        }
 
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1357, DiagnosticMessages.Format(1357));
-                if (_current.Start == before)
-                {
-                    NextToken();
+                        // Provenance: pinned typescript-go internal/parser/parser.go
+                        // parseDelimitedList(PCEnumMembers) reports TS1357 on the current token.
+                        _diagnostics.ReportError(_source, _current.Span, 1357, DiagnosticMessages.Format(1357));
+                        if (_current.FullStart == before)
+                        {
+                            NextToken();
+                        }
+
+                        continue;
+                    }
+
+                    if (IsListTerminator(ParsingContext.EnumMembers))
+                    {
+                        break;
+                    }
+
+                    if (AbortParsingListOrMoveToNextToken(ParsingContext.EnumMembers))
+                    {
+                        break;
+                    }
                 }
             }
+            finally
+            {
+                _parsingContexts = previousMemberParsingContexts;
+            }
 
-            _parsingContexts = previousParsingContexts;
             Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         }
         else
@@ -7687,6 +7713,11 @@ public sealed class Parser
         else if (context == ParsingContext.ImportAttributes)
         {
             _diagnostics.ReportError(_source, _current.Span, 1478, DiagnosticMessages.Format(1478));
+        }
+        else if (context == ParsingContext.EnumMembers)
+        {
+            // Provenance: pinned typescript-go internal/parser/parser.go parsingContextErrors(PCEnumMembers).
+            _diagnostics.ReportError(_source, _current.Span, 1132, DiagnosticMessages.Format(1132));
         }
 
         if (IsInSomeParsingContext())
