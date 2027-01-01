@@ -634,7 +634,7 @@ public sealed class OptionalPropertyUndefinedCacheRegressionTests
             diagnostics.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
         Assert.Contains("\"a\" | \"b\" | undefined", diagnostics[0].Message, StringComparison.Ordinal);
         Assert.Contains("\"a\" | \"b\" | undefined", diagnostics[1].Message, StringComparison.Ordinal);
-        Assert.Contains("Type '1' is not assignable to type 'Alias'.", diagnostics[2].Message, StringComparison.Ordinal);
+        Assert.Contains("Type '1' is not assignable to type '\"a\" | \"b\" | undefined'.", diagnostics[2].Message, StringComparison.Ordinal);
         Assert.Contains("\"a\" | \"b\" | undefined", diagnostics[3].Message, StringComparison.Ordinal);
     }
 
