@@ -2018,6 +2018,17 @@ public sealed partial class Checker
             var dependsOnProvisionalReturn = false;
             if (declaration.Initializer is { } initializer)
             {
+                // Resolving a top-level arrow initializer from a speculative call can populate
+                // its symbol type while diagnostics are suppressed. Recheck its body in the
+                // normal top-level statement pass, where the existing deferred-body path lifts
+                // initializer flow suppression for exactly this canonical diagnostic pass.
+                if (_diagnosticSuppressionDepth > 0 &&
+                    IsTopLevelVariableDeclaration(declaration) &&
+                    initializer is ArrowFunctionSyntax)
+                {
+                    _deferredTopLevelInitializerBodies.Add(declaration);
+                }
+
                 var dependencyFrameDepth = ++_preResolutionInitializerDependencyDepth;
                 try
                 {

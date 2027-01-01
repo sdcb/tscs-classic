@@ -1953,6 +1953,14 @@ public sealed class InterfaceSymbol : TypeSymbol
                  incomingOverloads.Any(TypeResolver.HasTypePredicateSignature) ||
                  TypeResolver.ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
             {
+                // Provenance: pinned typescript-go internal/checker/checker.go reorderCandidates
+                // (9047-9094) inserts each later declaration parent group at the cutoff before
+                // earlier groups. For own methods merged across bundled library interfaces
+                // (for example Object.keys), place the incoming group first so overload
+                // fallback observes the same declaration-group order as the pinned checker.
+                IReadOnlyList<FunctionType> mergedOverloads = preferLibraryTypes && existingIsOwn && incomingIsOwn
+                    ? [.. incomingOverloads, .. existingOverloads]
+                    : [.. existingOverloads, .. incomingOverloads];
                 properties[existingIndex] = property with
                 {
                     Type = new ObjectType(
@@ -1960,7 +1968,7 @@ public sealed class InterfaceSymbol : TypeSymbol
                         // Preserve declaration groups; OrderMergedOverloads only promotes
                         // collection-family signatures within bundled library merges.
                         callSignatures: TypeResolver.OrderMergedOverloads(
-                            [.. existingOverloads, .. incomingOverloads],
+                            mergedOverloads,
                             promoteLibraryCollectionSlots: preferLibraryTypes))
                     {
                         IsSyntheticOverloadHolder = true,
