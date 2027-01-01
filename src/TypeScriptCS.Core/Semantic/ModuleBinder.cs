@@ -723,7 +723,9 @@ internal sealed class ModuleLinkContext
                     (moduleAugmentations ??= []).Add(new ModuleAugmentation(
                         targetModule,
                         module,
-                        block.Statements));
+                        block.Statements,
+                        literal.Span,
+                        name));
                     continue;
                 }
 
@@ -837,9 +839,23 @@ internal sealed class ModuleLinkContext
 
         if (moduleAugmentations is not null)
         {
+            HashSet<(SourceModule Origin, string Specifier)>? invalidAugmentations = null;
             foreach (var augmentation in moduleAugmentations)
             {
                 CompilationFileSystem.CheckCancellation(CompilationCheckpoint.ModuleBind);
+                if (!augmentation.Target.Binder.AllowsModuleAugmentation())
+                {
+                    if ((invalidAugmentations ??= []).Add(
+                            (augmentation.Origin, augmentation.Specifier)))
+                    {
+                        augmentation.Origin.Binder.ReportModuleAugmentationNonModuleEntity(
+                            augmentation.SpecifierSpan,
+                            augmentation.Specifier);
+                    }
+
+                    continue;
+                }
+
                 augmentation.Target.Binder.MergeAugmentedModule(
                     augmentation.Statements,
                     augmentation.Origin.Binder);
@@ -1282,7 +1298,9 @@ internal sealed class ModuleLinkContext
     private sealed record ModuleAugmentation(
         SourceModule Target,
         SourceModule Origin,
-        IReadOnlyList<StatementSyntax> Statements);
+        IReadOnlyList<StatementSyntax> Statements,
+        TextSpan SpecifierSpan,
+        string Specifier);
 
     public ExportLookupResult LookupExport(ModuleBinder module, string exportName)
     {
@@ -1559,6 +1577,7 @@ internal sealed partial class ModuleBinder
     private Dictionary<string, SourceModule>? _cjsDefaultWrapperLocals;
     private Dictionary<string, SourceModule>? _namespaceImports;
     private Dictionary<string, ExportBinding>? _unknownExportBindings;
+    private Dictionary<string, ExportBinding>? _invalidExportEqualsReExportBindings;
     private HashSet<ValueSymbol>? _namespaceValueSymbols;
     private Dictionary<string, ModuleBinder>? _nestedNamespaceBindersByName;
     private Dictionary<string, ValueSymbol>? _namespaceSymbolsByName;
@@ -1584,6 +1603,7 @@ internal sealed partial class ModuleBinder
     [ThreadStatic]
     private static int t_namespacePropertyBuildDepth;
     private bool _exportEqualsUnknown;
+    private bool _hasExportEquals;
     private List<TsProperty>? _namespaceRuntimeProperties;
     private bool _buildingNamespaceRuntimeProperties;
 
@@ -1604,6 +1624,8 @@ internal sealed partial class ModuleBinder
         _namespaceImports ??= new Dictionary<string, SourceModule>(StringComparer.Ordinal);
     private Dictionary<string, ExportBinding> UnknownExportBindings =>
         _unknownExportBindings ??= new Dictionary<string, ExportBinding>(StringComparer.Ordinal);
+    private Dictionary<string, ExportBinding> InvalidExportEqualsReExportBindings =>
+        _invalidExportEqualsReExportBindings ??= new Dictionary<string, ExportBinding>(StringComparer.Ordinal);
     private HashSet<ValueSymbol> NamespaceValueSymbols =>
         _namespaceValueSymbols ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
     private Dictionary<string, ModuleBinder> NestedNamespaceBindersByName =>
@@ -5024,6 +5046,8 @@ internal sealed partial class ModuleBinder
     private void BindExportEquals(ExportAssignmentSyntax assignment)
     {
         ValidateVerbatimExportEquals(assignment);
+        _hasExportEquals = true;
+        ReportExportEqualsInEsModule(assignment);
 
         if (assignment.Expression is IdentifierExpressionSyntax globalIdentifier &&
             _module.IsAmbientContext &&
@@ -5141,6 +5165,32 @@ internal sealed partial class ModuleBinder
         // export = globalThis.console and similar ambient expressions cannot be resolved
         // syntactically here; behave as an ambient module whose unknown members are any.
         _exportEqualsUnknown = true;
+    }
+
+    private void ReportExportEqualsInEsModule(ExportAssignmentSyntax assignment)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkExportAssignment.
+        // export= is rejected for non-ambient ESM-targeted files unless the file is explicitly
+        // CommonJS-formatted; ambient declaration files are only rejected in ESM format.
+        if (_parentNamespaceBinder is not null)
+        {
+            return;
+        }
+
+        var module = Context.Options.Module;
+        if (module == "preserve" || !IsEs2015OrLaterModuleKind(module))
+        {
+            return;
+        }
+
+        var emitFormat = ModuleFormatHelpers.GetEmitModuleFormatOfFile(Context.Options, _module.FilePath);
+        var isInvalid = _module.IsAmbientContext
+            ? emitFormat == ModuleFormat.EsModule
+            : emitFormat != ModuleFormat.CommonJs;
+        if (isInvalid)
+        {
+            Report(assignment.Span, 1203, DiagnosticMessages.Format(1203));
+        }
     }
 
     private void ValidateVerbatimExportEquals(ExportAssignmentSyntax assignment)
@@ -5426,6 +5476,14 @@ internal sealed partial class ModuleBinder
                     continue;
                 }
 
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // errorNoModuleMemberSymbol is only reached when alias resolution returns
+                // nil; a circular alias resolves to the shared unknown symbol instead.
+                if (result.Status == ExportLookupStatus.Circular)
+                {
+                    continue;
+                }
+
                 if (validation.IsDefault)
                 {
                     if (validation.Target.Binder.CanHaveSyntheticDefault())
@@ -5458,10 +5516,31 @@ internal sealed partial class ModuleBinder
                 }
 
                 var quotedSpecifier = Quote(validation.Edge.Specifier);
-                if (targetBinder.GetNamedExportNames().Count == 0 &&
+                if (!targetBinder._hasExportEquals &&
+                    targetBinder.GetNamedExportNames().Count == 0 &&
                     targetBinder.ResolveExportCore("default", new HashSet<ExportLookupKey>()).Status == ExportLookupStatus.Found)
                 {
                     Report(validation.Span, 2614, DiagnosticMessages.Format(2614, quotedSpecifier, validation.ImportedName));
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // errorNoModuleMemberSymbol/reportNonExportedMember: a real default export
+                // suggests a default import, while export= is a distinct module symbol.
+                if (targetBinder._hasExportEquals)
+                {
+                    if (targetBinder.ExportEqualsReferencesLocal(validation.ImportedName))
+                    {
+                        ReportInvalidImportEqualsExportMember(
+                            validation.Span,
+                            validation.ImportedName,
+                            quotedSpecifier);
+                    }
+                    else
+                    {
+                        Report(validation.Span, 2305, DiagnosticMessages.Format(2305, quotedSpecifier, validation.ImportedName));
+                    }
+
                     continue;
                 }
 
@@ -5574,10 +5653,22 @@ internal sealed partial class ModuleBinder
                     directive.Target.CanHaveSyntheticDefault();
                 if (result.Status != ExportLookupStatus.Found && !canUseSyntheticDefault)
                 {
-                    Report(
-                        directive.Specifier.LocalName.Span,
-                        2305,
-                        DiagnosticMessages.Format(2305, Quote(directive.ModuleSpecifier), directive.ImportedName));
+                    var quotedSpecifier = Quote(directive.ModuleSpecifier);
+                    if (directive.Target.HasExportEqualsReferenceToLocal(directive.ImportedName))
+                    {
+                        ReportInvalidImportEqualsExportMember(
+                            directive.Specifier.LocalName.Span,
+                            directive.ImportedName,
+                            quotedSpecifier);
+                    }
+                    else
+                    {
+                        Report(
+                            directive.Specifier.LocalName.Span,
+                            2305,
+                            DiagnosticMessages.Format(2305, quotedSpecifier, directive.ImportedName));
+                    }
+
                     continue;
                 }
 
@@ -5934,12 +6025,22 @@ internal sealed partial class ModuleBinder
         }
     }
 
-    internal ExportLookupResult ResolveExportCore(string exportName, HashSet<ExportLookupKey> active)
+    internal ExportLookupResult ResolveExportCore(string exportName, HashSet<ExportLookupKey> active) =>
+        ResolveExportCore(exportName, active, hasExplicitAlias: false);
+
+    private ExportLookupResult ResolveExportCore(
+        string exportName,
+        HashSet<ExportLookupKey> active,
+        bool hasExplicitAlias)
     {
         var key = new ExportLookupKey(this, exportName);
         if (!active.Add(key))
         {
-            return ExportLookupResult.Circular;
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getExportsOfModuleWorker stops export-star back-edges at visited symbols, so a
+            // pure export-star cycle is a missing member; a named re-export alias cycle resolves
+            // to the shared unknown symbol and must not report TS2305 downstream.
+            return hasExplicitAlias ? ExportLookupResult.Circular : ExportLookupResult.NotFound;
         }
 
         try
@@ -5978,7 +6079,10 @@ internal sealed partial class ModuleBinder
                         continue;
                     }
 
-                    var result = moduleExport.Target.ResolveExportCore(moduleExport.ImportedName, active);
+                    var result = moduleExport.Target.ResolveExportCore(
+                        moduleExport.ImportedName,
+                        active,
+                        hasExplicitAlias: true);
                     if (result.Status == ExportLookupStatus.NotFound &&
                         moduleExport.ImportedName == "default" &&
                         !moduleExport.IsTypeOnly &&
@@ -5994,6 +6098,18 @@ internal sealed partial class ModuleBinder
                         return new ExportLookupResult(
                             ExportLookupStatus.Found,
                             new ExportBinding(this, typeSymbol: null, synthetic, isTypeOnly: false));
+                    }
+                    if (result.Status == ExportLookupStatus.NotFound &&
+                        !moduleExport.IsTypeOnly &&
+                        moduleExport.Target.HasExportEqualsReferenceToLocal(moduleExport.ImportedName))
+                    {
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // getExternalModuleMember resolves an invalid named re-export from an
+                        // export= module to the shared unknown alias symbol. Preserve that
+                        // found-but-unknown binding so downstream imports do not add TS2305.
+                        return new ExportLookupResult(
+                            ExportLookupStatus.Found,
+                            GetInvalidExportEqualsReExportBinding(exportName, moduleExport.Specifier.Span));
                     }
                     if (result.Status == ExportLookupStatus.Found &&
                         result.Binding is not null &&
@@ -6034,7 +6150,7 @@ internal sealed partial class ModuleBinder
                         continue;
                     }
 
-                    var result = mergedNamespace.ResolveExportCore(exportName, active);
+                    var result = mergedNamespace.ResolveExportCore(exportName, active, hasExplicitAlias);
                     if (result.Status != ExportLookupStatus.NotFound)
                     {
                         return result;
@@ -6073,7 +6189,7 @@ internal sealed partial class ModuleBinder
             {
                 foreach (var star in _starExports)
                 {
-                    var result = star.Target.ResolveExportCore(exportName, active);
+                    var result = star.Target.ResolveExportCore(exportName, active, hasExplicitAlias);
                     if (result.Status == ExportLookupStatus.Found && result.Binding is { } starBinding)
                     {
                         var isTypeOnly = star.IsTypeOnly || starBinding.IsTypeOnly;
@@ -8242,6 +8358,328 @@ internal sealed partial class ModuleBinder
 
         var exportName = IsDefaultExport(modifiers) ? "default" : (typeSymbol?.Name ?? valueSymbol!.Name);
         AddDirectExport(exportName, typeSymbol, valueSymbol);
+    }
+
+    private static bool IsEs2015OrLaterModuleKind(string moduleKind) =>
+        moduleKind is "es6" or "es2015" or "es2016" or "es2017" or "es2018" or "es2019" or
+            "es2020" or "es2021" or "es2022" or "es2023" or "es2024" or "es2025" or
+            "esnext" or "preserve" ||
+        ModuleFormatHelpers.IsNodeModuleKind(moduleKind);
+
+    internal bool AllowsModuleAugmentation()
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go mergeModuleAugmentation.
+        // A module augmentation resolves export= before testing for namespace flags.
+        if (!_hasExportEquals)
+        {
+            return true;
+        }
+
+        if (!TryGetExportEqualsExpression(out var exportEqualsExpression) ||
+            exportEqualsExpression is null)
+        {
+            return false;
+        }
+
+        if (ExportEqualsTargetHasNamespaceFlags(exportEqualsExpression))
+        {
+            return true;
+        }
+
+        if (!TryGetExportEqualsValue(out var exportEqualsValue) || exportEqualsValue is null)
+        {
+            return false;
+        }
+
+        var identity = ResolveExportEqualsValueIdentity(exportEqualsValue);
+        if (identity is ModuleBinder)
+        {
+            return true;
+        }
+
+        return identity is ValueSymbol valueSymbol && HasNamespaceAugmentationFlags(valueSymbol);
+    }
+
+    internal void ReportModuleAugmentationNonModuleEntity(TextSpan span, string specifier)
+    {
+        Report(span, 2671, DiagnosticMessages.Format(2671, specifier));
+    }
+
+    private void ReportInvalidImportEqualsExportMember(
+        TextSpan span,
+        string importedName,
+        string quotedSpecifier)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // reportInvalidImportEqualsExportMember.
+        if (IsEs2015OrLaterModuleKind(Context.Options.Module))
+        {
+            Report(span, 2595, DiagnosticMessages.Format(2595, importedName));
+        }
+        else if (ModuleFormatHelpers.HasExtension(_module.FilePath, ".js", ".jsx", ".mjs", ".cjs"))
+        {
+            Report(span, 2597, DiagnosticMessages.Format(2597, importedName));
+        }
+        else
+        {
+            Report(
+                span,
+                2616,
+                DiagnosticMessages.Format(2616, importedName, importedName, quotedSpecifier));
+        }
+    }
+
+    private bool ExportEqualsReferencesLocal(string localName)
+    {
+        if (!TryGetExportEqualsValue(out var exportEqualsValue) ||
+            exportEqualsValue is null ||
+            !_module.Values.TryGetValue(localName, out var localValue))
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(exportEqualsValue, localValue))
+        {
+            return true;
+        }
+
+        var exportedIdentity = ResolveExportEqualsValueIdentity(exportEqualsValue);
+        var localIdentity = ResolveExportEqualsValueIdentity(localValue);
+        return exportedIdentity is not null &&
+               localIdentity is not null &&
+               ReferenceEquals(exportedIdentity, localIdentity);
+    }
+
+    private bool HasExportEqualsReferenceToLocal(string localName) =>
+        _hasExportEquals && ExportEqualsReferencesLocal(localName);
+
+    private ExportBinding GetInvalidExportEqualsReExportBinding(string exportName, TextSpan span)
+    {
+        var bindings = InvalidExportEqualsReExportBindings;
+        if (!bindings.TryGetValue(exportName, out var binding))
+        {
+            var errorType = new ErrorTypeSymbol(exportName, span);
+            var valueSymbol = new ValueSymbol(exportName, span)
+            {
+                Type = ErrorType.Instance,
+                IsTypeResolved = true,
+            };
+            binding = new ExportBinding(this, errorType, valueSymbol, isTypeOnly: false);
+            bindings[exportName] = binding;
+        }
+
+        return binding;
+    }
+
+    private static bool HasNamespaceAugmentationFlags(ValueSymbol value) =>
+        SymbolFlagsAdapter.GetFlags(value).HasAny(SymbolFlags.Namespace);
+
+    private bool ExportEqualsTargetHasNamespaceFlags(ExpressionSyntax expression)
+    {
+        var segments = new Stack<string>();
+        // Provenance: pinned typescript-go internal/ast IsPropertyAccessEntityNameExpression
+        // accepts optional property access (QuestionDotToken) as part of an entity-name chain.
+        while (expression is PropertyAccessExpressionSyntax access)
+        {
+            segments.Push(access.Name.Value);
+            expression = access.Expression;
+        }
+
+        if (expression is not IdentifierExpressionSyntax root)
+        {
+            return false;
+        }
+
+        var current = ResolveExportEqualsNamespaceRoot(root.Value);
+        if (current is not null)
+        {
+            while (segments.Count > 1)
+            {
+                current = current.ResolveNamespaceTargetBinder(segments.Pop());
+                if (current is null)
+                {
+                    return false;
+                }
+            }
+
+            if (segments.Count == 0)
+            {
+                return true;
+            }
+
+            var finalName = segments.Pop();
+            if (current.ResolveNamespaceTargetBinder(finalName) is not null)
+            {
+                return true;
+            }
+
+            // Provenance: pinned typescript-go internal/ast SymbolFlagsNamespace includes
+            // Enum, and internal/checker/checker.go mergeModuleAugmentation tests that mask
+            // after resolving the export= target.
+            var lookup = current.ResolveExportCore(finalName, new HashSet<ExportLookupKey>());
+            if (lookup.Status != ExportLookupStatus.Found ||
+                lookup.Binding?.ValueSymbol is not { } memberValue)
+            {
+                return false;
+            }
+
+            var canonicalMember = current.ResolveCanonicalExportValueSymbol(
+                memberValue,
+                new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance)) ?? memberValue;
+            return HasNamespaceAugmentationFlags(canonicalMember);
+        }
+
+        if (segments.Count != 0 || !_module.Values.TryGetValue(root.Value, out var rootValue))
+        {
+            return false;
+        }
+
+        var canonicalRoot = ResolveCanonicalExportValueSymbol(
+            rootValue,
+            new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance)) ?? rootValue;
+        return HasNamespaceAugmentationFlags(canonicalRoot);
+    }
+
+    private ModuleBinder? ResolveExportEqualsNamespaceRoot(string name)
+    {
+        if (ResolveNamespaceTargetBinder(name) is { } direct)
+        {
+            return direct;
+        }
+
+        if (!_module.Values.TryGetValue(name, out var localValue))
+        {
+            return null;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // mergeModuleAugmentation follows imported class/namespace merges to the exported
+        // namespace symbol before testing the Namespace flag.
+        var canonical = ResolveCanonicalExportValueSymbol(
+            localValue,
+            new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance));
+        if (canonical is null)
+        {
+            return null;
+        }
+
+        if (canonical.Type is ModuleNamespaceType namespaceType)
+        {
+            return namespaceType.Target;
+        }
+
+        foreach (var mergedNamespace in canonical.MergedNamespaceValues)
+        {
+            if (mergedNamespace.Type is ModuleNamespaceType mergedType)
+            {
+                return mergedType.Target;
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryGetExportEqualsExpression(out ExpressionSyntax? expression)
+    {
+        var statements = _module.Syntax.Statements;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (statements[i] is ExportAssignmentSyntax { IsExportEquals: true } assignment)
+            {
+                expression = assignment.Expression;
+                return true;
+            }
+        }
+
+        expression = null;
+        return false;
+    }
+
+    private bool TryGetExportEqualsValue(out ValueSymbol? value)
+    {
+        if (!TryGetExportEqualsExpression(out var expression))
+        {
+            value = null;
+            return false;
+        }
+
+        value = expression is IdentifierExpressionSyntax identifier &&
+                _module.Values.TryGetValue(identifier.Value, out var local)
+            ? local
+            : null;
+        return true;
+    }
+
+    private object? ResolveExportEqualsValueIdentity(ValueSymbol value)
+    {
+        var activeExports = new HashSet<ExportLookupKey>();
+        var activeModules = new HashSet<ModuleBinder>(ReferenceEqualityComparer.Instance)
+        {
+            this,
+        };
+        return ResolveCanonicalExportEqualsValueIdentity(value, activeExports, activeModules);
+    }
+
+    private static object? ResolveCanonicalExportEqualsValueIdentity(
+        ValueSymbol value,
+        HashSet<ExportLookupKey> activeExports,
+        HashSet<ModuleBinder> activeModules)
+    {
+        switch (value)
+        {
+            case ImportedValueSymbol { Target: { } target } imported:
+            {
+                var key = new ExportLookupKey(target, imported.ExportName);
+                if (!activeExports.Add(key))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    var lookup = target.ResolveExportCore(imported.ExportName, new HashSet<ExportLookupKey>());
+                    if (lookup.Status != ExportLookupStatus.Found ||
+                        lookup.Binding?.ValueSymbol is not { } targetValue)
+                    {
+                        return null;
+                    }
+
+                    return ResolveCanonicalExportEqualsValueIdentity(targetValue, activeExports, activeModules);
+                }
+                finally
+                {
+                    activeExports.Remove(key);
+                }
+            }
+            case NamespaceValueSymbol { Target: { } target }:
+            {
+                if (!activeModules.Add(target))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    if (target.TryGetExportEqualsValue(out var exportEqualsValue))
+                    {
+                        return exportEqualsValue is null
+                            ? null
+                            : ResolveCanonicalExportEqualsValueIdentity(
+                                exportEqualsValue,
+                                activeExports,
+                                activeModules);
+                    }
+
+                    return target;
+                }
+                finally
+                {
+                    activeModules.Remove(target);
+                }
+            }
+            default:
+                return value;
+        }
     }
 
     private void AddDirectExport(string exportName, ExportBinding binding)
