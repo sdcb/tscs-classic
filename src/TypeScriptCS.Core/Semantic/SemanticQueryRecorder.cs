@@ -28,7 +28,6 @@ internal sealed class SemanticQueryRecorder
     private readonly Dictionary<MemberSymbolKey, int> _memberIds = [];
     private readonly HashSet<int> _unsupportedSymbolIds = [];
     private int _nextSymbolId;
-    private bool _hasUnsupportedAliasSyntax;
 
     internal void RecordValue(
         SourceText source,
@@ -48,7 +47,8 @@ internal sealed class SemanticQueryRecorder
         bool suppressHoverText = false,
         bool markUnsupported = false,
         TextSpan? completionScopeSpan = null,
-        int completionScopeDepth = 0)
+        int completionScopeDepth = 0,
+        object? queryIdentity = null)
     {
         if (type is ErrorType || span.Length <= 0)
         {
@@ -92,7 +92,9 @@ internal sealed class SemanticQueryRecorder
         lock (_gate)
         {
             var file = GetOrAddFileLocked(normalizedPath, source);
-            var symbolId = GetOrAddValueSymbolIdLocked(symbol);
+            var symbolId = queryIdentity is null
+                ? GetOrAddValueSymbolIdLocked(symbol)
+                : GetOrAddQueryIdentityIdLocked(queryIdentity);
             if (markUnsupported)
             {
                 _unsupportedSymbolIds.Add(symbolId);
@@ -133,7 +135,8 @@ internal sealed class SemanticQueryRecorder
         object? definitionTargetSymbol = null,
         bool markUnsupported = false,
         TextSpan? completionScopeSpan = null,
-        int completionScopeDepth = 0)
+        int completionScopeDepth = 0,
+        object? queryIdentity = null)
     {
         if (span.Length <= 0)
         {
@@ -150,7 +153,9 @@ internal sealed class SemanticQueryRecorder
         lock (_gate)
         {
             var file = GetOrAddFileLocked(normalizedPath, source);
-            var symbolId = GetOrAddTypeSymbolIdLocked(symbol);
+            var symbolId = queryIdentity is null
+                ? GetOrAddTypeSymbolIdLocked(symbol)
+                : GetOrAddQueryIdentityIdLocked(queryIdentity);
             if (markUnsupported)
             {
                 _unsupportedSymbolIds.Add(symbolId);
@@ -309,11 +314,24 @@ internal sealed class SemanticQueryRecorder
         }
     }
 
-    internal void MarkUnsupportedAliasSyntax()
+    internal void MarkQuerySymbolUnsupported(object symbol)
     {
         lock (_gate)
         {
-            _hasUnsupportedAliasSyntax = true;
+            _unsupportedSymbolIds.Add(GetOrAddQueryIdentityIdLocked(symbol));
+        }
+    }
+
+    internal bool QueryIdentitiesAreEquivalent(object first, object second)
+    {
+        if (ReferenceEquals(first, second))
+        {
+            return true;
+        }
+
+        lock (_gate)
+        {
+            return GetOrAddQueryIdentityIdLocked(first) == GetOrAddQueryIdentityIdLocked(second);
         }
     }
 
@@ -474,7 +492,6 @@ internal sealed class SemanticQueryRecorder
             cancellationToken.ThrowIfCancellationRequested();
             var index = new SemanticQueryIndex(
                 files,
-                _hasUnsupportedAliasSyntax,
                 new HashSet<int>(_unsupportedSymbolIds));
             // The ordinal map and symbol objects are compilation-scoped scratch state. The
             // immutable index retains only ordinals, spans, SourceText, and copied strings.
@@ -483,7 +500,6 @@ internal sealed class SemanticQueryRecorder
             _unsupportedSymbolIds.Clear();
             _files.Clear();
             _nextSymbolId = 0;
-            _hasUnsupportedAliasSyntax = false;
             return index;
         }
     }
@@ -544,6 +560,25 @@ internal sealed class SemanticQueryRecorder
 
         var symbolId = ++_nextSymbolId;
         _symbolIds.Add(symbol, symbolId);
+        return symbolId;
+    }
+
+    private int GetOrAddQueryIdentityIdLocked(object identity) => identity switch
+    {
+        ValueSymbol valueSymbol => GetOrAddValueSymbolIdLocked(valueSymbol),
+        TypeSymbol typeSymbol => GetOrAddTypeSymbolIdLocked(typeSymbol),
+        _ => GetOrAddOpaqueQueryIdentityIdLocked(identity),
+    };
+
+    private int GetOrAddOpaqueQueryIdentityIdLocked(object identity)
+    {
+        if (_symbolIds.TryGetValue(identity, out var existingId))
+        {
+            return existingId;
+        }
+
+        var symbolId = ++_nextSymbolId;
+        _symbolIds.Add(identity, symbolId);
         return symbolId;
     }
 
@@ -679,15 +714,12 @@ internal sealed class SemanticQueryIndex
     private readonly HashSet<int> _unsupportedSymbolIds;
     private readonly int _factCount;
     private readonly int _symbolCount;
-    private readonly bool _hasUnsupportedAliasSyntax;
 
     internal SemanticQueryIndex(
         Dictionary<string, SemanticQueryFile> files,
-        bool hasUnsupportedAliasSyntax,
         IReadOnlySet<int>? unsupportedSymbolIds = null)
     {
         _files = files;
-        _hasUnsupportedAliasSyntax = hasUnsupportedAliasSyntax;
         _unsupportedSymbolIds = unsupportedSymbolIds is null
             ? []
             : new HashSet<int>(unsupportedSymbolIds);
@@ -801,13 +833,6 @@ internal sealed class SemanticQueryIndex
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_hasUnsupportedAliasSyntax)
-        {
-            return new ReferencesResult(
-                [],
-                [new QueryGap(QueryGapKind.UnsupportedConstruct, "References are disabled when the analysis contains namespace import, complex import-equals, or re-export syntax that is not fully indexed.")]);
-        }
-
         if (!TryLocate(request.FilePath, request.Line, request.Character, out var located, out var gap))
         {
             return new ReferencesResult([], [gap!]);
@@ -817,7 +842,7 @@ internal sealed class SemanticQueryIndex
         {
             return new ReferencesResult(
                 [],
-                [new QueryGap(QueryGapKind.UnsupportedConstruct, "References are disabled for an export alias or overridden member whose complete symbol graph is not indexed.")]);
+                [new QueryGap(QueryGapKind.UnsupportedConstruct, "References are disabled for a symbol whose complete alias or member graph is not indexed.")]);
         }
 
         var facts = GetFacts(located.Fact.SymbolId, cancellationToken);
@@ -848,13 +873,6 @@ internal sealed class SemanticQueryIndex
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_hasUnsupportedAliasSyntax)
-        {
-            return new RenameResult(
-                [],
-                [new QueryGap(QueryGapKind.UnsupportedConstruct, "Rename is disabled when the analysis contains namespace import, complex import-equals, or re-export syntax that is not fully indexed.")]);
-        }
-
         if (!TryLocate(request.FilePath, request.Line, request.Character, out var located, out var gap))
         {
             return new RenameResult([], [gap!]);
@@ -864,7 +882,7 @@ internal sealed class SemanticQueryIndex
         {
             return new RenameResult(
                 [],
-                [new QueryGap(QueryGapKind.UnsupportedConstruct, "Rename is disabled for an export alias or overridden member whose complete symbol graph is not indexed.")]);
+                [new QueryGap(QueryGapKind.UnsupportedConstruct, "Rename is disabled for a symbol whose complete alias or member graph is not indexed.")]);
         }
 
         if (!IsValidIdentifier(request.NewName))

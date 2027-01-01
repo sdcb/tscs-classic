@@ -1192,6 +1192,86 @@ public sealed class InterfaceSymbol : TypeSymbol
         return mergedIndexSignatures;
     }
 
+    internal IReadOnlyList<TsProperty>? TryGetProvisionalRelationProperties(
+        IReadOnlyDictionary<string, TsType>? environment)
+    {
+        var sharedThisBinding = TryGetActiveThisBinding(environment);
+        List<TsProperty>? declared = null;
+        List<TsProperty>? inherited = null;
+        static void MergeProperties(ref List<TsProperty>? target, IReadOnlyList<TsProperty> source)
+        {
+            foreach (var property in source)
+            {
+                target ??= [];
+                var existingIndex = -1;
+                for (var i = 0; i < target.Count; i++)
+                {
+                    if (target[i].Key == property.Key)
+                    {
+                        existingIndex = i;
+                        break;
+                    }
+                }
+
+                if (existingIndex < 0)
+                {
+                    target.Add(property);
+                }
+                else
+                {
+                    target[existingIndex] = property;
+                }
+            }
+        }
+
+        foreach (var (declaration, resolver) in AllDeclarations)
+        {
+            var part = resolver.TryGetProvisionalInterfaceRelationProperties(
+                declaration,
+                environment,
+                owner: this,
+                sharedThisBinding: sharedThisBinding);
+            if (part is not { } properties)
+            {
+                continue;
+            }
+
+            MergeProperties(ref declared, properties.Declared);
+            MergeProperties(ref inherited, properties.Inherited);
+        }
+
+        if (declared is null && inherited is null)
+        {
+            return null;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go getNamedMembers
+        // places explicit members of every merged declaration before inherited members.
+        var combined = declared is null ? [] : new List<TsProperty>(declared);
+        if (inherited is not null)
+        {
+            foreach (var property in inherited)
+            {
+                var alreadyDeclared = false;
+                for (var i = 0; i < combined.Count; i++)
+                {
+                    if (combined[i].Key == property.Key)
+                    {
+                        alreadyDeclared = true;
+                        break;
+                    }
+                }
+
+                if (!alreadyDeclared)
+                {
+                    combined.Add(property);
+                }
+            }
+        }
+
+        return combined;
+    }
+
     internal TsType? TryGetProvisionalKeyOfType(
         IReadOnlyDictionary<string, TsType>? environment,
         TypeResolver.InterfaceThisBinding? sharedThisBinding = null)

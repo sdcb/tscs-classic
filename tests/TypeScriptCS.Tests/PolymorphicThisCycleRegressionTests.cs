@@ -662,6 +662,504 @@ public sealed class PolymorphicThisCycleRegressionTests
             diagnostics.Select(static item => (item.File, item.Line, item.Column, item.Code)).ToArray());
     }
 
+    [Fact]
+    public void ImportedValueCycleReportsMissingRequiredMemberAndFormatsStringAnyIndex()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind: typeof useDict
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const ok: Dict = x
+                    const badRequired: { required: string; [key: string]: any } = x
+                    const badIndex: { [key: string]: number } = x
+                    return [v, ok, badRequired, badIndex]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [
+                ("use-dict.ts", 6, 11, 2741,
+                    "Property 'kind' is missing in type 'A & B' but required in type 'Dict'."),
+                ("use-dict.ts", 7, 11, 2741,
+                    "Property 'required' is missing in type 'A & B' but required in type '{ [key: string]: any; required: string; }'."),
+                ("use-dict.ts", 8, 11, 2322,
+                    "Type 'A & B' is not assignable to type '{ [key: string]: number; }'.\n  Index signature for type 'string' is missing in type 'A & B'."),
+            ],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleReportsAllMissingRequiredMembers()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  title: string
+                  owner: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2739,
+                "Type 'A & B' is missing the following properties from type 'Dict': title, owner")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleChecksResolvedTypeOfPresentTargetProperty()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  required: string
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                interface C { required: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B & C) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 7, 11, 2322,
+                "Type 'A & B & C' is not assignable to type 'Dict'.\n  Types of property 'required' are incompatible.\n    Type 'number' is not assignable to type 'string'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleAllowsOptionalAndSatisfiedRequiredMembersWithStringAnyIndex()
+    {
+        var optional = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const ok: Dict = x
+                    return [v, ok]
+                  }
+                }
+                """));
+        var present = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  required: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                interface C { required: string }
+                export const useDict = {
+                  check(v: Dict, x: A & B & C) {
+                    const ok: Dict = x
+                    const indexed: { required: string; [key: string]: any } = x
+                    return [v, ok, indexed]
+                  }
+                }
+                """));
+
+        Assert.Empty(optional);
+        Assert.Empty(present);
+    }
+
+    [Fact]
+    public void ImportedValueCycleStillChecksProvisionalNumberIndexSignature()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  [index: number]: string
+                  kind?: typeof useDict
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                interface C { 0: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B & C) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 7, 11, 2322,
+                "Type 'A & B & C' is not assignable to type 'Dict'.\n  Index signature for type 'number' is missing in type 'A & B & C'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleReportsMissingMemberForSingleObjectSource()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  title: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                export const useDict = {
+                  check(v: Dict, x: A) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 5, 11, 2741,
+                "Property 'title' is missing in type 'A' but required in type 'Dict'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleReportsMissingMemberFromMergedDeclaration()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                }
+                export interface Dict {
+                  title: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2741,
+                "Property 'title' is missing in type 'A & B' but required in type 'Dict'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleReportsInheritedMemberFromLaterMergedDeclaration()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict { [key: string]: any; kind?: typeof useDict }
+                interface RequiredBase { required: string }
+                export interface Dict extends RequiredBase { child?: Dict }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2741,
+                "Property 'required' is missing in type 'A & B' but required in type 'Dict'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleAcceptsSatisfiedInheritedMemberFromLaterMergedDeclaration()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict { [key: string]: any; kind?: typeof useDict }
+                interface RequiredBase { required: string }
+                export interface Dict extends RequiredBase { child?: Dict }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                interface C { required: string }
+                export const useDict = {
+                  check(v: Dict, x: A & B & C) {
+                    const ok: Dict = x
+                    return [v, ok]
+                  }
+                }
+                """));
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleListsAllFiveMissingRequiredMembers()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  p1: string
+                  p2: string
+                  p3: string
+                  p4: string
+                  p5: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2739,
+                "Type 'A & B' is missing the following properties from type 'Dict': p1, p2, p3, p4, p5")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleTruncatesMoreThanFiveMissingRequiredMembers()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  p1: string
+                  p2: string
+                  p3: string
+                  p4: string
+                  p5: string
+                  p6: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2740,
+                "Type 'A & B' is missing the following properties from type 'Dict': p1, p2, p3, p4, and 2 more.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleReportsLaterMergedHeritageMemberAcrossNamespace()
+    {
+        var diagnostics = CompileProject(
+            ("a.ts", """
+                namespace N {
+                  export interface Dict {
+                    [key: string]: any
+                    kind?: typeof useDict
+                  }
+                }
+                """),
+            ("b.ts", """
+                namespace N {
+                  export interface RequiredBase { required: string }
+                  export interface Dict extends RequiredBase { child?: Dict }
+                }
+                """),
+            ("c.ts", """
+                namespace N {
+                  export interface A { a: string }
+                  export interface B { b: number }
+                  export const useDict = {
+                    check(v: Dict, x: A & B) {
+                      const bad: Dict = x
+                      return [v, bad]
+                    }
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("c.ts", 6, 13, 2741,
+                "Property 'required' is missing in type 'A & B' but required in type 'Dict'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleOrdersMergedDeclaredPropertiesBeforeInheritedMembers()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  p1: string
+                }
+                interface RequiredBase { r1: string }
+                export interface Dict extends RequiredBase {
+                  p2: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                export const useDict = {
+                  check(v: Dict, x: A & B) {
+                    const bad: Dict = x
+                    return [v, bad]
+                  }
+                }
+                """));
+
+        Assert.Equal(
+            [("use-dict.ts", 6, 11, 2739,
+                "Type 'A & B' is missing the following properties from type 'Dict': p1, p2, r1")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ImportedValueCycleAcceptsSatisfiedMergedDeclaredAndInheritedProperties()
+    {
+        var diagnostics = CompileProject(
+            ("dict.ts", """
+                import { useDict } from './use-dict'
+                export interface Dict {
+                  [key: string]: any
+                  kind?: typeof useDict
+                  p1: string
+                }
+                interface RequiredBase { r1: string }
+                export interface Dict extends RequiredBase {
+                  p2: string
+                  child?: Dict
+                }
+                """),
+            ("use-dict.ts", """
+                import type { Dict } from './dict'
+                interface A { a: string }
+                interface B { b: number }
+                interface C { p1: string; p2: string; r1: string }
+                export const useDict = {
+                  check(v: Dict, x: A & B & C) {
+                    const ok: Dict = x
+                    return [v, ok]
+                  }
+                }
+                """));
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
+    public void AnonymousTargetWithPropertiesAndIndexSignatureFormatsBothMembers()
+    {
+        var diagnostics = CompileProject(
+            ("index.ts", """
+                interface A { a: string }
+                declare const x: A
+                const bad: { required: string; [key: string]: number } = x
+                void bad
+                """));
+
+        Assert.Equal(
+            [
+                ("index.ts", 3, 7, 2741,
+                    "Property 'required' is missing in type 'A' but required in type '{ [key: string]: number; required: string; }'."),
+                ("index.ts", 3, 14, 2411,
+                    "Property 'required' of type 'string' is not assignable to 'string' index type 'number'."),
+            ],
+            diagnostics);
+    }
+
     private static SemanticModel ParseAndCheck(string source)
     {
         var diagnostics = new DiagnosticBag();

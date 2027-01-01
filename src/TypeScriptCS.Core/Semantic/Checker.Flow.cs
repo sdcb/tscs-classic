@@ -4678,7 +4678,9 @@ public sealed partial class Checker
             case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.VoidKeyword }:
                 value = PrimitiveType.Undefined;
                 return true;
-            case IdentifierExpressionSyntax identifier when TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+            case IdentifierExpressionSyntax identifier when
+                TryLookupValueIncludingGlobals(identifier.Value, out var rawSymbol) &&
+                TryResolveComparisonValueSymbol(rawSymbol, out var symbol) &&
                 symbol.IsConst && symbol.VariableDeclaration?.Initializer is { } initializer:
                 if (symbol.Type is LiteralType { BaseType.DisplayName: "symbol" } uniqueSymbolType)
                 {
@@ -4720,6 +4722,40 @@ public sealed partial class Checker
 
         value = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryResolveComparisonValueSymbol(ValueSymbol symbol, out ValueSymbol resolved)
+    {
+        // Imported const unique symbols keep their literal identity only after following the
+        // value alias to the declaring symbol; imported enums use the container path below.
+        var followedImport = false;
+        var visited = new HashSet<ImportedValueSymbol>(ReferenceEqualityComparer.Instance);
+        while (symbol is ImportedValueSymbol imported)
+        {
+            if (_linkContext is null || !visited.Add(imported))
+            {
+                resolved = null!;
+                return false;
+            }
+
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Symbol is not { } importedTarget)
+            {
+                resolved = null!;
+                return false;
+            }
+
+            symbol = importedTarget;
+            followedImport = true;
+        }
+
+        resolved = symbol;
+        if (followedImport && !resolved.IsTypeResolved)
+        {
+            ResolveValueSymbolType(resolved, topLevel: false);
+        }
+
+        return true;
     }
 
     private bool TryResolveEnumMemberComparisonValue(
@@ -5076,6 +5112,10 @@ public sealed partial class Checker
             var isDiscriminantProperty =
                 IsDiscriminantKeyProperty(discriminantRootType, leafPropertyName) ||
                 IsTupleOrArrayLengthProperty(discriminantRootType, leafPropertyName);
+            var isUnionTupleIndexPath =
+                TryParseCanonicalTupleIndex(leafPropertyName, out _) &&
+                FlattenUnionMembers(discriminantRootType)
+                    .All(member => TypeRelations.Materialize(member) is TupleType);
             TsType? narrowedPrefixPathType = null;
             if (propertyPath.Contains(FlowPathSeparator))
             {
@@ -5161,7 +5201,9 @@ public sealed partial class Checker
 
             if (!isDiscriminantProperty)
             {
-                if ((kept.Count == rootUnion.Types.Count || allowPartialUnionPropertyPath) &&
+                if ((kept.Count == rootUnion.Types.Count ||
+                     allowPartialUnionPropertyPath ||
+                     isUnionTupleIndexPath) &&
                     narrowedPaths.Count > 0)
                 {
                     state.Paths.SetNarrowed(
@@ -5222,6 +5264,7 @@ public sealed partial class Checker
         else
         {
             currentPathType = GetPropertyPathTypeForNarrowing(state, path, effectiveRootType, out exists);
+            currentPathType = NarrowPathTypeByDescendantConstraints(state, path, currentPathType);
         }
         if (!exists && rootType is not UnionType)
         {
@@ -5248,6 +5291,121 @@ public sealed partial class Checker
         }
 
         state.Paths.SetNarrowed(path, nextPathType);
+    }
+
+    private TsType NarrowPathTypeByDescendantConstraints(
+        FlowState state,
+        FlowPath path,
+        TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not UnionType union || path.Root is null || path.Property is null)
+        {
+            return rawType;
+        }
+
+        var prefix = path.Property + FlowPathSeparator;
+        var constraints = state.Paths
+            .Where(pair =>
+                ReferenceEquals(pair.Key.Root, path.Root) &&
+                pair.Key.Property is not null &&
+                pair.Key.Property.StartsWith(prefix, StringComparison.Ordinal) &&
+                // Assignments to a descendant reference replace only that reference. A later
+                // refinement of the parent path must still honour earlier condition-derived
+                // descendant narrowings (for example `xs[0].type === ELEMENT` followed by a
+                // type guard on `xs[0]`).
+                !state.Paths.IsAssigned(pair.Key))
+            .ToArray();
+        if (constraints.Length == 0)
+        {
+            return rawType;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // getDiscriminantPropertyAccess / narrowTypeByTypeof and relater.go
+        // isDiscriminantProperty. Only a non-uniform literal discriminant may filter a
+        // union through a descendant property; wide overlapping unions are not comparable
+        // discriminants. Nested aliases are distributed only after that eligibility check.
+        var members = FlattenUnionMembers(union).ToArray();
+        var kept = members;
+        while (kept.Length > 0)
+        {
+            var changed = false;
+            foreach (var constraint in constraints)
+            {
+                var suffix = constraint.Key.Property![prefix.Length..];
+                var leafPropertyName = GetLeafFlowPropertyName(suffix);
+                // Provenance: pinned typescript-go internal/checker/flow.go
+                // getDiscriminantPropertyAccess. When the computed type is a subset of the
+                // declared union, discriminant eligibility is determined from the declared
+                // union. This also keeps a second contradictory guard active after the first
+                // guard has already reduced the flow type to one constituent.
+                if (!IsDescendantDiscriminantConstraint(members, leafPropertyName) &&
+                    !IsDescendantDiscriminantConstraint(kept, leafPropertyName))
+                {
+                    continue;
+                }
+
+                var next = new List<TsType>(kept.Length);
+                foreach (var member in kept)
+                {
+                    var memberType = GetPropertyPathTypeForNarrowing(member, suffix, out var exists);
+                    if (!exists)
+                    {
+                        memberType = PrimitiveType.Undefined;
+                    }
+
+                    if (constraint.Value is PrimitiveType { IsNever: true } ||
+                        !TypeRelations.AreComparable(memberType, constraint.Value))
+                    {
+                        continue;
+                    }
+
+                    next.Add(member);
+                }
+
+                if (next.Count == kept.Length)
+                {
+                    continue;
+                }
+
+                kept = next.ToArray();
+                changed = true;
+                if (kept.Length == 0)
+                {
+                    break;
+                }
+            }
+
+            if (!changed)
+            {
+                break;
+            }
+        }
+
+        if (kept.Length == members.Length)
+        {
+            return rawType;
+        }
+
+        if (kept.Length == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return kept.Length == 1 ? kept[0] : new UnionType(kept);
+    }
+
+    private bool IsDescendantDiscriminantConstraint(TsType[] members, string propertyName)
+    {
+        if (members.Length < 2)
+        {
+            return false;
+        }
+
+        var candidateUnion = UnionType.CreateFromResolvedTypes(members);
+        return IsDiscriminantKeyProperty(candidateUnion, propertyName) ||
+            IsTupleOrArrayLengthProperty(candidateUnion, propertyName);
     }
 
     private TsType GetGlobalThisPathTypeForNarrowing(string propertyPath, out bool exists)
@@ -5680,9 +5838,18 @@ public sealed partial class Checker
         }
     }
 
-    private static bool IsStaticComparisonLiteral(ExpressionSyntax expression)
+    private bool IsStaticComparisonLiteral(ExpressionSyntax expression)
     {
         expression = UnwrapParentheses(expression);
+        // Provenance: pinned typescript-go internal/checker/flow.go aliased-condition
+        // stability. Enum/const member accesses are constant comparison values even though
+        // their syntax is a property or element access rather than a literal token.
+        if (expression is PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax &&
+            TryEvalComparisonValue(expression, out _))
+        {
+            return true;
+        }
+
         return expression switch
         {
             LiteralExpressionSyntax => true,

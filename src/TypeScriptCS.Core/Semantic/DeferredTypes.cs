@@ -585,7 +585,8 @@ internal sealed class MappedType(
     TsType? rebindableNameType = null,
     TsType? rebindableValueType = null,
     TypeParameterType? homomorphicSourceVariable = null,
-    TypeResolver? diagnosticResolver = null) : DeferredType
+    TypeResolver? diagnosticResolver = null,
+    TsType? modifierSource = null) : DeferredType
 {
     public TypeParameterType Parameter { get; } = parameter;
 
@@ -632,6 +633,14 @@ internal sealed class MappedType(
     /// observe the upstream mapper composition order when the rest element is T itself.
     /// </summary>
     public TypeParameterType? HomomorphicSourceVariable { get; } = homomorphicSourceVariable;
+
+    /// <summary>
+    /// Pinned typescript-go internal/checker/checker.go getModifiersTypeFromMappedType.
+    /// Retains the operand of a direct `keyof T` mapped constraint (or a non-folded keyof
+    /// type-parameter constraint) separately from IsHomomorphic so concrete mapped types can
+    /// inherit source property/index modifiers without changing distribution semantics.
+    /// </summary>
+    public TsType? ModifierSource { get; } = modifierSource;
 
     internal TypeResolver? DiagnosticResolver { get; } = diagnosticResolver;
 
@@ -695,6 +704,7 @@ internal sealed class MappedType(
         var valueType = ValueType is null ? null : substituter.Apply(ValueType);
         var homomorphicSource = HomomorphicSource is null ? null : substituter.Apply(HomomorphicSource);
         var homomorphicConstraint = HomomorphicConstraint is null ? null : substituter.Apply(HomomorphicConstraint);
+        var modifierSource = ModifierSource is null ? null : substituter.Apply(ModifierSource);
         var homomorphicSourceParameter = HomomorphicSourceParameter;
         var homomorphicSourceVariable = HomomorphicSourceVariable ?? HomomorphicSourceParameter;
         var rebindableSourceParameter = RebindableSourceParameter;
@@ -745,6 +755,7 @@ internal sealed class MappedType(
         if (ReferenceEquals(constraint, Constraint) && ReferenceEquals(nameType, NameType) &&
             ReferenceEquals(valueType, ValueType) && ReferenceEquals(homomorphicSource, HomomorphicSource) &&
             ReferenceEquals(homomorphicConstraint, HomomorphicConstraint) &&
+            ReferenceEquals(modifierSource, ModifierSource) &&
             ReferenceEquals(homomorphicSourceParameter, HomomorphicSourceParameter) &&
             ReferenceEquals(rebindableSourceParameter, RebindableSourceParameter) &&
             ReferenceEquals(rebindableNameType, RebindableNameType) &&
@@ -771,7 +782,8 @@ internal sealed class MappedType(
             rebindableNameType,
             rebindableValueType,
             homomorphicSourceVariable,
-            DiagnosticResolver)
+            DiagnosticResolver,
+            modifierSource)
         {
             AliasDisplayName = AliasDisplayName,
         };
@@ -1723,6 +1735,10 @@ internal static class TypeOperations
         // mapped syntax no longer contains keyof directly, so recover the source object from the
         // `T[P]` value shape and preserve its property modifiers on the projected keys.
         var projectedSource = GetProjectedMappedSource(mapped);
+        // Provenance: pinned typescript-go getModifiersTypeFromMappedType derives index
+        // modifier inheritance from the constraint (keyof/Index), not a `T[P]` template alone.
+        var keyOfModifierSource = GetKeyOfModifierSource(mapped);
+        var modifierSource = projectedSource ?? keyOfModifierSource;
         foreach (var keyType in keyTypes)
         {
             // Provenance: pinned typescript-go internal/checker/checker.go
@@ -1752,16 +1768,17 @@ internal static class TypeOperations
                     keyType,
                     normalizedIndexKey,
                     indexSignatures,
-                    indexKeys);
+                    indexKeys,
+                    keyOfModifierSource);
             }
 
             var isOptional = mapped.IsOptional && !mapped.RemoveOptional;
             var isReadonly = mapped.IsReadonly;
             TsProperty? sourceProperty = null;
-            if (projectedSource is not null &&
+            if (modifierSource is not null &&
                 TsPropertyKey.TryFromType(keyType, out var projectedKey))
             {
-                sourceProperty = FindProjectedProperty(projectedSource, projectedKey);
+                sourceProperty = FindProjectedProperty(mapped, modifierSource, projectedKey);
                 if (sourceProperty is not null)
                 {
                     if (!mapped.RemoveOptional)
@@ -1781,7 +1798,7 @@ internal static class TypeOperations
                 keyType,
                 isOptional: isOptional,
                 isReadonly: isReadonly,
-                sourcePropertyType: sourceProperty?.Type);
+                sourcePropertyType: projectedSource is null ? null : sourceProperty?.Type);
             foreach (var property in mappedProperties)
             {
                 AddMappedProperty(
@@ -2076,7 +2093,25 @@ internal static class TypeOperations
         return source is ObjectType or IntersectionType ? source : null;
     }
 
-    private static TsProperty? FindProjectedProperty(TsType source, TsPropertyKey key)
+    private static TsType? GetKeyOfModifierSource(MappedType mapped)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getModifiersTypeFromMappedType / resolveMappedTypeMembers. ModifierSource is captured
+        // from the direct declaration syntax rather than the resolved key union, so concrete
+        // `keyof Source` properties inherit modifiers while non-direct aliases do not.
+        if (mapped.ModifierSource is null)
+        {
+            return null;
+        }
+
+        var source = TypeRelations.Materialize(mapped.ModifierSource);
+        return source is ObjectType or IntersectionType ? source : null;
+    }
+
+    private static TsProperty? FindProjectedProperty(
+        MappedType mapped,
+        TsType source,
+        TsPropertyKey key)
     {
         source = TypeRelations.Materialize(source);
         if (source is ObjectType obj)
@@ -2086,11 +2121,37 @@ internal static class TypeOperations
 
         if (source is IntersectionType intersection)
         {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // createUnionOrIntersectionProperty. Intersection optional/readonly flags are
+            // propagated only when every constituent property agrees; use the checker's
+            // synthetic intersection property instead of the first constituent.
+            var displayName = FindProjectedPropertyName(intersection, key) ?? key.Value;
+            var resolver = mapped.DiagnosticResolver?.UnionOrIntersectionPropertyResolver
+                ?? new UnionOrIntersectionPropertyResolver();
+            return resolver.GetPropertyOfUnionOrIntersectionType(
+                intersection,
+                key,
+                displayName)?.Property;
+        }
+
+        return null;
+    }
+
+    private static string? FindProjectedPropertyName(TsType source, TsPropertyKey key)
+    {
+        source = TypeRelations.Materialize(source);
+        if (source is ObjectType obj)
+        {
+            return obj.GetProperty(key)?.Name;
+        }
+
+        if (source is IntersectionType intersection)
+        {
             foreach (var member in intersection.Types)
             {
-                if (FindProjectedProperty(member, key) is { } property)
+                if (FindProjectedPropertyName(member, key) is { } name)
                 {
-                    return property;
+                    return name;
                 }
             }
         }
@@ -2190,10 +2251,13 @@ internal static class TypeOperations
         TsType keyType,
         TsType indexKey,
         List<IndexSignatureType> indexSignatures,
-        HashSet<string> indexKeys)
+        HashSet<string> indexKeys,
+        TsType? modifierSource)
     {
         var value = SubstituteMappedParameter(mapped, keyType);
-        var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
+        var isReadonly = mapped.RemoveReadonly
+            ? false
+            : mapped.IsReadonly || IsMappedSourceIndexReadonly(modifierSource, indexKey);
         var key = indexKey.DisplayName;
         if (!indexKeys.Add(key))
         {
@@ -2215,6 +2279,20 @@ internal static class TypeOperations
         }
 
         indexSignatures.Add(new IndexSignatureType(indexKey, value, isReadonly));
+    }
+
+    private static bool IsMappedSourceIndexReadonly(TsType? modifierSource, TsType indexKey)
+    {
+        if (modifierSource is null)
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveMappedTypeMembers / getApplicableIndexInfo. Direct `keyof T` mapped index
+        // signatures inherit the applicable source index signature's readonly modifier.
+        var signatures = Checker.GetIndexSignaturesForReadonlyCheck(modifierSource);
+        return TypeRelations.FindApplicableIndexSignature(signatures, indexKey)?.IsReadonly == true;
     }
 
     private static List<IndexSignatureType> CreateMappedIndexSignatures(MappedType mapped, TsType indexKey)
@@ -2815,7 +2893,8 @@ internal static class TypeOperations
                     homomorphicSourceParameter: null,
                     mapped.DisplayText,
                     homomorphicSourceVariable: mapped.HomomorphicSourceVariable,
-                    diagnosticResolver: mapped.DiagnosticResolver)
+                    diagnosticResolver: mapped.DiagnosticResolver,
+                    modifierSource: mapped.ModifierSource)
                 {
                     AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
                 };
@@ -2845,7 +2924,8 @@ internal static class TypeOperations
             homomorphicSourceParameter: null,
             mapped.DisplayText,
             homomorphicSourceVariable: mapped.HomomorphicSourceVariable,
-            diagnosticResolver: mapped.DiagnosticResolver)
+            diagnosticResolver: mapped.DiagnosticResolver,
+            modifierSource: mapped.ModifierSource)
         {
             AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
         };

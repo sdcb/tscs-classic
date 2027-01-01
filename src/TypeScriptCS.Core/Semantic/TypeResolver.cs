@@ -8681,6 +8681,131 @@ public sealed class TypeResolver
         }
     }
 
+    internal (IReadOnlyList<TsProperty> Declared, IReadOnlyList<TsProperty> Inherited)? TryGetProvisionalInterfaceRelationProperties(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? environment,
+        InterfaceSymbol? owner = null,
+        InterfaceThisBinding? sharedThisBinding = null)
+    {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go resolveObjectTypeMembers installs the declared member
+        // symbol table before resolving member types. A re-entrant relation therefore sees
+        // declared property names and optionality even while an interface member type is active.
+        // Synthesize relation-only shells for that window; callers resolve the actual property
+        // through GetProperty before comparing the type of a present member.
+        var effectiveEnvironment = environment ?? EmptyEnvironment;
+        var resolutionKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, effectiveEnvironment);
+        var activeResolution = TryGetActiveInterfaceResolution(declaration, resolutionKey);
+        var binding = sharedThisBinding;
+        var memberEnvironment = activeResolution?.MemberEnvironment ??
+            CreateInterfaceMemberEnvironment(
+                declaration,
+                effectiveEnvironment,
+                displayName: null,
+                owner,
+                ref binding,
+                out _);
+        List<TsProperty>? declaredProperties = null;
+        List<TsProperty>? inheritedProperties = activeResolution?.ProvisionalProperties is { } activeInheritedProperties
+            ? new List<TsProperty>(activeInheritedProperties)
+            : null;
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go resolveObjectTypeMembers resolves base types for every
+        // merged interface declaration. A non-active later declaration therefore still exposes
+        // inherited property names while an earlier declaration is waiting on a recursive member.
+        if (activeResolution is null && declaration.Extends.Count > 0)
+        {
+            for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
+            {
+                var extended = declaration.Extends[extendIndex];
+                if (extended is ParenthesizedTypeSyntax or ImportTypeSyntax)
+                {
+                    continue;
+                }
+
+                using var speculativeSuppression = DiagnosticBag.SuppressOnCurrentThread();
+                var resolvedBase = MaterializeHeritageBase(
+                    ResolveTypeForGrammarCheck(extended, effectiveEnvironment));
+                var inherited = TryGetProvisionalHeritageRelationProperties(resolvedBase);
+                if (inherited is null)
+                {
+                    continue;
+                }
+
+                for (var inheritedIndex = 0; inheritedIndex < inherited.Count; inheritedIndex++)
+                {
+                    inheritedProperties ??= [];
+                    AddOrMergeMemberProperty(inheritedProperties, inherited[inheritedIndex]);
+                }
+            }
+        }
+
+        void AddShell(NameSyntax name, bool isOptional, bool isReadonly, bool isMethod, TypeElementSyntax member)
+        {
+            TsType? propertyKeyType = null;
+            if (name is ComputedPropertyNameSyntax)
+            {
+                using (DiagnosticBag.SuppressOnCurrentThread())
+                {
+                    propertyKeyType = ValidateComputedPropertyName(name, memberEnvironment);
+                }
+            }
+
+            var resolvedName = ResolvePropertyName(name);
+            var key = ResolvePropertyKey(name, propertyKeyType, resolvedName, out var isSymbolKey, out var symbolKeyType);
+            var declaredName = name is LiteralNameSyntax ? name.Value : resolvedName;
+            declaredProperties ??= new List<TsProperty>(
+                declaration.Members.Count + (activeResolution?.ProvisionalProperties?.Count ?? 0));
+            AddOrMergeMemberProperty(declaredProperties, new TsProperty(
+                resolvedName,
+                PrimitiveType.Any,
+                isOptional,
+                isReadonly,
+                declaredName,
+                name.Span,
+                Declaration: member,
+                IsSymbolKey: isSymbolKey,
+                IsMethod: isMethod)
+            {
+                Key = key,
+                SymbolKeyType = symbolKeyType,
+            });
+        }
+
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+        {
+            var member = declaration.Members[memberIndex];
+            switch (member)
+            {
+                case PropertySignatureSyntax property:
+                    AddShell(
+                        property.Name,
+                        property.IsOptional,
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        isMethod: false,
+                        property);
+                    break;
+                case MethodSignatureSyntax method:
+                    AddShell(
+                        method.Name,
+                        method.IsOptional,
+                        (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        method.AccessorKind == AccessorKind.None,
+                        method);
+                    break;
+            }
+        }
+
+        return (
+            declaredProperties is null
+                ? (IReadOnlyList<TsProperty>)Array.Empty<TsProperty>()
+                : declaredProperties,
+            inheritedProperties is null
+                ? (IReadOnlyList<TsProperty>)Array.Empty<TsProperty>()
+                : inheritedProperties);
+    }
+
     internal IReadOnlyList<IndexSignatureType>? TryGetProvisionalInterfaceOwnIndexSignatures(
         InterfaceDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType>? environment,
@@ -9851,6 +9976,42 @@ public sealed class TypeResolver
         }
 
         return null;
+    }
+
+    private IReadOnlyList<TsProperty>? TryGetProvisionalHeritageRelationProperties(TsType resolvedBase)
+    {
+        if (resolvedBase is ObjectType baseType)
+        {
+            var properties = baseType.Properties;
+            return ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance)
+                ? null
+                : properties;
+        }
+
+        if (resolvedBase is not IntersectionType baseIntersection)
+        {
+            return Array.Empty<TsProperty>();
+        }
+
+        List<TsProperty>? combined = null;
+        for (var i = 0; i < baseIntersection.Types.Count; i++)
+        {
+            var basePart = MaterializeHeritageBase(TypeRelations.Materialize(baseIntersection.Types[i]));
+            if (basePart is not ObjectType partObject)
+            {
+                continue;
+            }
+
+            var properties = partObject.Properties;
+            if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                continue;
+            }
+
+            (combined ??= []).AddRange(properties);
+        }
+
+        return combined is null ? Array.Empty<TsProperty>() : combined;
     }
 
     private TsProperty? TryGetProvisionalHeritagePropertyByKey(
@@ -14255,24 +14416,82 @@ public sealed class TypeResolver
             _currentTypeReferenceNameSpan is { } referenceNameSpan)
         {
             var imported = originalSymbol as ImportedTypeSymbol;
-            var importsPublicAlias = imported is not null &&
-                ModuleBinder.IsNonIdentityPublicExportAlias(imported.Target, imported.ExportName);
-            var aliasIdentity = imported is not null &&
-                (importsPublicAlias ||
-                 !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal))
-                    ? originalSymbol
-                    : symbol;
+            object aliasIdentity = symbol;
+            object? definitionTarget = null;
+            var markUnsupported = false;
+            if (imported is not null)
+            {
+                var queryExport = imported.Target is null
+                    ? QueryExportResolution.Unsupported("The imported module target is unavailable.")
+                    : imported.Target.ResolveQueryExport(imported.ExportName);
+                var localMatchesExport = string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+                if (queryExport.IsSupported && queryExport.HasType)
+                {
+                    var independentConflict = !imported.IsTypeOnlyImport &&
+                        queryExport.HasValue &&
+                        queryExport.ValueIdentity is not null &&
+                        queryExport.TypeIdentity is not null &&
+                        !QueryRecorder.QueryIdentitiesAreEquivalent(
+                            queryExport.ValueIdentity,
+                            queryExport.TypeIdentity);
+                    var aliasedLocalConflict = !imported.IsTypeOnlyImport &&
+                        !localMatchesExport &&
+                        queryExport.HasValue;
+                    if (independentConflict || aliasedLocalConflict)
+                    {
+                        markUnsupported = true;
+                        if (independentConflict)
+                        {
+                            QueryRecorder.MarkQuerySymbolUnsupported(queryExport.ValueIdentity!);
+                            QueryRecorder.MarkQuerySymbolUnsupported(queryExport.TypeIdentity!);
+                        }
+
+                        QueryRecorder.MarkQuerySymbolUnsupported(imported);
+                        if (_values.TryGetValue(imported.Name, out var localValue) &&
+                            localValue is ImportedValueSymbol localImportedValue &&
+                            !localImportedValue.IsTypeOnlyImport)
+                        {
+                            QueryRecorder.MarkQuerySymbolUnsupported(localImportedValue);
+                        }
+                    }
+
+                    if (localMatchesExport)
+                    {
+                        symbol = queryExport.TypeTarget!;
+                        aliasIdentity = queryExport.TypeIdentity ?? symbol;
+                    }
+                    else
+                    {
+                        aliasIdentity = imported;
+                    }
+
+                    definitionTarget = ReferenceEquals(aliasIdentity, symbol) ? null : symbol;
+                }
+                else if (queryExport.Status == QueryExportResolutionStatus.Unsupported)
+                {
+                    aliasIdentity = imported;
+                    markUnsupported = true;
+                    if (queryExport.MarkCanonicalTargetUnsupported)
+                    {
+                        QueryRecorder.MarkQuerySymbolUnsupported(symbol);
+                    }
+
+                    definitionTarget = ReferenceEquals(aliasIdentity, symbol) ? null : symbol;
+                }
+            }
+
             QueryRecorder.RecordType(
                 _source,
                 referenceNameSpan,
                 symbol.Name,
-                aliasIdentity,
+                symbol,
                 SemanticQueryFactKind.Reference,
                 isTopLevel: false,
                 isCompletionVisible: false,
                 typeDefinitionSymbol: symbol,
-                definitionTargetSymbol: ReferenceEquals(aliasIdentity, symbol) ? null : symbol,
-                markUnsupported: importsPublicAlias);
+                definitionTargetSymbol: definitionTarget,
+                markUnsupported: markUnsupported,
+                queryIdentity: aliasIdentity);
         }
 
         var typeParameters = symbol switch
@@ -16672,6 +16891,17 @@ public sealed class TypeResolver
             return ErrorType.Instance;
         }
 
+        if (QueryRecorder is not null)
+        {
+            // Qualified module-namespace type names are not represented as ordinary
+            // indexed type-reference facts. Record their spans so queries fail closed at
+            // any segment instead of treating the shared name as a missing symbol.
+            foreach (var segmentSpan in segmentSpans)
+            {
+                QueryRecorder.RecordUnsupportedMemberAccess(_source, segmentSpan);
+            }
+        }
+
         for (var i = 1; i < segments.Count; i++)
         {
             var segment = segments[i];
@@ -16691,6 +16921,11 @@ public sealed class TypeResolver
 
                 ReportNamespaceMemberMissing(namespaceType, segment, qualifiedName.Right.Span);
                 return ErrorType.Instance;
+            }
+
+            if (QueryRecorder is not null)
+            {
+                MarkQualifiedNamespaceTypeMemberUnsupported(namespaceType.Target, segment);
             }
 
             if (i == segments.Count - 1)
@@ -16737,6 +16972,49 @@ public sealed class TypeResolver
         }
 
         return ErrorType.Instance;
+    }
+
+    private void MarkQualifiedNamespaceTypeMemberUnsupported(ModuleBinder target, string memberName)
+    {
+        if (QueryRecorder is not { } recorder)
+        {
+            return;
+        }
+
+        var resolution = target.ResolveQueryExport(memberName);
+        if (resolution.IsSupported)
+        {
+            if (resolution.HasType && resolution.TypeIdentity is not null)
+            {
+                recorder.MarkQuerySymbolUnsupported(resolution.TypeIdentity);
+            }
+            else if (resolution.HasValue && resolution.ValueIdentity is not null)
+            {
+                recorder.MarkQuerySymbolUnsupported(resolution.ValueIdentity);
+            }
+
+            return;
+        }
+
+        if (!resolution.MarkCanonicalTargetUnsupported)
+        {
+            return;
+        }
+
+        var lookup = target.Context.LookupExport(target, memberName);
+        if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is not { } binding)
+        {
+            return;
+        }
+
+        if (binding.TypeSymbol is { } typeSymbol)
+        {
+            recorder.MarkQuerySymbolUnsupported(typeSymbol);
+        }
+        else if (binding.ValueSymbol is { } valueSymbol)
+        {
+            recorder.MarkQuerySymbolUnsupported(valueSymbol);
+        }
     }
 
     // Provenance: pinned typescript-go internal/checker/checker.go checker.go
@@ -17824,7 +18102,41 @@ public sealed class TypeResolver
             MarkCircularTypeAliases(referencedAlias);
         }
 
-        var constraint = ResolveType(mapped.Constraint, environment);
+        TsType? modifierSource = null;
+        TsType constraint;
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getModifiersTypeFromMappedType. Direct `keyof T` syntax retains the operand even when
+        // keyof resolution folds concrete instantiations to a key union; non-direct constraints
+        // only keep modifiers when the unresolved Index target is a type parameter.
+        if (mapped.Constraint is KeyOfTypeSyntax directKeyOf)
+        {
+            modifierSource = ResolveType(directKeyOf.Type, environment);
+            constraint = ResolveKeyOfType(modifierSource);
+        }
+        else if (mapped.Constraint is TypeOperatorSyntax
+                 {
+                     OperatorToken: SyntaxKind.KeyOfKeyword,
+                     Type: var directKeyOfOperand,
+                 })
+        {
+            modifierSource = ResolveType(directKeyOfOperand, environment);
+            constraint = ResolveKeyOfType(modifierSource);
+        }
+        else
+        {
+            constraint = ResolveType(mapped.Constraint, environment);
+            if (constraint is KeyOfType { Target: TypeParameterType targetParameter })
+            {
+                modifierSource = targetParameter;
+            }
+            else if (constraint is TypeParameterType
+                     {
+                         Constraint: KeyOfType { Target: TypeParameterType constraintTarget },
+                     })
+            {
+                modifierSource = constraintTarget;
+            }
+        }
         if (referencedAlias is not null &&
             (referencedAlias.IsCircular ||
              (referencedAlias.IsResolving && !TypeAliasSymbol.HasDeferredBoundarySince(referencedAlias))))
@@ -17984,7 +18296,8 @@ public sealed class TypeResolver
             rebindableNameType,
             rebindableValueType,
             homomorphicSourceVariable,
-            this);
+            this,
+            modifierSource);
     }
 
     private void CheckMappedTypeKeyConstraint(

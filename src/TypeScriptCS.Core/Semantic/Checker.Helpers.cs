@@ -13568,7 +13568,8 @@ public sealed partial class Checker
                 mapped.RebindableNameType,
                 mapped.RebindableValueType,
                 mapped.HomomorphicSourceVariable,
-                mapped.DiagnosticResolver)
+                mapped.DiagnosticResolver,
+                mapped.ModifierSource)
             {
                 AliasDisplayName = aliasDisplayName,
             },

@@ -3147,7 +3147,7 @@ public sealed partial class Checker
         }
     }
 
-    private static IReadOnlyList<IndexSignatureType> GetIndexSignaturesForReadonlyCheck(
+    internal static IReadOnlyList<IndexSignatureType> GetIndexSignaturesForReadonlyCheck(
         TsType rawType,
         int depth = 0)
     {

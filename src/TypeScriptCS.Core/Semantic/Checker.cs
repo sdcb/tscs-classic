@@ -9517,9 +9517,12 @@ public sealed partial class Checker
                     if (import.NamespaceImport is not null)
                     {
                         // Namespace-import member resolution is not represented in the
-                        // minimal member index yet. Fail closed rather than returning
-                        // partial references/rename edits for `ns.member`.
-                        _queryRecorder.MarkUnsupportedAliasSyntax();
+                        // minimal member index yet. Keep the namespace binding and its
+                        // member accesses fail-closed without disabling unrelated symbols.
+                        if (_values.TryGetValue(import.NamespaceImport.Value, out var namespaceSymbol))
+                        {
+                            _queryRecorder.MarkQuerySymbolUnsupported(namespaceSymbol);
+                        }
                     }
 
                     if (import.DefaultImport is { } defaultImport)
@@ -9535,32 +9538,14 @@ public sealed partial class Checker
                     foreach (var specifier in import.NamedImports)
                     {
                         var localName = specifier.LocalName;
-                        var importsPublicAlias =
-                            _values.TryGetValue(localName.Value, out var rawValue) &&
-                            rawValue is ImportedValueSymbol importedValue &&
-                            ModuleBinder.IsNonIdentityPublicExportAlias(importedValue.Target, importedValue.ExportName) ||
-                            _types.TryGetValue(localName.Value, out var rawType) &&
-                            rawType is ImportedTypeSymbol importedType &&
-                            ModuleBinder.IsNonIdentityPublicExportAlias(importedType.Target, importedType.ExportName);
                         RecordQueryOccurrence(
                             localName.Span,
                             localName.Value,
                             localName.Value,
                             isTypeOnly: import.IsTypeOnly || specifier.IsTypeOnly,
                             includeCompletion: true);
-                        if (importsPublicAlias &&
-                            specifier.ImportedName is IdentifierNameSyntax importedName &&
-                            importedName.Span != localName.Span)
-                        {
-                            _queryRecorder.RecordUnsupportedOccurrence(
-                                _sourceFile.Source,
-                                importedName.Span,
-                                importedName.Value,
-                                CompletionItemKind.Variable,
-                                SemanticQueryFactKind.Reference);
-                        }
-                        else if (specifier.ImportedName is IdentifierNameSyntax aliasedImportedName &&
-                                 aliasedImportedName.Span != localName.Span)
+                        if (specifier.ImportedName is IdentifierNameSyntax aliasedImportedName &&
+                            aliasedImportedName.Span != localName.Span)
                         {
                             RecordImportedNameOccurrence(
                                 aliasedImportedName,
@@ -9581,12 +9566,18 @@ public sealed partial class Checker
                         includeCompletion: true);
                     break;
 
-                case ImportEqualsDeclarationSyntax:
-                    _queryRecorder.MarkUnsupportedAliasSyntax();
+                case ImportEqualsDeclarationSyntax importEquals:
+                    RecordQueryOccurrence(
+                        importEquals.Name.Span,
+                        importEquals.Name.Value,
+                        importEquals.Name.Value,
+                        isTypeOnly: importEquals.IsTypeOnly,
+                        includeCompletion: true,
+                        markUnsupported: true);
                     break;
 
                 case ExportDeclarationSyntax export when export.ModuleSpecifier is not null:
-                    _queryRecorder.MarkUnsupportedAliasSyntax();
+                    RecordModuleExportOccurrences(export);
                     break;
 
                 case ExportDeclarationSyntax export:
@@ -9600,14 +9591,35 @@ public sealed partial class Checker
                         var exportedName = specifier.ExportedName as IdentifierNameSyntax;
                         var isPublicAlias = exportedName is not null &&
                             !string.Equals(localName.Value, exportedName.Value, StringComparison.Ordinal);
+                        var isTypeOnly = export.IsTypeOnly || specifier.IsTypeOnly;
+                        if (!isTypeOnly &&
+                            _values.TryGetValue(localName.Value, out var localValue) &&
+                            _types.TryGetValue(localName.Value, out var localType) &&
+                            localValue.Type is not ErrorType &&
+                            localType is not ErrorTypeSymbol &&
+                            localType is not AnyTypeSymbol &&
+                            !_queryRecorder.QueryIdentitiesAreEquivalent(localValue, localType))
+                        {
+                            _queryRecorder.MarkQuerySymbolUnsupported(localValue);
+                            _queryRecorder.MarkQuerySymbolUnsupported(localType);
+                            _queryRecorder.RecordUnsupportedOccurrence(
+                                _sourceFile.Source,
+                                localName.Span,
+                                localName.Value,
+                                CompletionItemKind.Variable,
+                                SemanticQueryFactKind.Reference);
+                        }
+                        else
+                        {
+                            RecordQueryOccurrence(
+                                localName.Span,
+                                localName.Value,
+                                localName.Value,
+                                isTypeOnly: isTypeOnly,
+                                includeCompletion: false,
+                                kind: SemanticQueryFactKind.Reference);
+                        }
 
-                        RecordQueryOccurrence(
-                            localName.Span,
-                            localName.Value,
-                            localName.Value,
-                            isTypeOnly: export.IsTypeOnly || specifier.IsTypeOnly,
-                            includeCompletion: false,
-                            kind: SemanticQueryFactKind.Reference);
                         // `export { local as publicAlias }` gives the exported alias its
                         // own public identity. Do not attach the alias token to the local
                         // symbol: local references/rename must leave `publicAlias` intact.
@@ -9648,16 +9660,46 @@ public sealed partial class Checker
                 resolution.Symbol.Type is not ErrorType)
             {
                 var target = ResolveCanonicalQuerySymbol(resolution.Symbol);
-                RecordQueryValue(
-                    importedName.Span,
-                    importedName.Value,
-                    target,
-                    target.Type,
-                    SemanticQueryFactKind.Reference,
-                    isTopLevel: true,
-                    isCompletionVisible: false,
-                    includeHoverText: false,
-                    typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(target.Type, target));
+                var queryExport = ResolveQueryExport(importedValue.Target, importedValue.ExportName);
+                if (queryExport.IsSupported && queryExport.HasValue)
+                {
+                    RecordQueryResolvedBinding(
+                        importedName.Span,
+                        importedName.Value,
+                        queryExport,
+                        SemanticQueryFactKind.Reference,
+                        isTypeOnly: false,
+                        includeCompletion: false);
+                }
+                else
+                {
+                    if (queryExport.MarkCanonicalTargetUnsupported)
+                    {
+                        RecordQueryValue(
+                            importedName.Span,
+                            importedName.Value,
+                            target,
+                            target.Type,
+                            SemanticQueryFactKind.Reference,
+                            isTopLevel: true,
+                            isCompletionVisible: false,
+                            includeHoverText: false,
+                            typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(target.Type, target),
+                            markUnsupported: true,
+                            occurrenceIdentity: target);
+                        _queryRecorder.MarkQuerySymbolUnsupported(target);
+                    }
+                    else
+                    {
+                        _queryRecorder.RecordUnsupportedOccurrence(
+                            _sourceFile.Source,
+                            importedName.Span,
+                            importedName.Value,
+                            CompletionItemKind.Variable,
+                            SemanticQueryFactKind.Reference);
+                    }
+                }
+
                 return;
             }
         }
@@ -9670,16 +9712,304 @@ public sealed partial class Checker
                 target is not AnyTypeSymbol &&
                 !ReferenceEquals(target, importedType))
             {
-                _queryRecorder.RecordType(
-                    _sourceFile.Source,
-                    importedName.Span,
-                    importedName.Value,
-                    target,
-                    SemanticQueryFactKind.Reference,
-                    isTopLevel: true,
-                    isCompletionVisible: false,
-                    typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(target));
+                var queryExport = ResolveQueryExport(importedType.Target, importedType.ExportName);
+                if (queryExport.IsSupported && queryExport.HasType)
+                {
+                    RecordQueryResolvedBinding(
+                        importedName.Span,
+                        importedName.Value,
+                        queryExport,
+                        SemanticQueryFactKind.Reference,
+                        isTypeOnly: true,
+                        includeCompletion: false);
+                }
+                else
+                {
+                    if (queryExport.MarkCanonicalTargetUnsupported)
+                    {
+                        _queryRecorder.RecordType(
+                            _sourceFile.Source,
+                            importedName.Span,
+                            importedName.Value,
+                            target,
+                            SemanticQueryFactKind.Reference,
+                            isTopLevel: true,
+                            isCompletionVisible: false,
+                            typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(target),
+                            definitionTargetSymbol: target,
+                            markUnsupported: true,
+                            queryIdentity: target);
+                        _queryRecorder.MarkQuerySymbolUnsupported(target);
+                    }
+                    else
+                    {
+                        _queryRecorder.RecordUnsupportedOccurrence(
+                            _sourceFile.Source,
+                            importedName.Span,
+                            importedName.Value,
+                            CompletionItemKind.Variable,
+                            SemanticQueryFactKind.Reference);
+                    }
+                }
             }
+        }
+    }
+
+    private QueryExportResolution ResolveQueryExport(ModuleBinder? target, string exportName) =>
+        target is null
+            ? QueryExportResolution.Unsupported("The imported module target is unavailable.")
+            : target.ResolveQueryExport(exportName);
+
+    private bool MarkIndependentValueTypeConflict(
+        QueryExportResolution resolution,
+        bool isTypeOnly,
+        object? valueIdentityOverride = null,
+        object? typeIdentityOverride = null)
+    {
+        if (_queryRecorder is null ||
+            isTypeOnly ||
+            !resolution.IsSupported ||
+            !resolution.HasValue ||
+            !resolution.HasType)
+        {
+            return false;
+        }
+
+        var valueIdentity = valueIdentityOverride ?? resolution.ValueIdentity;
+        var typeIdentity = typeIdentityOverride ?? resolution.TypeIdentity;
+        if (valueIdentity is null ||
+            typeIdentity is null ||
+            _queryRecorder.QueryIdentitiesAreEquivalent(valueIdentity, typeIdentity))
+        {
+            return false;
+        }
+
+        _queryRecorder.MarkQuerySymbolUnsupported(valueIdentity);
+        _queryRecorder.MarkQuerySymbolUnsupported(typeIdentity);
+        return true;
+    }
+
+    private static bool IsDualMeaningAliasedLocalImport(
+        QueryExportResolution resolution,
+        bool isTypeOnly,
+        bool localMatchesExport) =>
+        !isTypeOnly &&
+        !localMatchesExport &&
+        resolution.IsSupported &&
+        resolution.HasValue &&
+        resolution.HasType;
+
+    private bool RecordQueryResolvedBinding(
+        TextSpan span,
+        string displayName,
+        QueryExportResolution resolution,
+        SemanticQueryFactKind kind,
+        bool isTypeOnly,
+        bool includeCompletion,
+        object? identityOverride = null,
+        bool includeHoverText = false,
+        bool markUnsupported = false)
+    {
+        if (_queryRecorder is null || !resolution.IsSupported)
+        {
+            return false;
+        }
+
+        var valueIdentity = identityOverride ?? resolution.ValueIdentity;
+        var typeIdentity = identityOverride ?? resolution.TypeIdentity;
+        markUnsupported |= MarkIndependentValueTypeConflict(
+            resolution,
+            isTypeOnly,
+            valueIdentity,
+            typeIdentity);
+
+        if (!isTypeOnly && resolution.ValueTarget is { } valueTarget && valueTarget.Type is not ErrorType)
+        {
+            RecordQueryValue(
+                span,
+                displayName,
+                valueTarget,
+                valueTarget.Type,
+                kind,
+                isTopLevel: true,
+                isCompletionVisible: includeCompletion,
+                includeHoverText: includeHoverText,
+                markUnsupported: markUnsupported,
+                occurrenceIdentity: valueIdentity);
+            return true;
+        }
+
+        if (resolution.TypeTarget is { } typeTarget &&
+            typeTarget is not ErrorTypeSymbol &&
+            typeTarget is not AnyTypeSymbol)
+        {
+            var identity = typeIdentity ?? typeTarget;
+            _queryRecorder.RecordType(
+                _sourceFile.Source,
+                span,
+                displayName,
+                typeTarget,
+                kind,
+                isTopLevel: true,
+                isCompletionVisible: includeCompletion,
+                typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(typeTarget),
+                definitionTargetSymbol: ReferenceEquals(identity, typeTarget) ? null : typeTarget,
+                markUnsupported: markUnsupported,
+                queryIdentity: identity);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void MarkUnsupportedQueryExportCanonicalTarget(
+        ModuleBinder target,
+        string exportName,
+        QueryExportResolution resolution)
+    {
+        if (_queryRecorder is null || !resolution.MarkCanonicalTargetUnsupported)
+        {
+            return;
+        }
+
+        var lookup = _linkContext?.LookupExport(target, exportName);
+        if (lookup is not { Status: ExportLookupStatus.Found, Binding: { } binding })
+        {
+            return;
+        }
+
+        if (binding.ValueSymbol is { } valueSymbol)
+        {
+            _queryRecorder.MarkQuerySymbolUnsupported(ResolveCanonicalQuerySymbol(valueSymbol));
+        }
+
+        if (binding.TypeSymbol is { } typeSymbol)
+        {
+            _queryRecorder.MarkQuerySymbolUnsupported(ResolveCanonicalQueryTypeSymbol(typeSymbol));
+        }
+    }
+
+    private void RecordModuleExportOccurrences(ExportDeclarationSyntax export)
+    {
+        if (_queryRecorder is null)
+        {
+            return;
+        }
+
+        if (export.NamespaceExport is { } namespaceExport)
+        {
+            _queryRecorder.RecordUnsupportedOccurrence(
+                _sourceFile.Source,
+                namespaceExport.Span,
+                namespaceExport.Value,
+                CompletionItemKind.Namespace);
+            return;
+        }
+
+        if (export.NamedExports.Count == 0)
+        {
+            return;
+        }
+
+        var selfBinder = _module?.Binder;
+        ModuleBinder targetBinder = null!;
+        var hasTarget = selfBinder is not null &&
+            selfBinder.TryGetResolvedQueryExportTarget(export, out targetBinder);
+        foreach (var specifier in export.NamedExports)
+        {
+            if (specifier.LocalName is not IdentifierNameSyntax localName ||
+                specifier.ExportedName is not IdentifierNameSyntax exportedName)
+            {
+                _queryRecorder.RecordUnsupportedOccurrence(
+                    _sourceFile.Source,
+                    specifier.Span,
+                    specifier.LocalName.ToString() ?? string.Empty,
+                    CompletionItemKind.Variable);
+                continue;
+            }
+
+            var isTypeOnly = export.IsTypeOnly || specifier.IsTypeOnly;
+            var targetResolution = hasTarget
+                ? ResolveQueryExport(targetBinder, localName.Value)
+                : QueryExportResolution.Unsupported("The re-export target module is unresolved.");
+            var exportedResolution = selfBinder?.ResolveQueryExport(exportedName.Value) ??
+                QueryExportResolution.Unsupported("The exporting module binder is unavailable.");
+            if (!targetResolution.IsSupported)
+            {
+                if (hasTarget)
+                {
+                    MarkUnsupportedQueryExportCanonicalTarget(
+                        targetBinder,
+                        localName.Value,
+                        targetResolution);
+                }
+
+                _queryRecorder.RecordUnsupportedOccurrence(
+                    _sourceFile.Source,
+                    localName.Span,
+                    localName.Value,
+                    CompletionItemKind.Variable,
+                    SemanticQueryFactKind.Reference);
+                if (exportedName.Span != localName.Span)
+                {
+                    _queryRecorder.RecordUnsupportedOccurrence(
+                        _sourceFile.Source,
+                        exportedName.Span,
+                        exportedName.Value,
+                        CompletionItemKind.Variable);
+                }
+
+                continue;
+            }
+
+            if (string.Equals(localName.Value, exportedName.Value, StringComparison.Ordinal))
+            {
+                if (!exportedResolution.IsSupported)
+                {
+                    _queryRecorder.RecordUnsupportedOccurrence(
+                        _sourceFile.Source,
+                        exportedName.Span,
+                        exportedName.Value,
+                        CompletionItemKind.Variable,
+                        SemanticQueryFactKind.Reference);
+                    continue;
+                }
+
+                RecordQueryResolvedBinding(
+                    exportedName.Span,
+                    exportedName.Value,
+                    targetResolution,
+                    SemanticQueryFactKind.Reference,
+                    isTypeOnly,
+                    includeCompletion: false);
+                continue;
+            }
+
+            RecordQueryResolvedBinding(
+                localName.Span,
+                localName.Value,
+                targetResolution,
+                SemanticQueryFactKind.Reference,
+                isTypeOnly,
+                includeCompletion: false);
+            if (!exportedResolution.IsSupported)
+            {
+                _queryRecorder.RecordUnsupportedOccurrence(
+                    _sourceFile.Source,
+                    exportedName.Span,
+                    exportedName.Value,
+                    CompletionItemKind.Variable);
+                continue;
+            }
+
+            RecordQueryResolvedBinding(
+                exportedName.Span,
+                exportedName.Value,
+                targetResolution,
+                SemanticQueryFactKind.Declaration,
+                isTypeOnly,
+                includeCompletion: false,
+                identityOverride: exportedName);
         }
     }
 
@@ -9698,24 +10028,69 @@ public sealed partial class Checker
         }
 
         TypeSymbol? typeSymbol = null;
-        TypeSymbol? typeIdentitySymbol = null;
-        var typeIsPublicAlias = false;
+        object? typeIdentity = null;
+        TypeSymbol? typeDefinitionTarget = null;
+        var typeUnsupported = markUnsupported;
         if (_types.TryGetValue(lookupName, out var rawType) &&
             rawType is not ErrorTypeSymbol &&
             rawType is not AnyTypeSymbol)
         {
-            typeSymbol = ResolveCanonicalQueryTypeSymbol(rawType);
             var importedType = rawType as ImportedTypeSymbol;
-            typeIsPublicAlias = importedType is not null &&
-                ModuleBinder.IsNonIdentityPublicExportAlias(importedType.Target, importedType.ExportName);
-            typeIdentitySymbol = importedType is not null &&
-                (typeIsPublicAlias ||
-                 !string.Equals(importedType.Name, importedType.ExportName, StringComparison.Ordinal))
-                    ? importedType
-                    : typeSymbol;
+            if (importedType is not null)
+            {
+                var canonicalType = ResolveCanonicalQueryTypeSymbol(importedType);
+                var queryExport = ResolveQueryExport(importedType.Target, importedType.ExportName);
+                var localMatchesExport = string.Equals(importedType.Name, importedType.ExportName, StringComparison.Ordinal);
+                if (queryExport.IsSupported && queryExport.HasType)
+                {
+                    var independentConflict = MarkIndependentValueTypeConflict(queryExport, isTypeOnly);
+                    var aliasedLocalConflict = IsDualMeaningAliasedLocalImport(
+                        queryExport,
+                        isTypeOnly,
+                        localMatchesExport);
+                    if (independentConflict || aliasedLocalConflict)
+                    {
+                        typeUnsupported = true;
+                        _queryRecorder.MarkQuerySymbolUnsupported(importedType);
+                        if (_values.TryGetValue(lookupName, out var aliasValue) &&
+                            aliasValue is ImportedValueSymbol importedValueAlias)
+                        {
+                            _queryRecorder.MarkQuerySymbolUnsupported(importedValueAlias);
+                        }
+                    }
+
+                    typeSymbol = queryExport.TypeTarget;
+                    typeIdentity = localMatchesExport ? queryExport.TypeIdentity : importedType;
+                    typeDefinitionTarget = queryExport.TypeTarget;
+                }
+                else
+                {
+                    typeSymbol = canonicalType is ErrorTypeSymbol or AnyTypeSymbol
+                        ? importedType
+                        : canonicalType;
+                    typeIdentity = importedType;
+                    typeDefinitionTarget = ReferenceEquals(typeSymbol, importedType) ? null : typeSymbol;
+                    if (queryExport.Status == QueryExportResolutionStatus.Unsupported)
+                    {
+                        typeUnsupported = true;
+                        if (queryExport.MarkCanonicalTargetUnsupported &&
+                            !ReferenceEquals(typeSymbol, importedType))
+                        {
+                            _queryRecorder.MarkQuerySymbolUnsupported(typeSymbol);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                typeSymbol = ResolveCanonicalQueryTypeSymbol(rawType);
+                typeIdentity = typeSymbol;
+            }
         }
 
         ValueSymbol? valueSymbol = null;
+        object? valueIdentity = null;
+        var valueUnsupported = markUnsupported;
         var preferType = isTypeOnly;
         if (!isTypeOnly && _values.TryGetValue(lookupName, out var rawValue))
         {
@@ -9726,21 +10101,84 @@ public sealed partial class Checker
                      resolution.Status == ValueResolutionStatus.SyntheticDefault) &&
                     resolution.Symbol is not null)
                 {
-                    valueSymbol = rawValue;
+                    var canonicalValue = ResolveCanonicalQuerySymbol(imported);
+                    var queryExport = ResolveQueryExport(imported.Target, imported.ExportName);
+                    var localMatchesExport = string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+                    if (queryExport.IsSupported && queryExport.HasValue)
+                    {
+                        var independentConflict = MarkIndependentValueTypeConflict(queryExport, isTypeOnly: false);
+                        var aliasedLocalConflict = IsDualMeaningAliasedLocalImport(
+                            queryExport,
+                            isTypeOnly,
+                            localMatchesExport);
+                        if (independentConflict || aliasedLocalConflict)
+                        {
+                            valueSymbol = imported;
+                            valueIdentity = imported;
+                            valueUnsupported = true;
+                            _queryRecorder.MarkQuerySymbolUnsupported(imported);
+                            if (_types.TryGetValue(lookupName, out var aliasType) &&
+                                aliasType is ImportedTypeSymbol importedTypeAlias)
+                            {
+                                _queryRecorder.MarkQuerySymbolUnsupported(importedTypeAlias);
+                            }
+                        }
+                        else if (localMatchesExport)
+                        {
+                            valueSymbol = queryExport.ValueTarget;
+                            valueIdentity = queryExport.ValueIdentity;
+                        }
+                        else
+                        {
+                            valueSymbol = imported;
+                            valueIdentity = imported;
+                        }
+                    }
+                    else
+                    {
+                        valueSymbol = imported;
+                        valueIdentity = imported;
+                        if (queryExport.Status == QueryExportResolutionStatus.Unsupported)
+                        {
+                            valueUnsupported = true;
+                            if (queryExport.MarkCanonicalTargetUnsupported &&
+                                !ReferenceEquals(canonicalValue, imported))
+                            {
+                                _queryRecorder.MarkQuerySymbolUnsupported(canonicalValue);
+                            }
+                        }
+                    }
                 }
-                else if (typeSymbol is not null)
+                else
                 {
-                    preferType = true;
+                    var queryExport = ResolveQueryExport(imported.Target, imported.ExportName);
+                    if (queryExport.Status == QueryExportResolutionStatus.Unsupported)
+                    {
+                        _queryRecorder.RecordUnsupportedOccurrence(
+                            _sourceFile.Source,
+                            span,
+                            displayName,
+                            CompletionItemKind.Variable,
+                            kind);
+                        return;
+                    }
+
+                    if (typeSymbol is not null)
+                    {
+                        preferType = true;
+                    }
                 }
             }
             else
             {
                 valueSymbol = ResolveCanonicalQuerySymbol(rawValue);
+                valueIdentity = valueSymbol;
             }
         }
 
         if (!preferType && valueSymbol is not null && valueSymbol.Type is not ErrorType)
         {
+            var canonicalValue = ResolveCanonicalQuerySymbol(valueSymbol);
             RecordQueryValue(
                 span,
                 displayName,
@@ -9751,9 +10189,10 @@ public sealed partial class Checker
                 isCompletionVisible: includeCompletion,
                 includeHoverText: false,
                 typeSymbolOverride: ResolveQueryTypeDefinitionSymbol(
-                    ResolveCanonicalQuerySymbol(valueSymbol).Type,
-                    ResolveCanonicalQuerySymbol(valueSymbol)),
-                markUnsupported: markUnsupported);
+                    canonicalValue.Type,
+                    canonicalValue),
+                markUnsupported: valueUnsupported,
+                occurrenceIdentity: valueIdentity ?? valueSymbol);
             return;
         }
 
@@ -9763,13 +10202,15 @@ public sealed partial class Checker
                 _sourceFile.Source,
                 span,
                 displayName,
-                typeIdentitySymbol ?? typeSymbol,
+                typeSymbol,
                 kind,
                 isTopLevel: true,
                 isCompletionVisible: includeCompletion,
                 typeDefinitionSymbol: ResolveQueryTypeDefinitionSymbol(typeSymbol),
-                definitionTargetSymbol: ReferenceEquals(typeIdentitySymbol, typeSymbol) ? null : typeSymbol,
-                markUnsupported: markUnsupported || typeIsPublicAlias);
+                definitionTargetSymbol: typeDefinitionTarget ??
+                    (ReferenceEquals(typeIdentity, typeSymbol) ? null : typeSymbol),
+                markUnsupported: typeUnsupported,
+                queryIdentity: typeIdentity ?? typeSymbol);
         }
     }
 
@@ -9787,24 +10228,95 @@ public sealed partial class Checker
         bool markUnsupported = false,
         bool suppressHoverText = false,
         TextSpan? completionScopeSpan = null,
-        int completionScopeDepth = 0)
+        int completionScopeDepth = 0,
+        object? occurrenceIdentity = null)
     {
-        if (_queryRecorder is null || type is ErrorType)
+        if (_queryRecorder is null)
         {
+            return;
+        }
+
+        if (type is ErrorType)
+        {
+            var importedError = symbol as ImportedValueSymbol;
+            var errorResolution = importedError is not null && _linkContext is not null
+                ? ResolveQueryExport(importedError.Target, importedError.ExportName)
+                : QueryExportResolution.NotFound;
+            if (markUnsupported || errorResolution.Status == QueryExportResolutionStatus.Unsupported)
+            {
+                _queryRecorder.RecordUnsupportedOccurrence(
+                    _sourceFile.Source,
+                    span,
+                    displayName,
+                    symbolKindOverride ?? CompletionItemKind.Variable,
+                    kind);
+                if (errorResolution.MarkCanonicalTargetUnsupported && importedError is not null)
+                {
+                    var canonicalError = ResolveCanonicalQuerySymbol(importedError);
+                    if (!ReferenceEquals(canonicalError, importedError))
+                    {
+                        _queryRecorder.MarkQuerySymbolUnsupported(canonicalError);
+                    }
+                }
+            }
+
             return;
         }
 
         var canonicalSymbol = ResolveCanonicalQuerySymbol(symbol);
         var imported = symbol as ImportedValueSymbol;
-        var importsPublicAlias = imported is not null &&
-            ModuleBinder.IsNonIdentityPublicExportAlias(imported.Target, imported.ExportName);
+        if (occurrenceIdentity is null && imported is not null && _linkContext is not null)
+        {
+            var queryExport = ResolveQueryExport(imported.Target, imported.ExportName);
+            var localMatchesExport = string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+            if (queryExport.IsSupported && queryExport.HasValue)
+            {
+                var independentConflict = MarkIndependentValueTypeConflict(queryExport, isTypeOnly: false);
+                var aliasedLocalConflict = IsDualMeaningAliasedLocalImport(
+                    queryExport,
+                    imported.IsTypeOnlyImport,
+                    localMatchesExport);
+                if (independentConflict || aliasedLocalConflict)
+                {
+                    occurrenceIdentity = imported;
+                    markUnsupported = true;
+                    _queryRecorder.MarkQuerySymbolUnsupported(imported);
+                    if (_types.TryGetValue(imported.Name, out var aliasType) &&
+                        aliasType is ImportedTypeSymbol importedTypeAlias)
+                    {
+                        _queryRecorder.MarkQuerySymbolUnsupported(importedTypeAlias);
+                    }
+                }
+                else if (localMatchesExport)
+                {
+                    occurrenceIdentity = queryExport.ValueIdentity;
+                    canonicalSymbol = queryExport.ValueTarget!;
+                }
+                else
+                {
+                    occurrenceIdentity = imported;
+                }
+            }
+            else if (queryExport.Status == QueryExportResolutionStatus.Unsupported)
+            {
+                occurrenceIdentity = imported;
+                markUnsupported = true;
+                if (queryExport.MarkCanonicalTargetUnsupported &&
+                    !ReferenceEquals(canonicalSymbol, imported))
+                {
+                    _queryRecorder.MarkQuerySymbolUnsupported(canonicalSymbol);
+                }
+            }
+        }
+
         var distinctAlias = imported is not null &&
-            (importsPublicAlias ||
-             !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal));
-        var identitySymbol = distinctAlias ? symbol : canonicalSymbol;
-        var definitionTargetSymbol = distinctAlias && !ReferenceEquals(canonicalSymbol, symbol)
-            ? canonicalSymbol
-            : null;
+            !string.Equals(imported.Name, imported.ExportName, StringComparison.Ordinal);
+        object identitySymbol = occurrenceIdentity ?? (distinctAlias ? symbol : canonicalSymbol);
+        object? definitionTargetSymbol = occurrenceIdentity is not null
+            ? (ReferenceEquals(occurrenceIdentity, canonicalSymbol) ? null : canonicalSymbol)
+            : distinctAlias && !ReferenceEquals(canonicalSymbol, symbol)
+                ? canonicalSymbol
+                : null;
         var effectiveType = type is ErrorType ? canonicalSymbol.Type : type;
         var isFunction = canonicalSymbol.IsFunction || canonicalSymbol.FunctionDeclarations.Count > 0;
         var symbolKind = symbolKindOverride ??
@@ -9816,7 +10328,8 @@ public sealed partial class Checker
         var suppressHover =
             suppressHoverText ||
             _jsDocTypedQueryParameters.Contains(canonicalSymbol) ||
-            _jsDocTypedQueryParameters.Contains(identitySymbol);
+            (identitySymbol is ValueSymbol identityValueSymbol &&
+             _jsDocTypedQueryParameters.Contains(identityValueSymbol));
         if (includeHoverText)
         {
             if (identitySymbol is NamespaceValueSymbol namespaceSymbol &&
@@ -9835,7 +10348,7 @@ public sealed partial class Checker
             _sourceFile.Source,
             span,
             displayName,
-            identitySymbol,
+            identitySymbol as ValueSymbol ?? canonicalSymbol,
             effectiveType,
             isFunction,
             kind,
@@ -9847,9 +10360,10 @@ public sealed partial class Checker
             definitionTargetSymbol,
             hoverTextOverride,
             suppressHover,
-            markUnsupported || importsPublicAlias,
+            markUnsupported,
             completionScopeSpan,
-            completionScopeDepth);
+            completionScopeDepth,
+            identitySymbol);
     }
 
     private bool TryFormatNamespaceImportHover(
@@ -29241,6 +29755,33 @@ public sealed partial class Checker
             // exact access span so definition queries can fail with UnsupportedConstruct
             // without classifying unrelated missing symbols in the same analysis as unsupported.
             _queryRecorder.RecordUnsupportedMemberAccess(_sourceFile.Source, access.Name.Span);
+            var moduleNamespaceType = (ModuleNamespaceType)expressionType;
+            var queryExport = moduleNamespaceType.Target.ResolveQueryExport(access.Name.Value);
+            if (queryExport.IsSupported)
+            {
+                if (queryExport.ValueIdentity is not null)
+                {
+                    _queryRecorder.MarkQuerySymbolUnsupported(queryExport.ValueIdentity);
+                }
+
+                if (queryExport.TypeIdentity is not null)
+                {
+                    _queryRecorder.MarkQuerySymbolUnsupported(queryExport.TypeIdentity);
+                }
+            }
+            else if (_linkContext?.LookupExport(moduleNamespaceType.Target, access.Name.Value) is
+                     { Status: ExportLookupStatus.Found, Binding: { } binding })
+            {
+                if (binding.ValueSymbol is not null)
+                {
+                    _queryRecorder.MarkQuerySymbolUnsupported(binding.ValueSymbol);
+                }
+
+                if (binding.TypeSymbol is not null)
+                {
+                    _queryRecorder.MarkQuerySymbolUnsupported(binding.TypeSymbol);
+                }
+            }
         }
 
         RecordQueryMemberCompletion(access, expressionType);
@@ -29523,61 +30064,9 @@ public sealed partial class Checker
     private TsType NarrowUnionByDescendantFlowPaths(TsType rawType, FlowPath path)
     {
         var type = TypeRelations.Materialize(rawType);
-        if (type is not UnionType union || path.Root is null || path.Property is null)
-        {
-            return rawType;
-        }
-
-        var prefix = path.Property + FlowPathSeparator;
-        var constraints = _flow.Paths
-            .Where(pair =>
-                ReferenceEquals(pair.Key.Root, path.Root) &&
-                pair.Key.Property is not null &&
-                pair.Key.Property.StartsWith(prefix, StringComparison.Ordinal) &&
-                // Provenance: pinned typescript-go internal/checker/flow.go
-                // getTypeAtFlowAssignment. An assignment to a descendant reference does
-                // not narrow its parent union; only condition-derived descendant
-                // narrowings may filter the parent when it is read as a whole.
-                !_flow.Paths.IsAssigned(pair.Key))
-            .ToArray();
-        if (constraints.Length == 0)
-        {
-            return rawType;
-        }
-
-        var kept = new List<TsType>();
-        foreach (var member in union.Types)
-        {
-            var matches = true;
-            foreach (var constraint in constraints)
-            {
-                var suffix = constraint.Key.Property![prefix.Length..];
-                var memberType = GetPropertyPathTypeForNarrowing(member, suffix, out var exists);
-                if (!exists)
-                {
-                    memberType = PrimitiveType.Undefined;
-                }
-
-                if (constraint.Value is PrimitiveType { IsNever: true } ||
-                    !TypeRelations.IsAssignableTo(memberType, constraint.Value) &&
-                    !TypeRelations.IsAssignableTo(constraint.Value, memberType))
-                {
-                    matches = false;
-                    break;
-                }
-            }
-
-            if (matches)
-            {
-                kept.Add(member);
-            }
-        }
-
-        return kept.Count == 0
-            ? rawType
-            : kept.Count == 1
-                ? kept[0]
-                : new UnionType(kept);
+        return type is UnionType
+            ? NarrowPathTypeByDescendantConstraints(_flow, path, rawType)
+            : rawType;
     }
 
     private TsType ResolvePropertyAccess(

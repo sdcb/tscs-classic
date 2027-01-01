@@ -174,12 +174,32 @@ internal static class IncrementalApiChangeScope
             affected.Add(path);
             if (analysis.OutwardChangedExports.Count == 0)
             {
+                if (analysis.ExplicitReexports.Count == 0)
+                {
+                    continue;
+                }
+
+                // An acyclic barrel may continue the taint only through explicit
+                // identifier-to-identifier named re-exports. AnalyzeDependent has
+                // already rejected any additional local/inferred outward taint or
+                // mixed export form in that barrel.
+                var propagated = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var alias in analysis.ExplicitReexports)
+                {
+                    propagated.Add(alias.ExportedName);
+                }
+
+                taintByModule[path] = propagated;
+                foreach (var dependent in plan.Graph.GetDependents(path))
+                {
+                    Schedule(dependent);
+                }
+
                 continue;
             }
 
-            // The first narrow step stops at a consumer whose public surface can
-            // change (inferred export, re-export, or an explicitly tainted type).
-            // That case keeps the existing conservative component check.
+            // A consumer whose public surface can change through a local or
+            // inferred export keeps the existing conservative component check.
             return null;
         }
 
@@ -242,6 +262,7 @@ internal static class IncrementalApiChangeScope
 
         var localTaint = new HashSet<string>(StringComparer.Ordinal);
         var outwardTaint = new HashSet<string>(StringComparer.Ordinal);
+        var explicitReexports = new List<ExplicitReexportAlias>();
         var matchedEdges = new HashSet<SnapshotModuleEdgeObservation>();
         var referencesChangedExport = false;
 
@@ -335,7 +356,10 @@ internal static class IncrementalApiChangeScope
                         {
                             if (targetTaint.Contains(specifier.LocalName.Value))
                             {
-                                return DependentAnalysis.UnsupportedResult;
+                                referencesChangedExport = true;
+                                explicitReexports.Add(new ExplicitReexportAlias(
+                                    specifier.LocalName.Value,
+                                    specifier.ExportedName.Value));
                             }
                         }
                     }
@@ -419,7 +443,11 @@ internal static class IncrementalApiChangeScope
 
         if (graph.GetDependents(path).Count == 0)
         {
-            return new DependentAnalysis(true, Array.Empty<string>(), unsupported: false);
+            return new DependentAnalysis(
+                true,
+                Array.Empty<string>(),
+                Array.Empty<ExplicitReexportAlias>(),
+                unsupported: false);
         }
 
         var declarations = new List<TopLevelDeclaration>();
@@ -673,10 +701,196 @@ internal static class IncrementalApiChangeScope
             }
         }
 
+        if (explicitReexports.Count != 0)
+        {
+            if (outwardTaint.Count != 0 ||
+                !TryValidateExplicitReexportBarrel(module, observation))
+            {
+                return DependentAnalysis.UnsupportedResult;
+            }
+
+            return new DependentAnalysis(
+                true,
+                Array.Empty<string>(),
+                Array.AsReadOnly(explicitReexports
+                    .OrderBy(static alias => alias.ExportedName, StringComparer.Ordinal)
+                    .ThenBy(static alias => alias.SourceName, StringComparer.Ordinal)
+                    .ToArray()),
+                unsupported: false);
+        }
+
         return new DependentAnalysis(
             true,
             Array.AsReadOnly(outwardTaint.OrderBy(static name => name, StringComparer.Ordinal).ToArray()),
+            Array.Empty<ExplicitReexportAlias>(),
             unsupported: false);
+    }
+
+    /// <summary>
+    /// A barrel that propagates a tainted export name must consist only of explicit
+    /// identifier-to-identifier named export declarations (plus other unambiguous,
+    /// explicitly named public exports). Wildcard or namespace re-exports, unresolved
+    /// edges, unsupported syntax, and duplicate public names fail closed.
+    /// </summary>
+    private static bool TryValidateExplicitReexportBarrel(
+        IncrementalParsedModule module,
+        SnapshotModuleObservation observation)
+    {
+        foreach (var edge in observation.Edges)
+        {
+            if (string.IsNullOrWhiteSpace(edge.ResolvedPath) ||
+                edge.Kind is "dynamic-import" or "module-augmentation")
+            {
+                return false;
+            }
+        }
+
+        var exportedNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in module.Syntax.Statements)
+        {
+            switch (statement)
+            {
+                case ImportDeclarationSyntax import:
+                    if (import.HasParseError || import.ImportAttributes is not null)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ExportDeclarationSyntax export:
+                {
+                    if (export.HasParseError ||
+                        export.ImportAttributes is not null ||
+                        !export.HasNamedExportsClause ||
+                        export.NamespaceExport is not null ||
+                        export.NamedExports.Any(static specifier =>
+                            specifier.LocalName is not IdentifierNameSyntax ||
+                            specifier.ExportedName is not IdentifierNameSyntax))
+                    {
+                        return false;
+                    }
+
+                    if (export.ModuleSpecifier is not null)
+                    {
+                        var matchingEdges = observation.Edges
+                            .Where(edge => edge.SpanStart >= export.Span.Start &&
+                                           edge.SpanStart < export.Span.End)
+                            .ToArray();
+                        if (matchingEdges.Length != 1 ||
+                            string.IsNullOrWhiteSpace(matchingEdges[0].ResolvedPath) ||
+                            matchingEdges[0].Kind is not ("reexport-value" or "reexport-type-only"))
+                        {
+                            return false;
+                        }
+                    }
+
+                    foreach (var specifier in export.NamedExports)
+                    {
+                        if (!exportedNames.Add(specifier.ExportedName.Value))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                }
+                case NamespaceExportDeclarationSyntax:
+                    return false;
+                case ExportAssignmentSyntax exportAssignment:
+                    if (exportAssignment.IsExportEquals || !exportedNames.Add("default"))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax function
+                    when (function.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    var exportedName = (function.Modifiers & SyntaxModifiers.Default) != 0
+                        ? "default"
+                        : function.Name.Value;
+                    if (!exportedNames.Add(exportedName))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case VariableStatementSyntax variable
+                    when (variable.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    foreach (var declaration in variable.DeclarationList.Declarations)
+                    {
+                        if (declaration.Name is not IdentifierNameSyntax identifier ||
+                            !exportedNames.Add(identifier.Value))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                }
+                case ClassDeclarationSyntax classDeclaration
+                    when (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    var exportedName = (classDeclaration.Modifiers & SyntaxModifiers.Default) != 0 ||
+                                       classDeclaration.Name is null
+                        ? "default"
+                        : classDeclaration.Name.Value;
+                    if (!exportedNames.Add(exportedName))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case InterfaceDeclarationSyntax interfaceDeclaration
+                    when (interfaceDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    if (!exportedNames.Add(interfaceDeclaration.Name.Value))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case TypeAliasDeclarationSyntax typeAlias
+                    when (typeAlias.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    if (!exportedNames.Add(typeAlias.Name.Value))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case EnumDeclarationSyntax enumDeclaration
+                    when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    if (!exportedNames.Add(enumDeclaration.Name.Value))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case ImportEqualsDeclarationSyntax importEquals
+                    when (importEquals.Modifiers & SyntaxModifiers.Export) != 0:
+                {
+                    if (!exportedNames.Add(importEquals.Name.Value))
+                    {
+                        return false;
+                    }
+
+                    break;
+                }
+                case ModuleDeclarationSyntax moduleDeclaration
+                    when (moduleDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                    return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ContainsTaintedIdentifier(
@@ -718,17 +932,22 @@ internal static class IncrementalApiChangeScope
         StatementSyntax Statement,
         IReadOnlyList<string> Names);
 
+    private sealed record ExplicitReexportAlias(
+        string SourceName,
+        string ExportedName);
+
     private sealed record DependentAnalysis(
         bool ReferencesChangedExport,
         IReadOnlyList<string> OutwardChangedExports,
+        IReadOnlyList<ExplicitReexportAlias> ExplicitReexports,
         bool unsupported)
     {
         internal bool Unsupported => unsupported;
 
         internal static DependentAnalysis UnsupportedResult { get; } =
-            new(false, Array.Empty<string>(), unsupported: true);
+            new(false, Array.Empty<string>(), Array.Empty<ExplicitReexportAlias>(), unsupported: true);
 
         internal static DependentAnalysis NoReference { get; } =
-            new(false, Array.Empty<string>(), unsupported: false);
+            new(false, Array.Empty<string>(), Array.Empty<ExplicitReexportAlias>(), unsupported: false);
     }
 }

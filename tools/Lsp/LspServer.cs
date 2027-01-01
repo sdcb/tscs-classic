@@ -1416,6 +1416,11 @@ internal sealed class LspServer
         {
             SendQueryResponse(key, state, id, result: null, cancelled: true);
         }
+        catch (QueryRequestFailedException failure)
+        {
+            Log($"{state.Kind} request rejected: {failure.Message}");
+            SendQueryError(key, state, id, failure.Code, failure.Message);
+        }
         catch (ObjectDisposedException)
         {
             SendQueryResponse(key, state, id, result: null, cancelled: false);
@@ -1464,6 +1469,27 @@ internal sealed class LspServer
             {
                 RespondResult(id, result);
             }
+        }
+    }
+
+    private void SendQueryError(
+        string key,
+        QueryRequestState state,
+        JsonNode? id,
+        int code,
+        string message)
+    {
+        lock (_queryGate)
+        {
+            if (_closing ||
+                _lifecycleState != LifecycleState.Initialized ||
+                !_queryRequests.TryGetValue(key, out var current) ||
+                !ReferenceEquals(current, state))
+            {
+                return;
+            }
+
+            SendError(id, code, message);
         }
     }
 
@@ -1619,11 +1645,16 @@ internal sealed class LspServer
         return result.Locations.Count == 0 ? null : ToLocationArray(result.Locations, cancellationToken);
     }
 
-    private JsonNode ToReferencesResponse(ReferencesResult result, CancellationToken cancellationToken) =>
-        ToLocationArray(result.Locations, cancellationToken);
+    private JsonNode ToReferencesResponse(ReferencesResult result, CancellationToken cancellationToken)
+    {
+        ThrowIfQueryGaps(result.Gaps);
+        cancellationToken.ThrowIfCancellationRequested();
+        return ToLocationArray(result.Locations, cancellationToken);
+    }
 
     private JsonNode? ToRenameResponse(RenameResult result, CancellationToken cancellationToken)
     {
+        ThrowIfQueryGaps(result.Gaps);
         cancellationToken.ThrowIfCancellationRequested();
         if (result.Edits.Count == 0)
         {
@@ -1652,6 +1683,54 @@ internal sealed class LspServer
         }
 
         return new JsonObject { ["changes"] = changes };
+    }
+
+    private static void ThrowIfQueryGaps(IReadOnlyList<QueryGap> gaps)
+    {
+        if (gaps.Count == 0)
+        {
+            return;
+        }
+
+        QueryGap? unsupported = null;
+        QueryGap? invalid = null;
+        QueryGap? other = null;
+        foreach (var item in gaps)
+        {
+            if (item.Kind == QueryGapKind.NoSymbol)
+            {
+                continue;
+            }
+
+            if (item.Kind == QueryGapKind.UnsupportedConstruct)
+            {
+                unsupported ??= item;
+            }
+            else if (item.Kind is QueryGapKind.InvalidNewName or QueryGapKind.InvalidPosition)
+            {
+                invalid ??= item;
+            }
+            else
+            {
+                other ??= item;
+            }
+        }
+
+        var gap = unsupported ?? invalid ?? other;
+        if (gap is null)
+        {
+            return;
+        }
+
+        var code = gap.Kind is QueryGapKind.InvalidNewName or QueryGapKind.InvalidPosition
+            ? -32602
+            : -32803;
+        throw new QueryRequestFailedException(code, gap.Message);
+    }
+
+    private sealed class QueryRequestFailedException(int code, string message) : Exception(message)
+    {
+        public int Code { get; } = code;
     }
 
     private static JsonObject ToCompletionResponse(

@@ -462,13 +462,14 @@ public sealed class ProjectAnalysisCoreQueryTests
     {
         using var workspace = new TemporaryWorkspace("core-namespace-gap");
         workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/main.ts"));
-        const string model = "export const shared: number = 1;\n";
-        const string main = "import * as ns from \"./model\";\nconst ordinary: number = 1;\nordinary;\nmissingName;\nns.shared;\n";
+        const string model = "export const shared: number = 1;\nexport const named: number = 2;\n";
+        const string main = "import { named } from \"./model\";\nimport * as ns from \"./model\";\nconst ordinary: number = 1;\nordinary;\nmissingName;\nnamed;\nns.shared;\n";
         workspace.Write("src/model.ts", model);
         workspace.Write("src/main.ts", main);
         var mainPath = workspace.PathOf("src/main.ts");
         var memberUse = PositionOf(main, "shared");
-        var nsUse = PositionOf(main, "ns", occurrence: 1);
+        var nsUse = PositionOf(main, "ns.shared");
+        var namedUse = PositionOf(main, "named", occurrence: 1);
         var ordinaryUse = PositionOf(main, "ordinary", occurrence: 1);
         var missingUse = PositionOf(main, "missingName");
 
@@ -500,11 +501,113 @@ public sealed class ProjectAnalysisCoreQueryTests
         Assert.Empty(ordinaryDefinition.Gaps);
         Assert.Equal(RangeOf(main, "ordinary"), Assert.Single(ordinaryDefinition.Locations).Range);
 
+        var namedReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, namedUse.Line, namedUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(namedReferences.Gaps);
+        Assert.Equal(3, namedReferences.Locations.Count);
+        var namedRename = await lease.RenameAsync(
+            new RenameRequest(mainPath, namedUse.Line, namedUse.Character + 1, "renamedNamed"));
+        Assert.Empty(namedRename.Gaps);
+        Assert.Equal(3, namedRename.Edits.Count);
+
         var missingDefinition = await lease.DefinitionAsync(
             new DefinitionRequest(mainPath, missingUse.Line, missingUse.Character + 1));
         Assert.Empty(missingDefinition.Locations);
         Assert.Contains(missingDefinition.Gaps, gap => gap.Kind == QueryGapKind.NoSymbol);
         Assert.True(analysis.GetDiagnostics().GapCount > 0);
+    }
+
+    [Fact]
+    public async Task QualifiedNamespaceTypeReferencesFailClosedAndDirectSymbolsStayExact()
+    {
+        using var workspace = new TemporaryWorkspace("core-qualified-namespace-types");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig(
+                "src/model.ts",
+                "src/model-order.ts",
+                "src/aliased-model.ts",
+                "src/barrel.ts",
+                "src/main.ts",
+                "src/main-positive.ts"));
+        const string model =
+            "export interface Thing { x: number; }\nexport interface Direct { d: number; }\n";
+        const string modelOrder =
+            "export interface Second { s: number; }\nexport interface First { f: number; }\n";
+        const string aliasedModel = "export interface Internal { i: number; }\n";
+        const string barrel = "export { Internal as Public } from \"./aliased-model\";\n";
+        const string main =
+            "import * as ns from \"./model\";\n" +
+            "import type * as typeNs from \"./model\";\n" +
+            "import * as orderNs from \"./model-order\";\n" +
+            "import * as aliasNs from \"./barrel\";\n" +
+            "let thing: ns.Thing;\n" +
+            "let other: typeNs.Thing;\n" +
+            "let first: orderNs.First;\n" +
+            "let pub: aliasNs.Public;\n";
+        const string mainPositive =
+            "import { Direct } from \"./model\";\nlet direct: Direct;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/model-order.ts", modelOrder);
+        workspace.Write("src/aliased-model.ts", aliasedModel);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/main.ts", main);
+        workspace.Write("src/main-positive.ts", mainPositive);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var modelOrderPath = workspace.PathOf("src/model-order.ts");
+        var aliasedModelPath = workspace.PathOf("src/aliased-model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var mainPositivePath = workspace.PathOf("src/main-positive.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var failClosedPositions = new (string Label, string Path, (int Line, int Character) Position)[]
+        {
+            ("model Thing declaration", modelPath, PositionOf(model, "Thing")),
+            ("ns.Thing member", mainPath, PositionOf(main, "Thing", 0)),
+            ("ns namespace root", mainPath, PositionOf(main, "ns.Thing")),
+            ("typeNs.Thing member", mainPath, PositionOf(main, "Thing", 1)),
+            ("reordered First declaration", modelOrderPath, PositionOf(modelOrder, "First")),
+            ("aliasNs.Public member", mainPath, PositionOf(main, "Public")),
+            ("barrel Public declaration", barrelPath, PositionOf(barrel, "Public")),
+        };
+        foreach (var (label, path, position) in failClosedPositions)
+        {
+            var references = await lease.ReferencesAsync(
+                new ReferencesRequest(path, position.Line, position.Character + 1, IncludeDeclaration: true));
+            Assert.True(references.Locations.Count == 0, $"{label}: references leaked partial locations.");
+            Assert.Contains(references.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+            var rename = await lease.RenameAsync(
+                new RenameRequest(path, position.Line, position.Character + 1, "RenamedQualified"));
+            Assert.True(rename.Edits.Count == 0, $"{label}: rename leaked partial edits.");
+            Assert.Contains(rename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        }
+
+        // Underlying names behind an explicitly named public alias stay safe: only the
+        // declaration and the barrel's imported spelling change, not aliasNs.Public.
+        var internalPosition = PositionOf(aliasedModel, "Internal");
+        var internalRename = await lease.RenameAsync(
+            new RenameRequest(aliasedModelPath, internalPosition.Line, internalPosition.Character + 1, "RenamedInternal"));
+        Assert.Empty(internalRename.Gaps);
+        Assert.Equal(2, internalRename.Edits.Count);
+        Assert.Contains(internalRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(aliasedModelPath) && edit.Range == RangeOf(aliasedModel, "Internal"));
+        Assert.Contains(internalRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(barrelPath) && edit.Range == RangeOf(barrel, "Internal"));
+        Assert.DoesNotContain(internalRename.Edits, edit => edit.Range == RangeOf(barrel, "Public"));
+
+        var directUse = PositionOf(mainPositive, "Direct", occurrence: 1);
+        var directReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPositivePath, directUse.Line, directUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(directReferences.Gaps);
+        Assert.Equal(3, directReferences.Locations.Count);
+        var directRename = await lease.RenameAsync(
+            new RenameRequest(mainPositivePath, directUse.Line, directUse.Character + 1, "RenamedDirect"));
+        Assert.Empty(directRename.Gaps);
+        Assert.Equal(3, directRename.Edits.Count);
     }
 
     [Fact]
@@ -1268,9 +1371,9 @@ public sealed class ProjectAnalysisCoreQueryTests
     }
 
     [Fact]
-    public async Task ReExportAliasSyntaxFailsClosedForReferencesAndRename()
+    public async Task ExplicitNamedReExportRestoresCanonicalReferencesRenameAndAppliedCompilation()
     {
-        using var workspace = new TemporaryWorkspace("core-reexport-gap");
+        using var workspace = new TemporaryWorkspace("core-reexport-named");
         workspace.Write("tsconfig.json", CreateConfig("src/model.ts", "src/barrel.ts", "src/main.ts"));
         const string model = "export const value: number = 1;\n";
         const string barrel = "export { value } from \"./model\";\n";
@@ -1279,6 +1382,7 @@ public sealed class ProjectAnalysisCoreQueryTests
         workspace.Write("src/barrel.ts", barrel);
         workspace.Write("src/main.ts", main);
         var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
         var mainPath = workspace.PathOf("src/main.ts");
         var use = PositionOf(main, "value", occurrence: 1);
 
@@ -1291,13 +1395,708 @@ public sealed class ProjectAnalysisCoreQueryTests
 
         var references = await lease.ReferencesAsync(
             new ReferencesRequest(mainPath, use.Line, use.Character + 1, IncludeDeclaration: true));
-        Assert.Empty(references.Locations);
-        Assert.Contains(references.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        Assert.Empty(references.Gaps);
+        Assert.Equal(4, references.Locations.Count);
+        AssertLocation(references.Locations[0], barrelPath, barrel, "value", occurrence: 0);
+        AssertLocation(references.Locations[1], mainPath, main, "value", occurrence: 0);
+        AssertLocation(references.Locations[2], mainPath, main, "value", occurrence: 1);
+        AssertLocation(references.Locations[3], modelPath, model, "value", occurrence: 0);
 
         var rename = await lease.RenameAsync(
-            new RenameRequest(mainPath, use.Line, use.Character + 1, "renamed"));
+            new RenameRequest(mainPath, use.Line, use.Character + 1, "renamedValue"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(4, rename.Edits.Count);
+        var renamedModel = ApplyRenameEdits(model, rename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(modelPath)));
+        var renamedBarrel = ApplyRenameEdits(barrel, rename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrelPath)));
+        var renamedMain = ApplyRenameEdits(main, rename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(mainPath)));
+        Assert.Contains("export const renamedValue", renamedModel, StringComparison.Ordinal);
+        Assert.Contains("export { renamedValue } from", renamedBarrel, StringComparison.Ordinal);
+        Assert.Contains("import { renamedValue } from", renamedMain, StringComparison.Ordinal);
+        Assert.Contains("\nrenamedValue;", renamedMain, StringComparison.Ordinal);
+
+        using var applied = new TemporaryWorkspace("core-reexport-named-applied");
+        applied.Write("tsconfig.json", CreateConfig("src/model.ts", "src/barrel.ts", "src/main.ts"));
+        applied.Write("src/model.ts", renamedModel);
+        applied.Write("src/barrel.ts", renamedBarrel);
+        applied.Write("src/main.ts", renamedMain);
+        using var appliedSnapshot = ProjectSnapshot.Create(applied.Root);
+        using var appliedAnalysis = await ProjectAnalysis.CreateAsync(appliedSnapshot);
+        Assert.DoesNotContain(appliedAnalysis.Diagnostics, static diagnostic =>
+            diagnostic.Code is 2305 or 2307 or 2322);
+    }
+
+    [Fact]
+    public async Task ExplicitNamedReExportPublicAliasHasExactGraphAndKeepsUnderlyingRenameSafe()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-public-alias");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        const string model = "export const original: number = 1;\noriginal;\n";
+        const string barrel = "export { original as exportedValue } from \"./model\";\n";
+        const string consumer = "import { exportedValue, exportedValue as localValue } from \"./barrel\";\nexport const total: number = exportedValue + localValue;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var underlyingUse = PositionOf(model, "original", occurrence: 1);
+        var underlyingReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(modelPath, underlyingUse.Line, underlyingUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(underlyingReferences.Gaps);
+        Assert.Equal(3, underlyingReferences.Locations.Count);
+        Assert.DoesNotContain(
+            underlyingReferences.Locations,
+            location => location.FilePath == Path.GetFullPath(barrelPath) &&
+                location.Range == RangeOf(barrel, "exportedValue"));
+        Assert.DoesNotContain(
+            underlyingReferences.Locations,
+            location => location.FilePath == Path.GetFullPath(consumerPath));
+
+        var underlyingRename = await lease.RenameAsync(
+            new RenameRequest(modelPath, underlyingUse.Line, underlyingUse.Character + 1, "renamedOriginal"));
+        Assert.Empty(underlyingRename.Gaps);
+        Assert.Equal(3, underlyingRename.Edits.Count);
+        Assert.DoesNotContain(
+            underlyingRename.Edits,
+            edit => edit.FilePath == Path.GetFullPath(consumerPath));
+        var renamedModel = ApplyRenameEdits(model, underlyingRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(modelPath)));
+        var renamedBarrel = ApplyRenameEdits(barrel, underlyingRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrelPath)));
+        Assert.Contains("export { renamedOriginal as exportedValue } from", renamedBarrel, StringComparison.Ordinal);
+        Assert.Contains("renamedOriginal;", renamedModel, StringComparison.Ordinal);
+
+        var publicUse = PositionOf(consumer, "exportedValue", occurrence: 2);
+        var publicReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, publicUse.Line, publicUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(publicReferences.Gaps);
+        Assert.Equal(4, publicReferences.Locations.Count);
+        AssertLocation(publicReferences.Locations[0], barrelPath, barrel, "exportedValue", occurrence: 0);
+        AssertLocation(publicReferences.Locations[1], consumerPath, consumer, "exportedValue", occurrence: 0);
+        AssertLocation(publicReferences.Locations[2], consumerPath, consumer, "exportedValue", occurrence: 1);
+        AssertLocation(publicReferences.Locations[3], consumerPath, consumer, "exportedValue", occurrence: 2);
+        Assert.DoesNotContain(publicReferences.Locations, location => location.Range == RangeOf(consumer, "localValue", 0));
+
+        var publicRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, publicUse.Line, publicUse.Character + 1, "publicName"));
+        Assert.Empty(publicRename.Gaps);
+        Assert.Equal(4, publicRename.Edits.Count);
+        Assert.DoesNotContain(publicRename.Edits, edit => edit.Range == RangeOf(consumer, "localValue", 0));
+        Assert.DoesNotContain(publicRename.Edits, edit => edit.Range == RangeOf(consumer, "localValue", 1));
+        Assert.DoesNotContain(publicRename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath));
+        var publicBarrel = ApplyRenameEdits(barrel, publicRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrelPath)));
+        var publicConsumer = ApplyRenameEdits(consumer, publicRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(consumerPath)));
+        Assert.Equal("export { original as publicName } from \"./model\";\n", publicBarrel);
+        Assert.Contains("import { publicName, publicName as localValue } from", publicConsumer, StringComparison.Ordinal);
+        Assert.Contains("= publicName + localValue;", publicConsumer, StringComparison.Ordinal);
+
+        using var applied = new TemporaryWorkspace("core-reexport-public-alias-applied");
+        applied.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        applied.Write("src/model.ts", renamedModel);
+        const string combinedBarrel = "export { renamedOriginal as publicName } from \"./model\";\n";
+        applied.Write("src/barrel.ts", combinedBarrel);
+        applied.Write("src/consumer.ts", publicConsumer);
+        using var appliedSnapshot = ProjectSnapshot.Create(applied.Root);
+        using var appliedAnalysis = await ProjectAnalysis.CreateAsync(appliedSnapshot);
+        Assert.DoesNotContain(appliedAnalysis.Diagnostics, static diagnostic =>
+            diagnostic.Code is 2305 or 2307 or 2322);
+    }
+
+    [Fact]
+    public async Task MultiHopExplicitNamedReExportsKeepIdentityPerAliasEdge()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-multihop");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel1.ts", "src/barrel2.ts", "src/consumer.ts"));
+        const string model = "export const original: number = 1;\n";
+        const string barrel1 = "export { original as middle } from \"./model\";\n";
+        const string barrel2 = "export { middle as finalValue } from \"./barrel1\";\n";
+        const string consumer = "import { finalValue } from \"./barrel2\";\nexport const total: number = finalValue;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel1.ts", barrel1);
+        workspace.Write("src/barrel2.ts", barrel2);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrel1Path = workspace.PathOf("src/barrel1.ts");
+        var barrel2Path = workspace.PathOf("src/barrel2.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var finalUse = PositionOf(consumer, "finalValue", occurrence: 1);
+        var finalReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, finalUse.Line, finalUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(finalReferences.Gaps);
+        Assert.Equal(3, finalReferences.Locations.Count);
+        Assert.Contains(finalReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrel2Path) &&
+            location.Range == RangeOf(barrel2, "finalValue"));
+        Assert.Contains(finalReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "finalValue", 0));
+        Assert.Contains(finalReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "finalValue", 1));
+
+        var finalRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, finalUse.Line, finalUse.Character + 1, "publicFinal"));
+        Assert.Empty(finalRename.Gaps);
+        Assert.Equal(3, finalRename.Edits.Count);
+        Assert.Contains(finalRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(barrel2Path) && edit.Range == RangeOf(barrel2, "finalValue"));
+        Assert.DoesNotContain(finalRename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath));
+        Assert.DoesNotContain(finalRename.Edits, edit => edit.FilePath == Path.GetFullPath(barrel1Path));
+
+        var middlePosition = PositionOf(barrel1, "middle");
+        var middleReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(barrel1Path, middlePosition.Line, middlePosition.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(middleReferences.Gaps);
+        Assert.Equal(2, middleReferences.Locations.Count);
+        Assert.Contains(middleReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrel1Path) &&
+            location.Range == RangeOf(barrel1, "middle"));
+        Assert.Contains(middleReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrel2Path) &&
+            location.Range == RangeOf(barrel2, "middle"));
+
+        var middleRename = await lease.RenameAsync(
+            new RenameRequest(barrel1Path, middlePosition.Line, middlePosition.Character + 1, "renamedMiddle"));
+        Assert.Empty(middleRename.Gaps);
+        Assert.Equal(2, middleRename.Edits.Count);
+        var renamedBarrel1 = ApplyRenameEdits(
+            barrel1,
+            middleRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrel1Path)));
+        var renamedBarrel2 = ApplyRenameEdits(
+            barrel2,
+            middleRename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrel2Path)));
+        Assert.Equal("export { original as renamedMiddle } from \"./model\";\n", renamedBarrel1);
+        Assert.Equal("export { renamedMiddle as finalValue } from \"./barrel1\";\n", renamedBarrel2);
+
+        var originalPosition = PositionOf(model, "original");
+        var originalRename = await lease.RenameAsync(
+            new RenameRequest(modelPath, originalPosition.Line, originalPosition.Character + 1, "renamedOriginal"));
+        Assert.Empty(originalRename.Gaps);
+        Assert.Equal(2, originalRename.Edits.Count);
+        Assert.Contains(originalRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(modelPath) && edit.Range == RangeOf(model, "original"));
+        Assert.Contains(originalRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(barrel1Path) && edit.Range == RangeOf(barrel1, "original"));
+        Assert.DoesNotContain(originalRename.Edits, edit => edit.Range == RangeOf(barrel1, "middle"));
+        Assert.DoesNotContain(originalRename.Edits, edit => edit.Range == RangeOf(barrel2, "finalValue"));
+    }
+
+    [Fact]
+    public async Task ExplicitNamedReExportHandlesTypeAndClassPublicAliasOccurrences()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-type-class");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        const string model =
+            "export interface Shape { size: number; }\nexport class Widget { value: number = 1; }\n";
+        const string barrel =
+            "export { Shape as PublicShape, Widget as PublicWidget } from \"./model\";\n";
+        const string consumer =
+            "import { PublicShape, PublicWidget } from \"./barrel\";\nconst widget: PublicWidget = new PublicWidget();\nconst shape: PublicShape = { size: widget.value };\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var shapeUse = PositionOf(consumer, "PublicShape", occurrence: 1);
+        var shapeReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, shapeUse.Line, shapeUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(shapeReferences.Gaps);
+        Assert.Equal(3, shapeReferences.Locations.Count);
+        Assert.Contains(shapeReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrelPath) &&
+            location.Range == RangeOf(barrel, "PublicShape"));
+        Assert.Contains(shapeReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "PublicShape", 0));
+        Assert.Contains(shapeReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "PublicShape", 1));
+
+        var shapeRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, shapeUse.Line, shapeUse.Character + 1, "RenamedShape"));
+        Assert.Empty(shapeRename.Gaps);
+        Assert.Equal(3, shapeRename.Edits.Count);
+        Assert.DoesNotContain(shapeRename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath));
+
+        var widgetUse = PositionOf(consumer, "PublicWidget", occurrence: 2);
+        var widgetReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, widgetUse.Line, widgetUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(widgetReferences.Gaps);
+        Assert.Equal(4, widgetReferences.Locations.Count);
+        Assert.Contains(widgetReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrelPath) &&
+            location.Range == RangeOf(barrel, "PublicWidget"));
+        Assert.Contains(widgetReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "PublicWidget", 0));
+        Assert.Contains(widgetReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "PublicWidget", 1));
+        Assert.Contains(widgetReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "PublicWidget", 2));
+
+        var widgetRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, widgetUse.Line, widgetUse.Character + 1, "RenamedWidget"));
+        Assert.Empty(widgetRename.Gaps);
+        Assert.Equal(4, widgetRename.Edits.Count);
+        Assert.DoesNotContain(widgetRename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath));
+
+        var underlyingWidget = PositionOf(model, "Widget");
+        var underlyingWidgetRename = await lease.RenameAsync(
+            new RenameRequest(modelPath, underlyingWidget.Line, underlyingWidget.Character + 1, "RenamedUnderlyingWidget"));
+        Assert.Empty(underlyingWidgetRename.Gaps);
+        Assert.Equal(2, underlyingWidgetRename.Edits.Count);
+        Assert.DoesNotContain(underlyingWidgetRename.Edits, edit => edit.FilePath == Path.GetFullPath(consumerPath));
+        Assert.DoesNotContain(underlyingWidgetRename.Edits, edit => edit.Range == RangeOf(barrel, "PublicWidget"));
+    }
+
+    [Fact]
+    public async Task SameNameValueAndTypeExplicitReExportFailsClosedWithoutPartialEdits()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-same-name");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        const string model = "export const Foo = 1;\nexport type Foo = string;\n";
+        const string barrel = "export { Foo } from \"./model\";\n";
+        const string consumer = "import { Foo } from \"./barrel\";\nlet item: Foo;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        Assert.DoesNotContain(analysis.Diagnostics, static diagnostic =>
+            diagnostic.Severity == DiagnosticSeverity.Error);
+
+        var positions = new (string Label, string Path, int Line, int Character)[]
+        {
+            ("value declaration", modelPath, PositionOf(model, "Foo", 0).Line, PositionOf(model, "Foo", 0).Character),
+            ("type declaration", modelPath, PositionOf(model, "Foo", 1).Line, PositionOf(model, "Foo", 1).Character),
+            ("barrel export token", barrelPath, PositionOf(barrel, "Foo", 0).Line, PositionOf(barrel, "Foo", 0).Character),
+            ("consumer import token", consumerPath, PositionOf(consumer, "Foo", 0).Line, PositionOf(consumer, "Foo", 0).Character),
+            ("consumer type use", consumerPath, PositionOf(consumer, "Foo", 1).Line, PositionOf(consumer, "Foo", 1).Character),
+        };
+        foreach (var (label, path, line, character) in positions)
+        {
+            var references = await lease.ReferencesAsync(
+                new ReferencesRequest(path, line, character + 1, IncludeDeclaration: true));
+            Assert.True(references.Locations.Count == 0, $"{label}: references leaked partial locations.");
+            Assert.Contains(references.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+            var rename = await lease.RenameAsync(
+                new RenameRequest(path, line, character + 1, "NewFoo"));
+            Assert.True(rename.Edits.Count == 0, $"{label}: rename leaked partial edits.");
+            Assert.Contains(rename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        }
+    }
+
+    [Fact]
+    public async Task PublicAliasOfSameNamedValueAndTypeRemainsExactAndUnderlyingFailsClosed()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-same-name-alias");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        const string model = "export const Foo = 1;\nexport type Foo = string;\n";
+        const string barrel = "export { Foo as Bar } from \"./model\";\n";
+        const string consumer =
+            "import { Bar } from \"./barrel\";\nexport const value = Bar;\nlet item: Bar;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var typeUse = PositionOf(consumer, "Bar", occurrence: 2);
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, typeUse.Line, typeUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Gaps);
+        Assert.Equal(4, references.Locations.Count);
+        Assert.Contains(references.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrelPath) &&
+            location.Range == RangeOf(barrel, "Bar"));
+        Assert.Contains(references.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "Bar", 0));
+        Assert.Contains(references.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "Bar", 1));
+        Assert.Contains(references.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "Bar", 2));
+
+        var rename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, typeUse.Line, typeUse.Character + 1, "PublicBar"));
+        Assert.Empty(rename.Gaps);
+        Assert.Equal(4, rename.Edits.Count);
+        var renamedBarrel = ApplyRenameEdits(
+            barrel,
+            rename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(barrelPath)));
+        var renamedConsumer = ApplyRenameEdits(
+            consumer,
+            rename.Edits.Where(edit => edit.FilePath == Path.GetFullPath(consumerPath)));
+        Assert.Equal("export { Foo as PublicBar } from \"./model\";\n", renamedBarrel);
+        Assert.Equal(
+            "import { PublicBar } from \"./barrel\";\nexport const value = PublicBar;\nlet item: PublicBar;\n",
+            renamedConsumer);
+        Assert.DoesNotContain(rename.Edits, edit => edit.FilePath == Path.GetFullPath(modelPath));
+
+        using var applied = new TemporaryWorkspace("core-reexport-same-name-alias-applied");
+        applied.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        applied.Write("src/model.ts", model);
+        applied.Write("src/barrel.ts", renamedBarrel);
+        applied.Write("src/consumer.ts", renamedConsumer);
+        using var appliedSnapshot = ProjectSnapshot.Create(applied.Root);
+        using var appliedAnalysis = await ProjectAnalysis.CreateAsync(appliedSnapshot);
+        Assert.DoesNotContain(appliedAnalysis.Diagnostics, static diagnostic =>
+            diagnostic.Code is 2304 or 2305 or 2307 or 2322);
+
+        var underlyingType = PositionOf(model, "Foo", 1);
+        var underlyingRename = await lease.RenameAsync(
+            new RenameRequest(modelPath, underlyingType.Line, underlyingType.Character + 1, "NewFoo"));
+        Assert.Empty(underlyingRename.Edits);
+        Assert.Contains(underlyingRename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+    }
+
+    [Fact]
+    public async Task LocalSameNameValueAndTypeExportFailsClosedWithoutPartialEdits()
+    {
+        using var workspace = new TemporaryWorkspace("core-local-same-name-export");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/consumer.ts"));
+        const string model = "const Foo = 1;\ntype Foo = string;\nexport { Foo };\n";
+        const string consumer = "import type { Foo } from \"./model\";\nlet item: Foo;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var positions = new (string Label, string Path, int Line, int Character)[]
+        {
+            ("local value declaration", modelPath, PositionOf(model, "Foo", 0).Line, PositionOf(model, "Foo", 0).Character),
+            ("local type declaration", modelPath, PositionOf(model, "Foo", 1).Line, PositionOf(model, "Foo", 1).Character),
+            ("local export token", modelPath, PositionOf(model, "Foo", 2).Line, PositionOf(model, "Foo", 2).Character),
+            ("consumer type import", consumerPath, PositionOf(consumer, "Foo", 0).Line, PositionOf(consumer, "Foo", 0).Character),
+            ("consumer type use", consumerPath, PositionOf(consumer, "Foo", 1).Line, PositionOf(consumer, "Foo", 1).Character),
+        };
+        foreach (var (label, path, line, character) in positions)
+        {
+            var references = await lease.ReferencesAsync(
+                new ReferencesRequest(path, line, character + 1, IncludeDeclaration: true));
+            Assert.True(references.Locations.Count == 0, $"{label}: references leaked partial locations.");
+            Assert.Contains(references.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+            var rename = await lease.RenameAsync(
+                new RenameRequest(path, line, character + 1, "NewFoo"));
+            Assert.True(rename.Edits.Count == 0, $"{label}: rename leaked partial edits.");
+            Assert.Contains(rename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        }
+    }
+
+    [Fact]
+    public async Task LocalTypeOnlyAndLinkedClassExportsRemainSupported()
+    {
+        using var workspace = new TemporaryWorkspace("core-local-export-safe-boundaries");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/consumer.ts"));
+        const string model =
+            "const Foo = 1;\ntype Foo = string;\nexport type { Foo };\n" +
+            "class Widget { value: number = 1; }\nexport { Widget };\n";
+        const string consumer =
+            "import type { Foo } from \"./model\";\n" +
+            "import { Widget } from \"./model\";\n" +
+            "let item: Foo;\nlet gadget: Widget = new Widget();\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var fooTypeUse = PositionOf(consumer, "Foo", occurrence: 1);
+        var fooRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, fooTypeUse.Line, fooTypeUse.Character + 1, "PublicFoo"));
+        Assert.Empty(fooRename.Gaps);
+        Assert.Equal(4, fooRename.Edits.Count);
+        Assert.Contains(fooRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(modelPath) &&
+            edit.Range == RangeOf(model, "Foo", occurrence: 2));
+        Assert.Contains(fooRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(consumerPath) &&
+            edit.Range == RangeOf(consumer, "Foo", occurrence: 0));
+
+        var widgetTypeUse = PositionOf(consumer, "Widget", occurrence: 1);
+        var widgetRename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, widgetTypeUse.Line, widgetTypeUse.Character + 1, "PublicWidget"));
+        Assert.Empty(widgetRename.Gaps);
+        Assert.Equal(5, widgetRename.Edits.Count);
+        Assert.Contains(widgetRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(modelPath) &&
+            edit.Range == RangeOf(model, "Widget", occurrence: 1));
+        Assert.Contains(widgetRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(consumerPath) &&
+            edit.Range == RangeOf(consumer, "Widget", occurrence: 2));
+    }
+
+    [Fact]
+    public async Task AliasedLocalImportOfDualMeaningPublicAliasFailsClosedButPublicAliasStaysExact()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-dual-alias-import");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/barrel.ts", "src/consumer.ts"));
+        const string model = "export const Foo = 1;\nexport type Foo = string;\n";
+        const string barrel = "export { Foo as Bar } from \"./model\";\n";
+        const string consumer =
+            "import { Bar as Local } from \"./barrel\";\nexport const value = Local;\nlet item: Local;\n";
+        workspace.Write("src/model.ts", model);
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var barPosition = PositionOf(barrel, "Bar");
+        var barRename = await lease.RenameAsync(
+            new RenameRequest(barrelPath, barPosition.Line, barPosition.Character + 1, "PublicBar"));
+        Assert.Empty(barRename.Gaps);
+        Assert.Equal(2, barRename.Edits.Count);
+        Assert.Contains(barRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(barrelPath) && edit.Range == RangeOf(barrel, "Bar"));
+        Assert.Contains(barRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(consumerPath) && edit.Range == RangeOf(consumer, "Bar"));
+        Assert.DoesNotContain(barRename.Edits, edit => edit.Range == RangeOf(consumer, "Local", 0));
+
+        var localPositions = new[]
+        {
+            ("local import", PositionOf(consumer, "Local", 0)),
+            ("local value use", PositionOf(consumer, "Local", 1)),
+            ("local type use", PositionOf(consumer, "Local", 2)),
+        };
+        foreach (var (label, position) in localPositions)
+        {
+            var references = await lease.ReferencesAsync(
+                new ReferencesRequest(consumerPath, position.Line, position.Character + 1, IncludeDeclaration: true));
+            Assert.True(references.Locations.Count == 0, $"{label}: references leaked partial locations.");
+            Assert.Contains(references.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+            var rename = await lease.RenameAsync(
+                new RenameRequest(consumerPath, position.Line, position.Character + 1, "RenamedLocal"));
+            Assert.True(rename.Edits.Count == 0, $"{label}: rename leaked partial edits.");
+            Assert.Contains(rename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        }
+
+        var underlyingType = PositionOf(model, "Foo", 1);
+        var underlyingRename = await lease.RenameAsync(
+            new RenameRequest(modelPath, underlyingType.Line, underlyingType.Character + 1, "NewFoo"));
+        Assert.Empty(underlyingRename.Edits);
+        Assert.Contains(underlyingRename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+    }
+
+    [Fact]
+    public async Task DuplicateExplicitNamedReExportFailsClosedForTheAmbiguousAlias()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-conflict");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig("src/model.ts", "src/other.ts", "src/barrel.ts", "src/consumer.ts"));
+        workspace.Write("src/model.ts", "export const first: number = 1;\n");
+        workspace.Write("src/other.ts", "export const second: number = 2;\n");
+        const string barrel =
+            "export { first as duplicate } from \"./model\";\nexport { second as duplicate } from \"./other\";\n";
+        const string consumer = "import { duplicate } from \"./barrel\";\nduplicate;\n";
+        workspace.Write("src/barrel.ts", barrel);
+        workspace.Write("src/consumer.ts", consumer);
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+        var use = PositionOf(consumer, "duplicate", occurrence: 1);
+        var references = await lease.ReferencesAsync(
+            new ReferencesRequest(consumerPath, use.Line, use.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(references.Locations);
+        Assert.Contains(references.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        var rename = await lease.RenameAsync(
+            new RenameRequest(consumerPath, use.Line, use.Character + 1, "resolvedDuplicate"));
         Assert.Empty(rename.Edits);
-        Assert.Contains(rename.Gaps, gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        Assert.Contains(rename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+    }
+
+    [Fact]
+    public async Task SamePublicAliasSpellingInDifferentModulesKeepsSeparateIdentities()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-alias-scopes");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig(
+                "src/first.ts",
+                "src/second.ts",
+                "src/barrel1.ts",
+                "src/barrel2.ts",
+                "src/consumer.ts"));
+        workspace.Write("src/first.ts", "export const first: number = 1;\n");
+        workspace.Write("src/second.ts", "export const second: number = 2;\n");
+        const string barrel1 = "export { first as exported } from \"./first\";\n";
+        const string barrel2 = "export { second as exported } from \"./second\";\n";
+        const string consumer =
+            "import { exported as firstValue } from \"./barrel1\";\n" +
+            "import { exported as secondValue } from \"./barrel2\";\n" +
+            "export const total: number = firstValue + secondValue;\n";
+        workspace.Write("src/barrel1.ts", barrel1);
+        workspace.Write("src/barrel2.ts", barrel2);
+        workspace.Write("src/consumer.ts", consumer);
+        var barrel1Path = workspace.PathOf("src/barrel1.ts");
+        var barrel2Path = workspace.PathOf("src/barrel2.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var firstAlias = PositionOf(barrel1, "exported");
+        var firstReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(barrel1Path, firstAlias.Line, firstAlias.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(firstReferences.Gaps);
+        Assert.Equal(2, firstReferences.Locations.Count);
+        Assert.Contains(firstReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(barrel1Path) &&
+            location.Range == RangeOf(barrel1, "exported"));
+        Assert.Contains(firstReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "exported", 0));
+        Assert.DoesNotContain(firstReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "exported", 1));
+
+        var firstRename = await lease.RenameAsync(
+            new RenameRequest(barrel1Path, firstAlias.Line, firstAlias.Character + 1, "exportedFirst"));
+        Assert.Empty(firstRename.Gaps);
+        Assert.Equal(2, firstRename.Edits.Count);
+        Assert.Contains(firstRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(barrel1Path) && edit.Range == RangeOf(barrel1, "exported"));
+        Assert.Contains(firstRename.Edits, edit =>
+            edit.FilePath == Path.GetFullPath(consumerPath) && edit.Range == RangeOf(consumer, "exported", 0));
+        Assert.DoesNotContain(firstRename.Edits, edit => edit.FilePath == Path.GetFullPath(barrel2Path));
+        Assert.DoesNotContain(firstRename.Edits, edit => edit.Range == RangeOf(consumer, "exported", 1));
+
+        var secondAlias = PositionOf(barrel2, "exported");
+        var secondReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(barrel2Path, secondAlias.Line, secondAlias.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(secondReferences.Gaps);
+        Assert.Equal(2, secondReferences.Locations.Count);
+        Assert.Contains(secondReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "exported", 1));
+        Assert.DoesNotContain(secondReferences.Locations, location =>
+            location.FilePath == Path.GetFullPath(consumerPath) &&
+            location.Range == RangeOf(consumer, "exported", 0));
+    }
+
+    [Fact]
+    public async Task UnsupportedStarAndExplicitCycleFailClosedOnlyForReachedSymbols()
+    {
+        using var workspace = new TemporaryWorkspace("core-reexport-incomplete");
+        workspace.Write(
+            "tsconfig.json",
+            CreateConfig(
+                "src/model.ts",
+                "src/star.ts",
+                "src/starConsumer.ts",
+                "src/a.ts",
+                "src/b.ts",
+                "src/cycleConsumer.ts",
+                "src/other.ts",
+                "src/main.ts"));
+        workspace.Write("src/model.ts", "export const routed: number = 1;\n");
+        workspace.Write("src/star.ts", "export * from \"./model\";\n");
+        workspace.Write("src/starConsumer.ts", "import { routed } from \"./star\";\nrouted;\n");
+        workspace.Write("src/a.ts", "export { b as a } from \"./b\";\n");
+        workspace.Write("src/b.ts", "export { a as b } from \"./a\";\n");
+        workspace.Write("src/cycleConsumer.ts", "import { a } from \"./a\";\na;\n");
+        workspace.Write("src/other.ts", "export const unrelated: number = 7;\n");
+        workspace.Write("src/main.ts", "import { unrelated } from \"./other\";\nexport const total = unrelated;\n");
+        var starConsumerPath = workspace.PathOf("src/starConsumer.ts");
+        var cycleConsumerPath = workspace.PathOf("src/cycleConsumer.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var otherPath = workspace.PathOf("src/other.ts");
+
+        using var snapshot = ProjectSnapshot.Create(workspace.Root);
+        using var analysis = await ProjectAnalysis.CreateAsync(snapshot);
+        using var lease = analysis.AcquireLease();
+
+        var routedUse = PositionOf("import { routed } from \"./star\";\nrouted;\n", "routed", occurrence: 1);
+        var routedReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(starConsumerPath, routedUse.Line, routedUse.Character + 1, IncludeDeclaration: true));
+        Assert.Empty(routedReferences.Locations);
+        Assert.Contains(routedReferences.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+        var routedRename = await lease.RenameAsync(
+            new RenameRequest(starConsumerPath, routedUse.Line, routedUse.Character + 1, "renamedRouted"));
+        Assert.Empty(routedRename.Edits);
+        Assert.Contains(routedRename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var cycleSource = "import { a } from \"./a\";\na;\n";
+        var cycleUse = PositionOf(cycleSource, "a", occurrence: 2);
+        var cycleRename = await lease.RenameAsync(
+            new RenameRequest(cycleConsumerPath, cycleUse.Line, cycleUse.Character, "renamedA"));
+        Assert.Empty(cycleRename.Edits);
+        Assert.Contains(cycleRename.Gaps, static gap => gap.Kind == QueryGapKind.UnsupportedConstruct);
+
+        var unrelatedUse = PositionOf("import { unrelated } from \"./other\";\nexport const total = unrelated;\n", "unrelated", occurrence: 1);
+        var unrelatedReferences = await lease.ReferencesAsync(
+            new ReferencesRequest(mainPath, unrelatedUse.Line, unrelatedUse.Character, IncludeDeclaration: true));
+        Assert.Empty(unrelatedReferences.Gaps);
+        Assert.Equal(3, unrelatedReferences.Locations.Count);
+        Assert.Contains(unrelatedReferences.Locations, location => location.FilePath == Path.GetFullPath(otherPath));
+        var unrelatedRename = await lease.RenameAsync(
+            new RenameRequest(mainPath, unrelatedUse.Line, unrelatedUse.Character, "renamedUnrelated"));
+        Assert.Empty(unrelatedRename.Gaps);
+        Assert.Equal(3, unrelatedRename.Edits.Count);
     }
 
     [Fact]

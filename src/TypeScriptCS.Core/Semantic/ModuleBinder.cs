@@ -469,6 +469,66 @@ public sealed partial class Checker
     }
 }
 
+internal enum QueryExportResolutionStatus
+{
+    NotFound,
+    Supported,
+    Unsupported,
+}
+
+internal sealed record QueryExportResolution(
+    QueryExportResolutionStatus Status,
+    object? ValueIdentity,
+    ValueSymbol? ValueTarget,
+    object? TypeIdentity,
+    TypeSymbol? TypeTarget,
+    string? Reason = null,
+    bool MarkCanonicalTargetUnsupported = false)
+{
+    public static QueryExportResolution NotFound { get; } = new(
+        QueryExportResolutionStatus.NotFound,
+        ValueIdentity: null,
+        ValueTarget: null,
+        TypeIdentity: null,
+        TypeTarget: null);
+
+    public bool IsSupported => Status == QueryExportResolutionStatus.Supported;
+
+    public bool HasValue => IsSupported && ValueTarget is not null;
+
+    public bool HasType => IsSupported && TypeTarget is not null;
+
+    public static QueryExportResolution SupportedCanonical(
+        ValueSymbol? valueSymbol,
+        TypeSymbol? typeSymbol) => new(
+        QueryExportResolutionStatus.Supported,
+        valueSymbol,
+        valueSymbol,
+        typeSymbol,
+        typeSymbol);
+
+    public static QueryExportResolution SupportedAlias(
+        object identity,
+        ValueSymbol? valueTarget,
+        TypeSymbol? typeTarget) => new(
+        QueryExportResolutionStatus.Supported,
+        valueTarget is null ? null : identity,
+        valueTarget,
+        typeTarget is null ? null : identity,
+        typeTarget);
+
+    public static QueryExportResolution Unsupported(
+        string reason,
+        bool markCanonicalTargetUnsupported = true) => new(
+        QueryExportResolutionStatus.Unsupported,
+        ValueIdentity: null,
+        ValueTarget: null,
+        TypeIdentity: null,
+        TypeTarget: null,
+        reason,
+        markCanonicalTargetUnsupported);
+}
+
 internal sealed class ModuleLinkContext
 {
     private const int CancellationCheckStride = 64;
@@ -6300,6 +6360,217 @@ internal sealed partial class ModuleBinder
         }
 
         return false;
+    }
+
+    internal bool TryGetResolvedQueryExportTarget(
+        ExportDeclarationSyntax export,
+        out ModuleBinder targetBinder)
+    {
+        targetBinder = null!;
+        if (!_module.Edges.TryGetValue(export, out var edge))
+        {
+            return false;
+        }
+
+        var target = ResolveEdgeTarget(edge);
+        if (target is null || !target.Syntax.IsExternalModule)
+        {
+            return false;
+        }
+
+        targetBinder = target.Binder;
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the query identity of an explicitly exported name without expanding star
+    /// exports. Explicit named re-export chains keep one shared identity per public alias,
+    /// while identity-name chains continue the upstream identity. Any unresolved, cyclic,
+    /// conflicting, namespace, default-alias, or star-derived path fails closed for that
+    /// export only.
+    /// </summary>
+    internal QueryExportResolution ResolveQueryExport(string exportName) =>
+        ResolveQueryExportCore(exportName, new HashSet<(ModuleBinder, string)>());
+
+    private QueryExportResolution ResolveQueryExportCore(
+        string exportName,
+        HashSet<(ModuleBinder, string)> active)
+    {
+        if (string.IsNullOrEmpty(exportName))
+        {
+            return QueryExportResolution.NotFound;
+        }
+
+        var key = (this, exportName);
+        if (!active.Add(key))
+        {
+            return QueryExportResolution.Unsupported("The explicit export chain contains a cycle.");
+        }
+
+        try
+        {
+            ExportBinding? direct = null;
+            _directExports?.TryGetValue(exportName, out direct);
+
+            LocalExportDirective? localMatch = null;
+            var localCount = 0;
+            if (_localExports is not null)
+            {
+                foreach (var local in _localExports)
+                {
+                    if (!string.Equals(local.ExportedName, exportName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    localMatch = local;
+                    localCount++;
+                }
+            }
+
+            ModuleExportDirective? moduleMatch = null;
+            var moduleCount = 0;
+            if (_moduleExports is not null)
+            {
+                foreach (var moduleExport in _moduleExports)
+                {
+                    if (!string.Equals(moduleExport.ExportedName, exportName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    moduleMatch = moduleExport;
+                    moduleCount++;
+                }
+            }
+
+            if (direct is not null)
+            {
+                if (localCount != 0 || moduleCount != 0)
+                {
+                    return QueryExportResolution.Unsupported(
+                        "The exported name has conflicting explicit export declarations.");
+                }
+
+                return ResolveDirectQueryExport(direct);
+            }
+
+            if (localCount > 1 || moduleCount > 1 || (localCount != 0 && moduleCount != 0))
+            {
+                return QueryExportResolution.Unsupported(
+                    "The exported name has conflicting explicit export declarations.");
+            }
+
+            if (localCount == 1)
+            {
+                return ResolveLocalQueryExport(localMatch!);
+            }
+
+            if (moduleCount == 1)
+            {
+                return ResolveModuleQueryExport(moduleMatch!, active);
+            }
+
+            var lookup = Context.LookupExport(this, exportName);
+            return lookup.Status == ExportLookupStatus.NotFound
+                ? QueryExportResolution.NotFound
+                : QueryExportResolution.Unsupported(
+                    "The export is reached through an unindexed star, namespace, synthetic, or unresolved binding.");
+        }
+        finally
+        {
+            active.Remove(key);
+        }
+    }
+
+    private QueryExportResolution ResolveDirectQueryExport(ExportBinding binding)
+    {
+        if (!ReferenceEquals(binding.Owner, this))
+        {
+            return QueryExportResolution.Unsupported(
+                "The direct export is backed by another owner's synthetic binding.");
+        }
+
+        var value = binding.ValueSymbol;
+        var type = binding.TypeSymbol;
+        if (value is ImportedValueSymbol or NamespaceValueSymbol ||
+            type is ImportedTypeSymbol or ErrorTypeSymbol or AnyTypeSymbol ||
+            value?.Type is ErrorType)
+        {
+            return QueryExportResolution.Unsupported(
+                "The direct export is an unindexed alias, namespace, or error binding.");
+        }
+
+        if (value is null && type is null)
+        {
+            return QueryExportResolution.Unsupported(
+                "The direct export has no queryable value or type symbol.");
+        }
+
+        return QueryExportResolution.SupportedCanonical(value, type);
+    }
+
+    private QueryExportResolution ResolveLocalQueryExport(LocalExportDirective local)
+    {
+        if (local.Specifier.LocalName is not IdentifierNameSyntax ||
+            local.Specifier.ExportedName is not IdentifierNameSyntax ||
+            !string.Equals(local.LocalName, local.ExportedName, StringComparison.Ordinal))
+        {
+            return QueryExportResolution.Unsupported(
+                "Local export aliases are not part of the indexed explicit re-export graph.",
+                markCanonicalTargetUnsupported: false);
+        }
+
+        var value = _module.Values.GetValueOrDefault(local.LocalName);
+        var type = _module.Types.GetValueOrDefault(local.LocalName);
+        if (value is ImportedValueSymbol or NamespaceValueSymbol ||
+            type is ImportedTypeSymbol or ErrorTypeSymbol or AnyTypeSymbol ||
+            value?.Type is ErrorType)
+        {
+            return QueryExportResolution.Unsupported(
+                "The local export is backed by an unindexed alias, namespace, or error binding.");
+        }
+
+        if (value is null && type is null)
+        {
+            return QueryExportResolution.Unsupported(
+                "The local export has no resolved local binding.");
+        }
+
+        return QueryExportResolution.SupportedCanonical(value, type);
+    }
+
+    private QueryExportResolution ResolveModuleQueryExport(
+        ModuleExportDirective moduleExport,
+        HashSet<(ModuleBinder, string)> active)
+    {
+        if (moduleExport.Specifier.LocalName is not IdentifierNameSyntax ||
+            moduleExport.Specifier.ExportedName is not IdentifierNameSyntax ||
+            string.Equals(moduleExport.ImportedName, "default", StringComparison.Ordinal) ||
+            string.Equals(moduleExport.ExportedName, "default", StringComparison.Ordinal) ||
+            ShouldWrapNodeCjsDefaultForReExport(moduleExport))
+        {
+            return QueryExportResolution.Unsupported(
+                "The named re-export uses an unindexed name or synthetic default wrapper.");
+        }
+
+        var target = moduleExport.Target.ResolveQueryExportCore(moduleExport.ImportedName, active);
+        if (!target.IsSupported)
+        {
+            return QueryExportResolution.Unsupported(
+                target.Reason ?? "The re-export target is missing or unresolved.",
+                target.MarkCanonicalTargetUnsupported);
+        }
+
+        if (string.Equals(moduleExport.ImportedName, moduleExport.ExportedName, StringComparison.Ordinal))
+        {
+            return target;
+        }
+
+        return QueryExportResolution.SupportedAlias(
+            moduleExport.Specifier.ExportedName,
+            target.ValueTarget,
+            target.TypeTarget);
     }
 
     private bool ShouldUseGlobalFallbackForImportedType(ModuleBinder? targetBinder, string importedName, string localName)

@@ -1894,6 +1894,567 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         Assert.Equal(0, await server.WaitForExitAsync());
     }
 
+    [Fact]
+    public async Task RealStdioProtocol_ReferencesAndRenameHandleExplicitNamedReExportsAndGaps()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-reexport-queries");
+        workspace.Write("tsconfig.json", Config);
+        const string modelText =
+            "export const value: number = 1;\nexport const original: number = 2;\n";
+        const string barrelText =
+            "export { value as exportedValue } from \"./model\";\nexport { original as publicOriginal } from \"./model\";\n";
+        const string mainText =
+            "import { value } from \"./model\";\nexport const total: number = value;\n";
+        const string consumerText =
+            "import { exportedValue, exportedValue as localValue } from \"./barrel\";\nexport const sum: number = exportedValue + localValue;\n";
+        const string starText = "export * from \"./model\";\n";
+        const string starConsumerText =
+            "import { original } from \"./star\";\nexport const leaked: number = original;\n";
+        workspace.Write("src/model.ts", modelText);
+        workspace.Write("src/barrel.ts", barrelText);
+        workspace.Write("src/main.ts", mainText);
+        workspace.Write("src/consumer.ts", consumerText);
+        workspace.Write("src/star.ts", starText);
+        workspace.Write("src/starConsumer.ts", starConsumerText);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var barrelPath = workspace.PathOf("src/barrel.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+        var starConsumerPath = workspace.PathOf("src/starConsumer.ts");
+        var modelUri = ToFileUri(modelPath);
+        var barrelUri = ToFileUri(barrelPath);
+        var mainUri = ToFileUri(mainPath);
+        var consumerUri = ToFileUri(consumerPath);
+        var starConsumerUri = ToFileUri(starConsumerPath);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainText));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(consumerUri, 1, consumerText));
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(starConsumerUri, 1, starConsumerText));
+        await server.WaitForDiagnosticsAsync(starConsumerUri, expectedVersion: 1, expectedCodes: []);
+
+        var mainUse = FindTokenPosition(mainText, "value", occurrence: 1);
+        var directReferences = await server.RequestAsync(
+            10,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = mainUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = mainUse.Line,
+                    ["character"] = mainUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        var directLocations = directReferences["result"]?.AsArray();
+        Assert.NotNull(directLocations);
+        Assert.Equal(4, directLocations!.Count);
+        var directUris = directLocations
+            .Select(static location => location?["uri"]?.GetValue<string>() ?? string.Empty)
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Contains(modelUri, directUris);
+        Assert.Contains(barrelUri, directUris);
+        Assert.Contains(mainUri, directUris);
+
+        var directRename = await server.RequestAsync(
+            11,
+            "textDocument/rename",
+            RenameParameters(mainUri, mainUse.Line, mainUse.Character + 1, "renamedValue"));
+        var directChanges = directRename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(directChanges);
+        Assert.True(directChanges!.ContainsKey(modelUri));
+        Assert.True(directChanges.ContainsKey(barrelUri));
+        Assert.True(directChanges.ContainsKey(mainUri));
+        Assert.Equal(4, directChanges.Sum(static pair => pair.Value?.AsArray().Count ?? 0));
+
+        var publicUse = FindTokenPosition(consumerText, "exportedValue", occurrence: 2);
+        var publicReferences = await server.RequestAsync(
+            12,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = consumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = publicUse.Line,
+                    ["character"] = publicUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        var publicLocations = publicReferences["result"]?.AsArray();
+        Assert.NotNull(publicLocations);
+        Assert.Equal(4, publicLocations!.Count);
+        Assert.Contains(
+            publicLocations,
+            location => location?["uri"]?.GetValue<string>() == barrelUri);
+
+        var publicRename = await server.RequestAsync(
+            13,
+            "textDocument/rename",
+            RenameParameters(consumerUri, publicUse.Line, publicUse.Character + 1, "publicName"));
+        var publicChanges = publicRename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(publicChanges);
+        Assert.Equal(4, publicChanges!.Sum(static pair => pair.Value?.AsArray().Count ?? 0));
+        Assert.Equal(1, publicChanges[barrelUri]?.AsArray().Count ?? 0);
+        Assert.Equal(3, publicChanges[consumerUri]?.AsArray().Count ?? 0);
+        Assert.All(
+            publicChanges.SelectMany(static pair => pair.Value?.AsArray() ?? []),
+            static edit => Assert.Equal("publicName", edit?["newText"]?.GetValue<string>()));
+
+        static bool HasEditAt(
+            JsonObject changes,
+            string uri,
+            string source,
+            string token,
+            int occurrence)
+        {
+            var position = FindTokenPosition(source, token, occurrence);
+            return changes[uri]?.AsArray().Any(edit =>
+                edit?["range"]?["start"]?["line"]?.GetValue<int>() == position.Line &&
+                edit?["range"]?["start"]?["character"]?.GetValue<int>() == position.Character &&
+                edit?["range"]?["end"]?["line"]?.GetValue<int>() == position.Line &&
+                edit?["range"]?["end"]?["character"]?.GetValue<int>() == position.Character + token.Length) == true;
+        }
+
+        Assert.True(HasEditAt(publicChanges, consumerUri, consumerText, "exportedValue", 0));
+        Assert.True(HasEditAt(publicChanges, consumerUri, consumerText, "exportedValue", 1));
+        Assert.True(HasEditAt(publicChanges, consumerUri, consumerText, "exportedValue", 2));
+        Assert.False(HasEditAt(publicChanges, consumerUri, consumerText, "localValue", 0));
+        Assert.False(HasEditAt(publicChanges, consumerUri, consumerText, "localValue", 1));
+
+        var starUse = FindTokenPosition(starConsumerText, "original", occurrence: 1);
+        var starReferences = await server.RequestAsync(
+            14,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = starConsumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = starUse.Line,
+                    ["character"] = starUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(-32803, starReferences["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(starReferences.ContainsKey("result"));
+
+        var starRename = await server.RequestAsync(
+            15,
+            "textDocument/rename",
+            RenameParameters(starConsumerUri, starUse.Line, starUse.Character + 1, "renamedOriginal"));
+        Assert.Equal(-32803, starRename["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(starRename.ContainsKey("result"));
+
+        var invalidRename = await server.RequestAsync(
+            16,
+            "textDocument/rename",
+            RenameParameters(mainUri, mainUse.Line, mainUse.Character + 1, "not valid"));
+        Assert.Equal(-32602, invalidRename["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(invalidRename.ContainsKey("result"));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_SameNameValueAndTypeReExportFailsClosedOrAliasesExactly()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-same-name-reexport");
+        workspace.Write("tsconfig.json", Config);
+        const string modelText = "export const Foo = 1;\nexport type Foo = string;\n";
+        const string barrelText = "export { Foo } from \"./model\";\n";
+        const string consumerText =
+            "import { Foo } from \"./barrel\";\nlet item: Foo;\n";
+        const string aliasedModelText = "export const Source = 1;\nexport type Source = string;\n";
+        const string aliasedBarrelText =
+            "export { Source as PublicAlias } from \"./aliased-model\";\n";
+        const string aliasedConsumerText =
+            "import { PublicAlias } from \"./aliased-barrel\";\n" +
+            "export const value = PublicAlias;\n" +
+            "let item: PublicAlias;\n";
+        const string localAliasedConsumerText =
+            "import { PublicAlias as LocalAlias } from \"./aliased-barrel\";\n" +
+            "export const value = LocalAlias;\n" +
+            "let item: LocalAlias;\n";
+        workspace.Write("src/model.ts", modelText);
+        workspace.Write("src/barrel.ts", barrelText);
+        workspace.Write("src/consumer.ts", consumerText);
+        workspace.Write("src/aliased-model.ts", aliasedModelText);
+        workspace.Write("src/aliased-barrel.ts", aliasedBarrelText);
+        workspace.Write("src/aliased-consumer.ts", aliasedConsumerText);
+        workspace.Write("src/local-aliased-consumer.ts", localAliasedConsumerText);
+        var aliasedBarrelPath = workspace.PathOf("src/aliased-barrel.ts");
+        var aliasedModelPath = workspace.PathOf("src/aliased-model.ts");
+        var consumerPath = workspace.PathOf("src/consumer.ts");
+        var aliasedConsumerPath = workspace.PathOf("src/aliased-consumer.ts");
+        var localAliasedConsumerPath = workspace.PathOf("src/local-aliased-consumer.ts");
+        var aliasedBarrelUri = ToFileUri(aliasedBarrelPath);
+        var aliasedModelUri = ToFileUri(aliasedModelPath);
+        var consumerUri = ToFileUri(consumerPath);
+        var aliasedConsumerUri = ToFileUri(aliasedConsumerPath);
+        var localAliasedConsumerUri = ToFileUri(localAliasedConsumerPath);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["processId"] = null,
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(consumerUri, 1, consumerText));
+        await server.WaitForDiagnosticsAsync(consumerUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(aliasedConsumerUri, 1, aliasedConsumerText));
+        await server.WaitForDiagnosticsAsync(aliasedConsumerUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(localAliasedConsumerUri, 1, localAliasedConsumerText));
+        await server.WaitForDiagnosticsAsync(localAliasedConsumerUri, expectedVersion: 1, expectedCodes: []);
+
+        var typeUse = FindTokenPosition(consumerText, "Foo", occurrence: 1);
+        var references = await server.RequestAsync(
+            10,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = consumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = typeUse.Line,
+                    ["character"] = typeUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(-32803, references["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(references.ContainsKey("result"));
+
+        var rename = await server.RequestAsync(
+            11,
+            "textDocument/rename",
+            RenameParameters(consumerUri, typeUse.Line, typeUse.Character + 1, "NewFoo"));
+        Assert.Equal(-32803, rename["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(rename.ContainsKey("result"));
+
+        var aliasTypeUse = FindTokenPosition(aliasedConsumerText, "PublicAlias", occurrence: 2);
+        var aliasReferences = await server.RequestAsync(
+            12,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = aliasedConsumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = aliasTypeUse.Line,
+                    ["character"] = aliasTypeUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        var aliasLocations = aliasReferences["result"]?.AsArray();
+        Assert.NotNull(aliasLocations);
+        Assert.Equal(5, aliasLocations!.Count);
+
+        var aliasRename = await server.RequestAsync(
+            13,
+            "textDocument/rename",
+            RenameParameters(aliasedConsumerUri, aliasTypeUse.Line, aliasTypeUse.Character + 1, "PublicName"));
+        var aliasChanges = aliasRename["result"]?["changes"]?.AsObject();
+        Assert.NotNull(aliasChanges);
+        Assert.Equal(5, aliasChanges!.Sum(static pair => pair.Value?.AsArray().Count ?? 0));
+        Assert.Equal(1, aliasChanges[aliasedBarrelUri]?.AsArray().Count ?? 0);
+        Assert.Equal(3, aliasChanges[aliasedConsumerUri]?.AsArray().Count ?? 0);
+        Assert.Equal(1, aliasChanges[localAliasedConsumerUri]?.AsArray().Count ?? 0);
+        Assert.False(aliasChanges.ContainsKey(aliasedModelUri));
+        Assert.All(
+            aliasChanges.SelectMany(static pair => pair.Value?.AsArray() ?? []),
+            static edit => Assert.Equal("PublicName", edit?["newText"]?.GetValue<string>()));
+
+        var localAliasTypeUse = FindTokenPosition(localAliasedConsumerText, "LocalAlias", occurrence: 2);
+        var localAliasReferences = await server.RequestAsync(
+            14,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = localAliasedConsumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = localAliasTypeUse.Line,
+                    ["character"] = localAliasTypeUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(-32803, localAliasReferences["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(localAliasReferences.ContainsKey("result"));
+
+        var localAliasRename = await server.RequestAsync(
+            15,
+            "textDocument/rename",
+            RenameParameters(localAliasedConsumerUri, localAliasTypeUse.Line, localAliasTypeUse.Character + 1, "RenamedLocal"));
+        Assert.Equal(-32803, localAliasRename["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(localAliasRename.ContainsKey("result"));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_QualifiedNamespaceTypeQueriesFailClosed()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-qualified-namespace-types");
+        workspace.Write("tsconfig.json", Config);
+        const string modelText =
+            "export interface Thing { x: number; }\nexport interface Direct { d: number; }\n";
+        const string mainText =
+            "import * as ns from \"./model\";\nlet thing: ns.Thing;\n";
+        const string mainPositiveText =
+            "import { Direct } from \"./model\";\nlet direct: Direct;\n";
+        const string aliasedModelText = "export interface Internal { i: number; }\n";
+        const string barrelText =
+            "export { Internal as Public } from \"./aliased-model\";\n";
+        const string mainAliasText =
+            "import * as aliasNs from \"./barrel\";\nlet pub: aliasNs.Public;\n";
+        workspace.Write("src/model.ts", modelText);
+        workspace.Write("src/main.ts", mainText);
+        workspace.Write("src/main-positive.ts", mainPositiveText);
+        workspace.Write("src/aliased-model.ts", aliasedModelText);
+        workspace.Write("src/barrel.ts", barrelText);
+        workspace.Write("src/main-alias.ts", mainAliasText);
+        var modelPath = workspace.PathOf("src/model.ts");
+        var mainPath = workspace.PathOf("src/main.ts");
+        var mainPositivePath = workspace.PathOf("src/main-positive.ts");
+        var mainAliasPath = workspace.PathOf("src/main-alias.ts");
+        var modelUri = ToFileUri(modelPath);
+        var mainUri = ToFileUri(mainPath);
+        var mainPositiveUri = ToFileUri(mainPositivePath);
+        var mainAliasUri = ToFileUri(mainAliasPath);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["processId"] = null,
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(modelUri, 1, modelText));
+        await server.WaitForDiagnosticsAsync(modelUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainText));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(mainPositiveUri, 1, mainPositiveText));
+        await server.WaitForDiagnosticsAsync(mainPositiveUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(mainAliasUri, 1, mainAliasText));
+        await server.WaitForDiagnosticsAsync(mainAliasUri, expectedVersion: 1, expectedCodes: []);
+
+        async Task AssertUnsupportedAsync(
+            int firstId,
+            string uri,
+            int line,
+            int character,
+            string newName)
+        {
+            var references = await server.RequestAsync(
+                firstId,
+                "textDocument/references",
+                new JsonObject
+                {
+                    ["textDocument"] = new JsonObject { ["uri"] = uri },
+                    ["position"] = new JsonObject
+                    {
+                        ["line"] = line,
+                        ["character"] = character + 1,
+                    },
+                    ["context"] = new JsonObject { ["includeDeclaration"] = true },
+                });
+            Assert.True(
+                references["error"]?["code"]?.GetValue<int>() == -32803,
+                $"references did not fail closed: {references.ToJsonString()}");
+            Assert.False(references.ContainsKey("result"));
+            var rename = await server.RequestAsync(
+                firstId + 1,
+                "textDocument/rename",
+                RenameParameters(uri, line, character + 1, newName));
+            Assert.True(
+                rename["error"]?["code"]?.GetValue<int>() == -32803,
+                $"rename did not fail closed: {rename.ToJsonString()}");
+            Assert.False(rename.ContainsKey("result"));
+        }
+
+        var modelThing = FindTokenPosition(modelText, "Thing");
+        await AssertUnsupportedAsync(10, modelUri, modelThing.Line, modelThing.Character, "RenamedThing");
+        var qualifiedThing = FindTokenPosition(mainText, "Thing");
+        await AssertUnsupportedAsync(12, mainUri, qualifiedThing.Line, qualifiedThing.Character, "RenamedThing");
+        var nsRoot = FindTokenPosition(mainText, "ns.Thing");
+        await AssertUnsupportedAsync(14, mainUri, nsRoot.Line, nsRoot.Character, "RenamedNs");
+        var qualifiedPublic = FindTokenPosition(mainAliasText, "Public");
+        await AssertUnsupportedAsync(16, mainAliasUri, qualifiedPublic.Line, qualifiedPublic.Character, "RenamedPublic");
+
+        var directUse = FindTokenPosition(mainPositiveText, "Direct", occurrence: 1);
+        var directReferences = await server.RequestAsync(
+            18,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = mainPositiveUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = directUse.Line,
+                    ["character"] = directUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(3, directReferences["result"]?.AsArray().Count ?? 0);
+        var directRename = await server.RequestAsync(
+            19,
+            "textDocument/rename",
+            RenameParameters(mainPositiveUri, directUse.Line, directUse.Character + 1, "RenamedDirect"));
+        Assert.Equal(
+            3,
+            directRename["result"]?["changes"]?.AsObject()
+                .Sum(static pair => pair.Value?.AsArray().Count ?? 0) ?? 0);
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
+    [Fact]
+    public async Task RealStdioProtocol_LocalSameNameExportAndEmptyPositionsAreHonest()
+    {
+        using var workspace = new ProtocolWorkspace("real-protocol-ref22-honesty");
+        workspace.Write("tsconfig.json", Config);
+        const string mainText =
+            "export const value: number = 1;\n\n// comment\n\nvalue;\n";
+        const string localModelText =
+            "const LocalFoo = 1;\ntype LocalFoo = string;\nexport { LocalFoo };\n";
+        const string localConsumerText =
+            "import type { LocalFoo } from \"./local-model\";\nlet item: LocalFoo;\n";
+        workspace.Write("src/main.ts", mainText);
+        workspace.Write("src/local-model.ts", localModelText);
+        workspace.Write("src/local-consumer.ts", localConsumerText);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var localConsumerPath = workspace.PathOf("src/local-consumer.ts");
+        var mainUri = ToFileUri(mainPath);
+        var localConsumerUri = ToFileUri(localConsumerPath);
+
+        await using var server = RealLspServer.Start(FindLspDll(), workspace.Root);
+        var initialize = await server.RequestAsync(
+            1,
+            "initialize",
+            new JsonObject
+            {
+                ["processId"] = null,
+                ["rootUri"] = ToFileUri(workspace.Root),
+                ["capabilities"] = new JsonObject(),
+            });
+        Assert.NotNull(initialize["result"]?["capabilities"]);
+        server.Notify("initialized", new JsonObject());
+        server.Notify("textDocument/didOpen", OpenParameters(mainUri, 1, mainText));
+        await server.WaitForDiagnosticsAsync(mainUri, expectedVersion: 1, expectedCodes: []);
+        server.Notify("textDocument/didOpen", OpenParameters(localConsumerUri, 1, localConsumerText));
+        await server.WaitForDiagnosticsAsync(localConsumerUri, expectedVersion: 1, expectedCodes: []);
+
+        var emptyPositions = new (string Label, int Line, int Character, int RequestId)[]
+        {
+            ("blank line", 1, 0, 10),
+            ("comment", 2, 3, 12),
+        };
+        foreach (var (label, line, character, requestId) in emptyPositions)
+        {
+            var references = await server.RequestAsync(
+                requestId,
+                "textDocument/references",
+                new JsonObject
+                {
+                    ["textDocument"] = new JsonObject { ["uri"] = mainUri },
+                    ["position"] = new JsonObject
+                    {
+                        ["line"] = line,
+                        ["character"] = character,
+                    },
+                    ["context"] = new JsonObject { ["includeDeclaration"] = true },
+                });
+            Assert.True(references.ContainsKey("result"), $"{label}: missing result.");
+            Assert.False(references.ContainsKey("error"), $"{label}: unexpected error.");
+            Assert.Equal(0, references["result"]?.AsArray().Count ?? -1);
+
+            var rename = await server.RequestAsync(
+                requestId + 1,
+                "textDocument/rename",
+                RenameParameters(mainUri, line, character, "renamed"));
+            Assert.True(rename.ContainsKey("result"), $"{label}: missing rename result.");
+            Assert.False(rename.ContainsKey("error"), $"{label}: unexpected rename error.");
+            Assert.Null(rename["result"]);
+        }
+
+        var validUse = FindTokenPosition(mainText, "value", occurrence: 1);
+        var validReferences = await server.RequestAsync(
+            14,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = mainUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = validUse.Line,
+                    ["character"] = validUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(2, validReferences["result"]?.AsArray().Count ?? 0);
+
+        var localTypeUse = FindTokenPosition(localConsumerText, "LocalFoo", occurrence: 1);
+        var localReferences = await server.RequestAsync(
+            16,
+            "textDocument/references",
+            new JsonObject
+            {
+                ["textDocument"] = new JsonObject { ["uri"] = localConsumerUri },
+                ["position"] = new JsonObject
+                {
+                    ["line"] = localTypeUse.Line,
+                    ["character"] = localTypeUse.Character + 1,
+                },
+                ["context"] = new JsonObject { ["includeDeclaration"] = true },
+            });
+        Assert.Equal(-32803, localReferences["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(localReferences.ContainsKey("result"));
+        var localRename = await server.RequestAsync(
+            17,
+            "textDocument/rename",
+            RenameParameters(localConsumerUri, localTypeUse.Line, localTypeUse.Character + 1, "NewLocalFoo"));
+        Assert.Equal(-32803, localRename["error"]?["code"]?.GetValue<int>() ?? 0);
+        Assert.False(localRename.ContainsKey("result"));
+
+        var shutdown = await server.RequestAsync(900, "shutdown", new JsonObject());
+        Assert.True(shutdown.ContainsKey("result"));
+        server.Notify("exit", null);
+        Assert.Equal(0, await server.WaitForExitAsync());
+    }
+
     private static async Task AssertColdDiagnosticsMatchAsync(
         RealLspServer server,
         string projectRoot,
@@ -2190,10 +2751,15 @@ public sealed class LspIncrementalDiagnosticsTests(ITestOutputHelper output)
         return end < 0 ? line[start..] : line[start..end];
     }
 
-    private static (int Line, int Character) FindTokenPosition(string source, string token)
+    private static (int Line, int Character) FindTokenPosition(string source, string token, int occurrence = 0)
     {
-        var index = source.IndexOf(token, StringComparison.Ordinal);
-        Assert.True(index >= 0, $"Token '{token}' was not found.");
+        var index = -1;
+        for (var current = 0; current <= occurrence; current++)
+        {
+            index = source.IndexOf(token, index + 1, StringComparison.Ordinal);
+            Assert.True(index >= 0, $"Token '{token}' occurrence {occurrence} was not found.");
+        }
+
         var line = 0;
         var lineStart = 0;
         for (var position = 0; position < index; position++)

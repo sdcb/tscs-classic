@@ -2096,6 +2096,24 @@ public sealed class ObjectType : TsType
             : null;
     }
 
+    /// <summary>
+    /// Returns declared property shells while this object's full member table is being
+    /// resolved reentrantly. The shells preserve names, keys and optionality; callers must
+    /// use GetProperty when they need the resolved type of an existing member.
+    /// </summary>
+    internal IReadOnlyList<TsProperty>? GetProvisionalRelationProperties()
+    {
+        var properties = Properties;
+        if (!ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            return properties;
+        }
+
+        return GenericSymbol is InterfaceSymbol interfaceSymbol
+            ? interfaceSymbol.TryGetProvisionalRelationProperties(TypeArguments)
+            : null;
+    }
+
     internal TsType? GetProvisionalKeyOfType()
     {
         if (!ReferenceEquals(Properties, ProvisionalTypeList<TsProperty>.Instance))
@@ -2728,9 +2746,9 @@ public sealed class ObjectType : TsType
             try
             {
                 var properties = Properties;
+                var signatures = IndexSignatures;
                 if (properties.Count == 0)
                 {
-                    var signatures = IndexSignatures;
                     if (signatures.Count > 0)
                     {
                         return $"{{ {string.Join("; ", signatures.Select(static signature => FormatIndexSignature(signature)))}; }}";
@@ -2754,7 +2772,17 @@ public sealed class ObjectType : TsType
                     return "{}";
                 }
 
-                return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
+                // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                // internal/checker/nodebuilderimpl.go createTypeNodesFromResolvedType emits
+                // index signatures before named properties in an anonymous type literal.
+                var propertyText = string.Join("; ", properties.Select(static property => FormatProperty(property)));
+                if (signatures.Count > 0)
+                {
+                    var signatureText = string.Join("; ", signatures.Select(static signature => FormatIndexSignature(signature)));
+                    return $"{{ {signatureText}; {propertyText}; }}";
+                }
+
+                return $"{{ {propertyText}; }}";
             }
             finally
             {
@@ -5854,7 +5882,15 @@ public static class TypeRelations
             return false;
         }
 
-        if (target is ObjectType { Properties.Count: 0, IndexSignatures.Count: 0, CallSignatures.Count: 0, ConstructSignatures.Count: 0 } &&
+        if (target is ObjectType emptyTarget &&
+            !IsProvisional(emptyTarget.Properties) &&
+            !IsProvisional(emptyTarget.IndexSignatures) &&
+            !IsProvisional(emptyTarget.CallSignatures) &&
+            !IsProvisional(emptyTarget.ConstructSignatures) &&
+            emptyTarget.Properties.Count == 0 &&
+            emptyTarget.IndexSignatures.Count == 0 &&
+            emptyTarget.CallSignatures.Count == 0 &&
+            emptyTarget.ConstructSignatures.Count == 0 &&
             source is not PrimitiveType { DisplayName: "null" or "undefined" or "unknown" or "void" })
         {
             return true;
@@ -6882,8 +6918,106 @@ public static class TypeRelations
             }
         }
 
-        foreach (var targetProperty in target.Properties)
+        var rawTargetProperties = target.Properties;
+        var targetPropertiesAreProvisional = IsProvisional(rawTargetProperties);
+        var targetProperties = targetPropertiesAreProvisional
+            ? target.GetProvisionalRelationProperties() ?? rawTargetProperties
+            : rawTargetProperties;
+        var resolvedTargetProperties = new List<TsProperty>(targetProperties.Count);
+        for (var propertyIndex = 0; propertyIndex < targetProperties.Count; propertyIndex++)
         {
+            var candidate = targetProperties[propertyIndex];
+            if (targetPropertiesAreProvisional &&
+                target.GetProperty(candidate.Key) is { } resolvedCandidate)
+            {
+                candidate = resolvedCandidate;
+            }
+
+            resolvedTargetProperties.Add(candidate);
+        }
+
+        bool IntersectionProvidesProperty(TsProperty property)
+        {
+            foreach (var member in sources)
+            {
+                if (member is ObjectType obj &&
+                    (FindPropertyByKey(obj.Properties, property.Key) is not null ||
+                     obj.GetProperty(property.Key) is not null))
+                {
+                    return true;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getPropertiesOfUnionOrIntersectionType resolves every constituent through
+                // getPropertiesOfType -> getReducedApparentType; primitive members therefore
+                // supply apparent properties such as string.length during the missing-property
+                // pre-scan.
+                if (TryGetPrimitiveLikeApparentPropertyTypeForRelation(member, property, out _, out _))
+                {
+                    return true;
+                }
+
+                if (TryGetArrayOrTuplePropertyTypeForRelation(member, property, out _, out _) ||
+                    TryGetFunctionLikeSyntheticPropertyTypeForRelation(member, property.Name, out _))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Provenance: pinned typescript-go relater.go propertiesRelatedTo computes
+        // getUnmatchedProperty for the whole target before comparing present property types.
+        var missingProperties = new List<TsProperty>(5);
+        var missingPropertyCount = 0;
+        for (var propertyIndex = 0; propertyIndex < resolvedTargetProperties.Count; propertyIndex++)
+        {
+            var candidate = resolvedTargetProperties[propertyIndex];
+            if (candidate.IsOptional || IntersectionProvidesProperty(candidate))
+            {
+                continue;
+            }
+
+            missingPropertyCount++;
+            if (missingProperties.Count < 5)
+            {
+                missingProperties.Add(candidate);
+            }
+        }
+
+        if (missingPropertyCount > 0)
+        {
+            var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
+            if (missingPropertyCount == 1)
+            {
+                failure = RelationFailure.Simple(
+                    $"Property '{FormatPropertyDisplayName(missingProperties[0])}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
+                    2741);
+                return false;
+            }
+
+            // Provenance: pinned typescript-go relater.go reportUnmatchedProperty lists
+            // every missing property when there are at most five, and truncates to the
+            // first four only when more than five are missing.
+            var shownCount = missingPropertyCount > 5 ? 4 : missingPropertyCount;
+            var names = string.Join(
+                ", ",
+                missingProperties.Take(shownCount).Select(static property => FormatPropertyDisplayName(property)));
+            failure = missingPropertyCount > 5
+                ? RelationFailure.Simple(
+                    $"Type '{sourceDisplay}' is missing the following properties from type '{targetDisplay}': {names}, and {missingPropertyCount - 4} more.",
+                    2740)
+                : RelationFailure.Simple(
+                    $"Type '{sourceDisplay}' is missing the following properties from type '{targetDisplay}': {names}",
+                    2739);
+            return false;
+        }
+
+        for (var targetPropertyIndex = 0; targetPropertyIndex < resolvedTargetProperties.Count; targetPropertyIndex++)
+        {
+            var targetProperty = resolvedTargetProperties[targetPropertyIndex];
+
             var matchingProperties = new List<(ObjectType Owner, TsProperty Property)>();
             foreach (var member in sources)
             {
@@ -6923,6 +7057,16 @@ public static class TypeRelations
                     (apparentPropertyTypes ??= []).Add(apparentType);
                     apparentPropertyIsOptional &= apparentIsOptional;
                 }
+
+                if (TryGetPrimitiveLikeApparentPropertyTypeForRelation(
+                        member,
+                        targetProperty,
+                        out var primitiveApparentType,
+                        out var primitiveApparentIsOptional))
+                {
+                    (apparentPropertyTypes ??= []).Add(primitiveApparentType);
+                    apparentPropertyIsOptional &= primitiveApparentIsOptional;
+                }
             }
 
             List<TsType>? syntheticPropertyTypes = null;
@@ -6939,15 +7083,7 @@ public static class TypeRelations
 
             if (matchingProperties.Count == 0 && apparentPropertyTypes is null && syntheticPropertyTypes is null)
             {
-                if (!targetProperty.IsOptional)
-                {
-                    var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
-                    failure = RelationFailure.Simple(
-                        $"Property '{FormatPropertyDisplayName(targetProperty)}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
-                        2741);
-                    return false;
-                }
-
+                // Required missing properties were reported by the complete pre-scan above.
                 continue;
             }
 
@@ -7047,7 +7183,7 @@ public static class TypeRelations
         // An intersection aggregates index signatures by intersecting values for equal key
         // types; distinct key types remain separate. The aggregate participates in the
         // relation as one source surface, matching the checker's resolved intersection members.
-        var targetIndexSignatures = target.IndexSignatures;
+        var targetIndexSignatures = target.GetProvisionalIndexSignatures() ?? target.IndexSignatures;
         var targetHasStringIndex = targetIndexSignatures.Any(static signature =>
             Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
         var aggregateSourceSignatures = GetIntersectionIndexSignatures(sources);
@@ -11430,7 +11566,11 @@ public static class TypeRelations
 
         var bindSourceThis = CanBindReceiverThis(source);
         var bindTargetThis = CanBindReceiverThis(target);
-        var targetProperties = target.Properties;
+        var rawTargetProperties = target.Properties;
+        var targetPropertiesAreProvisional = IsProvisional(rawTargetProperties);
+        var targetProperties = targetPropertiesAreProvisional
+            ? target.GetProvisionalRelationProperties() ?? rawTargetProperties
+            : rawTargetProperties;
         IReadOnlyList<TsProperty>? sourceProperties = null;
         var missingCount = 0;
         for (var i = 0; i < targetProperties.Count; i++)
@@ -11502,7 +11642,7 @@ public static class TypeRelations
             return false;
         }
 
-        var targetIndexSignatures = target.IndexSignatures;
+        var targetIndexSignatures = target.GetProvisionalIndexSignatures() ?? target.IndexSignatures;
         var targetHasStringIndex = targetIndexSignatures.Any(static signature =>
             Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
         for (var targetSignatureIndex = 0; targetSignatureIndex < targetIndexSignatures.Count; targetSignatureIndex++)
@@ -11676,6 +11816,12 @@ public static class TypeRelations
         for (var targetPropertyIndex = 0; targetPropertyIndex < targetProperties.Count; targetPropertyIndex++)
         {
             var targetProperty = targetProperties[targetPropertyIndex];
+            if (targetPropertiesAreProvisional &&
+                target.GetProperty(targetProperty.Key) is { } resolvedTargetProperty)
+            {
+                targetProperty = resolvedTargetProperty;
+            }
+
             var sourceProperty = FindPropertyByKey(source, sourceProperties!, targetProperty.Key);
             TsType sourcePropertyTypeBound;
             if (sourceProperty is null)
@@ -13371,6 +13517,69 @@ public static class TypeRelations
                 propertyType = PrimitiveType.Any;
                 return false;
         }
+    }
+
+    private static bool TryGetPrimitiveLikeApparentPropertyTypeForRelation(
+        TsType member,
+        TsProperty targetProperty,
+        out TsType propertyType,
+        out bool isOptional)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go getApparentType maps
+        // StringLike, NumberLike, BigIntLike, BooleanLike, and ESSymbolLike constituents to
+        // their global wrapper types; relater.go resolves target properties on each apparent
+        // constituent of a source intersection.
+        propertyType = null!;
+        isOptional = false;
+        ObjectType? apparentType = null;
+        if (member is PrimitiveType primitive &&
+            TryGetPrimitiveApparentType(primitive, out var primitiveApparentType))
+        {
+            apparentType = primitiveApparentType;
+        }
+        else
+        {
+            var flags = TypeFlagsClassifier.GetFlags(member);
+            if ((flags & TypeFlags.StringLike) != 0)
+            {
+                apparentType = t_stringApparentType.Value;
+            }
+            else if ((flags & TypeFlags.NumberLike) != 0 || member is EnumType { IsNumeric: true })
+            {
+                apparentType = t_numberApparentType.Value;
+            }
+            else if ((flags & TypeFlags.BigIntLike) != 0)
+            {
+                apparentType = t_bigIntApparentType.Value;
+            }
+            else if ((flags & TypeFlags.BooleanLike) != 0)
+            {
+                apparentType = t_booleanApparentType.Value;
+            }
+            else if ((flags & TypeFlags.ESSymbolLike) != 0)
+            {
+                apparentType = t_symbolApparentType.Value;
+            }
+        }
+
+        if (apparentType is null)
+        {
+            return false;
+        }
+
+        if (TryGetStringApparentPropertyTypeForRelation(apparentType, targetProperty, out propertyType))
+        {
+            return true;
+        }
+
+        if (apparentType.GetProperty(targetProperty.Key) is not { } apparentProperty)
+        {
+            return false;
+        }
+
+        propertyType = apparentProperty.Type;
+        isOptional = apparentProperty.IsOptional;
+        return true;
     }
 
     private static bool TryGetStringApparentPropertyTypeForRelation(
