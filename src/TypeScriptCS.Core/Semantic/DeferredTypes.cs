@@ -1592,10 +1592,7 @@ internal static class TypeOperations
             return PrimitiveType.Never;
         }
 
-        // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType selects
-        // either root.node.TrueType or root.node.FalseType after deciding the relation. Materialize
-        // only the selected branch here so an unselected recursive branch is never forced.
-        return EvaluateConditionalBranch(checkType, extendsType, conditional);
+        return EvaluateConditionalBranch(checkType, extendsType, conditional.TrueType, conditional.FalseType);
     }
 
     private static bool IsGenericConditionalExtendsOperand(TsType type)
@@ -1619,32 +1616,7 @@ internal static class TypeOperations
         }
     }
 
-    private static TsType? EvaluateConditionalBranch(
-        TsType checkType,
-        TsType extendsType,
-        ConditionalType conditional) =>
-        EvaluateConditionalBranchCore(
-            checkType,
-            extendsType,
-            () => conditional.TrueType,
-            () => conditional.FalseType);
-
-    private static TsType? EvaluateConditionalBranch(
-        TsType checkType,
-        TsType extendsType,
-        TsType trueType,
-        TsType falseType) =>
-        EvaluateConditionalBranchCore(
-            checkType,
-            extendsType,
-            () => trueType,
-            () => falseType);
-
-    private static TsType? EvaluateConditionalBranchCore(
-        TsType checkType,
-        TsType extendsType,
-        Func<TsType> getTrueType,
-        Func<TsType> getFalseType)
+    private static TsType? EvaluateConditionalBranch(TsType checkType, TsType extendsType, TsType trueType, TsType falseType)
     {
         // A concrete object type may contain self-referential members (for example `this` in
         // a fluent interface) while still having enough structure to decide this conditional.
@@ -1661,11 +1633,10 @@ internal static class TypeOperations
         {
             if (extendsType is PrimitiveType { DisplayName: "any" or "unknown" })
             {
-                return TypeRelations.Materialize(getTrueType());
+                return TypeRelations.Materialize(trueType);
             }
 
-            return new UnionType(
-                [TypeRelations.Materialize(getTrueType()), TypeRelations.Materialize(getFalseType())]);
+            return new UnionType([TypeRelations.Materialize(trueType), TypeRelations.Materialize(falseType)]);
         }
 
         var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
@@ -1680,16 +1651,16 @@ internal static class TypeOperations
             var substitutedExtends = TypeRelations.Substitute(extendsType, inferenceMapper);
             if (TypeRelations.IsAssignableTo(checkType, substitutedExtends))
             {
-                return TypeRelations.Materialize(TypeRelations.Substitute(getTrueType(), inferenceMapper));
+                return TypeRelations.Materialize(TypeRelations.Substitute(trueType, inferenceMapper));
             }
         }
 
         if (TypeRelations.IsAssignableTo(checkType, extendsType))
         {
-            return TypeRelations.Materialize(getTrueType());
+            return TypeRelations.Materialize(trueType);
         }
 
-        return TypeRelations.Materialize(getFalseType());
+        return TypeRelations.Materialize(falseType);
     }
 
     public static TsType? ResolveMapped(MappedType mapped)

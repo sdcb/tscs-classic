@@ -14182,44 +14182,18 @@ public static class TypeRelations
             return true;
         }
 
-        // Provenance: pinned typescript-go internal/checker/relater.go getVariancesWorker
-        // returns an empty digest for a recursive variance query. Declaration inference
-        // releases its symbol guard before this fallback; keep the same symbol active across
-        // the occurrence walk so mutually recursive generic interfaces cannot recurse
-        // indefinitely when lazy conditional members force the fallback path.
-        if (source.GenericSymbol is { } symbol &&
-            ReferenceEquals(symbol, target.GenericSymbol))
+        if (TryInferArgumentVarianceByOccurrences(
+                source,
+                target,
+                argumentIndex,
+                sourceArgument,
+                targetArgument,
+                out variance))
         {
-            var activeSymbols = t_activeDeclarationVarianceSymbols ??=
-                new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
-            if (!activeSymbols.Add(symbol))
-            {
-                return false;
-            }
-
-            try
-            {
-                return TryInferArgumentVarianceByOccurrences(
-                    source,
-                    target,
-                    argumentIndex,
-                    sourceArgument,
-                    targetArgument,
-                    out variance);
-            }
-            finally
-            {
-                activeSymbols.Remove(symbol);
-            }
+            return true;
         }
 
-        return TryInferArgumentVarianceByOccurrences(
-            source,
-            target,
-            argumentIndex,
-            sourceArgument,
-            targetArgument,
-            out variance);
+        return false;
     }
 
     private static bool TryInferDeclarationVariance(
@@ -20531,24 +20505,6 @@ public static class TypeRelations
         {
             return constrainedTargetParameter.ActualConstraint is null ||
                 AreComparableDirectional(source, constrainedTargetParameter.ActualConstraint, active, depth + 1);
-        }
-
-        // Provenance: pinned typescript-go internal/checker/checker.go getApparentType
-        // (21843-21871) maps an unresolved index type to string | number | symbol in the
-        // comparable relation. Reflect that base constraint here so generic `keyof T`
-        // assertions remain comparable to string/string[] without widening assignability.
-        if (source is KeyOfType sourceKeyOf &&
-            GetBaseConstraintOfKeyOf(sourceKeyOf, 0) is { } sourceKeyConstraint &&
-            !ReferenceEquals(sourceKeyConstraint, sourceKeyOf))
-        {
-            return AreComparableDirectional(sourceKeyConstraint, target, active, depth + 1);
-        }
-
-        if (target is KeyOfType targetKeyOf &&
-            GetBaseConstraintOfKeyOf(targetKeyOf, 0) is { } targetKeyConstraint &&
-            !ReferenceEquals(targetKeyConstraint, targetKeyOf))
-        {
-            return AreComparableDirectional(source, targetKeyConstraint, active, depth + 1);
         }
 
         if (source is UnionType sourceUnion)
