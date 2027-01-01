@@ -2230,9 +2230,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 {
                     inferenceAlias.AliasDisplayName = Name;
                 }
-                else if (_declaration.TypeParameters.Count == 0 &&
-                         _declaration.Type is not ConditionalTypeSyntax &&
-                         KeepsAliasDisplayName(_declaration.Type))
+                else if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
                 {
                     if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
                     {
@@ -2567,7 +2565,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             type = parenthesized.Type;
         }
 
-        return type is not KeyOfTypeSyntax and not TypeQuerySyntax &&
+        return type is not KeyOfTypeSyntax &&
             !(type is TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword });
     }
 
@@ -2769,36 +2767,7 @@ public sealed class ClassSymbol : TypeSymbol
         _containsThisTypeSyntax = null;
     }
 
-    public override TsType Type
-    {
-        get
-        {
-            if (_type is not null)
-            {
-                return _type;
-            }
-
-            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
-            // getDeclaredTypeOfSymbol keeps the declared class type parameters in the
-            // class reference (for example D<T>). Substitution later rewrites that
-            // bracketed display name to the instantiated arguments (D<string>).
-            var typeParameters = _declaration.TypeParameters;
-            var environment = _resolver.CreateTypeArgumentMap(typeParameters);
-            var arguments = new TsType[typeParameters.Count];
-            for (var i = 0; i < typeParameters.Count; i++)
-            {
-                arguments[i] = environment.TryGetValue(typeParameters[i].Name.Value, out var argument)
-                    ? argument
-                    : PrimitiveType.Unknown;
-            }
-
-            var displayName = arguments.Length == 0
-                ? Name
-                : InterfaceSymbol.FormatArguments(Name, arguments);
-            _type = CreateObjectType(displayName, environment);
-            return _type;
-        }
-    }
+    public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
