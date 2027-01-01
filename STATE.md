@@ -10,6 +10,10 @@ the practical .NET Native AOT performance frontier. No numeric parity target and
 upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; earlier
 post-release night-shift gates are separate evidence and are not part of that tag. The final
 v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
+The current post-release `holiday/j03-anchor` integration snapshot is gate round
+`j03-a1-g1` at HEAD `a6c5161`, recorded in
+[Experiment 0255](docs/history/experiments/0255-day0101-j03-anchor-a1-integrated-gate.md);
+it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
 
@@ -55,6 +59,48 @@ v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adja
   held-out v1-v8 and 16 frozen real projects
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
+
+## jan post-release integration snapshot (j03-a1-g1, 2027-01-01)
+
+- clean integration gate HEAD `a6c5161769c3c096b9032332508143d083dd0107`; approved sibling
+  fixes cover the scanner EOF/zero-exponent crash (`ES3NumericLiteral1`) and TS1124 contract,
+  Watch external extended-config directory rebind/handle invalidation, and LSP dynamic
+  watched-file registration/lifecycle hardening. Histories preserve the original branch
+  numbers and rejected alternatives; no version or release metadata changed
+- offline single-node Release build: restore/build exit 0; serial xUnit **4,742/4,742 passed**,
+  0 failed, 0 skipped (4,725 rc6-g2 plus 17 approved Scanner/Watch/LSP cases). One local
+  Native AOT `win-x64` candidate was built: **20,074,496 bytes**, SHA-256
+  `40D308C83865A03040DC696098567F59670D69BE99BC7324203B32E4D7AD3FBF`, reporting
+  `Version 0.6.0`; no performance claim is made
+- strict parity against frozen rc6-g2: TypeNeg **59/60** with zero changes; blind105
+  **76/13/16**, executed non-skip raw stdout **83/89**, all 105 projections identical;
+  official949 **754/65/130**, executed non-skip raw stdout **819/819**, all 949 identical;
+  R6 Vue **23** / Hono **31** / routing-controllers **0** / ts-essentials **0**, check==emit,
+  **922/922** direct-Go artifacts (461 JS + 461 map), zero additions/changes/removals; main
+  adjacent audit **33/33** passed
+- extended gates passed: Vue six generations **23** diagnostics and callbacks
+  **163,14,14,28,28,14**, 123 reused sources, shadow 0; API diagnostics
+  **23,40,23,133,23,27,23**, callbacks 163 each, shadow 0; Hono diagnostics
+  **31,31,31,31,32,31**, cold 204 each / warm **204,63,32,12,203,203**; 320-step observer
+  default **6/345/3,477**, local **7/351/3,544**, zero failed assertions; Zod **9/9** under
+  **1536 MiB process+Job / 40 s**; stripped Vue **7 / 30 / 23 residual extras**; real replay
+  `ky` **6** / `react-hook-form` **27** with **62/62** and **120/120** artifacts, R6 922 +
+  new 182 = **1,104** byte-identical artifacts; LSP and Watch host smokes pass
+- independent frozen blind100 (`jan-qa-blind-20270101-v1`, manifest
+  `31B254AF…0F92A194`, selection lock `433AF031…E984C6D`, selector `E6FCF23D…065EC5B`)
+  ran once with this round's AOT and no reselection. Recomputed raw qa2 baseline was
+  **67 pass / 29 fail / 4 skip**; integrated result is **68 pass / 28 fail / 4 skip**,
+  0 candidate/oracle crashes, 0 invalid inputs/outputs, 4 unchanged `custom-lib-fixture`
+  skips, raw stdout **70/96**, raw stdout+stderr pair **70/96**, parsed diagnostics
+  **70/96**, exit code **86/96**. Exactly one case changed substantively:
+  `janqa/parser-grammar/scanneres3numericliteral1-06ddcde1` moved from crash fail
+  (exit `-1073740791`, 1,229-byte stderr, 16 unparsed lines) to pass (exit 0 matching
+  oracle, empty stderr, 0 unparsed lines); all other 99 projections are identical
+- retained tooling note: the first extended wrapper stopped before RealReplay because the
+  ignored gate lacked the read-only replay provenance helper; failure logs were preserved,
+  the exact helper was migrated, and `RealReplay,Audit` resumed successfully on the same
+  AOT/round. Residual TypeNeg/official/blind105/R6/stripped/replay/new100 failures and skips
+  remain unchanged; no performance conclusion is drawn
 
 ## v0.6.0 final verification snapshot (rc6 gate, 2027-01-01)
 
