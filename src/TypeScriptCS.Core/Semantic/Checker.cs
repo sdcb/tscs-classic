@@ -378,7 +378,7 @@ public sealed partial class Checker
         // Module linking resolves global declaration annotations before any Checker.Check
         // enters its option scope. Install the same relation options here so conditional,
         // intersection, and signature types are not cached under library-loader defaults.
-        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics, GetExternalModuleSpecifier());
+        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
@@ -525,7 +525,7 @@ public sealed partial class Checker
         var previousFlowState = CaptureFlowThreadState();
         _isChecking = true;
         using var programContextScope = SemanticProgramContext.Enter(_programContext);
-        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics, GetExternalModuleSpecifier());
+        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
@@ -637,30 +637,24 @@ public sealed partial class Checker
                path.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase);
     }
 
-    private string? GetExternalModuleSpecifier() =>
-        _sourceFile.IsExternalModule
-            ? TypeResolver.GetExternalModuleSpecifier(_sourceFile.Source)
-            : null;
-
     private void RegisterTypeDeclarations()
     {
-        var externalModuleSpecifier = GetExternalModuleSpecifier();
         foreach (var statement in _sourceFile.Statements)
         {
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
-                    RegisterType(new InterfaceSymbol(interfaceDeclaration, _resolver, externalModuleSpecifier: externalModuleSpecifier), interfaceDeclaration.Name.Span);
+                    RegisterType(new InterfaceSymbol(interfaceDeclaration, _resolver), interfaceDeclaration.Name.Span);
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
-                    RegisterType(new TypeAliasSymbol(typeAlias, _resolver, externalModuleSpecifier: externalModuleSpecifier), typeAlias.Name.Span);
+                    RegisterType(new TypeAliasSymbol(typeAlias, _resolver), typeAlias.Name.Span);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
-                    RegisterType(new ClassSymbol(className, classDeclaration, _resolver, externalModuleSpecifier: externalModuleSpecifier), classDeclaration.Name?.Span ?? classDeclaration.Span);
+                    RegisterType(new ClassSymbol(className, classDeclaration, _resolver), classDeclaration.Name?.Span ?? classDeclaration.Span);
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
-                    RegisterType(new EnumSymbol(enumDeclaration, externalModuleSpecifier: externalModuleSpecifier), enumDeclaration.Name.Span);
+                    RegisterType(new EnumSymbol(enumDeclaration), enumDeclaration.Name.Span);
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
@@ -724,20 +718,19 @@ public sealed partial class Checker
 
     private void RegisterNamespaceDeclarations(IReadOnlyList<string> namespacePath, ModuleBlockSyntax block)
     {
-        var externalModuleSpecifier = GetExternalModuleSpecifier();
         foreach (var statement in block.Statements)
         {
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
-                    _resolver.RegisterNamespaceMember(namespacePath, new InterfaceSymbol(interfaceDeclaration, _resolver, namespacePath, externalModuleSpecifier), null);
+                    _resolver.RegisterNamespaceMember(namespacePath, new InterfaceSymbol(interfaceDeclaration, _resolver), null);
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
-                    _resolver.RegisterNamespaceMember(namespacePath, new TypeAliasSymbol(typeAlias, _resolver, namespacePath, externalModuleSpecifier), null);
+                    _resolver.RegisterNamespaceMember(namespacePath, new TypeAliasSymbol(typeAlias, _resolver), null);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
-                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath, externalModuleSpecifier);
+                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath);
                     _resolver.RegisterNamespaceMember(namespacePath, classSymbol, new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,
@@ -746,7 +739,7 @@ public sealed partial class Checker
                     });
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
-                    var enumSymbol = new EnumSymbol(enumDeclaration, namespacePath, externalModuleSpecifier);
+                    var enumSymbol = new EnumSymbol(enumDeclaration);
                     _resolver.RegisterNamespaceMember(namespacePath, enumSymbol, new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
                     {
                         Modifiers = enumDeclaration.Modifiers,

@@ -1670,25 +1670,6 @@ internal sealed partial class ModuleBinder
 
     internal IReadOnlyList<string> NamespacePath { get; }
 
-    internal string? ExternalModuleSpecifier
-    {
-        get
-        {
-            var root = this;
-            while (root._parentNamespaceBinder is not null)
-            {
-                root = root._parentNamespaceBinder;
-            }
-
-            if (root._module.IsGeneratedLibrary || !root._module.Syntax.IsExternalModule)
-            {
-                return null;
-            }
-
-            return TypeResolver.GetExternalModuleSpecifier(root._module.Source);
-        }
-    }
-
     internal ModuleBinder? ParentNamespaceBinder => _parentNamespaceBinder;
 
     /// <summary>
@@ -2099,7 +2080,7 @@ internal sealed partial class ModuleBinder
             switch (statement)
             {
                 case InterfaceDeclarationSyntax declaration:
-                    var interfaceSymbol = new InterfaceSymbol(declaration, _resolver, NamespacePath, ExternalModuleSpecifier);
+                    var interfaceSymbol = new InterfaceSymbol(declaration, _resolver);
                     RegisterType(interfaceSymbol, declaration.Name.Span);
                     AddDeclarationExport(
                         declaration.Modifiers,
@@ -2108,7 +2089,7 @@ internal sealed partial class ModuleBinder
                         implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case TypeAliasDeclarationSyntax declaration:
-                    var aliasSymbol = new TypeAliasSymbol(declaration, _resolver, NamespacePath, ExternalModuleSpecifier);
+                    var aliasSymbol = new TypeAliasSymbol(declaration, _resolver);
                     RegisterType(aliasSymbol, declaration.Name.Span);
                     AddDeclarationExport(
                         declaration.Modifiers,
@@ -2118,7 +2099,7 @@ internal sealed partial class ModuleBinder
                     break;
                 case ClassDeclarationSyntax declaration:
                     var className = declaration.Name?.Value ?? "default";
-                    var classSymbol = new ClassSymbol(className, declaration, _resolver, NamespacePath, ExternalModuleSpecifier);
+                    var classSymbol = new ClassSymbol(className, declaration, _resolver, NamespacePath);
                     RegisterType(classSymbol, declaration.Name?.Span ?? declaration.Span);
                     AddDeclarationExport(
                         declaration.Modifiers,
@@ -2127,7 +2108,7 @@ internal sealed partial class ModuleBinder
                         implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case EnumDeclarationSyntax declaration:
-                    var enumSymbol = new EnumSymbol(declaration, NamespacePath, ExternalModuleSpecifier);
+                    var enumSymbol = new EnumSymbol(declaration);
                     RegisterType(enumSymbol, declaration.Name.Span);
                     AddDeclarationExport(
                         declaration.Modifiers,
@@ -7784,21 +7765,21 @@ internal sealed partial class ModuleBinder
                 case InterfaceDeclarationSyntax interfaceDeclaration:
                     RecordBlockDeclaration(interfaceDeclaration.Name.Value, SymbolFlags.Interface);
                     RegisterBlockMember(
-                        new InterfaceSymbol(interfaceDeclaration, _resolver, namespacePath, ExternalModuleSpecifier),
+                        new InterfaceSymbol(interfaceDeclaration, _resolver),
                         null,
                         !localVisibilityOnly && (implicitlyExports || IsExported(interfaceDeclaration.Modifiers)));
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
                     RecordBlockDeclaration(typeAlias.Name.Value, SymbolFlags.TypeAlias);
                     RegisterBlockMember(
-                        new TypeAliasSymbol(typeAlias, _resolver, namespacePath, ExternalModuleSpecifier),
+                        new TypeAliasSymbol(typeAlias, _resolver),
                         null,
                         !localVisibilityOnly && (implicitlyExports || IsExported(typeAlias.Modifiers)));
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
                     RecordBlockDeclaration(className, SymbolFlags.Class);
-                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath, ExternalModuleSpecifier);
+                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath);
                     var classValue = new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,
@@ -7816,7 +7797,7 @@ internal sealed partial class ModuleBinder
                         !localVisibilityOnly && (implicitlyExports || IsExported(classDeclaration.Modifiers)));
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
-                    var enumSymbol = new EnumSymbol(enumDeclaration, namespacePath, ExternalModuleSpecifier);
+                    var enumSymbol = new EnumSymbol(enumDeclaration);
                     RecordBlockDeclaration(enumDeclaration.Name.Value, SymbolFlagsAdapter.GetFlags(enumSymbol));
                     RegisterBlockMember(
                         enumSymbol,

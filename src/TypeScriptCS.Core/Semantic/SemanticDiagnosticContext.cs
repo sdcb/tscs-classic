@@ -15,14 +15,10 @@ internal sealed class SemanticDiagnosticContext
 
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedMappedCycles = new();
 
-    private SemanticDiagnosticContext(
-        SourceText source,
-        DiagnosticBag diagnostics,
-        string? externalModuleSpecifier)
+    private SemanticDiagnosticContext(SourceText source, DiagnosticBag diagnostics)
     {
         Source = source;
         Diagnostics = diagnostics;
-        ExternalModuleSpecifier = externalModuleSpecifier;
     }
 
     public static SemanticDiagnosticContext? Current => t_current;
@@ -31,17 +27,12 @@ internal sealed class SemanticDiagnosticContext
 
     public DiagnosticBag Diagnostics { get; }
 
-    public string? ExternalModuleSpecifier { get; }
-
     public bool StrictFunctionTypes { get; set; } = true;
 
-    public static SemanticDiagnosticContext? Push(
-        SourceText source,
-        DiagnosticBag diagnostics,
-        string? externalModuleSpecifier = null)
+    public static SemanticDiagnosticContext? Push(SourceText source, DiagnosticBag diagnostics)
     {
         var previous = t_current;
-        t_current = new SemanticDiagnosticContext(source, diagnostics, externalModuleSpecifier);
+        t_current = new SemanticDiagnosticContext(source, diagnostics);
         return previous;
     }
 

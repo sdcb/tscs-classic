@@ -32,12 +32,6 @@ public abstract class TsType
 
     internal string? InstantiationKeyCache { get; set; }
 
-    internal virtual IReadOnlyList<string>? AliasNamespacePath { get; set; }
-
-    internal virtual string? AliasExternalModuleSpecifier { get; set; }
-
-    internal virtual IReadOnlyList<TsType>? AliasTypeArguments { get; set; }
-
     // Lazily assigned atomic identity hash for reference-keyed caches (zero means unassigned).
     internal int IdentityHashCode;
 
@@ -157,10 +151,6 @@ public sealed class LiteralType(
     public PrimitiveType BaseType { get; } = baseType;
 
     internal string? UnderlyingValue { get; } = underlyingValue;
-
-    internal IReadOnlyList<string> EnumNamespacePath { get; init; } = [];
-
-    internal string? EnumExternalModuleSpecifier { get; init; }
 
     /// <summary>
     /// Stable declaration identity for unique symbol literal types. The display value remains
@@ -2989,76 +2979,6 @@ public sealed class FunctionType(
         return $"{typeParameters}({parameters}){separator}{returnDisplay}";
     }
 
-    internal string FormatSignatureWith(Func<TsType, string> formatType, string separator)
-    {
-        IEnumerable<ParameterType> displayParameters = Parameters;
-        if (ThisParameter is not null)
-        {
-            displayParameters = displayParameters.Prepend(ThisParameter);
-        }
-
-        var parameters = string.Join(", ", displayParameters.Select(parameter =>
-            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatParameterType(parameter, formatType)}"));
-        var typeParameters = TypeParameters is { Count: > 0 }
-            ? $"<{string.Join(", ", TypeParameters.Select(parameter => FormatTypeParameter(parameter, formatType)))}>"
-            : string.Empty;
-        var returnDisplay = TypePredicate is { } predicate
-            ? FormatTypePredicate(predicate, formatType)
-            : formatType(ReturnType);
-        return $"{typeParameters}({parameters}){separator}{returnDisplay}";
-    }
-
-    private static string FormatTypeParameter(
-        TypeParameterType parameter,
-        Func<TsType, string> formatType) =>
-        parameter.ActualConstraint is null
-            ? parameter.Name
-            : $"{parameter.Name} extends {formatType(parameter.ActualConstraint)}";
-
-    private static string FormatTypePredicate(
-        TypePredicateInfo predicate,
-        Func<TsType, string> formatType)
-    {
-        var name = predicate.Kind switch
-        {
-            TypePredicateKind.This or TypePredicateKind.AssertsThis => "this",
-            _ => predicate.ParameterName,
-        };
-        var prefix = predicate.IsAsserts ? "asserts " : string.Empty;
-        return predicate.HasAssertedType
-            ? $"{prefix}{name} is {formatType(predicate.AssertedType)}"
-            : $"{prefix}{name}";
-    }
-
-    private static string FormatParameterType(
-        ParameterType parameter,
-        Func<TsType, string> formatType)
-    {
-        if (parameter.IsOptional && TypeRelations.StrictNullChecks)
-        {
-            return formatType(parameter.ValueOptionalType);
-        }
-
-        if (parameter.IsOptional && parameter.Type is UnionType union &&
-            union.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" }))
-        {
-            var nonUndefined = union.Types
-                .Where(static type => type is not PrimitiveType { DisplayName: "undefined" })
-                .ToArray();
-            if (nonUndefined.Length == 1)
-            {
-                return formatType(nonUndefined[0]);
-            }
-
-            if (nonUndefined.Length > 1)
-            {
-                return formatType(new UnionType(nonUndefined.AsEnumerable()));
-            }
-        }
-
-        return formatType(parameter.Type);
-    }
-
     internal static string FormatTypePredicate(TypePredicateInfo predicate)
     {
         var name = predicate.Kind switch
@@ -3509,15 +3429,9 @@ public sealed class EnumType(
     bool isNumeric = true,
     IReadOnlyDictionary<double, string>? numericMemberNames = null,
     string? memberName = null,
-    IReadOnlyList<EnumNumericMember>? numericMembers = null,
-    IReadOnlyList<string>? namespacePath = null,
-    string? externalModuleSpecifier = null) : TsType
+    IReadOnlyList<EnumNumericMember>? numericMembers = null) : TsType
 {
     public string Name { get; } = name;
-
-    internal IReadOnlyList<string> NamespacePath { get; } = namespacePath ?? [];
-
-    internal string? ExternalModuleSpecifier { get; } = externalModuleSpecifier;
 
     public IReadOnlyList<double> KnownNumericValues { get; } = knownNumericValues;
 
@@ -5861,53 +5775,42 @@ public static class TypeRelations
                     return true;
                 }
 
-                // Provenance: pinned typescript-go internal/checker/relater.go
-                // structuredTypeRelatedToWorker. A failed source type-variable constraint is not
-                // reported when the target is also a type parameter; the target type-parameter
-                // branch below supplies reportRelationError's explanation instead.
-                if (target is not TypeParameterType)
+                var mismatch = Mismatch(source, target);
+                if (constraintFailure is null)
                 {
-                    var mismatch = Mismatch(source, target);
-                    if (constraintFailure is null)
-                    {
-                        failure = mismatch;
-                    }
-                    else if (constraintFailure.Message == mismatch.Message)
-                    {
-                        failure = constraintFailure.Chain.Count == 0
-                            ? mismatch
-                            : new RelationFailure(mismatch.Message, constraintFailure.Chain, mismatch.PreferredCode);
-                    }
-                    else
-                    {
-                        failure = new RelationFailure(
-                            mismatch.Message,
-                            new[] { "  " + constraintFailure.Message }
-                                .Concat(constraintFailure.Chain.Select(static line => "  " + line))
-                                .ToArray(),
-                            mismatch.PreferredCode);
-                    }
-                    return false;
+                    failure = mismatch;
                 }
+                else if (constraintFailure.Message == mismatch.Message)
+                {
+                    failure = constraintFailure.Chain.Count == 0
+                        ? mismatch
+                        : new RelationFailure(mismatch.Message, constraintFailure.Chain, constraintFailure.PreferredCode);
+                }
+                else
+                {
+                    failure = new RelationFailure(
+                        mismatch.Message,
+                        new[] { "  " + constraintFailure.Message }
+                            .Concat(constraintFailure.Chain.Select(static line => "  " + line))
+                            .ToArray(),
+                        constraintFailure.PreferredCode);
+                }
+                return false;
             }
 
             if (target is TypeParameterType differentTarget)
             {
-                var targetFailure = TypeParameterTargetFailure(source, differentTarget, active);
                 if (sourceParameter.DisplayName == differentTarget.DisplayName)
                 {
-                    // Provenance: pinned typescript-go internal/checker/relater.go
-                    // reportRelationError emits the target type-parameter explanation before
-                    // selecting the same-name TS2719 message.
                     failure = new RelationFailure(
                         $"Type '{source.DisplayName}' is not assignable to type '{differentTarget.DisplayName}'. " +
                         "Two different types with this name exist, but they are unrelated.",
-                        targetFailure.Chain,
+                        [],
                         2719);
                     return false;
                 }
 
-                failure = targetFailure;
+                failure = TypeParameterTargetFailure(source, differentTarget, active);
                 return false;
             }
 
@@ -7899,12 +7802,6 @@ public static class TypeRelations
     [ThreadStatic]
     private static HashSet<TsType>? t_activeDeferredMaterializations;
 
-    [ThreadStatic]
-    private static HashSet<ObjectType>? t_qualifiedDisplayingObjects;
-
-    [ThreadStatic]
-    private static HashSet<TsType>? t_qualifiedDisplayingTypes;
-
     internal static string FormatTypeForDiagnostic(TsType type) => FormatDiagnosticTypeDisplay(type);
 
     private static TsType UnwrapMappedIntersectionObject(TsType type) =>
@@ -7944,100 +7841,15 @@ public static class TypeRelations
 
     private static string FormatFullyQualifiedDiagnosticTypeDisplay(TsType type)
     {
-        var active = t_qualifiedDisplayingTypes ??= new HashSet<TsType>(TypeIdentityComparer.Instance);
-        if (!active.Add(type))
-        {
-            return "{ ... }";
-        }
-
-        try
-        {
-            return FormatFullyQualifiedDiagnosticTypeDisplayCore(type);
-        }
-        finally
-        {
-            active.Remove(type);
-        }
-    }
-
-    private static string FormatFullyQualifiedDiagnosticTypeDisplayCore(TsType type)
-    {
-        if (type.AliasNamespacePath is { Count: > 0 } ||
-            type.AliasExternalModuleSpecifier is not null)
-        {
-            return QualifyDiagnosticDisplay(
-                type,
-                type.AliasNamespacePath,
-                type.AliasExternalModuleSpecifier,
-                type.AliasTypeArguments);
-        }
-
         var materialized = Materialize(type);
         switch (materialized)
         {
-            case { AliasNamespacePath: { Count: > 0 } aliasNamespacePath }:
-                return QualifyDiagnosticDisplay(
-                    type,
-                    aliasNamespacePath,
-                    materialized.AliasExternalModuleSpecifier,
-                    materialized.AliasTypeArguments);
-
-            case { AliasExternalModuleSpecifier: { } aliasExternalModuleSpecifier }:
-                return QualifyDiagnosticDisplay(
-                    type,
-                    null,
-                    aliasExternalModuleSpecifier,
-                    materialized.AliasTypeArguments);
-
-            case ObjectType { GenericSymbol: ClassSymbol classSymbol } classObject
-                when classSymbol.NamespacePath.Count > 0 ||
-                     classSymbol.ExternalModuleSpecifier is not null ||
-                     classObject.GenericArguments is { Count: > 0 }:
-                return QualifyDiagnosticDisplay(
-                    type,
-                    classSymbol.NamespacePath,
-                    classSymbol.ExternalModuleSpecifier,
-                    classObject.GenericArguments);
-
-            case ObjectType { GenericSymbol: InterfaceSymbol interfaceSymbol } interfaceObject
-                when interfaceSymbol.NamespacePath.Count > 0 ||
-                     interfaceSymbol.ExternalModuleSpecifier is not null ||
-                     interfaceObject.GenericArguments is { Count: > 0 }:
-                return QualifyDiagnosticDisplay(
-                    type,
-                    interfaceSymbol.NamespacePath,
-                    interfaceSymbol.ExternalModuleSpecifier,
-                    interfaceObject.GenericArguments);
-
-            case EnumType enumType
-                when enumType.NamespacePath.Count > 0 || enumType.ExternalModuleSpecifier is not null:
-                return QualifyDiagnosticDisplay(type, enumType.NamespacePath, enumType.ExternalModuleSpecifier);
-
-            case ArrayType arrayType:
-                var elementDisplay = FormatFullyQualifiedDiagnosticTypeDisplay(arrayType.ElementType);
-                var elementMaterialized = Materialize(arrayType.ElementType);
-                if (elementMaterialized is UnionType { AliasDisplayName: null } unionElement && unionElement.Types.Count > 1 ||
-                    elementMaterialized is IntersectionType { AliasDisplayName: null } intersectionElement && intersectionElement.Types.Count > 1 ||
-                    elementMaterialized is FunctionType { AliasDisplayName: null } or ConstructorType)
-                {
-                    elementDisplay = $"({elementDisplay})";
-                }
-
-                return arrayType.IsReadonly
-                    ? $"readonly {elementDisplay}[]"
-                    : $"{elementDisplay}[]";
-
-            case TupleType { AliasDisplayName: null } tuple:
-                return FormatFullyQualifiedTupleDisplay(tuple);
-
-            case FunctionType { AliasDisplayName: null } function:
-                return function.FormatSignatureWith(FormatFullyQualifiedDiagnosticTypeDisplay, " => ");
-
-            case ConstructorType { Name: null or "anonymous" } constructor:
-                return FormatFullyQualifiedConstructorDisplay(constructor);
-
-            case ObjectType { AliasDisplayName: null, Name: null } anonymousObject:
-                return FormatFullyQualifiedAnonymousObject(anonymousObject);
+            case ObjectType { GenericSymbol: ClassSymbol classSymbol } when classSymbol.NamespacePath.Count > 0:
+                var display = FormatDiagnosticTypeDisplay(type);
+                var prefix = string.Join('.', classSymbol.NamespacePath) + ".";
+                return display.StartsWith(prefix, StringComparison.Ordinal)
+                    ? display
+                    : prefix + display;
 
             case UnionType { AliasDisplayName: null } union:
                 return string.Join(" | ", union.Types.Select(static member => member switch
@@ -8055,197 +7867,12 @@ public static class TypeRelations
         }
     }
 
-    private static string FormatFullyQualifiedTupleDisplay(TupleType tuple)
-    {
-        var elements = tuple.ElementTypes.Select((element, index) =>
-            (tuple.IsRestElement(index) ? "..." : string.Empty) +
-            FormatFullyQualifiedDiagnosticTypeDisplay(element));
-        return $"{(tuple.IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", elements)}]";
-    }
-
-    private static string FormatFullyQualifiedConstructorDisplay(ConstructorType signature)
-    {
-        var typeParameters = signature.TypeParameters.Count == 0
-            ? string.Empty
-            : $"<{string.Join(", ", signature.TypeParameters.Select(parameter => parameter.ActualConstraint is null ? parameter.Name : $"{parameter.Name} extends {FormatFullyQualifiedDiagnosticTypeDisplay(parameter.ActualConstraint)}"))}>";
-        var parameters = string.Join(", ", signature.Parameters.Select(parameter =>
-            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatFullyQualifiedDiagnosticTypeDisplay(parameter.Type)}"));
-        var name = signature.Name is { Length: > 0 } constructorName && constructorName != "anonymous"
-            ? constructorName + typeParameters
-            : typeParameters;
-        var abstractPrefix = signature.IsAbstract ? "abstract " : string.Empty;
-        return $"{abstractPrefix}new {name}({parameters}) => {FormatFullyQualifiedDiagnosticTypeDisplay(signature.InstanceType)}";
-    }
-
-    private static string FormatFullyQualifiedAnonymousObject(ObjectType obj)
-    {
-        var active = t_qualifiedDisplayingObjects ??= new HashSet<ObjectType>(TypeIdentityComparer.Instance);
-        if (!active.Add(obj))
-        {
-            return "{ ... }";
-        }
-
-        try
-        {
-            var properties = obj.Properties;
-            if (properties.Count == 0)
-            {
-                var signatures = obj.IndexSignatures;
-                if (signatures.Count > 0)
-                {
-                    return $"{{ {string.Join("; ", signatures.Select(FormatFullyQualifiedIndexSignature))}; }}";
-                }
-
-                if (obj.IndexValueType is not null)
-                {
-                    return $"{{ [x: string]: {FormatFullyQualifiedDiagnosticTypeDisplay(obj.IndexValueType)}; }}";
-                }
-
-                if (obj.CallSignatures.Count == 1 && obj.ConstructSignatures.Count == 0)
-                {
-                    return FormatFullyQualifiedDiagnosticTypeDisplay(obj.CallSignatures[0]);
-                }
-
-                if (obj.ConstructSignatures.Count == 1 && obj.CallSignatures.Count == 0)
-                {
-                    return FormatFullyQualifiedConstructorDisplay(obj.ConstructSignatures[0]);
-                }
-
-                return "{}";
-            }
-
-            return $"{{ {string.Join("; ", properties.Select(FormatFullyQualifiedProperty))}; }}";
-        }
-        finally
-        {
-            active.Remove(obj);
-        }
-    }
-
-    private static string FormatFullyQualifiedIndexSignature(IndexSignatureType signature)
-    {
-        var parameterName = string.IsNullOrEmpty(signature.ParameterName) ? "x" : signature.ParameterName;
-        return $"{(signature.IsReadonly ? "readonly " : string.Empty)}[{parameterName}: {FormatFullyQualifiedDiagnosticTypeDisplay(signature.KeyType)}]: {FormatFullyQualifiedDiagnosticTypeDisplay(signature.ValueType)}";
-    }
-
-    private static string FormatFullyQualifiedProperty(TsProperty property)
-    {
-        var typeName = FormatFullyQualifiedDiagnosticTypeDisplay(property.Type);
-        var readonlyPrefix = property.IsReadonly ? "readonly " : string.Empty;
-        var propertyName = FormatPropertyDisplayName(property);
-        if ((property.IsMethod || property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax) &&
-            Materialize(property.Type) is FunctionType method)
-        {
-            var methodDisplay = method.FormatSignatureWith(FormatFullyQualifiedDiagnosticTypeDisplay, ": ");
-            return $"{readonlyPrefix}{propertyName}{(property.IsOptional ? "?" : string.Empty)}{methodDisplay}";
-        }
-
-        if (!property.IsOptional)
-        {
-            return $"{readonlyPrefix}{propertyName}: {typeName}";
-        }
-
-        if (StrictNullChecks &&
-            !ExactOptionalPropertyTypes &&
-            !ContainsUndefinedForQualifiedDisplay(property.Type, new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
-        {
-            typeName += " | undefined";
-        }
-
-        return $"{readonlyPrefix}{propertyName}?: {typeName}";
-    }
-
-    private static bool ContainsUndefinedForQualifiedDisplay(TsType rawType, HashSet<TsType> active)
-    {
-        var type = Materialize(rawType);
-        if (type is PrimitiveType { DisplayName: "undefined" or "any" or "unknown" })
-        {
-            return true;
-        }
-
-        if (!active.Add(type))
-        {
-            return false;
-        }
-
-        try
-        {
-            return type is UnionType union && union.Types.Any(member => ContainsUndefinedForQualifiedDisplay(member, active));
-        }
-        finally
-        {
-            active.Remove(type);
-        }
-    }
-
-    private static string QualifyDiagnosticDisplay(
-        TsType type,
-        IReadOnlyList<string>? namespacePath,
-        string? externalModuleSpecifier = null,
-        IReadOnlyList<TsType>? typeArguments = null)
-    {
-        var display = FormatDiagnosticTypeDisplay(type);
-        if (typeArguments is { Count: > 0 })
-        {
-            var openAngle = display.IndexOf('<');
-            if (openAngle >= 0 && display.EndsWith(">", StringComparison.Ordinal))
-            {
-                var formattedArguments = string.Join(", ", typeArguments.Select(FormatFullyQualifiedDiagnosticTypeDisplay));
-                display = $"{display[..openAngle]}<{formattedArguments}>";
-            }
-        }
-
-        if (namespacePath is { Count: > 0 })
-        {
-            var prefix = string.Join('.', namespacePath) + ".";
-            if (!display.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                display = prefix + display;
-            }
-        }
-
-        if (!string.IsNullOrEmpty(externalModuleSpecifier) &&
-            !string.Equals(
-                externalModuleSpecifier,
-                SemanticDiagnosticContext.Current?.ExternalModuleSpecifier,
-                StringComparison.Ordinal) &&
-            !display.StartsWith("import(\"", StringComparison.Ordinal))
-        {
-            display = $"import(\"{externalModuleSpecifier}\").{display}";
-        }
-
-        return display;
-    }
-
     private static RelationFailure Mismatch(TsType source, TsType target)
     {
-        var description = GetMismatchDescription(source, target);
-        return RelationFailure.Simple(description.Message, description.PreferredCode ?? 2322);
-    }
-
-    private static (string SourceDisplay, string TargetDisplay, string Message, int? PreferredCode) GetMismatchDescription(
-        TsType source,
-        TsType target)
-    {
         var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
-        // Provenance: pinned typescript-go internal/checker/relater.go reportRelationError.
-        // Equal error-display names (after namespace qualification) select TS2719 while the
-        // surrounding relation logic keeps its structural explanation chain.
-        if (sourceDisplay == targetDisplay)
-        {
-            return (
-                sourceDisplay,
-                targetDisplay,
-                $"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'. " +
-                "Two different types with this name exist, but they are unrelated.",
-                2719);
-        }
-
-        return (
-            sourceDisplay,
-            targetDisplay,
+        return RelationFailure.Simple(
             $"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.",
-            null);
+            2322);
     }
 
     // Provenance: pinned typescript-go internal/checker/relater.go indexSignaturesRelatedTo /
@@ -8822,18 +8449,17 @@ public static class TypeRelations
         HashSet<ComparisonPair> active,
         int depth = 0)
     {
-        var (sourceDisplay, targetDisplay, message, preferredCode) = GetMismatchDescription(source, target);
+        var message = $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
         var baseConstraint = GetBaseConstraintOfTypeForRelation(target);
         if (baseConstraint is null ||
             !IsAssignableTo(source, baseConstraint, active, out _))
         {
             return new RelationFailure(
                 message,
-                [$"  '{targetDisplay}' could be instantiated with an arbitrary type which could be unrelated to '{sourceDisplay}'."],
-                preferredCode);
+                [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
         }
 
-        var explanation = $"  '{sourceDisplay}' is assignable to the constraint of type '{targetDisplay}', but '{targetDisplay}' could be instantiated with a different subtype of constraint '{baseConstraint.DisplayName}'.";
+        var explanation = $"  '{source.DisplayName}' is assignable to the constraint of type '{target.DisplayName}', but '{target.DisplayName}' could be instantiated with a different subtype of constraint '{baseConstraint.DisplayName}'.";
         if (depth < 4 && source is TypeResolver.StringMappingType)
         {
             var mappingConstraint = GetBaseConstraintOfTypeForRelation(source);
@@ -8845,8 +8471,7 @@ public static class TypeRelations
                     message,
                     new[] { explanation, "    " + mappingConstraintFailure.Message }
                         .Concat(mappingConstraintFailure.Chain.Select(static line => "    " + line))
-                        .ToArray(),
-                    preferredCode);
+                        .ToArray());
             }
         }
 
@@ -8861,13 +8486,12 @@ public static class TypeRelations
                         message,
                         new[] { explanation, "    " + memberFailure.Message }
                             .Concat(memberFailure.Chain.Select(static line => "    " + line))
-                            .ToArray(),
-                        preferredCode);
+                            .ToArray());
                 }
             }
         }
 
-        return new RelationFailure(message, [explanation], preferredCode);
+        return new RelationFailure(message, [explanation]);
     }
 
     private static TsType? GetBaseConstraintOfTypeForRelation(TsType rawType, int depth = 0)
