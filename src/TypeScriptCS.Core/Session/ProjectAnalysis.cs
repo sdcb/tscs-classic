@@ -300,6 +300,15 @@ public sealed class ProjectAnalysis : IDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    internal async Task<DocumentSymbolResult> DocumentSymbolsForLeaseAsync(
+        DocumentSymbolRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await RunLeaseOperationAsync(
+            token => RunSerializedAsync(token2 => _index.QueryDocumentSymbols(request, token2), token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
     internal async Task<DefinitionResult> DefinitionForLeaseAsync(
         DefinitionRequest request,
         CancellationToken cancellationToken)
@@ -559,6 +568,15 @@ public sealed class ProjectAnalysisLease : IDisposable
         }
 
         return analysis.HoverForLeaseAsync(request, cancellationToken);
+    }
+
+    public Task<DocumentSymbolResult> DocumentSymbolsAsync(
+        DocumentSymbolRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var analysis = BeginOperation();
+        return analysis.DocumentSymbolsForLeaseAsync(request, cancellationToken);
     }
 
     public Task<DefinitionResult> DefinitionAsync(

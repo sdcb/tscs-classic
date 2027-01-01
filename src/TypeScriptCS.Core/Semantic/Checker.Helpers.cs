@@ -8225,11 +8225,24 @@ public sealed partial class Checker
                 case GetAccessorDeclarationSyntax getter:
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(getter.Name);
-                    var getterResolvedKey = ResolveObjectLiteralKey(getter.Name);
+                    var getterResolvedKey = ResolveObjectLiteralAccessorKey(getter.Name);
                     var getterName = getterResolvedKey.Name;
+                    if (context is not null &&
+                        effectiveReportDirectExcessErrors &&
+                        !IsKnownObjectLiteralProperty(
+                            context,
+                            getterResolvedKey.Key,
+                            getterName,
+                            getterResolvedKey.IsSymbolKey) &&
+                        getterResolvedKey.IndexKind is null)
+                    {
+                        (directExcessSpans ??= new Dictionary<TsPropertyKey, TextSpan>())
+                            .TryAdd(getterResolvedKey.Key, getter.Name.Span);
+                    }
+
                     var hasPairedSetter = literal.Properties
                         .OfType<SetAccessorDeclarationSyntax>()
-                        .Any(setter => ResolveObjectLiteralKey(setter.Name).Key == getterResolvedKey.Key);
+                        .Any(setter => ResolveObjectLiteralAccessorKey(setter.Name).Key == getterResolvedKey.Key);
                     var shouldCheckGetter = _checkedObjectLiteralGetters.Add(getter);
                     if (shouldCheckGetter)
                     {
@@ -8289,11 +8302,24 @@ public sealed partial class Checker
                 case SetAccessorDeclarationSyntax setter:
                     canCertifyContextAssignable = false;
                     CheckComputedPropertyName(setter.Name);
-                    var setterResolvedKey = ResolveObjectLiteralKey(setter.Name);
+                    var setterResolvedKey = ResolveObjectLiteralAccessorKey(setter.Name);
                     var setterName = setterResolvedKey.Name;
+                    if (context is not null &&
+                        effectiveReportDirectExcessErrors &&
+                        !IsKnownObjectLiteralProperty(
+                            context,
+                            setterResolvedKey.Key,
+                            setterName,
+                            setterResolvedKey.IsSymbolKey) &&
+                        setterResolvedKey.IndexKind is null)
+                    {
+                        (directExcessSpans ??= new Dictionary<TsPropertyKey, TextSpan>())
+                            .TryAdd(setterResolvedKey.Key, setter.Name.Span);
+                    }
+
                     var hasPairedGetter = literal.Properties
                         .OfType<GetAccessorDeclarationSyntax>()
-                        .Any(getter => ResolveObjectLiteralKey(getter.Name).Key == setterResolvedKey.Key);
+                        .Any(getter => ResolveObjectLiteralAccessorKey(getter.Name).Key == setterResolvedKey.Key);
                     if (!hasPairedGetter &&
                         NoImplicitAny &&
                         (setter.Parameters.Count == 0 || setter.Parameters[0].Type is null))
@@ -10097,6 +10123,73 @@ public sealed partial class Checker
             false,
             true,
             TsPropertyKey.Named(fallbackName));
+    }
+
+    /// <summary>
+    /// Resolves an accessor computed key for excess-property checks. Early annotation
+    /// pre-resolution can still see a const literal initializer's declared literal union;
+    /// mutable union keys follow the declared union rather than a later narrowed flow value,
+    /// matching the pinned checker's cached late-bound member name.
+    /// </summary>
+    private ObjectLiteralResolvedKey ResolveObjectLiteralAccessorKey(NameSyntax name)
+    {
+        var resolved = ResolveObjectLiteralKey(name);
+        if (name is not ComputedPropertyNameSyntax computed)
+        {
+            return resolved;
+        }
+
+        if (UnwrapParentheses(computed.Expression) is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            return resolved;
+        }
+
+        var declaredType = TypeRelations.Materialize(symbol.Type);
+        if (!symbol.IsConst && declaredType is UnionType)
+        {
+            var fallbackName = GetPropertyName(name);
+            var indexKind = TypeRelations.IsAssignableTo(declaredType, PrimitiveType.Number)
+                ? "number"
+                : TypeRelations.IsAssignableTo(declaredType, PrimitiveType.Symbol)
+                    ? "symbol"
+                    : "string";
+            return new ObjectLiteralResolvedKey(
+                fallbackName,
+                indexKind,
+                false,
+                true,
+                TsPropertyKey.Named(fallbackName));
+        }
+
+        if (resolved.IndexKind is not null &&
+            symbol.IsConst &&
+            symbol.VariableDeclaration?.Initializer is { } initializer &&
+            TryGetLiteralInitializerPropertyName(initializer, out var literalName))
+        {
+            return new ObjectLiteralResolvedKey(
+                literalName,
+                null,
+                false,
+                true,
+                TsPropertyKey.Named(literalName));
+        }
+
+        return resolved;
+    }
+
+    private bool TryGetLiteralInitializerPropertyName(ExpressionSyntax expression, out string name)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is not LiteralExpressionSyntax literal ||
+            literal.Kind is not (SyntaxKind.StringLiteralExpression or SyntaxKind.NumericLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral))
+        {
+            name = string.Empty;
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(CheckExpression(literal));
+        return TypeOperations.TryGetLiteralKey(type, out name);
     }
 
     private bool IsWellKnownSymbolPropertyExpression(ExpressionSyntax expression)

@@ -787,7 +787,7 @@ public sealed partial class JavaScriptEmitter
             {
                 foreach (var staticBlock in staticBlocks)
                 {
-                    if (ContainsThisOrClassReference(staticBlock.Body, className))
+                    if (ContainsLexicalThisOrSuperReference(staticBlock.Body))
                     {
                         needsConstructorTemp = true;
                         break;
@@ -799,7 +799,7 @@ public sealed partial class JavaScriptEmitter
             {
                 foreach (var field in publicFields.Where(static property => IsStaticProperty(property)))
                 {
-                    if (field.Initializer is not null && ContainsThisOrClassReference(field.Initializer, className))
+                    if (field.Initializer is not null && ContainsLexicalThisOrSuperReference(field.Initializer))
                     {
                         needsConstructorTemp = true;
                         break;
@@ -814,7 +814,7 @@ public sealed partial class JavaScriptEmitter
             {
                 if (IsStaticProperty(field) &&
                     field.Initializer is not null &&
-                    ContainsThisOrClassReference(field.Initializer, className))
+                    ContainsLexicalThisOrSuperReference(field.Initializer))
                 {
                     needsConstructorTemp = true;
                     break;
@@ -1727,19 +1727,23 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private static bool ContainsThisOrClassReference(SyntaxNode node, string? className)
+    // Provenance: pinned typescript-go ast/subtreefacts.go scope exclusions and
+    // estransforms/classfields.go getClassFacts. A class alias is required for a
+    // static initializer's lexical this/super, but not for a class-name reference
+    // alone, and references owned by nested functions, methods, accessors,
+    // constructors, or classes do not capture the outer class.
+    private static bool ContainsLexicalThisOrSuperReference(SyntaxNode node)
     {
         var found = false;
         Walk(node, current =>
         {
-            if (current is ThisExpressionSyntax or SuperExpressionSyntax ||
-                (className is not null && current is IdentifierExpressionSyntax identifier && identifier.Value == className))
+            if (current is ThisExpressionSyntax or SuperExpressionSyntax)
             {
                 found = true;
                 return false;
             }
 
-            return true;
+            return !IsNonLexicalThisOrSuperScope(current);
         });
         return found;
     }
@@ -1755,8 +1759,7 @@ public sealed partial class JavaScriptEmitter
                 return false;
             }
 
-            if (current is ClassDeclarationSyntax or ClassExpressionSyntax or
-                FunctionDeclarationSyntax or FunctionExpressionSyntax)
+            if (IsNonLexicalThisOrSuperScope(current))
             {
                 return false;
             }
@@ -1765,6 +1768,12 @@ public sealed partial class JavaScriptEmitter
         });
         return found;
     }
+
+    private static bool IsNonLexicalThisOrSuperScope(SyntaxNode node) =>
+        node is ClassDeclarationSyntax or ClassExpressionSyntax or
+            FunctionDeclarationSyntax or FunctionExpressionSyntax or
+            MethodDeclarationSyntax or GetAccessorDeclarationSyntax or
+            SetAccessorDeclarationSyntax or ConstructorDeclarationSyntax;
 
     private static void Walk(SyntaxNode node, Func<SyntaxNode, bool> visitor)
     {
@@ -2823,6 +2832,15 @@ public sealed partial class JavaScriptEmitter
         ClassFieldPlan? plan,
         SyntaxNode classNode)
     {
+        EmitWithOwnBindingContext(() => WriteSyntheticConstructorWithPlanCore(initializers, isDerived, plan, classNode));
+    }
+
+    private void WriteSyntheticConstructorWithPlanCore(
+        IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> initializers,
+        bool isDerived,
+        ClassFieldPlan? plan,
+        SyntaxNode classNode)
+    {
         EnterNode(classNode);
         _writer.Write("constructor(");
         _writer.WriteLine(") {");
@@ -2866,6 +2884,21 @@ public sealed partial class JavaScriptEmitter
     }
 
     private void WriteConstructorWithPlan(
+        ConstructorDeclarationSyntax constructor,
+        IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> instanceInitializers,
+        bool isDerived,
+        ClassFieldPlan? plan,
+        bool hoistInitializers)
+    {
+        EmitWithOwnBindingContext(() => WriteConstructorWithPlanCore(
+            constructor,
+            instanceInitializers,
+            isDerived,
+            plan,
+            hoistInitializers));
+    }
+
+    private void WriteConstructorWithPlanCore(
         ConstructorDeclarationSyntax constructor,
         IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> instanceInitializers,
         bool isDerived,
@@ -3691,6 +3724,41 @@ public sealed partial class JavaScriptEmitter
         else
         {
             _writer.Write("this");
+        }
+    }
+
+    private void EmitWithOwnBindingContext(Action emit)
+    {
+        var previousReplaceThis = _replaceThisWith;
+        var previousSuperTempName = _staticBlockSuperTempName;
+        var previousClassTempName = _staticBlockClassTempName;
+        var previousValueTemps = _staticBlockSuperValueTemps;
+        var previousKeyTemps = _staticBlockSuperKeyTemps;
+        var previousUpdatePlans = _staticBlockSuperUpdatePlans;
+        var previousArrowTemps = _staticBlockSuperArrowTempDeclarations;
+        var previousNullishTemps = _staticBlockSuperNullishTemps;
+        _replaceThisWith = null;
+        _staticBlockSuperTempName = null;
+        _staticBlockClassTempName = null;
+        _staticBlockSuperValueTemps = null;
+        _staticBlockSuperKeyTemps = null;
+        _staticBlockSuperUpdatePlans = null;
+        _staticBlockSuperArrowTempDeclarations = null;
+        _staticBlockSuperNullishTemps = null;
+        try
+        {
+            emit();
+        }
+        finally
+        {
+            _replaceThisWith = previousReplaceThis;
+            _staticBlockSuperTempName = previousSuperTempName;
+            _staticBlockClassTempName = previousClassTempName;
+            _staticBlockSuperValueTemps = previousValueTemps;
+            _staticBlockSuperKeyTemps = previousKeyTemps;
+            _staticBlockSuperUpdatePlans = previousUpdatePlans;
+            _staticBlockSuperArrowTempDeclarations = previousArrowTemps;
+            _staticBlockSuperNullishTemps = previousNullishTemps;
         }
     }
 

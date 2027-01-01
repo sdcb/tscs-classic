@@ -444,6 +444,452 @@ public sealed class ModernClassFeatureEmitterTests
             Emit(source, "es2015"));
     }
 
+    [Fact]
+    public void PublicStaticClassReferenceDoesNotCreateClassAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static readonly instance: C = new C();\n" +
+            "  static make(): C {\n" +
+            "    return new C();\n" +
+            "  }\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export class C {\n" +
+            "    static make() {\n" +
+            "        return new C();\n" +
+            "    }\n" +
+            "}\n" +
+            "C.instance = new C();\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void StaticBlockClassReferenceDoesNotCreateClassAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static {\n" +
+            "    console.log(C);\n" +
+            "  }\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export class C {\n" +
+            "}\n" +
+            "(() => {\n" +
+            "    console.log(C);\n" +
+            "})();\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void PublicStaticThisKeepsClassAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static b = this.a;\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.a = 1;\n" +
+            "C.b = _a.a;\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void PublicStaticArrowThisKeepsClassAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static read = () => this.a;\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.a = 1;\n" +
+            "C.read = () => _a.a;\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void PublicStaticThisAndClassReferenceShareAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static b = this.a;\n" +
+            "  static c = new C();\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.a = 1;\n" +
+            "C.b = _a.a;\n" +
+            "C.c = new _a();\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void NonLexicalThisInPublicStaticFunctionDoesNotCreateAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static read = function (this: { marker: number }) {\n" +
+            "    return this.marker;\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export class C {\n" +
+            "}\n" +
+            "C.read = function () {\n" +
+            "    return this.marker;\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void ObjectLiteralMethodThisDoesNotCreateOuterAliasOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static obj = {\n" +
+            "    read() {\n" +
+            "      return this;\n" +
+            "    }\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export class C {\n" +
+            "}\n" +
+            "C.obj = {\n" +
+            "    read() {\n" +
+            "        return this;\n" +
+            "    }\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void ObjectLiteralMethodSuperDoesNotCreateOuterAliasOnEs2018()
+    {
+        const string source =
+            "const proto = { value: 1 };\n" +
+            "export class C {\n" +
+            "  static obj = {\n" +
+            "    __proto__: proto,\n" +
+            "    read() {\n" +
+            "      return super.value;\n" +
+            "    }\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "const proto = { value: 1 };\n" +
+            "export class C {\n" +
+            "}\n" +
+            "C.obj = {\n" +
+            "    __proto__: proto,\n" +
+            "    read() {\n" +
+            "        return super.value;\n" +
+            "    }\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void ActiveStaticThisAliasDoesNotRewriteNestedFunctionThisOnEs2018()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static b = this.a;\n" +
+            "  static read = function (this: { marker: number }) {\n" +
+            "    return this.marker;\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.a = 1;\n" +
+            "C.b = _a.a;\n" +
+            "C.read = function () {\n" +
+            "    return this.marker;\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void ActiveStaticSuperRewriteDoesNotRewriteObjectMethodSuperOnEs2018()
+    {
+        const string source =
+            "const proto = { value: 1 };\n" +
+            "class Base {\n" +
+            "  static base = 1;\n" +
+            "}\n" +
+            "export class C extends Base {\n" +
+            "  static x = super.base;\n" +
+            "  static obj = {\n" +
+            "    __proto__: proto,\n" +
+            "    read() {\n" +
+            "      return super.value;\n" +
+            "    }\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a, _b;\n" +
+            "const proto = { value: 1 };\n" +
+            "class Base {\n" +
+            "}\n" +
+            "Base.base = 1;\n" +
+            "export class C extends (_b = Base) {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.x = Reflect.get(_b, \"base\", _a);\n" +
+            "C.obj = {\n" +
+            "    __proto__: proto,\n" +
+            "    read() {\n" +
+            "        return super.value;\n" +
+            "    }\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void DownleveledAsyncFunctionExpressionKeepsOwnThisOnEs2015()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static read = async function (this: { marker: number }) {\n" +
+            "    return this.marker;\n" +
+            "  };\n" +
+            "}\n";
+
+        var output = Emit(source, "es2015");
+
+        Assert.Contains("var __awaiter =", output);
+        Assert.EndsWith(
+            "export class C {\n" +
+            "}\n" +
+            "C.read = function () {\n" +
+            "    return __awaiter(this, void 0, void 0, function* () {\n" +
+            "        return this.marker;\n" +
+            "    });\n" +
+            "};\n",
+            output);
+    }
+
+    [Fact]
+    public void DownleveledNamedAsyncFunctionWithAliasCollisionKeepsOwnThisOnEs2015()
+    {
+        const string source =
+            "const _a = 10;\n" +
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static b = this.a;\n" +
+            "  static read = async function readValue(this: { marker: number }) {\n" +
+            "    return this.marker + _a;\n" +
+            "  };\n" +
+            "}\n";
+
+        var output = Emit(source, "es2015");
+
+        Assert.EndsWith(
+            "var _b;\n" +
+            "const _a = 10;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_b = C;\n" +
+            "C.a = 1;\n" +
+            "C.b = _b.a;\n" +
+            "C.read = function readValue() {\n" +
+            "    return __awaiter(this, void 0, void 0, function* () {\n" +
+            "        return this.marker + _a;\n" +
+            "    });\n" +
+            "};\n",
+            output);
+    }
+
+    [Fact]
+    public void DownleveledAsyncFunctionParameterDefaultKeepsOwnThisOnEs2015()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static b = this.a;\n" +
+            "  static read = async function (this: { marker: number }, value = this.marker) {\n" +
+            "    return value;\n" +
+            "  };\n" +
+            "}\n";
+
+        var output = Emit(source, "es2015");
+
+        Assert.Contains("_a = C;\n", output);
+        Assert.Contains("C.b = _a.a;\n", output);
+        Assert.Contains("value = this.marker", output);
+        Assert.DoesNotContain("value = _a.marker", output);
+    }
+
+    [Fact]
+    public void DownleveledAsyncArrowKeepsLexicalThisOnEs2015()
+    {
+        const string source =
+            "export class C {\n" +
+            "  static a = 1;\n" +
+            "  static read = async () => this.a;\n" +
+            "}\n";
+
+        var output = Emit(source, "es2015");
+
+        Assert.EndsWith(
+            "var _a;\n" +
+            "export class C {\n" +
+            "}\n" +
+            "_a = C;\n" +
+            "C.a = 1;\n" +
+            "C.read = () => __awaiter(void 0, void 0, void 0, function* () { return _a.a; });\n",
+            output);
+    }
+
+    [Fact]
+    public void NestedClassConstructorKeepsOwnSuperWhenOuterStaticSuperPrecedesOnEs2018()
+    {
+        const string source =
+            "class Base {\n" +
+            "  get x() {\n" +
+            "    return 1;\n" +
+            "  }\n" +
+            "}\n" +
+            "export class Outer extends Base {\n" +
+            "  static a = super.x;\n" +
+            "  static Nested = class extends Base {\n" +
+            "    constructor() {\n" +
+            "      super();\n" +
+            "      this.v = super.x;\n" +
+            "    }\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a, _b;\n" +
+            "class Base {\n" +
+            "    get x() {\n" +
+            "        return 1;\n" +
+            "    }\n" +
+            "}\n" +
+            "export class Outer extends (_b = Base) {\n" +
+            "}\n" +
+            "_a = Outer;\n" +
+            "Outer.a = Reflect.get(_b, \"x\", _a);\n" +
+            "Outer.Nested = class extends Base {\n" +
+            "    constructor() {\n" +
+            "        super();\n" +
+            "        this.v = super.x;\n" +
+            "    }\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void NestedClassConstructorKeepsOwnSuperWhenOuterStaticSuperFollowsOnEs2018()
+    {
+        const string source =
+            "class Base {\n" +
+            "  get x() {\n" +
+            "    return 1;\n" +
+            "  }\n" +
+            "}\n" +
+            "export class Outer extends Base {\n" +
+            "  static Nested = class extends Base {\n" +
+            "    constructor() {\n" +
+            "      super();\n" +
+            "      this.v = super.x;\n" +
+            "    }\n" +
+            "  };\n" +
+            "  static a = super.x;\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a, _b;\n" +
+            "class Base {\n" +
+            "    get x() {\n" +
+            "        return 1;\n" +
+            "    }\n" +
+            "}\n" +
+            "export class Outer extends (_b = Base) {\n" +
+            "}\n" +
+            "_a = Outer;\n" +
+            "Outer.Nested = class extends Base {\n" +
+            "    constructor() {\n" +
+            "        super();\n" +
+            "        this.v = super.x;\n" +
+            "    }\n" +
+            "};\n" +
+            "Outer.a = Reflect.get(_b, \"x\", _a);\n",
+            Emit(source, "es2018"));
+    }
+
+    [Fact]
+    public void SyntheticNestedClassConstructorFieldKeepsOwnSuperOnEs2018()
+    {
+        const string source =
+            "class Base {\n" +
+            "  static get x() {\n" +
+            "    return 2;\n" +
+            "  }\n" +
+            "  get x() {\n" +
+            "    return 2;\n" +
+            "  }\n" +
+            "}\n" +
+            "export class Outer extends Base {\n" +
+            "  static a = super.x;\n" +
+            "  static Nested = class extends Base {\n" +
+            "    v = super.x;\n" +
+            "  };\n" +
+            "}\n";
+
+        Assert.Equal(
+            "var _a, _b;\n" +
+            "class Base {\n" +
+            "    static get x() {\n" +
+            "        return 2;\n" +
+            "    }\n" +
+            "    get x() {\n" +
+            "        return 2;\n" +
+            "    }\n" +
+            "}\n" +
+            "export class Outer extends (_b = Base) {\n" +
+            "}\n" +
+            "_a = Outer;\n" +
+            "Outer.a = Reflect.get(_b, \"x\", _a);\n" +
+            "Outer.Nested = class extends Base {\n" +
+            "    constructor() {\n" +
+            "        super(...arguments);\n" +
+            "        this.v = super.x;\n" +
+            "    }\n" +
+            "};\n",
+            Emit(source, "es2018"));
+    }
+
     private static string Emit(string text, string target, bool? useDefineForClassFields = null)
     {
         var diagnostics = new DiagnosticBag();

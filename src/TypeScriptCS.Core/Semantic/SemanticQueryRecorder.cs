@@ -24,6 +24,7 @@ internal sealed class SemanticQueryRecorder
 
     private readonly object _gate = new();
     private readonly Dictionary<string, MutableFileFacts> _files = new(PathComparer);
+    private readonly Dictionary<string, DocumentSymbolItem[]> _documentSymbols = new(PathComparer);
     private readonly Dictionary<object, int> _symbolIds = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<MemberSymbolKey, int> _memberIds = [];
     private readonly HashSet<int> _unsupportedSymbolIds = [];
@@ -434,6 +435,24 @@ internal sealed class SemanticQueryRecorder
         }
     }
 
+    internal void RecordSourceFile(
+        string filePath,
+        SourceFileSyntax syntax,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(filePath) || filePath.StartsWith('<'))
+        {
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var symbols = DocumentSymbolExtractor.Extract(syntax, cancellationToken);
+        lock (_gate)
+        {
+            _documentSymbols[filePath] = symbols;
+        }
+    }
+
     internal SemanticQueryIndex BuildIndex(CancellationToken cancellationToken = default)
     {
         lock (_gate)
@@ -490,15 +509,20 @@ internal sealed class SemanticQueryRecorder
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            var documentSymbols = new Dictionary<string, DocumentSymbolItem[]>(
+                _documentSymbols,
+                PathComparer);
             var index = new SemanticQueryIndex(
                 files,
-                new HashSet<int>(_unsupportedSymbolIds));
+                new HashSet<int>(_unsupportedSymbolIds),
+                documentSymbols);
             // The ordinal map and symbol objects are compilation-scoped scratch state. The
-            // immutable index retains only ordinals, spans, SourceText, and copied strings.
+            // immutable index retains only ordinals, spans, SourceText, outlines, and copied strings.
             _symbolIds.Clear();
             _memberIds.Clear();
             _unsupportedSymbolIds.Clear();
             _files.Clear();
+            _documentSymbols.Clear();
             _nextSymbolId = 0;
             return index;
         }
@@ -710,6 +734,7 @@ internal sealed class SemanticQueryIndex
     };
 
     private readonly IReadOnlyDictionary<string, SemanticQueryFile> _files;
+    private readonly IReadOnlyDictionary<string, DocumentSymbolItem[]> _documentSymbols;
     private readonly IReadOnlyDictionary<int, IndexedFact[]> _symbolFacts;
     private readonly HashSet<int> _unsupportedSymbolIds;
     private readonly int _factCount;
@@ -717,9 +742,11 @@ internal sealed class SemanticQueryIndex
 
     internal SemanticQueryIndex(
         Dictionary<string, SemanticQueryFile> files,
-        IReadOnlySet<int>? unsupportedSymbolIds = null)
+        IReadOnlySet<int>? unsupportedSymbolIds = null,
+        IReadOnlyDictionary<string, DocumentSymbolItem[]>? documentSymbols = null)
     {
         _files = files;
+        _documentSymbols = documentSymbols ?? new Dictionary<string, DocumentSymbolItem[]>();
         _unsupportedSymbolIds = unsupportedSymbolIds is null
             ? []
             : new HashSet<int>(unsupportedSymbolIds);
@@ -763,6 +790,31 @@ internal sealed class SemanticQueryIndex
     internal int HoverFactCount => _symbolFacts.Values
         .SelectMany(static facts => facts)
         .Count(static item => item.Fact.PlainText is not null);
+
+    internal DocumentSymbolResult QueryDocumentSymbols(
+        DocumentSymbolRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.GetFullPath(request.FilePath);
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return new DocumentSymbolResult([]);
+        }
+
+        if (!_documentSymbols.TryGetValue(normalizedPath, out var symbols))
+        {
+            return new DocumentSymbolResult([]);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return new DocumentSymbolResult(symbols);
+    }
 
     internal HoverResult? QueryHover(HoverRequest request, CancellationToken cancellationToken)
     {

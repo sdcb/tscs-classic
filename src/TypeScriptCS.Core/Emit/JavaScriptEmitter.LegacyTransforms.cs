@@ -141,6 +141,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteDownleveledAsyncFunctionExpression(FunctionDeclarationSyntax function)
     {
+        EmitWithOwnBindingContext(() => WriteDownleveledAsyncFunctionExpressionCore(function));
+    }
+
+    private void WriteDownleveledAsyncFunctionExpressionCore(FunctionDeclarationSyntax function)
+    {
         _writer.Write("function");
         if (function.Name.Span.Length > 0)
         {
@@ -182,6 +187,11 @@ public sealed partial class JavaScriptEmitter
     }
 
     private void WriteDownleveledMethodBody(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax body)
+    {
+        EmitWithOwnBindingContext(() => WriteDownleveledMethodBodyCore(parameters, body));
+    }
+
+    private void WriteDownleveledMethodBodyCore(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax body)
     {
         WriteParameterListPreservingDecorators(parameters);
         _writer.WriteLine(" {");

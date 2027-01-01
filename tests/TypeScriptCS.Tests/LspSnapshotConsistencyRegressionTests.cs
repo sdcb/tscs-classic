@@ -27,6 +27,323 @@ public sealed class LspSnapshotConsistencyRegressionTests
         """;
 
     [Fact]
+    public async Task DocumentSymbolHierarchyUsesUtf16OverlayIncompleteSyntaxAndCancellation()
+    {
+        using var workspace = new TemporaryWorkspace("document-symbol");
+        workspace.Write("tsconfig.json", Config);
+        var original = """
+            export namespace Demo {
+              export interface Shape<T> {
+                readonly label: string;
+                area(scale: number): number;
+              }
+              export enum Color { Red, Blue }
+              export class Box<T> {
+                public label = "box";
+                private static count = 0;
+                constructor(public value: T, private readonly hidden: number) {
+                  const local = value;
+                }
+                get current(): T { return this.value; }
+                set current(next: T) { this.value = next; }
+                area(scale: number): number {
+                  const inner = () => scale;
+                  return inner();
+                }
+              }
+              export type Alias = Shape<string>;
+            }
+            /* 😀 */ export function afterEmoji(value: number): number { return value; }
+            """;
+        workspace.Write("src/main.ts", original);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var uri = ToUri(mainPath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        var initialize = await lsp.InitializeAsync(new
+        {
+            textDocument = new
+            {
+                documentSymbol = new { hierarchicalDocumentSymbolSupport = true },
+            },
+        });
+        Assert.True(initialize["result"]!["capabilities"]!["documentSymbolProvider"]!.GetValue<bool>());
+        lsp.DidOpen(uri, version: 1, original);
+
+        lsp.Request(20, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var first = await lsp.WaitResponseAsync(20);
+        Assert.False(first.AsObject().ContainsKey("error"));
+        var symbols = Assert.IsType<JsonArray>(first["result"]);
+        Assert.Equal(["Demo", "afterEmoji"], DocumentSymbolNames(symbols));
+        var demo = FindDocumentSymbol(symbols, "Demo");
+        Assert.Equal(3, demo["kind"]!.GetValue<int>());
+        Assert.Equal(["Shape", "Color", "Box", "Alias"], DocumentSymbolNames(Assert.IsType<JsonArray>(demo["children"])));
+        var box = FindDocumentSymbol(Assert.IsType<JsonArray>(demo["children"]), "Box");
+        Assert.Equal(["label", "count", "constructor", "value", "hidden", "current", "current", "area"], DocumentSymbolNames(Assert.IsType<JsonArray>(box["children"])));
+        var constructor = FindDocumentSymbol(Assert.IsType<JsonArray>(box["children"]), "constructor");
+        Assert.Equal(["local"], DocumentSymbolNames(Assert.IsType<JsonArray>(constructor["children"])));
+        var area = FindDocumentSymbol(Assert.IsType<JsonArray>(box["children"]), "area");
+        var inner = FindDocumentSymbol(Assert.IsType<JsonArray>(area["children"]), "inner");
+        Assert.Empty(DocumentSymbolNames(Assert.IsType<JsonArray>(inner["children"])));
+        Assert.True(symbols.All(static node => node!.AsObject().ContainsKey("selectionRange")));
+
+        var afterEmoji = FindDocumentSymbol(symbols, "afterEmoji");
+        var originalLines = original.Split('\n');
+        var lineIndex = Array.FindIndex(originalLines, line => line.Contains("afterEmoji", StringComparison.Ordinal));
+        var lineText = originalLines[lineIndex];
+        Assert.Equal(lineIndex, afterEmoji["range"]!["start"]!["line"]!.GetValue<int>());
+        Assert.Equal(lineText.IndexOf("export", StringComparison.Ordinal), afterEmoji["range"]!["start"]!["character"]!.GetValue<int>());
+        Assert.Equal(lineText.IndexOf("afterEmoji", StringComparison.Ordinal), afterEmoji["selectionRange"]!["start"]!["character"]!.GetValue<int>());
+
+        lsp.Request(21, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var second = await lsp.WaitResponseAsync(21);
+        Assert.Equal(first["result"]!.ToJsonString(), second["result"]!.ToJsonString());
+
+        const string changed = "export const overlayOnly = 1;\nexport namespace Next { export class Item {} }\n";
+        lsp.DidChange(uri, version: 2, changed);
+        lsp.Request(22, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var overlay = await lsp.WaitResponseAsync(22);
+        Assert.Equal(["overlayOnly", "Next"], DocumentSymbolNames(Assert.IsType<JsonArray>(overlay["result"])));
+        Assert.Equal(original, File.ReadAllText(mainPath));
+
+        const string incomplete = """
+            export class Partial<T> {
+              constructor(public value: T) {}
+              method(input: number) {
+                const local = input;
+                const broken = (
+              }
+            }
+            export function stillVisible() {}
+            """;
+        lsp.DidChange(uri, version: 3, incomplete);
+        lsp.Request(23, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var partialResponse = await lsp.WaitResponseAsync(23);
+        Assert.False(partialResponse.AsObject().ContainsKey("error"));
+        var partialSymbols = Assert.IsType<JsonArray>(partialResponse["result"]);
+        Assert.Equal(["Partial", "stillVisible"], DocumentSymbolNames(partialSymbols));
+        var partial = FindDocumentSymbol(partialSymbols, "Partial");
+        var partialChildren = DocumentSymbolNames(Assert.IsType<JsonArray>(partial["children"]));
+        Assert.Contains("constructor", partialChildren);
+        Assert.Contains("value", partialChildren);
+        Assert.Contains("method", partialChildren);
+        var partialMethod = FindDocumentSymbol(Assert.IsType<JsonArray>(partial["children"]), "method");
+        var broken = FindDocumentSymbol(Assert.IsType<JsonArray>(partialMethod["children"]), "broken");
+        var brokenLineIndex = Array.FindIndex(incomplete.Split('\n'), line => line.Contains("const broken = (", StringComparison.Ordinal));
+        Assert.Equal(brokenLineIndex, broken["range"]!["end"]!["line"]!.GetValue<int>());
+        Assert.Equal(incomplete.Split('\n')[brokenLineIndex].Length, broken["range"]!["end"]!["character"]!.GetValue<int>());
+
+        var filler = string.Join('\n', Enumerable.Range(0, 1500).Select(index => $"export const cancelFiller{index} = {index};"));
+        lsp.DidChange(uri, version: 4, original + "\n" + filler + "\n");
+        lsp.Request(24, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        lsp.Notification("$/cancelRequest", new { id = 24 });
+        var cancelled = await lsp.WaitResponseAsync(24);
+        Assert.Equal(-32800, cancelled["error"]!["code"]!.GetValue<int>());
+
+        lsp.DidChange(uri, version: 5, original);
+        lsp.Request(25, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var recovered = await lsp.WaitResponseAsync(25);
+        Assert.Equal(["Demo", "afterEmoji"], DocumentSymbolNames(Assert.IsType<JsonArray>(recovered["result"])));
+
+        lsp.Request(26, "textDocument/documentSymbol", new { });
+        var invalid = await lsp.WaitResponseAsync(26);
+        Assert.Equal(-32602, invalid["error"]!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task DocumentSymbolFallsBackToFlatSymbolInformationWithoutHierarchyCapability()
+    {
+        using var workspace = new TemporaryWorkspace("document-symbol-flat");
+        workspace.Write("tsconfig.json", Config);
+        const string source = """
+            export namespace Demo {
+              export class Box {
+                method() { const local = 1; }
+              }
+            }
+            export const root = 1;
+            """;
+        workspace.Write("src/main.ts", source);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var uri = ToUri(mainPath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        var initialize = await lsp.InitializeAsync();
+        Assert.True(initialize["result"]!["capabilities"]!["documentSymbolProvider"]!.GetValue<bool>());
+        lsp.DidOpen(uri, version: 1, source);
+        lsp.Request(30, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var response = await lsp.WaitResponseAsync(30);
+        Assert.False(response.AsObject().ContainsKey("error"));
+        var flat = Assert.IsType<JsonArray>(response["result"]);
+        Assert.Equal(["Demo", "Box", "method", "local", "root"], DocumentSymbolNames(flat));
+        foreach (var itemNode in flat)
+        {
+            var item = Assert.IsType<JsonObject>(itemNode);
+            Assert.True(item.ContainsKey("location"));
+            Assert.False(item.ContainsKey("selectionRange"));
+            Assert.False(item.ContainsKey("children"));
+            Assert.Equal(uri, item["location"]!["uri"]!.GetValue<string>());
+            Assert.NotNull(item["location"]!["range"]);
+        }
+
+        Assert.Null(flat[0]!["containerName"]);
+        Assert.Equal("Demo", flat[1]!["containerName"]!.GetValue<string>());
+        Assert.Equal("Box", flat[2]!["containerName"]!.GetValue<string>());
+        Assert.Equal("method", flat[3]!["containerName"]!.GetValue<string>());
+        Assert.Null(flat[4]!["containerName"]);
+
+        lsp.Request(31, "textDocument/documentSymbol", new { textDocument = new { uri = "untitled:Untitled-1" } });
+        var invalidUri = await lsp.WaitResponseAsync(31);
+        Assert.Equal(-32602, invalidUri["error"]!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task DocumentSymbolMatchesOracleNamesHeritageAssignmentAliasesAndElidedBindings()
+    {
+        using var workspace = new TemporaryWorkspace("document-symbol-oracle-edges");
+        workspace.Write("tsconfig.json", Config);
+        workspace.Write("src/dep.ts", "export const orig = 1;\nexport const other = 2;\nexport default orig;\n");
+        const string source = """
+            import d, * as nsAll from "./dep";
+            import { orig as aliasLocal, other } from "./dep";
+            export { aliasLocal as publicAlias } from "./dep";
+
+            declare module 'm' {}
+            declare module 'it\'s' {}
+            export const names = {
+              'x': 1,
+              'line\nbreak': 2,
+              'unicode\u0061': 3,
+              ['z']: 4,
+              ["w"]: 5,
+              [`t`]: 6,
+              [key]: 7,
+            };
+            function make(cb: () => void) { return null; }
+            class D extends make(() => { const inner = 1; }) {
+              own() {}
+            }
+            class H extends (class { static x = 1; }) {
+              h() {}
+            }
+            let f;
+            f = () => { const assignedInner = 1; };
+            let paren;
+            paren = (() => { const parenInner = 2; });
+            export const [firstItem, , thirdItem = () => 1] = arr;
+            """;
+        workspace.Write("src/main.ts", source);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var uri = ToUri(mainPath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync(new
+        {
+            textDocument = new
+            {
+                documentSymbol = new { hierarchicalDocumentSymbolSupport = true },
+            },
+        });
+        lsp.DidOpen(uri, version: 1, source);
+        lsp.Request(40, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var response = await lsp.WaitResponseAsync(40);
+        Assert.False(response.AsObject().ContainsKey("error"));
+        var symbols = Assert.IsType<JsonArray>(response["result"]);
+        Assert.Equal(
+            [
+                "d", "nsAll", "aliasLocal", "other", "publicAlias",
+                "\"m\"", "\"it's\"", "names", "make", "D", "H",
+                "f", "f", "paren", "<function>", "firstItem", "thirdItem",
+            ],
+            DocumentSymbolNames(symbols));
+
+        var names = FindDocumentSymbol(symbols, "names");
+        Assert.Equal(
+            ["\"x\"", "\"line\\nbreak\"", "\"unicodea\"", "\"z\"", "\"w\"", "`t`", "[key]"],
+            DocumentSymbolNames(Assert.IsType<JsonArray>(names["children"])));
+
+        var d = FindDocumentSymbol(symbols, "D");
+        Assert.Equal(
+            ["make() callback", "own"],
+            DocumentSymbolNames(Assert.IsType<JsonArray>(d["children"])));
+        var callback = FindDocumentSymbol(Assert.IsType<JsonArray>(d["children"]), "make() callback");
+        Assert.Equal(["inner"], DocumentSymbolNames(Assert.IsType<JsonArray>(callback["children"])));
+
+        var h = FindDocumentSymbol(symbols, "H");
+        Assert.Equal(
+            ["<class>", "h"],
+            DocumentSymbolNames(Assert.IsType<JsonArray>(h["children"])));
+        var nestedClass = FindDocumentSymbol(Assert.IsType<JsonArray>(h["children"]), "<class>");
+        Assert.Equal(["x"], DocumentSymbolNames(Assert.IsType<JsonArray>(nestedClass["children"])));
+
+        var assigned = FindDocumentSymbol(symbols, "f", occurrence: 1);
+        Assert.Equal(12, assigned["kind"]!.GetValue<int>());
+        Assert.Equal(["assignedInner"], DocumentSymbolNames(Assert.IsType<JsonArray>(assigned["children"])));
+        var parenthesized = FindDocumentSymbol(symbols, "<function>");
+        Assert.Equal(["parenInner"], DocumentSymbolNames(Assert.IsType<JsonArray>(parenthesized["children"])));
+        Assert.DoesNotContain(",", DocumentSymbolNames(symbols));
+    }
+
+    [Fact]
+    public async Task DocumentSymbolIncompletePropertyInitializerRangeIncludesOpenDelimiter()
+    {
+        using var workspace = new TemporaryWorkspace("document-symbol-incomplete-property");
+        workspace.Write("tsconfig.json", Config);
+        const string source = """
+            export class PartialProp {
+              value = (
+            }
+            export function afterProp() {}
+            """;
+        workspace.Write("src/main.ts", source);
+        var mainPath = workspace.PathOf("src/main.ts");
+        var uri = ToUri(mainPath);
+
+        await using var lsp = new LspHarness(workspace.Root);
+        await lsp.InitializeAsync(new
+        {
+            textDocument = new
+            {
+                documentSymbol = new { hierarchicalDocumentSymbolSupport = true },
+            },
+        });
+        lsp.DidOpen(uri, version: 1, source);
+        lsp.Request(41, "textDocument/documentSymbol", new { textDocument = new { uri } });
+        var response = await lsp.WaitResponseAsync(41);
+        Assert.False(response.AsObject().ContainsKey("error"));
+        var symbols = Assert.IsType<JsonArray>(response["result"]);
+        Assert.Equal(["PartialProp", "afterProp"], DocumentSymbolNames(symbols));
+        var partial = FindDocumentSymbol(symbols, "PartialProp");
+        var value = FindDocumentSymbol(Assert.IsType<JsonArray>(partial["children"]), "value");
+        var valueLine = source.Split('\n')[1];
+        Assert.Equal(1, value["range"]!["end"]!["line"]!.GetValue<int>());
+        Assert.Equal(valueLine.Length, value["range"]!["end"]!["character"]!.GetValue<int>());
+    }
+
+    private static string[] DocumentSymbolNames(JsonArray symbols) =>
+        symbols.Select(node => node!["name"]!.GetValue<string>()).ToArray();
+
+    private static JsonObject FindDocumentSymbol(JsonArray symbols, string name, int occurrence = 0)
+    {
+        var remaining = occurrence;
+        foreach (var node in symbols)
+        {
+            var symbol = Assert.IsType<JsonObject>(node);
+            if (symbol["name"]!.GetValue<string>() != name)
+            {
+                continue;
+            }
+
+            if (remaining-- == 0)
+            {
+                return symbol;
+            }
+        }
+
+        throw new Xunit.Sdk.XunitException($"Symbol '{name}' occurrence {occurrence} was not found.");
+    }
+
+    [Fact]
     public async Task DidCloseRefreshesDiskAndKeepsOtherOpenDocumentOverlays()
     {
         using var workspace = new TemporaryWorkspace("did-close");
@@ -1450,7 +1767,7 @@ public sealed class LspSnapshotConsistencyRegressionTests
 
         public Task<int> RunTask { get; }
 
-        public async Task InitializeAsync()
+        public async Task<JsonNode> InitializeAsync(object? capabilities = null)
         {
             Request(
                 id: 1,
@@ -1458,11 +1775,12 @@ public sealed class LspSnapshotConsistencyRegressionTests
                 parameters: new
                 {
                     rootUri = ToUri(ProjectRoot),
-                    capabilities = new { },
+                    capabilities = capabilities ?? new { },
                 });
             var response = await WaitResponseAsync(1);
             Assert.False(response.AsObject().ContainsKey("error"));
             Notification("initialized", new { });
+            return response;
         }
 
         public void DidOpen(string uri, int version, string text) =>

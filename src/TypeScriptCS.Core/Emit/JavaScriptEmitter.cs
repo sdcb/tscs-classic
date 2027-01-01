@@ -1517,13 +1517,16 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteParameterListAndBody(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax body, SyntaxNode mappedNode)
     {
-        WriteParameterListPreservingDecorators(parameters, mappedNode);
-        _writer.Write(' ');
-        PushCjsShadowScope(parameters);
-        EmitFunctionBody(body, parameters: parameters);
-        PopCjsShadowScope();
-        ExitNode(mappedNode);
-        _writer.WriteLine();
+        EmitWithOwnBindingContext(() =>
+        {
+            WriteParameterListPreservingDecorators(parameters, mappedNode);
+            _writer.Write(' ');
+            PushCjsShadowScope(parameters);
+            EmitFunctionBody(body, parameters: parameters);
+            PopCjsShadowScope();
+            ExitNode(mappedNode);
+            _writer.WriteLine();
+        });
     }
 
     private void WriteMemberModifiers(SyntaxNode node, SyntaxModifiers modifiers)
@@ -2702,6 +2705,11 @@ public sealed partial class JavaScriptEmitter
     }
 
     private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false, string? nameOverride = null)
+    {
+        EmitWithOwnBindingContext(() => EmitFunctionDeclarationCore(function, suppressExport, nameOverride));
+    }
+
+    private void EmitFunctionDeclarationCore(FunctionDeclarationSyntax function, bool suppressExport, string? nameOverride)
     {
         EnterNode(function);
         if (!suppressExport)
@@ -5807,19 +5815,22 @@ public sealed partial class JavaScriptEmitter
         BlockSyntax? body,
         SyntaxNode? owner = null)
     {
-        WriteParameterListPreservingDecorators(parameters, owner);
-        _writer.Write(' ');
-        PushCjsShadowScope(parameters);
-        if (body is not null)
+        EmitWithOwnBindingContext(() =>
         {
-            EmitFunctionBody(body, parameters: parameters);
-        }
-        else
-        {
-            _writer.Write("{ }");
-        }
+            WriteParameterListPreservingDecorators(parameters, owner);
+            _writer.Write(' ');
+            PushCjsShadowScope(parameters);
+            if (body is not null)
+            {
+                EmitFunctionBody(body, parameters: parameters);
+            }
+            else
+            {
+                _writer.Write("{ }");
+            }
 
-        PopCjsShadowScope();
+            PopCjsShadowScope();
+        });
     }
 
     private void WriteTemplateExpression(TemplateExpressionSyntax template)
@@ -6411,6 +6422,11 @@ public sealed partial class JavaScriptEmitter
     }
 
     private void WriteFunctionExpression(FunctionDeclarationSyntax function)
+    {
+        EmitWithOwnBindingContext(() => WriteFunctionExpressionCore(function));
+    }
+
+    private void WriteFunctionExpressionCore(FunctionDeclarationSyntax function)
     {
         if ((function.Modifiers & SyntaxModifiers.Async) != 0)
         {

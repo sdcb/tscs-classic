@@ -542,6 +542,23 @@ public sealed partial class Compiler
             effectiveQueryRecorder = new SemanticQueryRecorder();
             graph.Context.AttachQueryRecorderBeforeBinding(effectiveQueryRecorder);
         }
+        if (effectiveQueryRecorder is not null)
+        {
+            var queryCancellationToken = CompilationFileSystem.CancellationToken;
+            foreach (var module in graph.Modules)
+            {
+                queryCancellationToken.ThrowIfCancellationRequested();
+                if (module.IsGeneratedLibrary || module.IsJsonFile)
+                {
+                    continue;
+                }
+
+                effectiveQueryRecorder.RecordSourceFile(
+                    module.FilePath,
+                    module.Syntax,
+                    queryCancellationToken);
+            }
+        }
         if (bindModules)
         {
             graph.Context.BindModules(libraries);

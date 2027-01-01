@@ -91,7 +91,10 @@ public sealed class VueControlFlowClusterRegressionTests
 
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source));
         Assert.Equal(2322, diagnostic.Code);
-        Assert.Contains("SlotNode", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains(
+            "Type 'ElementNode' is not assignable to type 'Component | Plain | Template | null'.",
+            diagnostic.Message,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -366,6 +369,157 @@ public sealed class VueControlFlowClusterRegressionTests
         Assert.All(
             diagnostics.Where(static d => d.Code == 2339),
             static diagnostic => Assert.Contains("does not exist on type 'never'", diagnostic.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void NegatedAliasedEnumConditionKeepsBothUnionMembers()
+    {
+        const string source = """
+            enum Kind { ATTRIBUTE, DIRECTIVE }
+            interface Attr { type: Kind.ATTRIBUTE; value: string }
+            interface Dir { type: Kind.DIRECTIVE; exp?: string }
+            declare function findProp(): Attr | Dir | undefined
+            declare function findDefined(): Attr | Dir
+            function negatedNonNull(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function negatedNullable(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp.value = 'x'
+            }
+            function trueBranch(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp.type === Kind.DIRECTIVE
+              if (isDirKey) keyProp!.exp = 'x'
+            }
+            function definedNegative(): void {
+              const keyProp = findDefined()
+              const isDirKey = keyProp.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp.value = 'x'
+            }
+            function reversedParenthesized(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && (Kind.DIRECTIVE === keyProp.type)
+              if (!isDirKey) keyProp.value = 'x'
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnostics(source);
+        Assert.Equal([2339, 18048, 2339, 18048, 2339], Codes(diagnostics));
+        Assert.All(
+            diagnostics.Where(static d => d.Code == 2339),
+            static diagnostic => Assert.Contains("does not exist on type 'Attr | Dir'", diagnostic.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DescendantNarrowingPreservesIntactAliasDisplay()
+    {
+        const string source = """
+            enum Kind { ELEMENT, COMMENT }
+            interface A { type: Kind.ELEMENT; a: true }
+            interface B { type: Kind.ELEMENT; b: true }
+            interface C { type: Kind.COMMENT; c: true }
+            type ElementNode = A | B
+            type Child = ElementNode | C
+            function direct(xs: Child[]): A | null {
+              return xs.length === 1 && xs[0].type === Kind.ELEMENT ? xs[0] : null
+            }
+            interface E { type: Kind.COMMENT; e: true }
+            type Inner = A | B
+            type Outer = E | Inner
+            function nested(xs: Outer[]): A | null {
+              return xs.length === 1 && xs[0].type === Kind.ELEMENT ? xs[0] : null
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnostics(source);
+        Assert.Equal([2322, 2322], Codes(diagnostics));
+        Assert.Contains("Type 'ElementNode' is not assignable to type 'A | null'.", diagnostics[0].Message, StringComparison.Ordinal);
+        Assert.Contains("Type 'Inner' is not assignable to type 'A | null'.", diagnostics[1].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NonNullAndOptionalChainAliasedConditionsNarrowFalseBranches()
+    {
+        const string source = """
+            enum Kind { ATTRIBUTE, DIRECTIVE }
+            interface Attr { type: Kind.ATTRIBUTE; value: string }
+            interface Dir { type: Kind.DIRECTIVE; exp?: string }
+            type AB = Attr | Dir
+            type Reordered = Dir | Attr
+            declare function findProp(): AB | undefined
+            function nonNullFalse(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp!.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function optionalFalse(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp?.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function optionalAndFalse(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp?.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function reversedNonNullFalse(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && (Kind.DIRECTIVE === keyProp!.type)
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function reorderedOptional(): void {
+              const keyProp: Reordered | undefined = findProp()
+              const isDirKey = keyProp?.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function inlineNonNullFalse(): void {
+              const keyProp = findProp()
+              if (!(keyProp && keyProp!.type === Kind.DIRECTIVE)) keyProp!.value = 'x'
+            }
+            function nonNullTrue(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp!.type === Kind.DIRECTIVE
+              if (isDirKey) keyProp!.exp = 'x'
+            }
+            function optionalTrue(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp?.type === Kind.DIRECTIVE
+              if (isDirKey) keyProp!.exp = 'x'
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
+
+    [Fact]
+    public void PlainAndExplicitUndefinedAliasedConditionsStillReportMissingMember()
+    {
+        const string source = """
+            enum Kind { ATTRIBUTE, DIRECTIVE }
+            interface Attr { type: Kind.ATTRIBUTE; value: string }
+            interface Dir { type: Kind.DIRECTIVE; exp?: string }
+            declare function findProp(): Attr | Dir | undefined
+            function plainAlias(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp && keyProp.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            function explicitUndefined(): void {
+              const keyProp = findProp()
+              const isDirKey = keyProp !== undefined && keyProp.type === Kind.DIRECTIVE
+              if (!isDirKey) keyProp!.value = 'x'
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnostics(source);
+        Assert.Equal([2339, 2339], Codes(diagnostics));
+        Assert.All(
+            diagnostics,
+            static diagnostic => Assert.Contains("does not exist on type 'Attr | Dir'", diagnostic.Message, StringComparison.Ordinal));
     }
 
     private static int[] Codes(IReadOnlyList<Diagnostic> diagnostics) =>

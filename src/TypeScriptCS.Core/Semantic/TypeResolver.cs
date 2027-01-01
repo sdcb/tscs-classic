@@ -1302,15 +1302,17 @@ internal sealed class IntersectionAwareIndexedAccess(
         }
 
         // Remove redundant supertypes from the intersection (for example string & (string | null)).
+        // The narrower constituent dominates: skip a candidate when an existing part is assignable
+        // to it, and drop existing supertypes when the candidate is narrower.
         var kept = new List<TsType>();
         foreach (var part in parts)
         {
-            if (kept.Any(existing => TypeRelations.IsAssignableTo(part, existing)))
+            if (kept.Any(existing => TypeRelations.IsAssignableTo(existing, part)))
             {
                 continue;
             }
 
-            kept.RemoveAll(existing => TypeRelations.IsAssignableTo(existing, part));
+            kept.RemoveAll(existing => TypeRelations.IsAssignableTo(part, existing));
             kept.Add(part);
         }
 

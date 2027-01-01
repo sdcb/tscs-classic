@@ -16787,9 +16787,20 @@ public sealed partial class Checker
                 for (var deferredIndex = i + 1; deferredIndex < arguments.Count && deferredIndex < parameters.Count; deferredIndex++)
                 {
                     var deferredParameter = parameters[deferredIndex];
+                    var deferredExpression = UnwrapParentheses(arguments[deferredIndex]);
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // isGenericFunctionReturningFunction / CheckModeSkipGenericFunctions.
+                    // A nested generic call returning a function is itself deferred until its
+                    // contextual signature is known, including through the surrounding syntax
+                    // forms covered by ContainsSkippedGenericFunctionCall (conditionals,
+                    // binaries, object/array literals, and assertions). Checking any of those
+                    // without context can bind a provisional accumulator/result parameter to
+                    // unknown and overwrite the contextual-return candidate this eager pass is
+                    // meant to refine.
                     if (deferredParameter.IsRest ||
                         !ContainsAnyTypeParameterIdentity(deferredParameter.Type, typeParameters) ||
-                        !IsContextIndependentArgument(arguments[deferredIndex]))
+                        !IsContextIndependentArgument(deferredExpression) ||
+                        ContainsSkippedGenericFunctionCall(deferredExpression))
                     {
                         continue;
                     }
@@ -28802,21 +28813,46 @@ public sealed partial class Checker
                     continue;
                 }
 
+                if (property.FirstDeclaration is GetAccessorDeclarationSyntax firstGetter)
+                {
+                    nameSpan = firstGetter.Name.Span;
+                }
+                else if (property.FirstDeclaration is SetAccessorDeclarationSyntax firstSetter)
+                {
+                    nameSpan = firstSetter.Name.Span;
+                }
+
                 // Provenance: pinned typescript-go internal/checker/checker.go
                 // checkObjectLiteral. When the contextual type is the implied type of a
                 // binding pattern, its direct known-property check covers property
                 // assignments, shorthands, and methods, but not accessor declarations.
-                if (impliedBindingPatternContext &&
-                    IsObjectLiteralAccessorProperty(freshLiteralExpression, nameSpan))
+                // Accessor excess keys use the same resolved-key view as the direct
+                // object-literal path; only keys that remain dynamically computed are excluded.
+                var excessKey = property.Key;
+                var excessName = property.Name;
+                var excessIsSymbolKey = property.IsSymbolKey;
+                if (TryGetObjectLiteralAccessorExcessKey(
+                        freshLiteralExpression,
+                        nameSpan,
+                        impliedBindingPatternContext,
+                        out var accessorKey,
+                        out var suppressAccessorExcess))
                 {
-                    continue;
+                    if (suppressAccessorExcess)
+                    {
+                        continue;
+                    }
+
+                    excessKey = accessorKey.Key;
+                    excessName = accessorKey.Name;
+                    excessIsSymbolKey = accessorKey.IsSymbolKey;
                 }
 
                 if (IsKnownObjectLiteralProperty(
                         targetObject,
-                        property.Key,
-                        property.Name,
-                        property.IsSymbolKey))
+                        excessKey,
+                        excessName,
+                        excessIsSymbolKey))
                 {
                     continue;
                 }
@@ -28939,17 +28975,37 @@ public sealed partial class Checker
         }
     }
 
-    private static bool IsObjectLiteralAccessorProperty(
+    private bool TryGetObjectLiteralAccessorExcessKey(
         ObjectLiteralExpressionSyntax literal,
-        TextSpan nameSpan)
+        TextSpan nameSpan,
+        bool impliedBindingPatternContext,
+        out ObjectLiteralResolvedKey resolvedKey,
+        out bool suppress)
     {
+        resolvedKey = default;
+        suppress = false;
         foreach (var element in literal.Properties)
         {
-            if ((element is GetAccessorDeclarationSyntax getter && getter.Name.Span == nameSpan) ||
-                (element is SetAccessorDeclarationSyntax setter && setter.Name.Span == nameSpan))
+            NameSyntax? accessorName = element switch
             {
-                return true;
+                GetAccessorDeclarationSyntax getter when getter.Name.Span == nameSpan => getter.Name,
+                SetAccessorDeclarationSyntax setter when setter.Name.Span == nameSpan => setter.Name,
+                _ => null,
+            };
+
+            if (accessorName is null)
+            {
+                continue;
             }
+
+            suppress = impliedBindingPatternContext;
+            if (!suppress)
+            {
+                resolvedKey = ResolveObjectLiteralAccessorKey(accessorName);
+                suppress = resolvedKey.IndexKind is not null;
+            }
+
+            return true;
         }
 
         return false;

@@ -359,8 +359,7 @@ public sealed partial class JavaScriptEmitter
             var discardedExpressions = new HashSet<ExpressionSyntax>(ReferenceEqualityComparer.Instance);
             Walk(scope, node =>
             {
-                if (node is ClassDeclarationSyntax or ClassExpressionSyntax or
-                    FunctionDeclarationSyntax or FunctionExpressionSyntax or ArrowFunctionSyntax)
+                if (IsNonLexicalThisOrSuperScope(node) || node is ArrowFunctionSyntax)
                 {
                     return false;
                 }
@@ -375,8 +374,7 @@ public sealed partial class JavaScriptEmitter
 
             Walk(scope, node =>
             {
-                if (node is ClassDeclarationSyntax or ClassExpressionSyntax or
-                    FunctionDeclarationSyntax or FunctionExpressionSyntax)
+                if (IsNonLexicalThisOrSuperScope(node))
                 {
                     return false;
                 }

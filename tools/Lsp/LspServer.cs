@@ -40,6 +40,7 @@ internal sealed class LspServer
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
     private long _nextServerRequestSequence;
     private bool _clientSupportsDynamicWatchedFilesRegistration;
+    private bool _clientSupportsHierarchicalDocumentSymbols;
     private bool _initializedNotificationReceived;
     private string? _registeredWatchRootsKey;
     private string? _activeWatchRegistrationId;
@@ -322,6 +323,14 @@ internal sealed class LspServer
 
                 return MessageDisposition.Continue;
 
+            case "textDocument/documentSymbol":
+                if (hasId)
+                {
+                    StartQueryRequest(id, message["params"], QueryRequestKind.DocumentSymbol);
+                }
+
+                return MessageDisposition.Continue;
+
             case "textDocument/didOpen":
                 HandleDidOpen(message["params"]);
                 return MessageDisposition.Continue;
@@ -356,6 +365,7 @@ internal sealed class LspServer
     {
         _workspaceRoots.Clear();
         _clientSupportsDynamicWatchedFilesRegistration = SupportsDynamicWatchedFilesRegistration(parametersNode);
+        _clientSupportsHierarchicalDocumentSymbols = SupportsHierarchicalDocumentSymbols(parametersNode);
         _initializedNotificationReceived = false;
         _registeredWatchRootsKey = null;
         _activeWatchRegistrationId = null;
@@ -402,6 +412,7 @@ internal sealed class LspServer
                 ["typeDefinitionProvider"] = true,
                 ["referencesProvider"] = true,
                 ["renameProvider"] = true,
+                ["documentSymbolProvider"] = true,
                 ["completionProvider"] = new JsonObject
                 {
                     ["resolveProvider"] = false,
@@ -933,6 +944,15 @@ internal sealed class LspServer
         dynamicRegistration.TryGetValue<bool>(out var supported) &&
         supported;
 
+    private static bool SupportsHierarchicalDocumentSymbols(JsonNode? parametersNode) =>
+        parametersNode is JsonObject parameters &&
+        parameters["capabilities"] is JsonObject capabilities &&
+        capabilities["textDocument"] is JsonObject textDocument &&
+        textDocument["documentSymbol"] is JsonObject documentSymbol &&
+        documentSymbol["hierarchicalDocumentSymbolSupport"] is JsonValue hierarchical &&
+        hierarchical.TryGetValue<bool>(out var supported) &&
+        supported;
+
     private bool IsRelevantWatchedFile(ProjectSession session, string filePath)
     {
         var projectDirectory = Path.GetDirectoryName(session.ProjectPath);
@@ -1406,6 +1426,12 @@ internal sealed class LspServer
                             request.IsRetrigger,
                             request.RestrictToSyntacticOwners),
                         state.Cancellation.Token).ConfigureAwait(false), state.Cancellation.Token),
+                    QueryRequestKind.DocumentSymbol => ToDocumentSymbolResponse(
+                        await lease.DocumentSymbolsAsync(
+                            new DocumentSymbolRequest(request.FilePath),
+                            state.Cancellation.Token).ConfigureAwait(false),
+                        state.Cancellation.Token,
+                        ResolveDocumentUri(request.FilePath)),
                     _ => null,
                 };
                 state.Cancellation.Token.ThrowIfCancellationRequested();
@@ -1553,14 +1579,23 @@ internal sealed class LspServer
         if (parametersNode is not JsonObject parameters ||
             parameters["textDocument"] is not JsonObject textDocument ||
             !TryGetString(textDocument["uri"], out var uri) ||
-            parameters["position"] is not JsonObject position ||
-            !TryGetInt(position["line"], out var line) ||
-            line < 0 ||
-            !TryGetInt(position["character"], out var character) ||
-            character < 0 ||
             !FileUri.TryGetFilePath(uri, out var filePath))
         {
             return false;
+        }
+
+        var line = 0;
+        var character = 0;
+        if (kind != QueryRequestKind.DocumentSymbol)
+        {
+            if (parameters["position"] is not JsonObject position ||
+                !TryGetInt(position["line"], out line) ||
+                line < 0 ||
+                !TryGetInt(position["character"], out character) ||
+                character < 0)
+            {
+                return false;
+            }
         }
 
         var includeDeclaration = false;
@@ -1885,6 +1920,94 @@ internal sealed class LspServer
         return documentUris.TryGetValue(filePath, out var uri) ? uri : FileUri.FromPath(filePath);
     }
 
+    private JsonNode ToDocumentSymbolResponse(
+        DocumentSymbolResult result,
+        CancellationToken cancellationToken,
+        string documentUri)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_clientSupportsHierarchicalDocumentSymbols)
+        {
+            var symbols = new JsonArray();
+            foreach (var symbol in result.Symbols)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                symbols.Add(ToHierarchicalDocumentSymbol(symbol, cancellationToken));
+            }
+
+            return symbols;
+        }
+
+        var flatSymbols = new JsonArray();
+        AppendFlatDocumentSymbols(
+            result.Symbols,
+            containerName: null,
+            documentUri,
+            flatSymbols,
+            cancellationToken);
+        return flatSymbols;
+    }
+
+    private static JsonObject ToHierarchicalDocumentSymbol(
+        DocumentSymbolItem symbol,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var children = new JsonArray();
+        foreach (var child in symbol.Children)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            children.Add(ToHierarchicalDocumentSymbol(child, cancellationToken));
+        }
+
+        return new JsonObject
+        {
+            ["name"] = symbol.Name,
+            ["kind"] = (int)symbol.Kind,
+            ["range"] = ToRange(symbol.Range),
+            ["selectionRange"] = ToRange(symbol.SelectionRange),
+            ["children"] = children,
+        };
+    }
+
+    private static void AppendFlatDocumentSymbols(
+        IReadOnlyList<DocumentSymbolItem> symbols,
+        string? containerName,
+        string documentUri,
+        JsonArray output,
+        CancellationToken cancellationToken)
+    {
+        foreach (var symbol in symbols)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var item = new JsonObject
+            {
+                ["name"] = symbol.Name,
+                ["kind"] = (int)symbol.Kind,
+            };
+            if (containerName is not null)
+            {
+                item["containerName"] = containerName;
+            }
+
+            item["location"] = new JsonObject
+            {
+                ["uri"] = documentUri,
+                ["range"] = ToRange(symbol.Range),
+            };
+            output.Add(item);
+            if (symbol.Children.Count > 0)
+            {
+                AppendFlatDocumentSymbols(
+                    symbol.Children,
+                    symbol.Name,
+                    documentUri,
+                    output,
+                    cancellationToken);
+            }
+        }
+    }
+
     private static JsonObject ToHoverResponse(HoverResult hover) => new()
     {
         ["contents"] = new JsonObject
@@ -2130,6 +2253,7 @@ internal sealed class LspServer
         _documents.Clear();
         _workspaceRoots.Clear();
         _clientSupportsDynamicWatchedFilesRegistration = false;
+        _clientSupportsHierarchicalDocumentSymbols = false;
         _initializedNotificationReceived = false;
         _registeredWatchRootsKey = null;
         _activeWatchRegistrationId = null;
@@ -2224,6 +2348,7 @@ internal sealed class LspServer
         Rename,
         Completion,
         SignatureHelp,
+        DocumentSymbol,
     }
 
     private sealed class OpenDocument

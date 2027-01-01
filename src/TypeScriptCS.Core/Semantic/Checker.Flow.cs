@@ -2368,7 +2368,17 @@ public sealed partial class Checker
             {
                 if (AreNarrowingConditionAliasTargetsStable(aliasedCondition))
                 {
-                    ApplyNarrowing(state, aliasedCondition, whenTrue);
+                    // Provenance: pinned typescript-go internal/checker/flow.go narrowType.
+                    // For an aliased `A && B` under a false assumption, Go narrows A and B
+                    // independently from the original type. If B compares a discriminant
+                    // property of a reference whose current union still contains nullish
+                    // members, B returns the original union unchanged, so the union of both
+                    // false branches is that original union (for example an aliased enum
+                    // guard on `Attr | Dir | undefined` must not narrow to `Attr`).
+                    if (whenTrue || !ShouldSkipAliasedConjunctionFalseNarrowing(state, aliasedCondition))
+                    {
+                        ApplyNarrowing(state, aliasedCondition, whenTrue);
+                    }
                 }
             }
             finally
@@ -3011,6 +3021,79 @@ public sealed partial class Checker
             TypeParameterType { Constraint: not null } parameter => ContainsVoid(parameter.Constraint),
             _ => false,
         };
+    }
+
+    private bool ShouldSkipAliasedConjunctionFalseNarrowing(FlowState state, ExpressionSyntax condition)
+    {
+        condition = UnwrapParentheses(condition);
+        if (condition is not BinaryExpressionSyntax conjunction ||
+            conjunction.OperatorToken != SyntaxKind.AmpersandAmpersandToken)
+        {
+            return false;
+        }
+
+        foreach (var operand in CollectLogicalOperands(conjunction, SyntaxKind.AmpersandAmpersandToken))
+        {
+            var candidate = UnwrapParentheses(operand);
+            if (candidate is not BinaryExpressionSyntax comparison ||
+                comparison.OperatorToken is not (
+                    SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
+                    SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken))
+            {
+                continue;
+            }
+
+            if (TryGetNullishDiscriminantComparisonRoot(state, comparison, out var isNullish) && isNullish)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryGetNullishDiscriminantComparisonRoot(
+        FlowState state,
+        BinaryExpressionSyntax comparison,
+        out bool isNullish)
+    {
+        isNullish = false;
+        if (!TryGetDiscriminantComparisonPath(comparison.Left, comparison.Right, out var path) &&
+            !TryGetDiscriminantComparisonPath(comparison.Right, comparison.Left, out path))
+        {
+            return false;
+        }
+
+        if (path.Root is null || path.Property is null)
+        {
+            return false;
+        }
+
+        var rootType = GetFlowType(state, path.Root);
+        isNullish = StrictNullChecks && ContainsNullish(rootType);
+        return true;
+    }
+
+    private bool TryGetDiscriminantComparisonPath(
+        ExpressionSyntax propertySide,
+        ExpressionSyntax literalSide,
+        out FlowPath path)
+    {
+        var unwrappedPropertySide = UnwrapParentheses(propertySide);
+        if (!TryGetStructuralFlowPath(unwrappedPropertySide, out path, out var rootNonNullAsserted) ||
+            path.Root is null ||
+            path.Property is null ||
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // narrowTypeByDiscriminant. A non-null assertion or optional chain on the
+            // compared property access removes nullish members before discriminant
+            // filtering, so it must not take the nullish-union skip path.
+            rootNonNullAsserted ||
+            IsOptionalChainParticipant(unwrappedPropertySide))
+        {
+            return false;
+        }
+
+        return TryEvalComparisonValue(UnwrapParentheses(literalSide), out _);
     }
 
     private void ApplyEqualityNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
@@ -5393,7 +5476,70 @@ public sealed partial class Checker
             return PrimitiveType.Never;
         }
 
-        return kept.Length == 1 ? kept[0] : new UnionType(kept);
+        // Preserve aliases whose complete member set survived the descendant filter (for
+        // example filtering `Child = ElementNode | Comment` to `ElementNode`, or retaining
+        // an intact nested `AB = A | B`). Only partially narrowed aliases are projected to
+        // their surviving members.
+        var projected = new List<TsType>(union.Types.Count);
+        foreach (var topLevelMember in union.Types)
+        {
+            var memberProjection = ProjectDescendantNarrowedMember(topLevelMember, kept);
+            if (memberProjection is not null)
+            {
+                projected.Add(memberProjection);
+            }
+        }
+
+        if (projected.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        return projected.Count == 1 ? projected[0] : new UnionType(projected);
+    }
+
+    private TsType? ProjectDescendantNarrowedMember(
+        TsType rawMember,
+        IReadOnlyList<TsType> keptMembers,
+        int depth = 0)
+    {
+        var materialized = TypeRelations.Materialize(rawMember);
+        if (depth >= 32 || materialized is not UnionType nestedUnion)
+        {
+            foreach (var kept in keptMembers)
+            {
+                if (ReferenceEquals(kept, materialized) ||
+                    ReferenceEquals(kept, rawMember) ||
+                    FlowTypesMatch(kept, materialized))
+                {
+                    return rawMember;
+                }
+            }
+
+            return null;
+        }
+
+        var projectedChildren = new List<TsType>(nestedUnion.Types.Count);
+        foreach (var child in nestedUnion.Types)
+        {
+            var childProjection = ProjectDescendantNarrowedMember(child, keptMembers, depth + 1);
+            if (childProjection is not null)
+            {
+                projectedChildren.Add(childProjection);
+            }
+        }
+
+        if (projectedChildren.Count == 0)
+        {
+            return null;
+        }
+
+        if (projectedChildren.Count == nestedUnion.Types.Count)
+        {
+            return rawMember;
+        }
+
+        return projectedChildren.Count == 1 ? projectedChildren[0] : new UnionType(projectedChildren);
     }
 
     private bool IsDescendantDiscriminantConstraint(TsType[] members, string propertyName)
