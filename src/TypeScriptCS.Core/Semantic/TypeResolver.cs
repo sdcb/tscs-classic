@@ -18826,13 +18826,11 @@ public sealed class TypeResolver
             TryGetSimpleTupleElementCount(conditional.CheckType, out var checkTupleCount) &&
             TryGetSimpleTupleElementCount(conditional.ExtendsType, out var extendsTupleCount) &&
             checkTupleCount == extendsTupleCount;
-        var deferredOperands =
-            IsUnmaterializedDeferredConditionalOperand(checkType) ||
-            IsUnmaterializedDeferredConditionalOperand(extendsType) ||
-            IsDeferredConditionalOperand(checkType, checkTuples) ||
-            IsDeferredConditionalOperand(extendsType, checkTuples);
-        var deferDecision = false;
-        if (!deferredOperands && environment is TypeParameterEnvironment)
+        if (environment is TypeParameterEnvironment &&
+            !IsUnmaterializedDeferredConditionalOperand(checkType) &&
+            !IsUnmaterializedDeferredConditionalOperand(extendsType) &&
+            !IsDeferredConditionalOperand(checkType, checkTuples) &&
+            !IsDeferredConditionalOperand(extendsType, checkTuples))
         {
             var decision = TypeRelations.DecideNonDeferredConditional(checkType, extendsType);
             if (decision == TypeRelations.ConditionalResolutionDecision.True)
@@ -18844,21 +18842,11 @@ public sealed class TypeResolver
             {
                 return ResolveFalseBranch();
             }
-
-            // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType
-            // (24495-24555). A deferred operand or an inconclusive permissive/restrictive proof
-            // keeps both branches lazy; only a definite false/true result selects a branch here.
-            deferDecision = true;
         }
 
-        var hasUnresolvedEnvironment = HasUnresolvedEnvironment(environment);
-        if (hasUnresolvedEnvironment || deferredOperands || deferDecision)
+        if (HasUnresolvedEnvironment(environment))
         {
-            if (hasUnresolvedEnvironment)
-            {
-                CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
-            }
-
+            CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
             return new ConditionalType(
                 checkType,
                 extendsType,

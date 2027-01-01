@@ -20507,24 +20507,6 @@ public static class TypeRelations
                 AreComparableDirectional(source, constrainedTargetParameter.ActualConstraint, active, depth + 1);
         }
 
-        // Provenance: pinned typescript-go internal/checker/checker.go getApparentType
-        // (21843-21871) maps an unresolved index type to string | number | symbol in the
-        // comparable relation. Reflect that base constraint here so generic `keyof T`
-        // assertions remain comparable to string/string[] without widening assignability.
-        if (source is KeyOfType sourceKeyOf &&
-            GetBaseConstraintOfKeyOf(sourceKeyOf, 0) is { } sourceKeyConstraint &&
-            !ReferenceEquals(sourceKeyConstraint, sourceKeyOf))
-        {
-            return AreComparableDirectional(sourceKeyConstraint, target, active, depth + 1);
-        }
-
-        if (target is KeyOfType targetKeyOf &&
-            GetBaseConstraintOfKeyOf(targetKeyOf, 0) is { } targetKeyConstraint &&
-            !ReferenceEquals(targetKeyConstraint, targetKeyOf))
-        {
-            return AreComparableDirectional(source, targetKeyConstraint, active, depth + 1);
-        }
-
         if (source is UnionType sourceUnion)
         {
             return sourceUnion.Types.Any(item => AreComparableDirectional(item, target, active, depth + 1));
