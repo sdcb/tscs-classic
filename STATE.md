@@ -11,8 +11,8 @@ upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; ea
 post-release night-shift gates are separate evidence and are not part of that tag. The final
 v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
 The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a1-g1` at HEAD `a6c5161`, recorded in
-[Experiment 0255](docs/history/experiments/0255-day0101-j03-anchor-a1-integrated-gate.md);
+`j03-a2-g1` at HEAD `8d68bfb`, recorded in
+[Experiment 0262](docs/history/experiments/0262-day0101-j03-anchor-a2-weak22-routea-gate.md);
 it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
@@ -60,7 +60,51 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan post-release integration snapshot (j03-a1-g1, 2027-01-01)
+## jan weak22 + Route A integration snapshot (j03-a2-g1, 2027-01-01)
+
+- clean integration gate HEAD `8d68bfba25e4f0c27bc377f8d50e96cff7fa1783`, based on a1
+  documentation commit `5744cb4`; approved final weak22 (primitive wrapper weak gates plus
+  the prior weak/weak2 series) and Route A (exact partitioned instantiation keys with the
+  prior count/count2 decisions) changes were migrated with their histories renumbered
+  0256–0261. Weak22 erratum: **12 positives at source lines 26–37** (not 13 at 26–38) and
+  8 negatives at lines 39–46. No version or release metadata changed and no performance
+  claim is made
+- offline single-node Release build: restore/build exit 0; targeted weak22 cohort
+  **23/23**, String/Set cohort **7/7**, routeA ten-class cohort **79/79** with TRX retained.
+  Serial xUnit **4,751/4,751 passed**, 0 failed, 0 skipped (a1's 4,742 plus nine approved
+  Facts: seven weak22 and two exact-key tests). One local Native AOT `win-x64` candidate:
+  **20,085,248 bytes**, SHA-256
+  `426043E75E995EDC00A3D5958853B89435C05B00984DA77843DBD6FDE19EEF54`, reporting
+  `Version 0.6.0`
+- strict rc6-g2 parity for unaffected gates: TypeNeg **59/60** zero changes; blind105
+  **76/13/16**, executed non-skip raw stdout **83/89**, 105 projections identical;
+  official949 **754/65/130**, executed non-skip raw stdout **819/819**, 949 identical; R6
+  Vue **23** / Hono **31** / routing-controllers **0** / ts-essentials **0**, check==emit,
+  **922/922** direct-Go artifacts; main adjacent audit **33/33**
+- extended gates passed: Vue six generations **23**, callbacks **163,14,14,28,28,14**; API
+  diagnostics **23,40,23,133,23,27,23**, callbacks 163 each; Hono diagnostics
+  **31,31,31,31,32,31**, warm callbacks **204,63,32,12,203,203**; 320-step observer default
+  **6/345/3,477**, local **7/351/3,544**; stripped Vue **7 / 30 / 23 residual extras**; Zod
+  **9/9** under **1536 MiB process+Job / 40 s** (correctness-only; no performance run); LSP
+  and Watch smokes pass. Real replay output comparison is line-exact against frozen g2:
+  ky **6→3** removes exactly three diagnostic sites (`Ky.ts(516,4)`, `Ky.ts(726,31)`,
+  `normalize.ts(89,2)`) plus the normalize continuation line with 0 additions; RHF
+  **27→26** removes exactly `getValidateError.ts(16,7)` with 0 additions; all other code
+  counts/stderr/exits unchanged, artifacts remain ky **62/62**, RHF **120/120**, R6 922 +
+  new 182 = **1,104** byte-identical. Public API note: `TypeAliasLinks.Instantiations` key
+  type changes from `string` to public `InstantiationKey`, requiring external consumer
+  migration. Hash tests cover one injected equal-hash collision to prove exact part equality
+  and non-aliasing, not production hash distribution or exhaustive collision coverage
+- frozen independent blind100 ran once with this round's AOT and no reselection: recomputed
+  qa2 raw baseline **67/29/4**, a1 **68/28/4**, a2 **68/28/4**; all 100 cases are
+  substantively identical to a1 (0 changed). Relative to qa2 the only change remains the a1
+  scanner crash repair. Candidate/oracle crashes **0/0**, skips **4** (`custom-lib-fixture`),
+  invalid inputs/outputs **0**, executed-set raw stdout **70/96**, stdout+stderr pair
+  **70/96**, parsed diagnostics **70/96**, exit code **86/96**. Residuals remain TypeNeg 056,
+  official949 65/130, blind105 13/16, R6 Vue 23 / Hono 31, stripped 23, real replay ky 3 /
+  RHF 26, and blind100 28 failures / 4 skips
+
+## previous jan post-release integration snapshot (j03-a1-g1, 2027-01-01)
 
 - clean integration gate HEAD `a6c5161769c3c096b9032332508143d083dd0107`; approved sibling
   fixes cover the scanner EOF/zero-exponent crash (`ES3NumericLiteral1`) and TS1124 contract,
