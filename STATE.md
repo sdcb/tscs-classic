@@ -11,8 +11,8 @@ upstream-tracking commitment. The `v0.5.0` release baseline is tag `72f6fe7`; ea
 post-release night-shift gates are separate evidence and are not part of that tag. The final
 v0.6.0 behavioral snapshot is the rc6 gate below; a4 remains its historical adjacent snapshot.
 The current post-release `holiday/j03-anchor` integration snapshot is gate round
-`j03-a2-g1` at HEAD `8d68bfb`, recorded in
-[Experiment 0262](docs/history/experiments/0262-day0101-j03-anchor-a2-weak22-routea-gate.md);
+`j03-a3-g3` at HEAD `ec94acc`, recorded in
+[Experiment 0282](docs/history/experiments/0282-day0101-j03-anchor-a3-vflow-neg-hono-inc-ref-gate.md);
 it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 
 ## Frozen inputs
@@ -60,7 +60,54 @@ it keeps version `0.6.0` and leaves the frozen rc6-g2 reference unchanged.
 - deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
   diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## jan weak22 + Route A integration snapshot (j03-a2-g1, 2027-01-01)
+## jan vflow/neg/Hono/inc/ref integration snapshot (j03-a3-g3, 2027-01-01)
+
+- clean final gate HEAD `ec94accfc8f8d8acec8560254ea421f7c7352ed8` on
+  `holiday/j03-anchor`: approved final vflow, neg, H1, inc, and ref changes were merged from
+  common base `8500b3e` while preserving all a1/a2 edits; 19 branch histories were retained
+  and renumbered 0263–0281. Stale display expectations were reconciled in `f65b3dd`, and the
+  approved inc re-export local-reuse observer contract was reconciled in `ec94acc`. No
+  version or release metadata changed and no performance claim is made
+- offline single-node Release build: 0 warnings / 0 errors; targeted new regressions
+  **28/28**, inc cold/warm/local-reuse cohort **109/109**, integrated ref/LSP/query cohort
+  **89/89**, display reconciliation **20/20**. Serial xUnit **4,823/4,823 passed**, 0 failed,
+  0 skipped. Final g3 AOT: **20,139,008 bytes**, SHA-256
+  `7A4BE12897E0889DC30D52A71101E98E0C81FA8EDE107F4C6DB40B44C525DDA6`, `Version 0.6.0`
+- TypeNeg **60/60 Go diagnostic-key exact**, only `056-cycle-target-index-any` moves
+  (frozen g2 59/60; against g2 reference candidate `referenceExact=59`, added 1, removed 0).
+  blind105 remains **76/13/16**, non-skip raw stdout **83/89**, 105 projections identical;
+  official949 remains **754/65/130**, raw **819/819**, 949 identical; main adjacent audit
+  **33/33**
+- R6 direct-Go artifacts remain **922/922** (461 JS + 461 map), zero additions/changes and
+  check==emit. Vue goes **23→17** by exactly six removals
+  (`cacheStatic.ts(58,7)`, `transformElement.ts(818,33)`, `vFor.ts(89,13)`,
+  `vFor.ts(89,21)`, `utils.ts(601,5)`, `directives.ts(170,9)`). Hono goes **31→28** by three:
+  intended `secure-headers.ts(95,7) TS2740` plus two Go-verified vflow removals in
+  `src/jsx/dom/render.ts` at `(662,35) TS2532` and `(933,9) TS2349`; fixed Go has zero Hono
+  diagnostics, so both extras are false-positive removals, not regressions
+- extended gates: Vue six generations **17** each with unchanged callbacks
+  **163,14,14,28,28,14**; API seven generations **17,34,17,127,17,21,17** with callbacks 163
+  and shadow 0 (same six-source removal in each generation); Hono six cold/warm diagnostics
+  **28,28,28,28,29,28** with unchanged callbacks **204** cold / **204,63,32,12,203,203** warm;
+  observer 320 default **6/345/3,477**, local **7/351/3,544**, zero failed assertions with
+  the updated re-export local-reuse contract; Zod **9/9** under **1536 MiB process+Job /
+  40 s** (correctness-only, no performance run); stripped Vue Go **7** / candidate **24** /
+  residual **17**, retaining all 7/7 Go sites and the same six exact removals; real replay
+  stays ky **3** / RHF **26** with ky **62/62**, RHF **120/120**, total **1,104**
+  byte-identical artifacts; LSP and Watch host smokes pass
+- frozen independent blind100 ran once with the g3 AOT and no reselection: recomputed qa2
+  baseline **67/29/4**, a2 **68/28/4**, a3 **68/28/4**; all 100 cases are substantively
+  identical to a2 (0 changed). Candidate/oracle crashes **0/0**, skips **4**
+  (`custom-lib-fixture`), invalid inputs/outputs **0**, raw stdout **70/96**, raw pair
+  **70/96**, parsed diagnostics **70/96**, exit code **86/96**. Residuals remain official949
+  65/130, blind105 13/16, R6 Vue 17 / Hono 28, stripped 17 extras, replay ky 3 / RHF 26,
+  and blind100 28 failures / 4 skips
+- retained intermediate evidence: g1 failed before AOT on four stale neg display strings;
+  g2 exposed the additional Go-verified vflow Hono removals and old observer re-export
+  fallback assertions. Their logs/reports and revised audits remain; final clean g3 ran
+  end-to-end once on committed HEAD
+
+## previous jan weak22 + Route A integration snapshot (j03-a2-g1, 2027-01-01)
 
 - clean integration gate HEAD `8d68bfba25e4f0c27bc377f8d50e96cff7fa1783`, based on a1
   documentation commit `5744cb4`; approved final weak22 (primitive wrapper weak gates plus
