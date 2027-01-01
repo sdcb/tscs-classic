@@ -542,9 +542,9 @@ public sealed partial class Checker
             : TypeRelations.GetDeclaringClassSymbol(_programContext, receiverObject, property);
         var declaringBody = declaringClass?.Declaration ??
             (property.Declaration is { } declaration ? FindPrivateIdentifierDeclaringClassBody(declaration) : null);
-        var declaringName = declaringClass?.Name ??
-            GetClassBodyName(declaringBody) ??
-            receiverObject?.Name;
+        var declaringName = declaringClass is not null
+            ? FormatClassDisplayName(declaringClass.Declaration)
+            : GetClassBodyName(declaringBody) ?? receiverObject?.Name;
         if (declaringName is null)
         {
             return;
@@ -692,9 +692,9 @@ public sealed partial class Checker
             (property.Declaration is { } declaration
                 ? FindPrivateIdentifierDeclaringClassBody(declaration)
                 : null);
-        var declaringName = declaringClass?.Name ??
-            GetClassBodyName(declaringBody) ??
-            receiverObject?.Name;
+        var declaringName = declaringClass is not null
+            ? FormatClassDisplayName(declaringClass.Declaration)
+            : GetClassBodyName(declaringBody) ?? receiverObject?.Name;
         if (declaringName is null ||
             _enclosingClassBodies.Any(body => ReferenceEquals(body, declaringBody)) ||
             declaringBody is not null &&

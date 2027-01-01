@@ -11557,7 +11557,11 @@ public sealed partial class Checker
         IReadOnlyList<FunctionType> callSignatures,
         IReadOnlyList<ConstructorType> constructSignatures) =>
         new(
-            source.Name,
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // getInstantiationExpressionType rebuilds changed callable/constructable
+            // signatures as an anonymous object type. Keep an explicit alias, but do
+            // not retain the pre-instantiation `typeof X` short name.
+            name: null,
             propertyResolver: () => source.Properties,
             typeArguments: source.TypeArguments,
             indexValueType: source.IndexValueType,
@@ -35977,20 +35981,33 @@ public sealed partial class Checker
 
     private HashSet<string>? CollectConstructorWritablePropertyNames(TsType? thisType)
     {
-        if (thisType is not ObjectType { Name: { Length: > 0 } className })
+        if (thisType is not ObjectType objectType)
         {
             return null;
         }
 
         var declarations = new List<ClassDeclarationSyntax>();
-        if (_types.TryGetValue(className, out var typeSymbol) && typeSymbol is ClassSymbol classSymbol)
+        if (objectType.GenericSymbol is ClassSymbol genericClass)
         {
-            declarations.Add(classSymbol.Declaration);
+            declarations.Add(genericClass.Declaration);
         }
 
-        if (declarations.Count == 0)
+        if (declarations.Count == 0 && objectType.ClassExpressionSymbol is { } expressionClass)
         {
-            CollectClassDeclarationsByName(_sourceFile.Statements, className, declarations);
+            declarations.Add(expressionClass.Declaration);
+        }
+
+        if (declarations.Count == 0 && objectType.Name is { Length: > 0 } className)
+        {
+            if (_types.TryGetValue(className, out var typeSymbol) && typeSymbol is ClassSymbol classSymbol)
+            {
+                declarations.Add(classSymbol.Declaration);
+            }
+
+            if (declarations.Count == 0)
+            {
+                CollectClassDeclarationsByName(_sourceFile.Statements, className, declarations);
+            }
         }
 
         if (declarations.Count == 0)
@@ -36028,21 +36045,18 @@ public sealed partial class Checker
         // source text collected above. Include the resolved names for members declared by this
         // class so constructor writes through `this[key]` keep the same readonly exemption as
         // direct property writes (pinned checker isAssignmentToReadonlyEntity).
-        if (thisType is ObjectType objectType)
+        foreach (var property in objectType.Properties)
         {
-            foreach (var property in objectType.Properties)
+            var declaration = property.Declaration;
+            if (declaration is not PropertyDeclarationSyntax propertyDeclaration ||
+                (propertyDeclaration.Modifiers & SyntaxModifiers.Static) != 0 ||
+                !declarations.Any(classDeclaration =>
+                    classDeclaration.Members.Any(member => ReferenceEquals(member, declaration))))
             {
-                var declaration = property.Declaration;
-                if (declaration is not PropertyDeclarationSyntax propertyDeclaration ||
-                    (propertyDeclaration.Modifiers & SyntaxModifiers.Static) != 0 ||
-                    !declarations.Any(classDeclaration =>
-                        classDeclaration.Members.Any(member => ReferenceEquals(member, declaration))))
-                {
-                    continue;
-                }
-
-                names.Add(property.Name);
+                continue;
             }
+
+            names.Add(property.Name);
         }
 
         return names;
@@ -38355,6 +38369,16 @@ public sealed partial class Checker
 
         if (failure.Chain.Count > 0)
         {
+            if (target is IntersectionType)
+            {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // unionOrIntersectionRelatedTo reports each failing target-intersection
+                // constituent first, then nests its relation chain.
+                var lines = new List<string> { "  " + ToComparableRelationLine(failure.Message) };
+                lines.AddRange(failure.Chain.Select(line => "  " + ToComparableRelationLine(line)));
+                return new ComparableDirectionalDetail(ComparableFailureDetailKind.Nested, lines);
+            }
+
             return new ComparableDirectionalDetail(
                 ComparableFailureDetailKind.Nested,
                 [.. failure.Chain.Select(ToComparableRelationLine)]);

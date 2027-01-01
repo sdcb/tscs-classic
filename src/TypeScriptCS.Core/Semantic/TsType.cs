@@ -2747,6 +2747,50 @@ public sealed class ObjectType : TsType
             {
                 var properties = Properties;
                 var signatures = IndexSignatures;
+                var callSignatures = CallSignatures;
+                var constructSignatures = ConstructSignatures;
+                if (IsClassConstructorValue && constructSignatures.Count > 0)
+                {
+                    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+                    // getInstantiationExpressionType and bindClassLikeDeclaration. An
+                    // instantiated class constructor is an anonymous object with the
+                    // construct signature first, followed by the erased prototype member.
+                    var members = new List<string>();
+                    foreach (var callSignature in callSignatures)
+                    {
+                        members.Add(callSignature.FormatMethodSignature());
+                    }
+
+                    foreach (var constructSignature in constructSignatures)
+                    {
+                        members.Add(FormatConstructSignatureMember(constructSignature));
+                    }
+
+                    var hasExplicitPrototype = false;
+                    var staticMembers = new List<string>();
+                    foreach (var property in properties)
+                    {
+                        if (property.Name == "prototype")
+                        {
+                            hasExplicitPrototype = true;
+                            members.Add(FormatProperty(property));
+                        }
+                        else
+                        {
+                            staticMembers.Add(FormatProperty(property));
+                        }
+                    }
+
+                    if (!hasExplicitPrototype)
+                    {
+                        members.Add(
+                            $"prototype: {FormatErasedClassPrototypeDisplay(constructSignatures[0].InstanceType)}");
+                    }
+
+                    members.AddRange(staticMembers);
+                    return $"{{ {string.Join("; ", members)}; }}";
+                }
+
                 if (properties.Count == 0)
                 {
                     if (signatures.Count > 0)
@@ -2805,6 +2849,33 @@ public sealed class ObjectType : TsType
         var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
             $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
         return $"new {typeParameters}({parameters}) => {signature.InstanceType.DisplayName}";
+    }
+
+    private static string FormatConstructSignatureMember(ConstructorType signature)
+    {
+        var typeParameters = signature.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.Name))}>";
+        var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        return $"new {typeParameters}({parameters}): {signature.InstanceType.DisplayName}";
+    }
+
+    private static string FormatErasedClassPrototypeDisplay(TsType instanceType)
+    {
+        var materialized = TypeRelations.Materialize(instanceType);
+        if (materialized is ObjectType { Name: { } name, GenericSymbol: ClassSymbol classSymbol })
+        {
+            var typeParameterCount = classSymbol.Declaration.TypeParameters.Count;
+            if (typeParameterCount > 0)
+            {
+                var bracket = name.IndexOf('<');
+                var baseName = bracket >= 0 ? name[..bracket] : name;
+                return $"{baseName}<{string.Join(", ", Enumerable.Repeat("any", typeParameterCount))}>";
+            }
+        }
+
+        return materialized.DisplayName;
     }
 
     private static string FormatProperty(TsProperty property)
@@ -5954,7 +6025,11 @@ public static class TypeRelations
                     {
                         if (!IsAssignableTo(source, type, active, out var itemFailure))
                         {
-                            failure = WrapIntersectionFailure(source, target, itemFailure ?? Mismatch(source, target));
+                            // Provenance: pinned typescript-go internal/checker/relater.go
+                            // unionOrIntersectionRelatedTo routes a target intersection through
+                            // typeRelatedToEachType; the reported outer relation is against the
+                            // failing constituent, not the target intersection alias as a whole.
+                            failure = WrapIntersectionFailure(source, type, itemFailure ?? Mismatch(source, type));
                             return false;
                         }
                     }

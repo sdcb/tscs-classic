@@ -115,7 +115,7 @@ public sealed class RouterSelfConstraintProtectedAccessRegressionTests
             "Property 'read' is protected and only accessible through an instance of class 'Named<T>'. This is an instance of class 'Base<T>'.",
             diagnostics[0].Message);
         Assert.Equal(
-            "Property 'read' is protected and only accessible within class 'Base' and its subclasses.",
+            "Property 'read' is protected and only accessible within class 'Base<T>' and its subclasses.",
             diagnostics[1].Message);
         Assert.Equal(diagnostics[1].Message, diagnostics[2].Message);
     }
